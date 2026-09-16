@@ -1,0 +1,36 @@
+[package]
+name = "xmrtui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+hex = "0.4"
+base64 = "0.22"
+rand = "0.8"
+zeroize = "1"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+qrcode = "0.12"
+# XMR logo: kitty/sixel/iterm2 via picker, halfblocks fallback. No chafa.
+ratatui-image = { version = "8", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Pinned: crates.io 0.0.1 is an empty placeholder; real code lives here.
+monero-seed = { git = "https://github.com/kayabaNerve/monero-wallet-util", rev = "797fe701a6f9e99ae614c49479bb981de1afe8ec", package = "monero-seed" }
+monero-wallet = "0.2"
+monero-oxide = "0.1"
+monero-address = "0.1"
+monero-daemon-rpc = "0.2"
+monero-simple-request-rpc = "0.1"
+curve25519-dalek = "4"
+# Phase 3: in-process Cuprate node. AGPL-3.0 applies when enabled.
+cuprated = { git = "https://github.com/Cuprate/cuprate", tag = "cuprated-0.1.0-preview", package = "cuprated", optional = true }
+
+[features]
+default = []
+local-node = ["dep:cuprated"]
