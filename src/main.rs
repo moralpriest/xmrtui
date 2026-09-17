@@ -194,14 +194,38 @@ fn init_logo() -> (Option<Protocol>, String) {
         Ok(img) => img,
         Err(_) => return (None, "gfx: bad png (ascii)".to_string()),
     };
-    // One cell = 1 col × 2 px rows.
-    let resized = img.resize_exact(
-        u32::from(tui::LOGO_W),
-        u32::from(tui::LOGO_H) * 2,
-        image::imageops::FilterType::Triangle,
-    );
+    // Composite transparent PNG onto the TUI background (0x1A1B1E) before
+    // handing to ratatui-image. The halfblocks encoder does `to_rgb8()`
+    // which drops alpha — transparent pixels would become black (0,0,0)
+    // and appear as black squares around the logo. Also pre-blends
+    // semi-transparent antialiased edges so Triangle filtering inside
+    // halfblocks (on RGB) produces correctly blended edge colors.
+    const BG_R: u16 = 0x1A;
+    const BG_G: u16 = 0x1B;
+    const BG_B: u16 = 0x1E;
+    let mut rgba = img.to_rgba8();
+    for px in rgba.pixels_mut() {
+        let a = px[3] as u16;
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = BG_R as u8;
+            px[1] = BG_G as u8;
+            px[2] = BG_B as u8;
+            px[3] = 255;
+        } else {
+            // alpha blend against BG
+            px[0] = ((px[0] as u16 * a + BG_R * (255 - a)) / 255) as u8;
+            px[1] = ((px[1] as u16 * a + BG_G * (255 - a)) / 255) as u8;
+            px[2] = ((px[2] as u16 * a + BG_B * (255 - a)) / 255) as u8;
+            px[3] = 255;
+        }
+    }
+    let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+    let composited = image::DynamicImage::ImageRgb8(rgb);
     match ratatui_image::protocol::halfblocks::Halfblocks::new(
-        resized,
+        composited,
         ratatui::layout::Rect::new(0, 0, tui::LOGO_W, tui::LOGO_H),
     ) {
         Ok(hb) => (Some(Protocol::Halfblocks(hb)), "gfx: halfblocks".to_string()),
