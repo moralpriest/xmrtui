@@ -296,6 +296,12 @@ impl App {
         });
     }
 
+    /// Focus the first field of the current surface (used after /create
+    /// /restore /open so typing lands in the form, not the `/` prompt).
+    pub fn focus_first(&mut self) {
+        self.focus = self.focus_list().first().copied();
+    }
+
     pub fn type_char(&mut self, c: char) {
         if let Some(f) = self.focus {
             if let Some(b) = self.buf_mut(f) {
@@ -442,20 +448,14 @@ impl App {
     }
 
     fn draw_unlock(&self, f: &mut Frame, area: Rect) {
-        let outer = centered(area, 80, 22);
-        let inner = self.panel("Unlock").inner(outer);
-        f.render_widget(self.panel("Unlock"), outer);
-        // Logo left, form right. Narrow terminals get form only.
-        let form_area = if inner.width >= 62 {
-            let cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(26), Constraint::Min(0)])
-                .split(inner);
-            self.draw_logo(f, cols[0]);
-            cols[1]
-        } else {
-            inner
-        };
+        // Build the form first so the panel can size to its content: the
+        // restore form adds two fields and pasted seed words wrap across
+        // several rows — a fixed-height panel clipped them.
+        let panel_w = 80.min(area.width);
+        let inner_w = panel_w.saturating_sub(2);
+        let with_logo = inner_w >= 62;
+        let form_w = if with_logo { inner_w - 26 } else { inner_w };
+
         let mut lines = vec![
             Line::styled(
                 "  xmrtui — monero wallet",
@@ -475,7 +475,14 @@ impl App {
             self.field_line("password", Focus::UPassword, true, &self.u_password),
         ];
         if self.unlock_mode == UnlockMode::Restore {
-            lines.push(self.field_line("seed (25 words)", Focus::USeed, false, &self.u_seed));
+            // Live word count: catches truncated pastes before unlock.
+            let n = self.u_seed.split_whitespace().count();
+            let label = if n > 0 {
+                format!("seed (25 words) — {n}/25")
+            } else {
+                "seed (25 words)".to_string()
+            };
+            lines.push(self.field_line(&label, Focus::USeed, false, &self.u_seed));
             lines.push(self.field_line(
                 "restore height (0=full)",
                 Focus::UHeight,
@@ -505,9 +512,34 @@ impl App {
                 Style::default().fg(RED),
             ));
         }
+        // No field focused → keystrokes go to the `/` prompt. Say so,
+        // otherwise the form looks broken (typing does nothing visible).
+        if self.focus.is_none() {
+            lines.push(Line::styled(
+                "  [tab] edit fields · type / for commands",
+                Style::default().fg(DIM),
+            ));
+        }
         // Daemon status lives here too: /connect works wallet-free,
         // so "connected, tip N" must be visible before unlock.
         lines.push(self.toast_line());
+
+        let rows = visual_rows(&lines, form_w.max(1) as usize) as u16;
+        let panel_h = rows.saturating_add(2).max(14).min(area.height.max(3));
+        let outer = centered(area, panel_w, panel_h);
+        f.render_widget(self.panel("Unlock"), outer);
+        let inner = self.panel("Unlock").inner(outer);
+        // Logo left, form right. Narrow terminals get form only.
+        let form_area = if with_logo {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(26), Constraint::Min(0)])
+                .split(inner);
+            self.draw_logo(f, cols[0]);
+            cols[1]
+        } else {
+            inner
+        };
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), form_area);
     }
 
@@ -573,7 +605,6 @@ impl App {
             dot,
             if synced { "synced" } else { "syncing" }
         );
-        let pad = (area.width as usize).saturating_sub(left.len() + right.len() + 2);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -582,19 +613,32 @@ impl App {
                 Constraint::Min(0),
             ])
             .split(area);
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(chunks[0]);
+        // Right-align the status instead of padding by byte length: · and
+        // the sync dots are multibyte, so byte counts drift the column
+        // math. Both halves render on the same row — a Paragraph only
+        // paints its own glyphs, so the overlay is safe.
         f.render_widget(
-            Paragraph::new(vec![
-                Line::from(vec![
-                    Span::styled(left, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
-                    Span::raw(" ".repeat(pad)),
-                    Span::styled(right, Style::default().fg(dot_color)),
-                ]),
-                Line::styled(
-                    format!("  {} @ {}", self.daemon.url, v.tip),
-                    Style::default().fg(DIM),
-                ),
-            ]),
-            chunks[0],
+            Paragraph::new(Line::styled(
+                left,
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            )),
+            rows[0],
+        );
+        f.render_widget(
+            Paragraph::new(Line::styled(right, Style::default().fg(dot_color)))
+                .alignment(Alignment::Right),
+            rows[0],
+        );
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!("  {} @ {}", self.daemon.url, v.tip),
+                Style::default().fg(DIM),
+            )),
+            rows[1],
         );
         f.render_widget(
             Gauge::default()
@@ -920,4 +964,18 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     Rect::new(x, y, w.min(area.width), h.min(area.height))
+}
+
+/// Estimated wrapped row count so panels can size to their content.
+/// Word wrap can add a row per long line; the -2 slack overestimates
+/// slightly rather than clipping the last field.
+fn visual_rows(lines: &[Line<'_>], width: usize) -> usize {
+    let w = width.saturating_sub(2).max(1);
+    lines
+        .iter()
+        .map(|l| {
+            let n: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
+            n.div_ceil(w).max(1)
+        })
+        .sum()
 }

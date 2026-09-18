@@ -63,6 +63,15 @@ fn network_of(idx: usize) -> Network {
 }
 
 fn main() -> io::Result<()> {
+    // A panic mid-loop would otherwise leave the terminal in raw mode on
+    // the alternate screen: restore it first, then let the default hook
+    // print the panic normally.
+    let orig_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        orig_hook(info);
+    }));
     let rt = Runtime::new().expect("tokio runtime");
     let ctx = Ctx {
         rt,
@@ -350,7 +359,9 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
                     cmd::UnlockModeCmd::Open => tui::UnlockMode::Open,
                 };
                 app.prompt.clear();
-                app.focus = None;
+                // Land in the first field: otherwise keystrokes keep going
+                // to the `/` prompt and the form looks dead.
+                app.focus_first();
             }
             Some(cmd::Parsed::Network { arg }) => network_cmd(ctx, app, arg),
             // Connecting is just HTTP — no wallet needed.
