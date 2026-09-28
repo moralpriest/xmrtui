@@ -10,6 +10,18 @@ use serde_json::Value;
 
 pub const FEE_NOTE: &str = "Note: this app earns a referral fee on swaps.";
 
+/// Network each ticker trades on. Anything not listed rides its own
+/// mainnet, which is what the aggregator expects for the long tail.
+/// Shared by the TUI and the MCP server so the two can never disagree
+/// about which network a swap is quoted against.
+pub fn ticker_net(t: &str) -> &'static str {
+    match t.to_lowercase().as_str() {
+        "eth" | "usdt" | "usdc" => "ERC20",
+        "trx" => "TRC20",
+        _ => "Mainnet",
+    }
+}
+
 /// Parse a JSON number-or-string into f64.
 fn num(v: &Value) -> f64 {
     match v {

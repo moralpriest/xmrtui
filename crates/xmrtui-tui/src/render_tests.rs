@@ -122,8 +122,8 @@ fn send_pane_validates_as_you_type() {
     app.set_pane(Pane::Send);
     app.focus = Some(Focus::SAddr);
     // A real address, not a lookalike: the checksum is the point.
-    let (keys, _) = crate::wallet::Keys::generate_mnemonic();
-    let real = crate::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0).address();
+    let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
+    let real = xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0).address();
     app.s_addr = real.clone();
     let good = draw(&app, 100, 24);
     assert!(good.contains("✓ valid"), "valid address:\n{good}");
@@ -214,9 +214,9 @@ fn shot() {
     println!("\n=== NODE ===\n{}", draw(&app, 100, 24));
     app.set_pane(Pane::Send);
     app.focus = Some(Focus::SAddr);
-    let (keys, _) = crate::wallet::Keys::generate_mnemonic();
+    let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
     app.s_addr =
-        crate::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0).address();
+        xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0).address();
     app.s_amount = "0.5".into();
     println!("\n=== SEND ===\n{}", draw(&app, 100, 24));
     app.show_help = true;

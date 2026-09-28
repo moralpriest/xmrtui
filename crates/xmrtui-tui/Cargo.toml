@@ -1,0 +1,29 @@
+[package]
+name = "xmrtui-tui"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal UI for xmrtui."
+
+[[bin]]
+name = "xmrtui"
+path = "src/main.rs"
+
+[dependencies]
+xmrtui-core = { path = "../xmrtui-core" }
+ratatui = "0.29"
+crossterm = "0.28"
+tokio = { version = "1", features = ["full"] }
+hex = "0.4"
+base64 = "0.22"
+zeroize = "1"
+qrcode = "0.12"
+monero-address = "0.1"
+monero-wallet = "0.2"
+monero-simple-request-rpc = "0.1"
+# XMR logo: kitty/sixel/iterm2 via picker, halfblocks fallback. No chafa.
+ratatui-image = { version = "8", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[features]
+default = []
+local-node = ["xmrtui-core/local-node"]

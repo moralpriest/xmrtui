@@ -23,9 +23,11 @@ use ratatui_image::{protocol::Protocol, Image as RatImage};
 use crate::{
     cmd,
     daemon::DaemonState,
+    theme::{self, Severity},
+};
+use xmrtui_core::{
     nodes,
     swap::{SwapState, FEE_NOTE},
-    theme::{self, Severity},
     wallet::{self, format_xmr_short},
 };
 

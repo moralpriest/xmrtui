@@ -1,0 +1,23 @@
+[package]
+name = "xmrtui-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "MCP server exposing xmrtui's Monero wallet and instant swaps to AI agents."
+
+[[bin]]
+name = "xmrtui-mcp"
+path = "src/main.rs"
+
+[dependencies]
+xmrtui-core = { path = "../xmrtui-core" }
+anyhow = "1"
+hex = "0.4"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `server`, `macros` and `schemars` are default features; stdio is not.
+rmcp = { version = "3.5", features = ["transport-io"] }
+
+[features]
+default = []
+local-node = ["xmrtui-core/local-node"]

@@ -1,0 +1,245 @@
+//! Headless session: open a wallet, connect a daemon, catch up, act.
+//!
+//! The TUI drives `wallet::*` from its own 100ms render loop and keeps
+//! the daemon handle in `Shared`. Anything *without* a terminal — the MCP
+//! server, a cron job, a script — needs the same three steps and none of
+//! the drawing. That is this module, and it is the only place a wallet is
+//! unlocked without a human typing a password.
+//!
+//! Secrets never come from argv: `ps` shows command lines to every user
+//! on the box. They come from the environment, and a file is preferred
+//! over the variable itself.
+
+use std::path::PathBuf;
+
+use monero_address::Network;
+use monero_simple_request_rpc::SimpleRequestTransport;
+use monero_wallet::{
+    address::MoneroAddress,
+    interface::ProvidesBlockchainMeta,
+};
+
+use crate::wallet::{self, Daemon, OpenWallet, SendResult};
+
+/// Default blocks per scan batch when headless. The TUI uses 200; there
+/// is no render loop here so nothing starves while it catches up.
+pub const DEFAULT_BATCH: u64 = 500;
+
+pub fn network_name(n: Network) -> &'static str {
+    match n {
+        Network::Mainnet => "Mainnet",
+        Network::Stagenet => "Stagenet",
+        Network::Testnet => "Testnet",
+    }
+}
+
+pub fn network_from_name(s: &str) -> Result<Network, String> {
+    match s.trim().to_lowercase().as_str() {
+        "mainnet" | "main" | "" => Ok(Network::Mainnet),
+        "stagenet" | "stage" => Ok(Network::Stagenet),
+        "testnet" | "test" => Ok(Network::Testnet),
+        other => Err(format!("unknown network {other:?} (mainnet|stagenet|testnet)")),
+    }
+}
+
+/// Wallet file for a headless run: `XMRTUI_WALLET` is either a path to a
+/// `.xmrw` file or a bare name inside `~/.xmrtui/wallets`.
+pub fn wallet_path_from_env() -> Result<PathBuf, String> {
+    let raw = std::env::var("XMRTUI_WALLET").map_err(|_| {
+        "XMRTUI_WALLET is not set — give it a .xmrw path or a wallet name".to_string()
+    })?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("XMRTUI_WALLET is set but empty".to_string());
+    }
+    let p = PathBuf::from(raw);
+    Ok(if p.extension().is_some() {
+        p
+    } else {
+        wallet::default_file(raw)
+    })
+}
+
+/// Wallet password: `XMRTUI_PASSWORD_FILE` first (a file is not visible
+/// in `/proc/<pid>/environ` to other processes the way the variable is),
+/// then `XMRTUI_PASSWORD`.
+pub fn password_from_env() -> Result<zeroize::Zeroizing<String>, String> {
+    if let Ok(path) = std::env::var("XMRTUI_PASSWORD_FILE") {
+        let path = path.trim();
+        if !path.is_empty() {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("XMRTUI_PASSWORD_FILE: {e}"))?;
+            // Trailing newline from `echo`/editors is not part of it.
+            let pass = raw.trim_end_matches(['\n', '\r']).to_string();
+            if pass.is_empty() {
+                return Err("XMRTUI_PASSWORD_FILE is empty".to_string());
+            }
+            return Ok(zeroize::Zeroizing::new(pass));
+        }
+    }
+    if let Ok(pass) = std::env::var("XMRTUI_PASSWORD") {
+        if !pass.is_empty() {
+            return Ok(zeroize::Zeroizing::new(pass));
+        }
+    }
+    Err("no wallet password — set XMRTUI_PASSWORD_FILE (preferred) or XMRTUI_PASSWORD".to_string())
+}
+
+/// A daemon URL: `XMRTUI_DAEMON`, else the curated localhost entry.
+pub fn daemon_url_from_env() -> String {
+    std::env::var("XMRTUI_DAEMON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:18081".to_string())
+}
+
+/// An open wallet with a live daemon connection.
+pub struct Session {
+    pub wallet: OpenWallet,
+    pub daemon: Daemon,
+    pub network: Network,
+    pub daemon_url: String,
+    /// Chain tip as of the last `refresh_tip`.
+    pub tip: u64,
+}
+
+impl Session {
+    /// Connect a daemon. Separate from `open` so a caller can fail on a
+    /// bad URL before it touches the wallet file.
+    pub async fn connect(daemon_url: &str) -> Result<Daemon, String> {
+        // `SimpleRequestTransport::new` hands back the ready-made
+        // `MoneroDaemon<SimpleRequestTransport>` client, not a transport.
+        SimpleRequestTransport::new(daemon_url.to_string())
+            .await
+            .map_err(|e| format!("connect {daemon_url}: {e}"))
+    }
+
+    /// Open `wallet_file` and connect `daemon_url`. Does no scanning —
+    /// call `sync` when you actually want the balance to be true.
+    pub async fn open(
+        wallet_file: &std::path::Path,
+        password: &str,
+        network: Network,
+        daemon_url: &str,
+    ) -> Result<Self, String> {
+        let wallet = wallet::open(wallet_file, password, Some(network))?;
+        let daemon = Self::connect(daemon_url).await?;
+        Ok(Self {
+            wallet,
+            daemon,
+            network,
+            daemon_url: daemon_url.to_string(),
+            tip: 0,
+        })
+    }
+
+    /// Open using only the environment. This is the headless entry point.
+    pub async fn from_env() -> Result<Self, String> {
+        let path = wallet_path_from_env()?;
+        let password = password_from_env()?;
+        let network = network_from_name(&std::env::var("XMRTUI_NETWORK").unwrap_or_default())?;
+        let url = daemon_url_from_env();
+        Self::open(&path, &password, network, &url).await
+    }
+
+    pub fn address(&self) -> String {
+        self.wallet.address()
+    }
+
+    pub fn file(&self) -> String {
+        self.wallet.file.display().to_string()
+    }
+
+    pub fn balance(&self) -> u64 {
+        self.wallet.balance()
+    }
+
+    pub fn unlocked_balance(&self) -> u64 {
+        self.wallet.unlocked_balance(self.tip)
+    }
+
+    pub async fn refresh_tip(&mut self) -> Result<u64, String> {
+        let tip = self
+            .daemon
+            .latest_block_number()
+            .await
+            .map_err(|e| format!("tip: {e}"))? as u64;
+        self.tip = tip;
+        Ok(tip)
+    }
+
+    /// Scan toward the tip, at most `max_batches` batches so a caller
+    /// waiting on a tool call can't be held hostage by a first sync of
+    /// the whole chain. Returns `(new_outputs, reached_tip)`.
+    pub async fn sync(&mut self, batch: u64, max_batches: u32) -> Result<(u64, bool), String> {
+        let tip = self.refresh_tip().await?;
+        let mut new_outputs = 0u64;
+        let mut batches = 0u32;
+        while self.wallet.scanned < tip && batches < max_batches {
+            let from = self.wallet.scanned;
+            let done = wallet::scan_batch(&self.daemon, &mut self.wallet, from, batch).await?;
+            new_outputs += done.new_outputs as u64;
+            batches += 1;
+            // No forward progress would loop forever; trust the wallet's
+            // own height rather than the batch report.
+            if self.wallet.scanned <= from {
+                break;
+            }
+        }
+        // Persist the scan cursor, so a restart doesn't rescan it all.
+        wallet::save(&self.wallet)?;
+        Ok((new_outputs, self.wallet.scanned >= tip))
+    }
+
+    /// Build, sign, publish and persist. Sends `amount` piconero.
+    pub async fn send(&mut self, dest: &str, amount: u64) -> Result<SendResult, String> {
+        if amount == 0 {
+            return Err("amount is zero".to_string());
+        }
+        let addr = MoneroAddress::from_str(self.network, dest.trim()).map_err(|_| {
+            format!(
+                "not a {} address",
+                network_name(self.network).to_lowercase()
+            )
+        })?;
+        if addr.to_string() == self.wallet.address() {
+            return Err("refusing self-send — change handles that".to_string());
+        }
+        if self.tip == 0 {
+            self.refresh_tip().await?;
+        }
+        let res =
+            wallet::build_and_send(&self.daemon, &mut self.wallet, &addr, amount, self.tip).await?;
+        wallet::save(&self.wallet)?;
+        Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_names_round_trip() {
+        for (name, want) in [
+            ("mainnet", Network::Mainnet),
+            ("MAIN", Network::Mainnet),
+            ("", Network::Mainnet),
+            ("stagenet", Network::Stagenet),
+            ("stage", Network::Stagenet),
+            ("testnet", Network::Testnet),
+            ("test", Network::Testnet),
+        ] {
+            assert_eq!(network_from_name(name).unwrap(), want, "input {name:?}");
+        }
+        assert!(network_from_name("regtest").is_err());
+    }
+
+    #[test]
+    fn network_name_matches_from_name() {
+        for n in [Network::Mainnet, Network::Stagenet, Network::Testnet] {
+            assert_eq!(network_from_name(network_name(n)).unwrap(), n);
+        }
+    }
+}

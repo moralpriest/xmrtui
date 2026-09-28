@@ -1,14 +1,16 @@
 mod cmd;
 mod daemon;
-mod nodes;
-#[cfg(feature = "local-node")]
-mod local;
-mod swap;
 mod theme;
 mod tui;
-mod wallet;
 #[cfg(test)]
 mod render_tests;
+
+// The wallet, daemon transport, curated node list and swap client are
+// UI-free and live in `xmrtui-core`, so the MCP server shares them
+// rather than a second copy.
+use xmrtui_core::{nodes, swap, wallet};
+#[cfg(feature = "local-node")]
+use xmrtui_core::local;
 
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -946,15 +948,6 @@ fn trocador_client(app: &App) -> swap::Trocador {
     swap::Trocador::new(app.swap.trocador_key.clone(), app.swap.markup.clone())
 }
 
-fn ticker_net(t: &str) -> &str {
-    match t.to_lowercase().as_str() {
-        "eth" => "ERC20",
-        "usdt" | "usdc" => "ERC20",
-        "trx" => "TRC20",
-        _ => "Mainnet",
-    }
-}
-
 fn swap_quote(ctx: &Ctx, app: &mut App) {
     let t = trocador_client(app);
     let from = app.swap.from.to_lowercase();
@@ -975,7 +968,7 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
     }
     ctx.rt.spawn(async move {
         let msg = match t
-            .quote(&from, &to, ticker_net(&from), ticker_net(&to), amount)
+            .quote(&from, &to, swap::ticker_net(&from), swap::ticker_net(&to), amount)
             .await
         {
             Ok(rate) => {
@@ -1025,8 +1018,8 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
                 &rate.trade_id,
                 &from,
                 &to,
-                ticker_net(&from),
-                ticker_net(&to),
+                swap::ticker_net(&from),
+                swap::ticker_net(&to),
                 rate.amount_from,
                 &payout,
                 &refund,

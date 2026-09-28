@@ -1,0 +1,146 @@
+# xmrtui
+
+A Monero wallet for the terminal, plus an MCP server that hands the same
+wallet to an AI agent.
+
+Two front ends over one core: `xmrtui` (TUI) and `xmrtui-mcp` (stdio MCP
+server). Neither owns any wallet logic — `xmrtui-core` does.
+
+## Layout
+
+```
+crates/xmrtui-core   keys, encrypted store, scanning, sends, daemon
+                     transport, curated nodes, Trocador swaps, headless
+                     Session. No UI dependencies at all.
+crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
+crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, four tools
+```
+
+The rule that keeps this useful: **anything needing a screen lives in
+`xmrtui-tui`.** If it lands in `xmrtui-core` it is usable by both front
+ends, which is the whole point of the split.
+
+## Build and run
+
+```bash
+# TUI
+cargo run -p xmrtui-tui
+
+# MCP server
+cargo build -p xmrtui-mcp && ./target/debug/xmrtui-mcp
+
+# tests
+cargo test --workspace
+```
+
+The root is a virtual workspace, so it has no features of its own. Name
+the package when using the embedded node:
+
+```bash
+cargo build -p xmrtui-tui --features local-node
+```
+
+## The embedded node, and AGPL
+
+`--features local-node` links `cuprated` in-process, which makes that
+binary **AGPL-3.0**. Default builds are remote-only and stay MIT as
+declared.
+
+If you want Cuprate *and* a permissive licence, run it as a separate
+sidecar process over RPC instead of linking it. Same functionality, the
+licence boundary stays intact. Decide that before distributing binaries,
+because it is not reversible for anyone who already has one.
+
+Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; embedded node data in
+`~/.xmrtui/cuprate/<network>`.
+
+## The agent interface
+
+`xmrtui-mcp` speaks MCP over stdio. Configuration is **environment only**
+— an MCP server is spawned by a client and never sees a command line.
+
+| Variable | Meaning |
+| --- | --- |
+| `XMRTUI_WALLET` | path to a `.xmrw` file, or a bare wallet name |
+| `XMRTUI_PASSWORD_FILE` | file holding the password — **preferred** |
+| `XMRTUI_PASSWORD` | password inline (visible in `/proc/<pid>/environ`) |
+| `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
+| `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
+| `TROCADOR_API_KEY` | aggregator partner key; swaps earn on this |
+| `TROCADOR_MARKUP` | `0` \| `1` \| `1.65` \| `3` (empty = revenue share) |
+
+A missing wallet is not fatal. The server still starts and every tool
+says why it cannot work, which an agent can read and act on — better
+than a server that dies during the handshake.
+
+Example client entry:
+
+```json
+{
+  "mcpServers": {
+    "xmrtui": {
+      "command": "/home/you/Projects/xmrtui/target/release/xmrtui-mcp",
+      "env": {
+        "XMRTUI_WALLET": "main",
+        "XMRTUI_PASSWORD_FILE": "/home/you/.xmrtui/pass",
+        "XMRTUI_DAEMON": "http://node.sethforprivacy.com:18089",
+        "TROCADOR_API_KEY": "…",
+        "TROCADOR_MARKUP": "1.65"
+      }
+    }
+  }
+}
+```
+
+### Tools
+
+| Tool | Effect |
+| --- | --- |
+| `get_balance` | read-only. Syncs toward the tip first, bounded. |
+| `quote_swap` | read-only. Best rate plus the provider list and KYC status. |
+| `create_swap` | **creates an order** and returns the deposit address. Nothing moves until funds are sent there. |
+| `send` | **moves real XMR.** Syncs first so the 10-block lock uses the current tip. Irreversible. |
+
+`create_swap` and `send` have no confirmation step. An agent holding
+this server can spend. Point it at a wallet sized for that, and start on
+stagenet.
+
+Balances are bounded by a batch cap (`SCAN_BATCH` × `SCAN_BATCHES` in
+`crates/xmrtui-mcp/src/main.rs`), so a first sync of the whole chain can
+never hold a tool call open indefinitely. A sync failure is reported
+alongside the balances rather than instead of them — stale numbers with
+a warning beat no answer.
+
+## Headless use
+
+`xmrtui_core::session::Session` is open → connect → sync → act, and is
+the only place a wallet is unlocked without a human typing. It reads the
+same environment described above, so scripts and the MCP server share
+one configuration path.
+
+```rust
+let mut s = Session::from_env().await?;
+s.sync(SCAN_BATCH, SCAN_BATCHES).await?;
+println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
+```
+
+## Known gaps
+
+- **No subaddresses.** Main address only, so several agents sharing one
+  wallet cannot be told apart. This blocks serving more than one caller.
+- **No swap status tool.** The flow is quote → create → send, with no way
+  to poll a trade to completion from an agent.
+- **No spend gate.** See the warning above.
+
+## Testing
+
+`cargo test --workspace` covers amounts and seeds (including a
+wallet2-compatible vector), node-list resolution, layout via
+`TestBackend`, and key routing — so a shortcut that eats a keystroke a
+buffer needed fails as a test instead of as a mistyped address.
+
+Every screen renders as text, no terminal required:
+
+```bash
+cargo test -p xmrtui-tui shot -- --nocapture --ignored
+```
