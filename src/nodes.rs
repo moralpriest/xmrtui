@@ -8,10 +8,18 @@
 //! No onion/i2p: those need Tor first. No latency probe in v1:
 //! connecting *is* the check (`get_info` runs on connect).
 
+use monero_address::Network;
+
 pub struct Remote {
     pub label: &'static str,
     /// host:port, no scheme. http is implied (see [`Remote::url`]).
     pub host: &'static str,
+}
+
+/// Menu index -> network. The unlock screen and the live address checks
+/// both need it, so it lives next to the per-network node lists.
+pub fn network_of(idx: usize) -> Network {
+    [Network::Mainnet, Network::Stagenet, Network::Testnet][idx.min(2)]
 }
 
 impl Remote {

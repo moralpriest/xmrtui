@@ -1,9 +1,21 @@
+//! Terminal UI: a fixed chrome (title / tabs / footer) with one pane at
+//! a time. No modals — every surface keeps a stable address on screen.
+//!
+//! The design rules live in `crate::theme`. What matters here:
+//!   * panes are borderless; `Borders::ALL` appears only on the seed
+//!     backup gate, which is deliberately a modal moment
+//!   * the real terminal cursor is placed in the focused field, so there
+//!     is no fake `▌` span anywhere
+//!   * values are clipped to their column instead of spilling over it
+
 use std::time::{Duration, Instant};
 
 use ratatui::{
-    prelude::*,
-    style::{Color, Modifier, Style},
-    widgets::*,
+    layout::{Alignment, Constraint, Layout, Position, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState},
+    Frame,
 };
 
 use ratatui_image::{protocol::Protocol, Image as RatImage};
@@ -11,21 +23,25 @@ use ratatui_image::{protocol::Protocol, Image as RatImage};
 use crate::{
     cmd,
     daemon::DaemonState,
+    nodes,
     swap::{SwapState, FEE_NOTE},
-    wallet::format_xmr_short,
+    theme::{self, Severity},
+    wallet::{self, format_xmr_short},
 };
 
-// ponytail: theme as consts, no theming engine until someone asks for light mode.
-pub const ORANGE: Color = Color::Rgb(0xFF, 0x66, 0x00);
-pub const BG: Color = Color::Rgb(0x1A, 0x1B, 0x1E);
-pub const SURFACE: Color = Color::Rgb(0x25, 0x26, 0x2B);
-pub const TEXT: Color = Color::Rgb(0xE8, 0xE6, 0xE3);
-pub const DIM: Color = Color::Rgb(0x8A, 0x8B, 0x93);
-pub const GREEN: Color = Color::Rgb(0x4A, 0xD0, 0x8A);
-pub const RED: Color = Color::Rgb(0xE0, 0x55, 0x55);
-
-const TOAST_SECS: u64 = 6;
+const STATUS_SECS: u64 = 6;
 const MENU_MAX: usize = 8;
+/// Braille spinner frame time. The 100ms draw loop advances it free.
+const SPIN_MS: u128 = 110;
+/// Below this the tab bar is dropped and `/` becomes the only nav.
+const NARROW: u16 = 60;
+const SHORT: u16 = 20;
+/// Rows a page-up/down moves a selection.
+const PAGE: i32 = 8;
+
+/// Where a value starts inside a form row, shared by every field and
+/// every key/value pair so the form has one left edge.
+const VALUE_X: u16 = theme::GUTTER + 2 + theme::LABEL_W + 1;
 
 /// Official circled-M, block-art fallback when no graphics protocol
 /// (ssh, tmux without passthrough, tiny terminals).
@@ -65,7 +81,7 @@ pub struct HistoryRow {
     pub label: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnlockMode {
     Create,
     Restore,
@@ -75,24 +91,58 @@ pub enum UnlockMode {
 impl UnlockMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Create => "create new",
-            Self::Restore => "restore (25 words or spend:view hex)",
-            Self::Open => "open file",
+            Self::Create => "create",
+            Self::Restore => "restore",
+            Self::Open => "open",
         }
     }
 }
 
-/// Which overlay owns the keyboard (fields). None = the `/` prompt owns it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Overlay {
+/// The top-level surfaces. Number keys jump straight to one; `/` stays
+/// as a palette on top rather than being the only door.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pane {
+    Balance,
     Send,
     Receive,
     Swap,
     Node,
 }
 
-/// Which single-line input inside the unlock screen / overlay is focused.
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl Pane {
+    pub const ALL: [Pane; 5] = [
+        Self::Balance,
+        Self::Send,
+        Self::Receive,
+        Self::Swap,
+        Self::Node,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balance => "Balance",
+            Self::Send => "Send",
+            Self::Receive => "Receive",
+            Self::Swap => "Swap",
+            Self::Node => "Node",
+        }
+    }
+
+    pub fn number(self) -> u8 {
+        Self::ALL.iter().position(|p| *p == self).unwrap_or(0) as u8 + 1
+    }
+
+    pub fn from_number(n: u8) -> Option<Self> {
+        if n == 0 {
+            return None;
+        }
+        Self::ALL.get(n as usize - 1).copied()
+    }
+}
+
+/// Which single-line input is focused. `None` = the `/` prompt owns the
+/// keyboard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
     // unlock
     UName,
@@ -100,15 +150,15 @@ pub enum Focus {
     USeed,
     UHeight,
     UDaemon,
-    // send overlay
+    // send pane
     SAddr,
     SAmount,
-    // swap overlay
+    // swap pane
     SwFrom,
     SwTo,
     SwAmount,
     SwPayout,
-    // node overlay
+    // node pane
     NodeUrl,
 }
 
@@ -119,15 +169,33 @@ pub struct SendConfirm {
     pub n_inputs: usize,
 }
 
+/// Footer status: transient, severity-coloured, right-aligned so it
+/// never steals a row from a pane.
+struct Status {
+    text: String,
+    sev: Severity,
+    at: Option<Instant>,
+    last: String,
+}
+
 pub struct App {
     pub unlocked: bool,
     pub should_quit: bool,
+    /// Active pane once a wallet is open.
+    pub pane: Pane,
+    /// Pane replacing the unlock form (the node picker — `/node` has to
+    /// work before a wallet exists).
+    pub lock_pane: Option<Pane>,
+    pub show_help: bool,
     pub unlock_mode: UnlockMode,
     pub focus: Option<Focus>,
-    pub overlay: Option<Overlay>,
-    // `/` prompt (owns keyboard when no field is focused)
+    /// `/` prompt (owns the keyboard when no field is focused).
     pub prompt: String,
     pub menu_sel: usize,
+    pub hist_sel: usize,
+    pub show_tx: bool,
+    pub quote_sel: usize,
+    pub node_sel: usize,
     // unlock buffers
     pub u_name: String,
     pub u_password: String,
@@ -135,29 +203,27 @@ pub struct App {
     pub u_height: String,
     pub u_daemon: String,
     pub network_idx: usize,
-    pub unlock_msg: String,
     // send buffers
     pub s_addr: String,
     pub s_amount: String,
     pub send_confirm: Option<SendConfirm>,
-    pub send_msg: String,
     // swap
     pub swap: SwapState,
-    pub quote_sel: usize,
     // node
     pub node_url: String,
-    pub node_sel: usize,
     pub daemon: DaemonState,
-    /// Rendered XMR logo (kitty/sixel/iterm2/halfblocks). None = ASCII.
+    /// Rendered XMR logo (halfblocks). None = ASCII block art.
     pub logo: Option<Protocol>,
-    // live view
+    /// Live wallet snapshot for rendering.
     pub view: WalletView,
-    pub notice: String,
-    notice_at: Option<Instant>,
-    last_notice: String,
     pub swap_paid_for: Option<String>,
     /// Fresh seed shown once after creation. Enter acknowledges.
     pub pending_backup: Option<String>,
+    status: Status,
+    /// Persistent message inside a pane — form errors must survive
+    /// redraws, unlike the transient footer status.
+    note: Option<(Severity, String)>,
+    born: Instant,
 }
 
 impl App {
@@ -165,105 +231,141 @@ impl App {
         Self {
             unlocked: false,
             should_quit: false,
+            pane: Pane::Balance,
+            lock_pane: None,
+            show_help: false,
             unlock_mode: UnlockMode::Create,
             focus: None,
-            overlay: None,
             prompt: String::new(),
             menu_sel: 0,
+            hist_sel: 0,
+            show_tx: false,
+            quote_sel: 0,
+            node_sel: 0,
             u_name: "main".to_string(),
             u_password: String::new(),
             u_seed: String::new(),
             u_height: String::new(),
             u_daemon: "http://127.0.0.1:18081".to_string(),
             network_idx: 0,
-            unlock_msg: String::new(),
             s_addr: String::new(),
             s_amount: String::new(),
             send_confirm: None,
-            send_msg: String::new(),
             swap: SwapState {
                 from: "btc".to_string(),
                 to: "xmr".to_string(),
                 ..Default::default()
             },
-            quote_sel: 0,
             node_url: "http://127.0.0.1:18081".to_string(),
-            node_sel: 0,
             daemon: DaemonState::default(),
             logo: None,
             view: WalletView::default(),
-            notice: String::new(),
-            notice_at: None,
-            last_notice: String::new(),
             swap_paid_for: None,
             pending_backup: None,
+            status: Status {
+                text: String::new(),
+                sev: Severity::Info,
+                at: None,
+                last: String::new(),
+            },
+            note: None,
+            born: Instant::now(),
         }
     }
 
     pub fn network_name(&self) -> &'static str {
-        ["Mainnet", "Stagenet", "Testnet"][self.network_idx]
+        ["Mainnet", "Stagenet", "Testnet"][self.network_idx.min(2)]
     }
 
-    /// Toast with auto-expiry. Called by refresh_view on change.
-    pub fn sync_notice(&mut self, msg: &str) {
-        if msg != self.last_notice {
-            self.last_notice = msg.to_string();
-            self.notice = msg.to_string();
-            self.notice_at = if msg.is_empty() {
-                None
-            } else {
-                Some(Instant::now())
-            };
-        }
-    }
+    // -- messages --------------------------------------------------------
 
-    /// Immediate toast (bypasses the shared-notice channel).
-    pub fn toast_now(&mut self, msg: &str) {
-        self.notice = msg.to_string();
-        self.notice_at = Some(Instant::now());
-    }
-
-    pub fn toast_line(&self) -> Line<'_> {
-        let show = self
-            .notice_at
-            .map(|t| t.elapsed() < Duration::from_secs(TOAST_SECS))
-            .unwrap_or(false);
-        if show && !self.notice.is_empty() {
-            Line::styled(format!("  {}", self.notice), Style::default().fg(ORANGE))
+    /// Immediate status, always shown (command feedback, startup gfx).
+    pub fn flash(&mut self, sev: Severity, msg: &str) {
+        self.status.text = msg.to_string();
+        self.status.sev = sev;
+        self.status.at = if msg.is_empty() {
+            None
         } else {
-            Line::raw("")
+            Some(Instant::now())
+        };
+        self.status.last = msg.to_string();
+    }
+
+    /// Status pushed by the worker through the shared notice channel.
+    /// Only a *change* is shown, otherwise the same line re-arms its own
+    /// timer every frame and never expires.
+    pub fn shared_notice(&mut self, sev: Severity, msg: &str) {
+        if msg != self.status.last {
+            self.flash(sev, msg);
         }
     }
 
-    // -- fields ------------------------------------------------------
-    fn buf_mut(&mut self, f: Focus) -> Option<&mut String> {
-        Some(match f {
-            Focus::UName => &mut self.u_name,
-            Focus::UPassword => &mut self.u_password,
-            Focus::USeed => &mut self.u_seed,
-            Focus::UHeight => &mut self.u_height,
-            Focus::UDaemon => &mut self.u_daemon,
-            Focus::SAddr => &mut self.s_addr,
-            Focus::SAmount => &mut self.s_amount,
-            Focus::SwFrom => &mut self.swap.from,
-            Focus::SwTo => &mut self.swap.to,
-            Focus::SwAmount => &mut self.swap.amount,
-            Focus::SwPayout => &mut self.swap.payout_addr,
-            Focus::NodeUrl => &mut self.node_url,
-        })
+    /// Persistent in-pane message (form errors, stage hints).
+    pub fn note(&mut self, sev: Severity, msg: impl Into<String>) {
+        self.note = Some((sev, msg.into()));
     }
 
-    fn focus_list(&self) -> Vec<Focus> {
-        // The visible surface owns Tab: an open overlay's fields win even
-        // on the unlock screen, else Tab types into a hidden form.
-        if let Some(o) = self.overlay {
-            return match o {
-                Overlay::Send => vec![Focus::SAddr, Focus::SAmount],
-                Overlay::Swap => {
-                    vec![Focus::SwFrom, Focus::SwTo, Focus::SwAmount, Focus::SwPayout]
-                }
-                Overlay::Node => vec![Focus::NodeUrl],
-                Overlay::Receive => vec![],
+    pub fn clear_note(&mut self) {
+        self.note = None;
+    }
+
+    pub fn note_get(&self) -> Option<(Severity, &str)> {
+        self.note.as_ref().map(|(s, t)| (*s, t.as_str()))
+    }
+
+    fn status_line(&self) -> Line<'static> {
+        let show = self
+            .status
+            .at
+            .map(|t| t.elapsed() < Duration::from_secs(STATUS_SECS))
+            .unwrap_or(false);
+        if !show || self.status.text.is_empty() {
+            return Line::raw("");
+        }
+        let s = &self.status;
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(s.sev.glyph().to_string(), s.sev.style()),
+            Span::styled(format!(" {} ", s.text), s.sev.style()),
+        ])
+    }
+
+    // -- navigation ------------------------------------------------------
+
+    pub fn set_pane(&mut self, p: Pane) {
+        self.pane = p;
+        self.focus = None;
+        self.show_tx = false;
+        self.send_confirm = None;
+        self.clear_note();
+        self.prompt.clear();
+        self.menu_sel = 0;
+    }
+
+    /// `esc`: close help, else drop back to the balance pane. Also the
+    /// way out of the node picker on the unlock screen.
+    pub fn close(&mut self) {
+        if self.show_help {
+            self.show_help = false;
+            return;
+        }
+        self.lock_pane = None;
+        self.show_tx = false;
+        self.focus = None;
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.clear_note();
+        self.pane = Pane::Balance;
+    }
+
+    /// The fields of whichever surface owns the keyboard. The visible
+    /// surface owns Tab: an open pane's fields win even on the unlock
+    /// screen, else Tab types into a hidden form.
+    fn fields(&self) -> Vec<Focus> {
+        if let Some(p) = self.lock_pane {
+            return match p {
+                Pane::Node => vec![Focus::NodeUrl],
+                _ => vec![],
             };
         }
         if !self.unlocked {
@@ -279,27 +381,42 @@ impl App {
                 UnlockMode::Open => vec![Focus::UName, Focus::UPassword, Focus::UDaemon],
             };
         }
-        vec![]
+        match self.pane {
+            Pane::Send => vec![Focus::SAddr, Focus::SAmount],
+            Pane::Swap => vec![Focus::SwFrom, Focus::SwTo, Focus::SwAmount, Focus::SwPayout],
+            _ => vec![],
+        }
     }
 
     pub fn cycle_focus(&mut self) {
-        let list = self.focus_list();
+        self.cycle_focus_by(1);
+    }
+
+    pub fn cycle_focus_back(&mut self) {
+        self.cycle_focus_by(-1);
+    }
+
+    fn cycle_focus_by(&mut self, dir: i32) {
+        let list = self.fields();
         if list.is_empty() {
             return;
         }
         self.focus = Some(match self.focus {
             Some(f) => {
-                let i = list.iter().position(|&x| x == f).unwrap_or(0);
-                list[(i + 1) % list.len()]
+                let i = list.iter().position(|&x| x == f).unwrap_or(0) as i32;
+                list[((i + dir).rem_euclid(list.len() as i32)) as usize]
             }
-            None => list[0],
+            // Tab enters the form where the typing actually happens:
+            // restoring means pasting a seed, and the name already has a
+            // usable default.
+            None => {
+                if !self.unlocked && self.unlock_mode == UnlockMode::Restore {
+                    Focus::USeed
+                } else {
+                    list[0]
+                }
+            }
         });
-    }
-
-    /// Focus the first field of the current surface (used after /create
-    /// /restore /open so typing lands in the form, not the `/` prompt).
-    pub fn focus_first(&mut self) {
-        self.focus = self.focus_list().first().copied();
     }
 
     pub fn type_char(&mut self, c: char) {
@@ -318,9 +435,67 @@ impl App {
         }
     }
 
-    // -- menu ----------------------------------------------------------
+    fn buf_mut(&mut self, f: Focus) -> Option<&mut String> {
+        Some(match f {
+            Focus::UName => &mut self.u_name,
+            Focus::UPassword => &mut self.u_password,
+            Focus::USeed => &mut self.u_seed,
+            Focus::UHeight => &mut self.u_height,
+            Focus::UDaemon => &mut self.u_daemon,
+            Focus::SAddr => &mut self.s_addr,
+            Focus::SAmount => &mut self.s_amount,
+            Focus::SwFrom => &mut self.swap.from,
+            Focus::SwTo => &mut self.swap.to,
+            Focus::SwAmount => &mut self.swap.amount,
+            Focus::SwPayout => &mut self.swap.payout_addr,
+            Focus::NodeUrl => &mut self.node_url,
+        })
+    }
+
+    /// `↑↓` / page. The palette owns the arrows while it is open,
+    /// otherwise they move the current pane's selection.
+    pub fn nav(&mut self, delta: i32) {
+        if self.menu_open() {
+            self.menu_move(delta);
+            return;
+        }
+        match self.lock_pane {
+            Some(Pane::Node) => {
+                let n = nodes::for_network_idx(self.network_idx).len();
+                self.node_sel = clamp(self.node_sel as i32 + delta, n);
+            }
+            _ if !self.unlocked => {}
+            _ => match self.pane {
+                Pane::Balance => {
+                    let n = self.view.history.len();
+                    self.hist_sel = clamp(self.hist_sel as i32 + delta, n);
+                }
+                Pane::Swap => {
+                    let n = self
+                        .swap
+                        .rate
+                        .as_ref()
+                        .map(|r| r.quotes.len().min(6))
+                        .unwrap_or(0);
+                    self.quote_sel = clamp(self.quote_sel as i32 + delta, n);
+                }
+                _ => {}
+            },
+        }
+    }
+
+    pub fn page(&mut self, dir: i32) {
+        self.nav(dir * PAGE);
+    }
+
+    pub fn selected_tx(&self) -> Option<&HistoryRow> {
+        self.view.history.get(self.hist_sel)
+    }
+
+    // -- palette ---------------------------------------------------------
+
     pub fn menu_open(&self) -> bool {
-        self.overlay.is_none() && self.prompt.starts_with('/')
+        self.lock_pane.is_none() && self.prompt.starts_with('/')
     }
 
     pub fn menu_matches(&self) -> Vec<&cmd::MenuItem> {
@@ -337,92 +512,291 @@ impl App {
         self.menu_sel = (self.menu_sel as i32 + delta).rem_euclid(n as i32) as usize;
     }
 
-    // -- rendering ------------------------------------------------------
+    // -- rendering -------------------------------------------------------
+
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
-        f.render_widget(Block::default().style(Style::default().bg(BG)), area);
-        let menu_n = if self.menu_open() {
+        f.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
+        // Full repaint every frame. A Paragraph only paints its own lines,
+        // so a shrinking pane could otherwise leave the tail of a longer
+        // previous frame on screen. Clearing first makes every frame
+        // independent of the one before it.
+        f.render_widget(Clear, area);
+
+        let palette = if self.menu_open() {
             self.menu_matches().len().min(MENU_MAX) as u16
         } else {
             0
         };
-        // Bottom strip is sacred: menu + prompt render on every screen,
-        // so `/` is always discoverable (even on unlock).
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(0),
-                Constraint::Length(menu_n),
-                Constraint::Length(1),
-            ])
-            .split(area);
-        let (body, menu_area, prompt_area) = (chunks[0], chunks[1], chunks[2]);
-        // Full repaint every frame: stale cells keep ghosts alive — plain
-        // text AND kitty placeholders (ratatui-image has no delete API,
-        // so an unpainted cell keeps showing a dead image).
-        f.render_widget(Clear, body);
-        if !self.unlocked {
-            // One panel at a time: the node picker replaces the unlock
-            // form instead of stacking a second frame over it.
-            if self.overlay != Some(Overlay::Node) {
-                self.draw_unlock(f, body);
-            }
-        } else if self.pending_backup.is_some() {
-            self.draw_backup(f, body);
-        } else {
-            let main = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(4),
-                    Constraint::Min(0),
-                    Constraint::Length(1),
-                ])
-                .split(body);
-            self.draw_header(f, main[0]);
-            self.draw_history(f, main[1]);
-            f.render_widget(Paragraph::new(self.toast_line()), main[2]);
-        }
-        if menu_n > 0 {
-            self.draw_menu(f, menu_area);
-        }
-        self.draw_prompt(f, prompt_area);
-        // Overlays stay inside the body so they never cover the strip.
-        // The node picker also paints on the unlock screen — otherwise
-        // there'd be no way to leave localhost before opening a wallet.
-        if let Some(o) = self.overlay {
-            if self.pending_backup.is_none() && (self.unlocked || o == Overlay::Node) {
-                self.draw_overlay(f, body, o);
-            }
-        }
-    }
-
-    fn panel(&self, title: &str) -> Block<'_> {
-        Block::default()
-            .title(format!(" {title} "))
-            .title_style(Style::default().fg(ORANGE).add_modifier(Modifier::BOLD))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(SURFACE))
-            .style(Style::default().bg(BG))
-    }
-
-    fn field_line(&self, label: &str, f: Focus, secret: bool, value: &str) -> Line<'_> {
-        let focused = self.focus == Some(f);
-        let shown = if secret {
-            "*".repeat(value.len())
-        } else {
-            value.to_string()
-        };
-        let cursor = if focused { "▌" } else { "" };
-        Line::from(vec![
-            Span::styled(
-                format!("  {label}: "),
-                Style::default().fg(if focused { ORANGE } else { DIM }),
-            ),
-            Span::styled(format!("{shown}{cursor}"), Style::default().fg(TEXT)),
+        // Tiny terminals lose the tab bar and fall back to the palette.
+        let chrome = area.width >= NARROW && area.height >= SHORT;
+        let rows = Layout::vertical([
+            Constraint::Length(1),                          // title
+            Constraint::Length(if chrome { 1 } else { 0 }), // tabs / modes
+            Constraint::Min(0),                             // pane
+            Constraint::Length(palette),                    // palette
+            Constraint::Length(1),                          // footer
         ])
+        .split(area);
+
+        self.draw_title(f, rows[0]);
+        if rows[1].height > 0 {
+            if self.unlocked {
+                self.draw_tabs(f, rows[1]);
+            } else if let Some(p) = self.lock_pane {
+                // The node picker replaces the form, so the unlock mode
+                // row would be a lie here.
+                self.draw_lock_pane_bar(f, rows[1], p);
+            } else {
+                self.draw_modes(f, rows[1]);
+            }
+        }
+
+        let mut cursor = None;
+        if self.pending_backup.is_some() {
+            self.draw_backup(f, rows[2]);
+        } else if self.show_help {
+            // Help is global: it has to work before a wallet exists too,
+            // or the keymap it lists is undiscoverable on the first screen.
+            self.draw_help(f, rows[2]);
+        } else if !self.unlocked {
+            cursor = match self.lock_pane {
+                Some(Pane::Node) => self.draw_node(f, rows[2]),
+                _ => self.draw_unlock(f, rows[2]),
+            };
+        } else {
+            cursor = match self.pane {
+                Pane::Balance => self.draw_balance(f, rows[2]),
+                Pane::Send => self.draw_send(f, rows[2]),
+                Pane::Receive => self.draw_receive(f, rows[2]),
+                Pane::Swap => self.draw_swap(f, rows[2]),
+                Pane::Node => self.draw_node(f, rows[2]),
+            };
+        }
+
+        if palette > 0 {
+            self.draw_palette(f, rows[3]);
+        }
+        let footer_cursor = self.draw_footer(f, rows[4]);
+        // One cursor, and it belongs to whatever owns the keyboard: the
+        // focused field, else the `/` prompt.
+        let cursor = if self.focus.is_some() {
+            cursor.or(footer_cursor)
+        } else {
+            footer_cursor
+        };
+        if let Some(pos) = cursor {
+            f.set_cursor_position(pos);
+        }
+    }
+
+    fn draw_title(&self, f: &mut Frame, area: Rect) {
+        let v = &self.view;
+        // The row is one line, so both halves have to know what fits:
+        // segments drop from the right before they collide with the left.
+        let mut left = vec![Span::styled(
+            " xmrtui",
+            theme::text().add_modifier(Modifier::BOLD),
+        )];
+        if area.width >= 44 {
+            left.push(Span::styled("  ·  ", theme::rule()));
+            left.push(Span::styled(
+                format!("{}  ·  ", self.network_name()),
+                theme::accent_bold(),
+            ));
+        }
+        if self.daemon.url.is_empty() {
+            left.push(Span::styled("○ no daemon", theme::muted()));
+        } else if v.tip > 0 && v.scanned >= v.tip {
+            left.push(Span::styled("● synced", theme::ok()));
+        } else {
+            // The draw loop already ticks every 100ms, so the spinner
+            // advances without any extra wakeup.
+            let i = (self.born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
+            let pct = v.scanned.min(v.tip).checked_mul(100).unwrap_or(0) / v.tip.max(1);
+            left.push(Span::styled(
+                format!("{} syncing {pct}%", theme::SPIN[i]),
+                theme::accent(),
+            ));
+        }
+        let mut right: Vec<String> = if v.tip > 0 {
+            vec![
+                format!("tip {}", theme::num(v.tip)),
+                format!("scanned {}", theme::num(v.scanned)),
+            ]
+        } else {
+            vec!["waiting for a daemon".to_string()]
+        };
+        let left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
+        let mut right_text = right.join(" · ");
+        // Trim from the end until the two halves leave a space between.
+        while left_w + right_text.chars().count() + 3 > area.width as usize {
+            match right.pop() {
+                Some(_) => right_text = right.join(" · "),
+                None => break,
+            }
+        }
+        f.render_widget(Paragraph::new(Line::from(left)).style(theme::bar()), area);
+        if !right_text.is_empty() {
+            f.render_widget(
+                Paragraph::new(Line::styled(format!(" {right_text} "), theme::muted()))
+                    .style(theme::bar())
+                    .alignment(Alignment::Right),
+                area,
+            );
+        }
+    }
+
+    fn draw_tabs(&self, f: &mut Frame, area: Rect) {
+        let mut spans = vec![Span::raw(" ")];
+        for p in Pane::ALL {
+            let active = self.pane == p;
+            spans.push(Span::styled(
+                format!(" {} {} ", p.number(), p.label()),
+                if active {
+                    theme::chip()
+                } else {
+                    theme::muted()
+                },
+            ));
+            spans.push(Span::raw(" "));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    /// The unlock screen's row two is a mode switch, not navigation:
+    /// create / restore / open are the three ways in.
+    fn draw_modes(&self, f: &mut Frame, area: Rect) {
+        let modes = [
+            (1, UnlockMode::Create),
+            (2, UnlockMode::Restore),
+            (3, UnlockMode::Open),
+        ];
+        let mut spans = vec![Span::raw(" ")];
+        for (n, m) in modes {
+            let active = self.unlock_mode == m;
+            spans.push(Span::styled(
+                format!(" {n} {} ", m.label()),
+                if active {
+                    theme::chip()
+                } else {
+                    theme::muted()
+                },
+            ));
+            spans.push(Span::raw(" "));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        f.render_widget(
+            Paragraph::new(Line::styled(" wallets live in ~/.xmrtui ", theme::muted()))
+                .alignment(Alignment::Right),
+            area,
+        );
+    }
+
+    /// A pane that replaced the unlock form gets its own row-two: the
+    /// mode switch would be a lie while the form isn't on screen.
+    fn draw_lock_pane_bar(&self, f: &mut Frame, area: Rect, p: Pane) {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(format!(" {} ", p.label()), theme::chip()),
+                Span::styled("  pick a daemon before unlocking", theme::muted()),
+            ])),
+            area,
+        );
+        f.render_widget(
+            Paragraph::new(Line::styled(" ~/.xmrtui ", theme::muted())).alignment(Alignment::Right),
+            area,
+        );
+    }
+
+    fn draw_palette(&self, f: &mut Frame, area: Rect) {
+        let matches = self.menu_matches();
+        let sel = self.menu_sel.min(matches.len().saturating_sub(1));
+        for (i, m) in matches.iter().take(MENU_MAX).enumerate() {
+            let active = i == sel;
+            let name = format!("/{}", m.name);
+            let desc = theme::clip(
+                m.desc,
+                (area.width as usize).saturating_sub(name.chars().count() + 8),
+            );
+            let (name_st, desc_st) = if active {
+                (theme::chip(), theme::chip())
+            } else {
+                (theme::text(), theme::muted())
+            };
+            let mut spans = vec![
+                Span::raw(" "),
+                Span::styled(format!("{name:<11}"), name_st),
+                Span::styled(format!(" {desc}"), desc_st),
+            ];
+            if active {
+                // Pad the highlighted row out to the full width so the
+                // chip reads as a solid bar.
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(
+                    " ".repeat((area.width as usize).saturating_sub(used)),
+                    theme::chip(),
+                ));
+            }
+            let row = Rect::new(area.x, area.y + i as u16, area.width, 1);
+            f.render_widget(Paragraph::new(Line::from(spans)), row);
+        }
+    }
+
+    fn draw_footer(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let typing = !self.prompt.is_empty();
+        let left = if typing {
+            Line::from(vec![
+                Span::styled(" ", theme::text()),
+                Span::styled(self.prompt.clone(), theme::text()),
+            ])
+        } else {
+            Line::styled(format!(" {}", self.hints()), theme::muted())
+        };
+        f.render_widget(Paragraph::new(left).style(theme::bar()), area);
+        f.render_widget(Paragraph::new(self.status_line()).style(theme::bar()), area);
+        // The prompt cursor only matters when no field has the keyboard.
+        if typing && self.focus.is_none() {
+            let col = 1 + self.prompt.chars().count() as u16;
+            Some(Position::new(area.x + col, area.y))
+        } else {
+            None
+        }
+    }
+
+    /// Context-aware key hints. Kept short so the status on the right of
+    /// the same row stays readable.
+    fn hints(&self) -> &'static str {
+        if self.pending_backup.is_some() {
+            return "enter  acknowledge — these words are not saved anywhere else";
+        }
+        if self.show_help {
+            return "? / esc  close      1-5  panes      ⌃c  quit";
+        }
+        if let Some(p) = self.lock_pane {
+            return match p {
+                Pane::Node => "↑↓ pick  enter connect  tab custom  esc back  ? help",
+                _ => "esc  back  ? help",
+            };
+        }
+        if !self.unlocked {
+            return "1/2/3 mode  tab field  enter unlock  /node  ? help";
+        }
+        if self.focus.is_some() {
+            return "tab next field  enter act  esc back  ? help";
+        }
+        match self.pane {
+            Pane::Balance => "1-5 pane  ↑↓ select  enter detail  c copy  ? help",
+            Pane::Send => "tab field  enter review  c paste  esc back  ? help",
+            Pane::Receive => "c copy address  esc back  ? help",
+            Pane::Swap => "tab field  enter quote  ↑↓ pick quote  esc back  ? help",
+            Pane::Node => "↑↓ pick  enter connect  tab custom  esc back  ? help",
+        }
     }
 
     // -- unlock ----------------------------------------------------------
+
     fn draw_logo(&self, f: &mut Frame, area: Rect) {
         // Exact encode size: v8's fixed-size Image does not react to area
         // resizes, and a bigger box produced a second ghost copy on Ghostty.
@@ -433,549 +807,971 @@ impl App {
             area.height.min(LOGO_H),
         );
         match &self.logo {
-            // kitty / sixel / iterm2 / halfblocks, picked at startup
+            // halfblocks, picked at startup
             Some(proto) => {
                 f.render_widget(RatImage::new(proto), la);
             }
             None => {
                 let lines: Vec<Line> = ASCII_LOGO
                     .iter()
-                    .map(|l| Line::styled(format!("  {l}"), Style::default().fg(ORANGE)))
+                    .map(|l| Line::styled(format!("  {l}"), theme::accent()))
                     .collect();
                 f.render_widget(Paragraph::new(lines), la);
             }
         }
     }
 
-    fn draw_unlock(&self, f: &mut Frame, area: Rect) {
-        // Build the form first so the panel can size to its content: the
-        // restore form adds two fields and pasted seed words wrap across
-        // several rows — a fixed-height panel clipped them.
-        let panel_w = 80.min(area.width);
-        let inner_w = panel_w.saturating_sub(2);
-        let with_logo = inner_w >= 62;
-        let form_w = if with_logo { inner_w - 26 } else { inner_w };
-
-        let mut lines = vec![
-            Line::styled(
-                "  xmrtui — monero wallet",
-                Style::default().fg(ORANGE).add_modifier(Modifier::BOLD),
-            ),
-            Line::raw(""),
-            Line::from(vec![
-                Span::styled("  mode: ", Style::default().fg(DIM)),
-                Span::styled(
-                    self.unlock_mode.label(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("   (/create /restore /open)", Style::default().fg(DIM)),
-            ]),
-            Line::raw(""),
-            self.field_line("wallet name", Focus::UName, false, &self.u_name),
-            self.field_line("password", Focus::UPassword, true, &self.u_password),
-        ];
+    fn draw_unlock(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        // The logo is a right-hand column, and only when there is room:
+        // the form is the thing that must never be clipped.
+        let (form_area, logo_area) = if area.width >= 64 {
+            let c =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(LOGO_W)]).split(area);
+            (c[0], Some(c[1]))
+        } else {
+            (area, None)
+        };
+        let mut form = Form::new(form_area);
+        form.set_focus(self.focus);
+        form.kv("network", self.network_name(), theme::accent_bold());
+        form.blank();
+        form.field("name", Focus::UName, &self.u_name, false);
+        form.field("password", Focus::UPassword, &self.u_password, true);
         if self.unlock_mode == UnlockMode::Restore {
             // Live word count: catches truncated pastes before unlock.
             let n = self.u_seed.split_whitespace().count();
             let label = if n > 0 {
-                format!("seed (25 words) — {n}/25")
+                format!("seed {n}/25")
             } else {
-                "seed (25 words)".to_string()
+                "seed 25 words".to_string()
             };
-            lines.push(self.field_line(&label, Focus::USeed, false, &self.u_seed));
-            lines.push(self.field_line(
-                "restore height (0=full)",
-                Focus::UHeight,
-                false,
-                &self.u_height,
-            ));
+            form.field_wrapped(&label, Focus::USeed, &self.u_seed);
+            form.field("restore height", Focus::UHeight, &self.u_height, false);
         }
-        lines.push(self.field_line("daemon url", Focus::UDaemon, false, &self.u_daemon));
-        let names: Vec<&str> = crate::nodes::for_network_idx(self.network_idx)
+        form.field("daemon", Focus::UDaemon, &self.u_daemon, false);
+        form.blank();
+        let names: Vec<&str> = nodes::for_network_idx(self.network_idx)
             .iter()
-            .take(5)
+            .take(4)
             .map(|r| r.label)
             .collect();
-        lines.push(Line::styled(
-            format!("  nodes: {} … (full list in /node)", names.join(" · ")),
-            Style::default().fg(DIM),
-        ));
-        lines.push(Line::from(vec![
-            Span::styled("  network: ", Style::default().fg(DIM)),
-            Span::styled(self.network_name(), Style::default().fg(TEXT)),
-            Span::styled("   (/network stagenet)", Style::default().fg(DIM)),
-        ]));
-        lines.push(Line::raw(""));
-        if !self.unlock_msg.is_empty() {
-            lines.push(Line::styled(
-                format!("  {}", self.unlock_msg),
-                Style::default().fg(RED),
-            ));
+        form.kv_end(
+            "nodes",
+            &names.join(" · "),
+            theme::muted(),
+            Some(("/node full list".to_string(), theme::muted())),
+        );
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
         }
-        // No field focused → keystrokes go to the `/` prompt. Say so,
-        // otherwise the form looks broken (typing does nothing visible).
-        if self.focus.is_none() {
-            lines.push(Line::styled(
-                "  [tab] edit fields · type / for commands",
-                Style::default().fg(DIM),
-            ));
+        form.blank();
+        form.hint(match self.unlock_mode {
+            UnlockMode::Create => "enter creates a new wallet — you will be shown its 25 words",
+            UnlockMode::Restore => "enter restores from the seed above (or a spend:view hex pair)",
+            UnlockMode::Open => "enter opens the named wallet file with your password",
+        });
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), form_area);
+        if let Some(la) = logo_area {
+            let pad = la.height.saturating_sub(LOGO_H) / 2;
+            self.draw_logo(f, Rect::new(la.x, la.y + pad, la.width, la.height - pad));
         }
-        // Daemon status lives here too: /connect works wallet-free,
-        // so "connected, tip N" must be visible before unlock.
-        lines.push(self.toast_line());
-
-        let rows = visual_rows(&lines, form_w.max(1) as usize) as u16;
-        let panel_h = rows.saturating_add(2).max(14).min(area.height.max(3));
-        let outer = centered(area, panel_w, panel_h);
-        f.render_widget(self.panel("Unlock"), outer);
-        let inner = self.panel("Unlock").inner(outer);
-        // Logo left, form right. Narrow terminals get form only.
-        let form_area = if with_logo {
-            let cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(26), Constraint::Min(0)])
-                .split(inner);
-            self.draw_logo(f, cols[0]);
-            cols[1]
-        } else {
-            inner
-        };
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), form_area);
+        cursor
     }
 
-    // -- seed backup -------------------------------------------------------
+    // -- seed backup -----------------------------------------------------
+
     fn draw_backup(&self, f: &mut Frame, area: Rect) {
         let words = self.pending_backup.as_deref().unwrap_or("");
-        let mut lines = vec![
-            Line::styled(
-                "  BACK UP THESE 25 WORDS — shown once, never again",
-                Style::default().fg(RED).add_modifier(Modifier::BOLD),
-            ),
-            Line::raw(""),
-        ];
         let ws: Vec<&str> = words.split_whitespace().collect();
-        for (row, chunk) in ws.chunks(5).enumerate() {
-            let mut spans = vec![Span::raw("  ")];
+        let mut form = Form::new(area);
+        form.raw(
+            "BACK UP THESE 25 WORDS",
+            theme::err().add_modifier(Modifier::BOLD),
+        );
+        form.raw(
+            "shown once, never again — no file holds them",
+            theme::muted(),
+        );
+        form.blank();
+        for (r, chunk) in ws.chunks(5).enumerate() {
+            let mut spans = vec![Span::raw(" ".repeat(theme::GUTTER as usize))];
             for (i, w) in chunk.iter().enumerate() {
                 spans.push(Span::styled(
-                    format!("{:02} ", row * 5 + i + 1),
-                    Style::default().fg(DIM),
+                    format!("{:02} ", r * 5 + i + 1),
+                    theme::muted(),
                 ));
-                spans.push(Span::styled(format!("{w:<12}"), Style::default().fg(TEXT)));
+                spans.push(Span::styled(format!("{w:<11}"), theme::text()));
             }
-            lines.push(Line::from(spans));
+            form.rows(spans);
         }
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            "  [enter] i wrote them down (wallet file is encrypted, but paper wins)",
-            Style::default().fg(DIM),
-        ));
-        let inner = centered(area, 76, 14);
-        f.render_widget(
-            Paragraph::new(lines).block(self.panel("Seed backup")),
-            inner,
-        );
+        form.blank();
+        form.hint("enter — i wrote them down (the wallet file is encrypted, but paper wins)");
+        let (lines, _) = form.finish();
+        // The one bordered box in the app: this gate is deliberately
+        // modal, and a frame is the clearest way to say "stop here".
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme::rule())
+            .style(Style::default().bg(theme::BG))
+            .padding(Padding::horizontal(1));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
-    // -- main ---------------------------------------------------------------
-    fn draw_header(&self, f: &mut Frame, area: Rect) {
+    // -- panes -----------------------------------------------------------
+
+    fn draw_balance(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        if self.show_tx {
+            return self.draw_tx(f, area);
+        }
         let v = &self.view;
-        let ratio = if v.tip > 0 {
-            (v.scanned.min(v.tip) as f64) / (v.tip.max(1) as f64)
-        } else {
-            0.0
-        };
-        let synced = v.tip > 0 && v.scanned >= v.tip;
-        let dot = if self.daemon.url.is_empty() {
-            "○"
-        } else if synced {
-            "●"
-        } else {
-            "◌"
-        };
-        let dot_color = if synced { GREEN } else { ORANGE };
-        let left = format!(
-            "  {} XMR  ·  {} unlocked",
-            format_xmr_short(v.balance),
-            format_xmr_short(v.unlocked)
-        );
-        let right = format!(
-            "{} {} {}",
-            self.network_name(),
-            dot,
-            if synced { "synced" } else { "syncing" }
-        );
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .split(area);
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(chunks[0]);
-        // Right-align the status instead of padding by byte length: · and
-        // the sync dots are multibyte, so byte counts drift the column
-        // math. Both halves render on the same row — a Paragraph only
-        // paints its own glyphs, so the overlay is safe.
-        f.render_widget(
-            Paragraph::new(Line::styled(
-                left,
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )),
-            rows[0],
-        );
-        f.render_widget(
-            Paragraph::new(Line::styled(right, Style::default().fg(dot_color)))
-                .alignment(Alignment::Right),
-            rows[0],
-        );
-        f.render_widget(
-            Paragraph::new(Line::styled(
-                format!("  {} @ {}", self.daemon.url, v.tip),
-                Style::default().fg(DIM),
-            )),
-            rows[1],
-        );
-        f.render_widget(
-            Gauge::default()
-                .ratio(ratio.min(1.0))
-                .gauge_style(Style::default().fg(ORANGE).bg(SURFACE))
-                .label(format!("{}/{}", v.scanned, v.tip)),
-            chunks[1],
-        );
-    }
+        let rows = Layout::vertical([
+            Constraint::Length(1), // heading
+            Constraint::Length(3), // balance / unlocked / address
+            Constraint::Length(1), // hairline
+            Constraint::Length(1), // activity heading
+            Constraint::Min(0),    // table
+        ])
+        .split(area);
 
-    fn draw_history(&self, f: &mut Frame, area: Rect) {
-        let items: Vec<ListItem> = self
-            .view
+        let mut head = Form::new(rows[0]);
+        head.heading("Balance");
+        f.render_widget(Paragraph::new(head.lines), rows[0]);
+
+        let mut kv = Form::new(rows[1]);
+        kv.kv(
+            "balance",
+            &format!("{} XMR", format_xmr_short(v.balance)),
+            theme::text(),
+        );
+        kv.kv(
+            "unlocked",
+            &format!("{} XMR", format_xmr_short(v.unlocked)),
+            theme::muted(),
+        );
+        kv.kv_end(
+            "address",
+            &theme::clip(&v.address, 46),
+            theme::text(),
+            Some(("[c] copy".to_string(), theme::muted())),
+        );
+        f.render_widget(Paragraph::new(kv.lines), rows[1]);
+        f.render_widget(self.hairline(rows[2]), rows[2]);
+
+        let mut act = Form::new(rows[3]);
+        act.heading_count("Recent activity", v.history.len());
+        f.render_widget(Paragraph::new(act.lines), rows[3]);
+
+        if v.history.is_empty() {
+            let mut empty = Form::new(rows[4]);
+            empty.blank();
+            empty.dim(if v.loaded {
+                "no transactions yet"
+            } else {
+                "waiting for the wallet to open"
+            });
+            f.render_widget(Paragraph::new(empty.lines), rows[4]);
+            return None;
+        }
+
+        let widths = [
+            Constraint::Length(2),
+            Constraint::Length(14),
+            Constraint::Length(11),
+            Constraint::Length(18),
+            Constraint::Min(8),
+        ];
+        // Numeric headers carry the same padding as their column, or a
+        // left-aligned "amount XMR" floats away from its right-aligned
+        // values.
+        let header = Row::new(vec![
+            Cell::from(""),
+            Cell::from(format!("{:>14}", "amount XMR")),
+            Cell::from(format!("{:>11}", "height")),
+            Cell::from("hash"),
+            Cell::from("label"),
+        ])
+        .style(theme::muted());
+        let items: Vec<Row> = v
             .history
             .iter()
-            .rev()
             .map(|h| {
-                let color = if h.kind == '+' { GREEN } else { RED };
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!(" {} ", h.kind),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format_xmr_short(h.amount), Style::default().fg(TEXT)),
-                    Span::styled(
-                        format!(
-                            "  {}  @{}  {}",
-                            h.label,
-                            h.height,
-                            &h.tx_hash[..16.min(h.tx_hash.len())]
-                        ),
-                        Style::default().fg(DIM),
-                    ),
-                ]))
-            })
-            .collect();
-        f.render_widget(
-            List::new(items).block(
-                Block::default()
-                    .title(" Activity ")
-                    .title_style(Style::default().fg(DIM))
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(SURFACE)),
-            ),
-            area,
-        );
-    }
-
-    fn draw_menu(&self, f: &mut Frame, area: Rect) {
-        let items: Vec<ListItem> = self
-            .menu_matches()
-            .into_iter()
-            .take(MENU_MAX)
-            .enumerate()
-            .map(|(i, m)| {
-                let style = if i == self.menu_sel.min(MENU_MAX - 1) {
-                    Style::default()
-                        .fg(BG)
-                        .bg(ORANGE)
-                        .add_modifier(Modifier::BOLD)
+                let incoming = h.kind == '+';
+                let (glyph, gstyle) = if incoming {
+                    (theme::IN, theme::ok())
                 } else {
-                    Style::default().fg(TEXT)
+                    (theme::OUT, theme::text())
                 };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("  /{:<9}", m.name), style),
-                    Span::styled(format!(" {}", m.desc), Style::default().fg(DIM)),
-                ]))
+                Row::new(vec![
+                    Cell::from(Span::styled(glyph, gstyle)),
+                    Cell::from(format!("{:>14}", format_xmr_short(h.amount))),
+                    Cell::from(format!("{:>11}", theme::num(h.height))),
+                    Cell::from(theme::clip(&h.tx_hash, 18)),
+                    Cell::from(theme::clip(&h.label, 44)),
+                ])
+                .style(theme::text())
             })
             .collect();
-        f.render_widget(List::new(items), area);
+        let table = Table::new(items, widths)
+            .header(header)
+            .column_spacing(2)
+            .highlight_symbol(Span::styled(
+                format!("{} ", theme::SEL),
+                theme::accent_bold(),
+            ))
+            .row_highlight_style(
+                Style::default()
+                    .bg(theme::SURFACE)
+                    .add_modifier(Modifier::BOLD),
+            );
+        let mut state = TableState::default();
+        state.select(Some(self.hist_sel));
+        // Indent the table so its columns line up with the form above.
+        let table_area = Rect::new(
+            rows[4].x + theme::GUTTER,
+            rows[4].y,
+            rows[4].width.saturating_sub(theme::GUTTER),
+            rows[4].height,
+        );
+        f.render_stateful_widget(table, table_area, &mut state);
+        None
     }
 
-    fn draw_prompt(&self, f: &mut Frame, area: Rect) {
-        if self.overlay.is_some() {
-            f.render_widget(
-                Paragraph::new(Line::styled(
-                    "  [tab] field · [enter] ✓ · [esc] close",
-                    Style::default().fg(DIM),
-                )),
-                area,
-            );
-            return;
+    /// `enter` on an activity row: the full hash is useless clipped to
+    /// 16 chars, and confirmations are the number people actually want.
+    fn draw_tx(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let h = self.selected_tx()?;
+        let incoming = h.kind == '+';
+        let mut form = Form::new(area);
+        form.heading(&format!("Transaction · {}", theme::clip(&h.tx_hash, 24)));
+        form.blank();
+        form.kv(
+            "direction",
+            if incoming { "incoming" } else { "outgoing" },
+            if incoming { theme::ok() } else { theme::text() },
+        );
+        form.kv(
+            "amount",
+            &format!(
+                "{}{} XMR",
+                if incoming { "+" } else { "-" },
+                format_xmr_short(h.amount)
+            ),
+            theme::text(),
+        );
+        form.kv("height", &theme::num(h.height), theme::text());
+        form.kv(
+            "confirmations",
+            &theme::num(self.view.tip.saturating_sub(h.height)),
+            theme::text(),
+        );
+        form.kv("label", &theme::clip(&h.label, 60), theme::muted());
+        form.blank();
+        form.heading("hash");
+        for chunk in h.tx_hash.as_bytes().chunks(40) {
+            form.raw(&String::from_utf8_lossy(chunk), theme::text());
         }
-        if self.prompt.is_empty() {
-            f.render_widget(
-                Paragraph::new(Line::styled(
-                    "  type / for commands",
-                    Style::default().fg(DIM),
+        form.blank();
+        form.hint("c copy hash  ·  enter / esc back to activity");
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), area);
+        None
+    }
+
+    fn draw_send(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let v = &self.view;
+        let net = nodes::network_of(self.network_idx);
+        let mut form = Form::new(area);
+        form.set_focus(self.focus);
+        form.heading("Send");
+
+        // Live checks reuse the broadcast path's parsers, so the pane
+        // can never disagree with what actually gets signed.
+        let addr = self.s_addr.trim();
+        let addr_end = if addr.is_empty() {
+            None
+        } else if wallet::addr_valid(net, addr) {
+            Some((format!("{} valid", theme::TICK), theme::ok()))
+        } else {
+            Some((
+                format!(
+                    "{} not a {} address",
+                    theme::CROSS,
+                    self.network_name().to_lowercase()
+                ),
+                theme::err(),
+            ))
+        };
+        form.field_end("to", Focus::SAddr, &self.s_addr, false, addr_end);
+
+        let amt = self.s_amount.trim();
+        let amt_end = if amt.is_empty() {
+            None
+        } else {
+            match wallet::parse_xmr(amt) {
+                Ok(0) => Some((format!("{} zero", theme::CROSS), theme::err())),
+                Ok(p) if p > v.unlocked => Some((
+                    format!(
+                        "{} exceeds unlocked {} XMR",
+                        theme::CROSS,
+                        format_xmr_short(v.unlocked)
+                    ),
+                    theme::err(),
                 )),
-                area,
+                Ok(p) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
+                Err(_) => Some((format!("{} not a number", theme::CROSS), theme::err())),
+            }
+        };
+        form.field_end("amount", Focus::SAmount, &self.s_amount, false, amt_end);
+        form.hairline();
+
+        if let Some(c) = &self.send_confirm {
+            form.heading("Review — [enter] broadcasts");
+            form.kv("to", &theme::clip(&c.dest, 62), theme::text());
+            form.kv(
+                "amount",
+                &format!("{} XMR", format_xmr_short(c.amount)),
+                theme::err().add_modifier(Modifier::BOLD),
+            );
+            form.kv(
+                "inputs",
+                &format!("{} · {} XMR", c.n_inputs, format_xmr_short(c.inputs_sum)),
+                theme::text(),
+            );
+            form.kv(
+                "change + fee",
+                &format!(
+                    "{} XMR",
+                    format_xmr_short(c.inputs_sum.saturating_sub(c.amount))
+                ),
+                theme::muted(),
             );
         } else {
+            form.kv(
+                "unlocked",
+                &format!("{} XMR", format_xmr_short(v.unlocked)),
+                theme::muted(),
+            );
+            let ready = !addr.is_empty()
+                && wallet::addr_valid(net, addr)
+                && wallet::parse_xmr(amt).is_ok_and(|p| p > 0 && p <= v.unlocked);
+            if !ready {
+                form.hint("fill both fields, then [enter] to review");
+            }
+        }
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), area);
+        cursor
+    }
+
+    /// Address on the left, QR on the right. A 95-character address needs
+    /// a ~41x21 QR, which does not fit *under* the text in a 24-row
+    /// terminal — so the two share the pane side by side, and only a
+    /// narrow terminal stacks them.
+    fn draw_receive(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let addr = &self.view.address;
+        let (text_area, qr_area) = if area.width >= 76 {
+            let c = Layout::horizontal([Constraint::Min(0), Constraint::Length(46)]).split(area);
+            (c[0], Some(c[1]))
+        } else {
+            (area, None)
+        };
+        let mut form = Form::new(text_area);
+        form.heading("Receive");
+        form.kv("address", "main", theme::muted());
+        if addr.is_empty() {
+            form.blank();
+            form.dim("no address yet");
+        } else {
+            // Fixed chunks rather than word wrap: a Monero address is
+            // read aloud and copied in pieces, so the pieces line up
+            // under the value column.
+            let w = ((text_area.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
+            for chunk in addr.as_bytes().chunks(w) {
+                form.value(&String::from_utf8_lossy(chunk), theme::text());
+            }
+        }
+        form.hairline();
+        form.hint("c copy address  ·  esc back");
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), text_area);
+        if let Some(qa) = qr_area {
+            self.draw_qr(f, addr, qa);
+        }
+        None
+    }
+
+    /// A display QR: low error correction, because the address is printed
+    /// next to it in full and scanners only have to read it once. It buys
+    /// the rows and columns a 24-row terminal doesn't have.
+    fn draw_qr(&self, f: &mut Frame, payload: &str, area: Rect) {
+        if area.height == 0 || payload.is_empty() {
+            return;
+        }
+        let Ok(code) =
+            qrcode::QrCode::with_error_correction_level(payload.as_bytes(), qrcode::EcLevel::L)
+        else {
+            return;
+        };
+        let qr = code
+            .render::<qrcode::render::unicode::Dense1x2>()
+            .dark_color(qrcode::render::unicode::Dense1x2::Dark)
+            .light_color(qrcode::render::unicode::Dense1x2::Light)
+            .build();
+        let rows: Vec<&str> = qr.lines().take(area.height as usize).collect();
+        if rows.is_empty() {
+            return;
+        }
+        let w = rows.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
+        if w > area.width {
+            return; // doesn't fit this terminal; the text is the fallback
+        }
+        let x = area.x + area.width.saturating_sub(w) / 2;
+        let y = area.y + area.height.saturating_sub(rows.len() as u16) / 2;
+        for (i, l) in rows.iter().enumerate() {
             f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!("  {}", self.prompt), Style::default().fg(TEXT)),
-                    Span::styled("▌", Style::default().fg(ORANGE)),
-                ])),
-                area,
+                Paragraph::new(Line::styled((*l).to_string(), theme::text())),
+                Rect::new(x, y + i as u16, w, 1),
             );
         }
     }
 
-    // -- overlays -------------------------------------------------------------
-    fn draw_overlay(&self, f: &mut Frame, area: Rect, o: Overlay) {
-        match o {
-            Overlay::Send => self.draw_send_overlay(f, area),
-            Overlay::Receive => self.draw_receive_overlay(f, area),
-            Overlay::Swap => self.draw_swap_overlay(f, area),
-            Overlay::Node => self.draw_node_overlay(f, area),
-        }
-    }
-
-    fn draw_send_overlay(&self, f: &mut Frame, area: Rect) {
-        let inner = centered(area, 76, 16);
-        let mut lines = vec![
-            Line::styled(
-                format!("  unlocked {} XMR", format_xmr_short(self.view.unlocked)),
-                Style::default().fg(GREEN),
-            ),
-            Line::raw(""),
-            self.field_line("to address", Focus::SAddr, false, &self.s_addr),
-            self.field_line("amount XMR", Focus::SAmount, false, &self.s_amount),
-            Line::raw(""),
-        ];
-        if let Some(c) = &self.send_confirm {
-            lines.push(Line::styled(
-                "  review — [enter] broadcast",
-                Style::default().fg(ORANGE).add_modifier(Modifier::BOLD),
-            ));
-            lines.push(Line::styled(
-                format!("  to: {}", c.dest),
-                Style::default().fg(TEXT),
-            ));
-            lines.push(Line::styled(
-                format!("  amount: {} XMR", format_xmr_short(c.amount)),
-                Style::default().fg(TEXT),
-            ));
-            lines.push(Line::styled(
-                format!(
-                    "  inputs: {} ({} XMR) → change+fee back: {} XMR",
-                    c.n_inputs,
-                    format_xmr_short(c.inputs_sum),
-                    format_xmr_short(c.inputs_sum.saturating_sub(c.amount)),
-                ),
-                Style::default().fg(DIM),
-            ));
-        }
-        if !self.send_msg.is_empty() {
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(
-                format!("  {}", self.send_msg),
-                Style::default().fg(ORANGE),
-            ));
-        }
-        f.render_widget(Paragraph::new(lines).block(self.panel("Send")), inner);
-    }
-
-    fn draw_receive_overlay(&self, f: &mut Frame, area: Rect) {
-        let addr = &self.view.address;
-        let inner = centered(area, 76, 30);
-        let mut lines = vec![
-            Line::styled("  main address:", Style::default().fg(DIM)),
-            Line::styled(format!("  {addr}"), Style::default().fg(TEXT)),
-            Line::raw(""),
-        ];
-        if !addr.is_empty() {
-            if let Ok(code) = qrcode::QrCode::new(addr.as_bytes()) {
-                let qr = code
-                    .render::<qrcode::render::unicode::Dense1x2>()
-                    .dark_color(qrcode::render::unicode::Dense1x2::Dark)
-                    .light_color(qrcode::render::unicode::Dense1x2::Light)
-                    .build();
-                for l in qr.lines().take(20) {
-                    lines.push(Line::styled(format!("  {l}"), Style::default().fg(TEXT)));
-                }
-            }
-        }
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            "  [enter] copy address",
-            Style::default().fg(DIM),
-        ));
-        f.render_widget(Paragraph::new(lines).block(self.panel("Receive")), inner);
-    }
-
-    fn draw_swap_overlay(&self, f: &mut Frame, area: Rect) {
+    fn draw_swap(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let s = &self.swap;
-        let inner = centered(area, 78, 30);
-        let mut lines = vec![
-            self.field_line("from", Focus::SwFrom, false, &s.from),
-            self.field_line("to", Focus::SwTo, false, &s.to),
-            self.field_line("amount from", Focus::SwAmount, false, &s.amount),
-            self.field_line(
-                "payout address (empty = this wallet)",
-                Focus::SwPayout,
-                false,
-                &s.payout_addr,
-            ),
-            Line::raw(""),
-        ];
-        if let Some(r) = &s.rate {
-            lines.push(Line::styled(
-                format!(
-                    "  best: {} {} → {} {} via {}",
-                    r.amount_from, s.from, r.amount_to, s.to, r.provider
+        let n_quotes = s.rate.as_ref().map(|r| r.quotes.len().min(6)).unwrap_or(0);
+        // form (heading + 4 fields) · quotes · trade
+        let table_rows = if n_quotes > 0 { 1 + n_quotes } else { 0 };
+        let mid = 1 + 1 + table_rows + 1;
+        let rows = Layout::vertical([
+            Constraint::Length(5),
+            Constraint::Length(mid as u16),
+            Constraint::Min(0),
+        ])
+        .split(area);
+
+        let mut form = Form::new(rows[0]);
+        form.set_focus(self.focus);
+        form.heading("Swap");
+        form.field("from", Focus::SwFrom, &s.from, false);
+        form.field("to", Focus::SwTo, &s.to, false);
+        form.field("amount from", Focus::SwAmount, &s.amount, false);
+        form.field("payout", Focus::SwPayout, &s.payout_addr, false);
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), rows[0]);
+
+        // Mid section, row by row: hairline · best-or-prompt · table ·
+        // hairline. Built from explicit rows so the empty state and the
+        // populated state share one shape.
+        let mid_area = rows[1];
+        let mut y = mid_area.y;
+        let row = |y: u16, h: u16| Rect::new(mid_area.x, y, mid_area.width, h);
+        f.render_widget(self.hairline(row(y, 1)), row(y, 1));
+        y += 1;
+
+        let mut best = Form::new(row(y, 1));
+        match &s.rate {
+            Some(r) => best.raw(
+                &format!(
+                    "best {} {} → {} {} via {}",
+                    r.amount_from,
+                    theme::clip(&s.from, 6),
+                    r.amount_to,
+                    theme::clip(&s.to, 6),
+                    r.provider
                 ),
-                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
-            ));
-            for (i, q) in r.quotes.iter().take(6).enumerate() {
-                let sel = if i == self.quote_sel { "►" } else { " " };
-                lines.push(Line::styled(
-                    format!("  {sel} {} → {}  kyc:{}", q.provider, q.amount_to, q.kyc),
-                    Style::default().fg(if i == self.quote_sel { ORANGE } else { TEXT }),
-                ));
-            }
-            lines.push(Line::raw(""));
+                theme::ok().add_modifier(Modifier::BOLD),
+            ),
+            None => best.dim("no quotes yet — [enter] to fetch"),
         }
+        let (best_lines, _) = best.finish();
+        f.render_widget(Paragraph::new(best_lines), row(y, 1));
+        y += 1;
+
+        if n_quotes > 0 {
+            let table_h = 1 + n_quotes as u16;
+            let table_area = Rect::new(
+                mid_area.x + theme::GUTTER,
+                y,
+                mid_area.width.saturating_sub(theme::GUTTER),
+                table_h,
+            );
+            let widths = [
+                Constraint::Length(16),
+                Constraint::Length(12),
+                Constraint::Min(6),
+            ];
+            let header = Row::new(vec![
+                Cell::from("provider"),
+                Cell::from(format!("{:>12}", "you get")),
+                Cell::from("kyc"),
+            ])
+            .style(theme::muted());
+            let items: Vec<Row> = s
+                .rate
+                .as_ref()
+                .map(|r| {
+                    r.quotes
+                        .iter()
+                        .take(6)
+                        .map(|q| {
+                            let kyc = q.kyc.to_lowercase();
+                            let kyc_st = if kyc.starts_with('y') {
+                                theme::err()
+                            } else {
+                                theme::muted()
+                            };
+                            Row::new(vec![
+                                Cell::from(theme::clip(&q.provider, 15)),
+                                Cell::from(format!("{:>12}", format!("{:.4} XMR", q.amount_to))),
+                                Cell::from(Span::styled(theme::clip(&q.kyc, 5), kyc_st)),
+                            ])
+                            .style(theme::text())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let table = Table::new(items, widths)
+                .header(header)
+                .column_spacing(1)
+                .highlight_symbol(Span::styled(
+                    format!("{} ", theme::SEL),
+                    theme::accent_bold(),
+                ))
+                .row_highlight_style(
+                    Style::default()
+                        .bg(theme::SURFACE)
+                        .add_modifier(Modifier::BOLD),
+                );
+            let mut state = TableState::default();
+            state.select(Some(self.quote_sel.min(n_quotes - 1)));
+            f.render_stateful_widget(table, table_area, &mut state);
+        }
+        let close = Rect::new(
+            mid_area.x,
+            mid_area.y + mid_area.height - 1,
+            mid_area.width,
+            1,
+        );
+        f.render_widget(self.hairline(close), close);
+
+        let mut tail = Form::new(rows[2]);
         if let Some(t) = &s.trade {
-            lines.push(Line::styled(
-                format!("  trade {} [{}]", t.trade_id, t.status.label()),
-                Style::default().fg(ORANGE).add_modifier(Modifier::BOLD),
-            ));
-            lines.push(Line::styled(
-                format!("  send exactly {} {} to:", t.amount_from, t.ticker_from),
-                Style::default().fg(TEXT),
-            ));
-            lines.push(Line::styled(
-                format!("  {}", t.deposit_addr),
-                Style::default().fg(TEXT),
-            ));
-            if !t.deposit_memo.is_empty() {
-                lines.push(Line::styled(
-                    format!("  memo: {}", t.deposit_memo),
-                    Style::default().fg(TEXT),
-                ));
-            }
-            if t.ticker_from == "xmr" {
-                lines.push(Line::styled(
-                    "  xmr deposit auto-filled — /send to review + broadcast",
-                    Style::default().fg(DIM),
-                ));
-            }
-        }
-        if !s.message.is_empty() {
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(
-                format!("  {}", s.message),
-                Style::default().fg(ORANGE),
-            ));
-        }
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            format!("  {FEE_NOTE}"),
-            Style::default().fg(DIM),
-        ));
-        f.render_widget(Paragraph::new(lines).block(self.panel("Swap")), inner);
-    }
-
-    fn draw_node_overlay(&self, f: &mut Frame, area: Rect) {
-        let d = &self.daemon;
-        let remotes = crate::nodes::for_network_idx(self.network_idx);
-        let sel = self.node_sel.min(remotes.len().saturating_sub(1));
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("  mode: ", Style::default().fg(DIM)),
-                Span::styled(d.mode_label(), Style::default().fg(TEXT)),
-                Span::styled(
-                    format!(
-                        "   height {}  scanned {}  {}",
-                        d.height,
-                        d.scanned,
-                        if d.synced { "synced" } else { "syncing" }
-                    ),
-                    Style::default().fg(DIM),
+            tail.blank();
+            tail.raw(
+                &format!(
+                    "trade {} [{}]",
+                    theme::clip(&t.trade_id, 18),
+                    t.status.label()
                 ),
-            ]),
-            Line::styled(
-                "  remote nodes see your IP + scan pattern — run your own when you can",
-                Style::default().fg(DIM),
-            ),
-            Line::raw(""),
-        ];
-        for (i, r) in remotes.iter().enumerate() {
-            let connected = !d.url.is_empty() && d.url == r.url();
-            let (mark, style) = if connected {
-                ("●", Style::default().fg(GREEN).add_modifier(Modifier::BOLD))
-            } else if i == sel {
-                (
-                    "►",
-                    Style::default().fg(ORANGE).add_modifier(Modifier::BOLD),
-                )
+                theme::accent_bold(),
+            );
+            tail.kv(
+                "send exactly",
+                &format!("{} {}", t.amount_from, t.ticker_from),
+                theme::text(),
+            );
+            for chunk in t.deposit_addr.as_bytes().chunks(40) {
+                tail.raw(&String::from_utf8_lossy(chunk), theme::text());
+            }
+            if !t.deposit_memo.is_empty() {
+                tail.kv("memo", &theme::clip(&t.deposit_memo, 50), theme::text());
+            }
+            tail.blank();
+            tail.hint(if t.ticker_from == "xmr" {
+                "c copy address  ·  2 send — the deposit is already filled in"
             } else {
-                (" ", Style::default().fg(TEXT))
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {mark} "), style),
-                Span::styled(format!("{:<14}", r.label), style),
-                Span::styled(r.host, Style::default().fg(DIM)),
-            ]));
+                "c copy address  ·  enter refresh status"
+            });
+        } else if !s.message.is_empty() {
+            tail.blank();
+            tail.note(Severity::Err, &s.message);
+        } else {
+            tail.blank();
+            tail.dim(FEE_NOTE);
         }
-        lines.push(Line::raw(""));
-        lines.push(self.field_line("custom host[:port]", Focus::NodeUrl, false, &self.node_url));
-        lines.push(Line::styled(
-            "  [enter] connect highlighted (or custom)  [↑↓] pick",
-            Style::default().fg(DIM),
-        ));
+        let (tail_lines, _) = tail.finish();
+        f.render_widget(Paragraph::new(tail_lines), rows[2]);
+        cursor
+    }
+
+    fn draw_node(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let d = &self.daemon;
+        let remotes = nodes::for_network_idx(self.network_idx);
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).split(area);
+        let widths = [
+            Constraint::Length(15),
+            Constraint::Min(10),
+            Constraint::Length(12),
+        ];
+        let header = Row::new(vec![
+            Cell::from("node"),
+            Cell::from("host"),
+            Cell::from("state"),
+        ])
+        .style(theme::muted());
+        let items: Vec<Row> = remotes
+            .iter()
+            .map(|r| {
+                let connected = !d.url.is_empty() && d.url == r.url();
+                let (state, st) = if connected {
+                    ("● connected", theme::ok())
+                } else {
+                    ("", theme::muted())
+                };
+                Row::new(vec![
+                    Cell::from(r.label),
+                    Cell::from(Span::styled(r.host, theme::muted())),
+                    Cell::from(Span::styled(state, st)),
+                ])
+                .style(theme::text())
+            })
+            .collect();
+        let table = Table::new(items, widths)
+            .header(header)
+            .column_spacing(1)
+            .highlight_symbol(Span::styled(
+                format!("{} ", theme::SEL),
+                theme::accent_bold(),
+            ))
+            .row_highlight_style(
+                Style::default()
+                    .bg(theme::SURFACE)
+                    .add_modifier(Modifier::BOLD),
+            );
+        let mut state = TableState::default();
+        state.select(Some(self.node_sel.min(remotes.len().saturating_sub(1))));
+        let table_area = Rect::new(
+            rows[0].x + theme::GUTTER,
+            rows[0].y,
+            rows[0].width.saturating_sub(theme::GUTTER),
+            rows[0].height,
+        );
+        f.render_stateful_widget(table, table_area, &mut state);
+
+        let mut form = Form::new(rows[1]);
+        form.set_focus(self.focus);
+        form.field("custom host", Focus::NodeUrl, &self.node_url, false);
+        form.hairline();
+        if d.url.is_empty() {
+            form.dim(&format!("not connected · {}", self.network_name()));
+        } else {
+            form.dim(&format!(
+                "{} · {} · height {} · scanned {} · {}",
+                d.mode_label(),
+                d.url,
+                theme::num(d.height),
+                theme::num(d.scanned),
+                if d.synced { "synced" } else { "syncing" }
+            ));
+        }
         #[cfg(feature = "local-node")]
-        lines.push(Line::styled(
-            "  or /node local — embedded cuprate (~200GB mainnet, stagenet first)",
-            Style::default().fg(DIM),
-        ));
+        form.dim("or /connect local — embedded cuprate (~200GB mainnet, stagenet first)");
         #[cfg(not(feature = "local-node"))]
-        lines.push(Line::styled(
-            "  embedded node needs `--features local-node` (AGPL) build",
-            Style::default().fg(DIM),
-        ));
-        let inner = centered(area, 78, 24);
-        f.render_widget(Paragraph::new(lines).block(self.panel("Node")), inner);
+        form.dim("embedded node needs a `--features local-node` (AGPL) build");
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), rows[1]);
+        cursor
+    }
+
+    fn draw_help(&self, f: &mut Frame, area: Rect) {
+        let mut form = Form::new(area);
+        form.heading("Keys");
+        for (k1, d1, k2, d2) in HELP {
+            form.help_row(k1, d1, k2, d2);
+        }
+        form.blank();
+        form.heading("Before a wallet is open");
+        for (k1, d1, k2, d2) in HELP_LOCK {
+            form.help_row(k1, d1, k2, d2);
+        }
+        form.blank();
+        form.dim("? or esc closes this");
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn hairline(&self, area: Rect) -> Paragraph<'static> {
+        Paragraph::new(Line::from(Span::styled(
+            theme::HAIRLINE.to_string().repeat(area.width as usize),
+            theme::rule(),
+        )))
     }
 }
 
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
-    let x = area.x + area.width.saturating_sub(w) / 2;
-    let y = area.y + area.height.saturating_sub(h) / 2;
-    Rect::new(x, y, w.min(area.width), h.min(area.height))
+/// Two key/description pairs per row — a help table reads faster than a
+/// single long list.
+const HELP: &[(&str, &str, &str, &str)] = &[
+    ("1-5", "switch pane", "/", "command palette"),
+    ("tab", "next field", "shift-tab", "previous field"),
+    ("↑↓", "move selection", "pgup/pgdn", "page"),
+    ("enter", "act on selection", "c", "copy address / hash"),
+    ("esc", "back to balance", "⌃c", "quit"),
+];
+
+const HELP_LOCK: &[(&str, &str, &str, &str)] = &[
+    ("1/2/3", "create · restore · open", "/node", "pick a daemon"),
+    ("tab", "next field", "enter", "unlock"),
+    ("esc", "clear", "?", "help"),
+];
+
+fn clamp(v: i32, n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        (v.max(0) as usize).min(n - 1)
+    }
 }
 
-/// Estimated wrapped row count so panels can size to their content.
-/// Word wrap can add a row per long line; the -2 slack overestimates
-/// slightly rather than clipping the last field.
-fn visual_rows(lines: &[Line<'_>], width: usize) -> usize {
-    let w = width.saturating_sub(2).max(1);
-    lines
-        .iter()
-        .map(|l| {
-            let n: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
-            n.div_ceil(w).max(1)
-        })
-        .sum()
+/// Builds a pane's lines while tracking where the focused field is:
+/// ratatui can draw a Paragraph but can't report where it put anything,
+/// so the cursor position is computed as the rows are laid out.
+struct Form {
+    lines: Vec<Line<'static>>,
+    x: u16,
+    y: u16,
+    w: u16,
+    focus: Option<Focus>,
+    cursor: Option<Position>,
+}
+
+impl Form {
+    fn new(area: Rect) -> Self {
+        Self {
+            lines: Vec::new(),
+            x: area.x,
+            y: area.y,
+            w: area.width,
+            focus: None,
+            cursor: None,
+        }
+    }
+
+    fn set_focus(&mut self, f: Option<Focus>) {
+        self.focus = f;
+    }
+
+    fn rows(&mut self, spans: Vec<Span<'static>>) {
+        self.lines.push(Line::from(spans));
+        self.y = self.y.saturating_add(1);
+    }
+
+    fn blank(&mut self) {
+        self.rows(vec![]);
+    }
+
+    /// Content rows indent past the focus-bar column, so a pane's
+    /// headings, key/value rows and fields all share one left edge.
+    fn lead(&self) -> Vec<Span<'static>> {
+        vec![
+            Span::raw(" ".repeat(theme::GUTTER as usize)),
+            Span::raw("  "),
+        ]
+    }
+
+    fn label(&self, k: &str) -> Span<'static> {
+        Span::styled(
+            format!("{k:<w$} ", w = theme::LABEL_W as usize),
+            theme::muted(),
+        )
+    }
+
+    fn raw(&mut self, text: &str, style: Style) {
+        let mut spans = self.lead();
+        spans.push(Span::styled(text.to_string(), style));
+        self.rows(spans);
+    }
+
+    /// A continuation row of a key/value pair, aligned to the value
+    /// column so wrapped values read as one field.
+    fn value(&mut self, text: &str, style: Style) {
+        let mut spans = vec![Span::raw(" ".repeat(VALUE_X as usize))];
+        spans.push(Span::styled(text.to_string(), style));
+        self.rows(spans);
+    }
+
+    fn dim(&mut self, text: &str) {
+        self.raw(text, theme::muted());
+    }
+
+    fn heading(&mut self, text: &str) {
+        let mut spans = self.lead();
+        spans.push(Span::styled(text.to_string(), theme::accent_bold()));
+        self.rows(spans);
+    }
+
+    fn heading_count(&mut self, text: &str, n: usize) {
+        let mut spans = self.lead();
+        spans.push(Span::styled(text.to_string(), theme::accent_bold()));
+        spans.push(Span::styled(format!(" · {n}"), theme::muted()));
+        self.rows(spans);
+    }
+
+    fn hint(&mut self, text: &str) {
+        self.raw(text, theme::muted());
+    }
+
+    fn note(&mut self, sev: Severity, text: &str) {
+        let mut spans = self.lead();
+        spans.push(Span::styled(sev.glyph().to_string(), sev.style()));
+        spans.push(Span::styled(format!(" {text}"), sev.style()));
+        self.rows(spans);
+    }
+
+    /// Key/value row, optionally with a right-aligned annotation (the
+    /// `[c] copy` affordances). Read-only, so an over-long value is
+    /// clipped rather than scrolled.
+    fn kv_end(&mut self, k: &str, v: &str, vstyle: Style, end: Option<(String, Style)>) {
+        // 3, not 2: one space of air between the value and the annotation.
+        let end_w = end.as_ref().map_or(0, |(t, _)| t.chars().count() + 3);
+        let field_w = (self.w as usize)
+            .saturating_sub(VALUE_X as usize)
+            .saturating_sub(end_w)
+            .max(4);
+        let mut spans = self.lead();
+        spans.push(self.label(k));
+        spans.push(Span::styled(theme::clip(v, field_w), vstyle));
+        if let Some((txt, st)) = end {
+            let pad = (self.w as usize)
+                .saturating_sub(VALUE_X as usize + field_w + txt.chars().count() + 1);
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(txt, st));
+        }
+        self.rows(spans);
+    }
+
+    fn kv(&mut self, k: &str, v: &str, vstyle: Style) {
+        self.kv_end(k, v, vstyle, None);
+    }
+
+    fn help_row(&mut self, k1: &str, d1: &str, k2: &str, d2: &str) {
+        let mut spans = self.lead();
+        spans.push(Span::styled(format!("{k1:<10}"), theme::accent_bold()));
+        spans.push(Span::styled(format!("{d1:<26}"), theme::text()));
+        spans.push(Span::styled(format!("{k2:<10}"), theme::accent_bold()));
+        spans.push(Span::styled(d2.to_string(), theme::text()));
+        self.rows(spans);
+    }
+
+    fn hairline(&mut self) {
+        let mut spans = self.lead();
+        spans.push(Span::styled(
+            theme::HAIRLINE
+                .to_string()
+                .repeat(self.w.saturating_sub(VALUE_X) as usize),
+            theme::rule(),
+        ));
+        self.rows(spans);
+    }
+
+    /// The tail of `value` that fits in `field_w` columns, plus how many
+    /// characters scrolled off the front. A Monero address is 95
+    /// characters, so an editable field has to scroll to keep both the
+    /// cursor and the validation annotation on screen.
+    fn tail(value: &str, field_w: usize) -> (String, usize) {
+        let chars: Vec<char> = value.chars().collect();
+        if chars.len() <= field_w {
+            return (chars.into_iter().collect(), 0);
+        }
+        let skip = chars.len() - field_w;
+        (chars[skip..].iter().collect::<String>(), skip)
+    }
+
+    fn field_end(
+        &mut self,
+        label: &str,
+        f: Focus,
+        value: &str,
+        secret: bool,
+        end: Option<(String, Style)>,
+    ) {
+        let focused = self.focus == Some(f);
+        // 3, not 2: one space of air between the value and the annotation.
+        let end_w = end.as_ref().map_or(0, |(t, _)| t.chars().count() + 3);
+        let field_w = (self.w as usize)
+            .saturating_sub(VALUE_X as usize)
+            .saturating_sub(end_w)
+            .max(4);
+        let (raw, skip) = Self::tail(value, field_w);
+        let shown = if secret {
+            "*".repeat(raw.chars().count())
+        } else {
+            raw
+        };
+        let shown_len = shown.chars().count();
+        let mut spans = vec![
+            Span::raw(" ".repeat(theme::GUTTER as usize)),
+            Span::styled(
+                if focused { theme::BAR } else { " " }.to_string(),
+                theme::accent(),
+            ),
+            Span::raw(" "),
+        ];
+        spans.push(self.label(label));
+        spans.push(Span::styled(shown, theme::text()));
+        if focused {
+            self.cursor = Some(Position::new(
+                self.x + VALUE_X + (skip + shown_len) as u16,
+                self.y,
+            ));
+        }
+        if let Some((txt, st)) = end {
+            let pad = (self.w as usize)
+                .saturating_sub(VALUE_X as usize + field_w + txt.chars().count() + 1);
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(txt, st));
+        }
+        self.rows(spans);
+    }
+
+    fn field(&mut self, label: &str, f: Focus, value: &str, secret: bool) {
+        self.field_end(label, f, value, secret, None);
+    }
+
+    /// A value that spills over several rows (a pasted 25-word seed).
+    /// Wrapped here rather than by `Paragraph::wrap` so the cursor can
+    /// land on the field's *last* row.
+    fn field_wrapped(&mut self, label: &str, f: Focus, value: &str) {
+        let avail = self.w.saturating_sub(VALUE_X).max(8) as usize;
+        if value.chars().count() <= avail {
+            self.field(label, f, value, false);
+            return;
+        }
+        let chunks = theme::wrap_words(value, avail);
+        let focused = self.focus == Some(f);
+        let last = chunks.len().saturating_sub(1);
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut spans = vec![
+                Span::raw(" ".repeat(theme::GUTTER as usize)),
+                Span::styled(
+                    if focused && i == 0 { theme::BAR } else { " " }.to_string(),
+                    theme::accent(),
+                ),
+                Span::raw(" "),
+            ];
+            if i == 0 {
+                spans.push(self.label(label));
+            } else {
+                spans.push(Span::raw(" ".repeat(theme::LABEL_W as usize + 1)));
+            }
+            spans.push(Span::styled(chunk.clone(), theme::text()));
+            if focused && i == last {
+                self.cursor = Some(Position::new(
+                    self.x + VALUE_X + chunk.chars().count() as u16,
+                    self.y,
+                ));
+            }
+            self.rows(spans);
+        }
+    }
+
+    fn finish(self) -> (Vec<Line<'static>>, Option<Position>) {
+        (self.lines, self.cursor)
+    }
 }

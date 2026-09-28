@@ -692,6 +692,13 @@ pub fn parse_xmr(s: &str) -> Result<u64, String> {
         .ok_or_else(|| "amount overflow".to_string())
 }
 
+/// Live address check for the send pane. Deliberately the same parser
+/// the broadcast path uses, so the pane can't green-light an address the
+/// send would then reject (or accept a stagenet address on mainnet).
+pub fn addr_valid(network: Network, s: &str) -> bool {
+    MoneroAddress::from_str(network, s.trim()).is_ok()
+}
+
 pub fn format_xmr(pico: u64) -> String {
     format!("{}.{:012}", pico / PICO, pico % PICO)
 }
