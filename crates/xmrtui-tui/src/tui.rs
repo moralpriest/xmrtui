@@ -237,7 +237,7 @@ impl App {
                 to: "xmr".to_string(),
                 ..Default::default()
             },
-            node_url: "http://127.0.0.1:18081".to_string(),
+            node_url: String::new(),
             daemon: DaemonState::default(),
             logo: None,
             logo_sm: None,
@@ -725,7 +725,7 @@ impl App {
             return "esc back";
         }
         if self.lock_pane == Some(Pane::Node) {
-            return "↑↓ pick  enter connect  esc back";
+            return "↑↓ pick  enter connect  tab custom  esc back";
         }
         if self.form_open {
             return "tab field  enter  esc back";
@@ -738,7 +738,7 @@ impl App {
             Pane::Send => "tab field  enter review  esc back",
             Pane::Receive => "c copy  esc back",
             Pane::Swap => "tab field  enter quote  ↑↓ pick  esc back",
-            Pane::Node => "↑↓ pick  enter connect  esc back",
+            Pane::Node => "↑↓ pick  enter connect  tab custom  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
     }

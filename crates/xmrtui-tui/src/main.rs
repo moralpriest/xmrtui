@@ -508,15 +508,21 @@ fn debug_line(app: &mut App) {
     app.prompt.clear();
 }
 
+/// Which URL Enter connects to. The highlighted pick wins unless the
+/// custom field is focused with text in it — otherwise a non-empty
+/// default would shadow every list selection (and every pick would dial
+/// localhost while looking like seth).
+fn pick_node_url(app: &App) -> Option<String> {
+    if app.focus == Some(tui::Focus::NodeUrl) && !app.node_url.trim().is_empty() {
+        return Some(app.node_url.trim().to_string());
+    }
+    let list = nodes::for_network_idx(app.network_idx);
+    let i = app.node_sel.min(list.len().saturating_sub(1));
+    list.get(i).map(|r| r.url())
+}
+
 fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
-    let custom = !app.node_url.trim().is_empty();
-    let url = if custom {
-        Some(app.node_url.clone())
-    } else {
-        let list = nodes::for_network_idx(app.network_idx);
-        let i = app.node_sel.min(list.len().saturating_sub(1));
-        list.get(i).map(|r| r.url())
-    };
+    let url = pick_node_url(app);
     let Some(url) = url else {
         app.note(Severity::Err, "no node selected");
         return false;
@@ -784,12 +790,18 @@ fn connect_daemon(ctx: &Ctx, url: String) {
                         tokio::spawn(scan_loop(shared.clone(), daemon, gen));
                     }
                     Err(e) => {
-                        shared.lock().unwrap().say(Severity::Err, format!("tip: {e}"));
+                        shared.lock().unwrap().say(
+                            Severity::Err,
+                            format!("tip {url}: {e}"),
+                        );
                     }
                 }
             }
             Err(e) => {
-                shared.lock().unwrap().say(Severity::Err, format!("connect: {e}"));
+                shared.lock().unwrap().say(
+                    Severity::Err,
+                    format!("connect {url}: {e}"),
+                );
             }
         }
     });

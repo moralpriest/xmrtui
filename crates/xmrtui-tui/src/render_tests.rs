@@ -377,6 +377,38 @@ mod keys {
     }
 
     #[test]
+    fn node_picker_uses_the_highlight_not_a_default() {
+        let mut app = App::new();
+        assert!(
+            app.node_url.is_empty(),
+            "no default to shadow the list: {:?}",
+            app.node_url
+        );
+        // Highlighted pick wins when the custom field is untouched.
+        app.lock_pane = Some(Pane::Node);
+        app.node_sel = 1;
+        app.focus = None;
+        let want = xmrtui_core::nodes::for_network_idx(app.network_idx)[1].url();
+        assert_eq!(crate::pick_node_url(&app), Some(want));
+        // A stale custom value with no focus must not shadow the pick.
+        // This was the localhost bug: every pick dialled 127.0.0.1.
+        app.node_url = "http://127.0.0.1:18081".to_string();
+        app.focus = None;
+        let want = xmrtui_core::nodes::for_network_idx(app.network_idx)[1].url();
+        assert_eq!(crate::pick_node_url(&app), Some(want));
+        // Focused custom field with text wins.
+        app.focus = Some(Focus::NodeUrl);
+        assert_eq!(
+            crate::pick_node_url(&app),
+            Some("http://127.0.0.1:18081".to_string())
+        );
+        // Focused but empty falls back to the list.
+        app.node_url.clear();
+        let want = xmrtui_core::nodes::for_network_idx(app.network_idx)[1].url();
+        assert_eq!(crate::pick_node_url(&app), Some(want));
+    }
+
+    #[test]
     fn ctrl_c_quits() {
         let ctx = ctx();
         let mut app = App::new();
