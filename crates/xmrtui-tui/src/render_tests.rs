@@ -72,20 +72,9 @@ fn chrome_shows_identity_network_and_every_pane() {
     assert!(row.contains("xmrtui"), "title: {row:?}");
     assert!(row.contains("Mainnet"), "network: {row:?}");
     assert!(row.contains("tip 2,845,102"), "tip: {row:?}");
-    // Row two is the tab bar: all five panes, numbered, one active.
-    let tabs = out.lines().nth(1).expect("tab row");
-    for (n, name) in [
-        (1, "Balance"),
-        (2, "Send"),
-        (3, "Receive"),
-        (4, "Swap"),
-        (5, "Node"),
-    ] {
-        assert!(
-            tabs.contains(&format!("{n} {name}")),
-            "tab {n} {name}: {tabs:?}"
-        );
-    }
+    assert!(out.contains("type / for commands"), "dashboard prompt:\n{out}");
+    assert!(!out.contains("1 Balance"), "no tab bar:\n{out}");
+    assert!(!out.contains("2 Send"), "send stays behind /:\n{out}");
 }
 
 #[test]
@@ -112,8 +101,7 @@ fn narrow_terminal_drops_the_tab_bar() {
         "balance survives narrow:\n{out}"
     );
     assert!(!out.contains("1 Balance"), "no tab bar:\n{out}");
-    // The pane still labels itself, so nothing is unlabelled.
-    assert!(out.contains("Balance"), "pane heading stays:\n{out}");
+    assert!(out.contains("type /"), "slash is the door:\n{out}");
 }
 
 #[test]
@@ -173,27 +161,28 @@ fn tx_detail_replaces_the_table() {
 }
 
 #[test]
-fn unlock_screen_keeps_the_form_when_narrow() {
+fn welcome_is_a_dashboard_not_a_form() {
     let app = App::new();
     let wide = draw(&app, 100, 24);
-    assert!(wide.contains("1 create"), "mode chips:\n{wide}");
-    assert!(wide.contains("password"), "form:\n{wide}");
+    assert!(wide.contains("type / for commands"), "welcome:\n{wide}");
+    assert!(!wide.contains("password"), "no form until /create:\n{wide}");
+    assert!(!wide.contains("1 create"), "no mode chips:\n{wide}");
 
-    let narrow = draw(&app, 50, 20);
-    assert!(
-        narrow.contains("password"),
-        "form survives narrow:\n{narrow}"
-    );
-    assert!(!narrow.contains("enter creates a new wallet") || narrow.lines().count() > 10);
+    let mut form = App::new();
+    form.form_open = true;
+    let opened = draw(&form, 100, 24);
+    assert!(opened.contains("password"), "form after /create:\n{opened}");
 }
 
 #[test]
-fn help_is_reachable_before_any_wallet_exists() {
+fn debug_console_is_a_command_screen() {
     let mut app = App::new();
-    app.show_help = true;
+    app.set_pane(Pane::Debug);
+    app.flash(crate::theme::Severity::Err, "connect: refused");
     let out = draw(&app, 100, 24);
-    assert!(out.contains("switch pane"), "unlock help:\n{out}");
-    assert!(out.contains("create"), "unlock modes in help:\n{out}");
+    assert!(out.contains("debug"), "console heading:\n{out}");
+    assert!(out.contains("connect: refused"), "log line:\n{out}");
+    assert!(out.contains("locked"), "wallet state:\n{out}");
 }
 
 /// Not a test: a text screenshot, for eyeballing the design without a
@@ -272,30 +261,35 @@ mod keys {
     }
 
     #[test]
-    fn digits_pick_unlock_modes_then_panes() {
+    fn slash_opens_the_form_digits_do_not() {
         let ctx = ctx();
         let mut app = App::new();
         press(&ctx, &mut app, KeyCode::Char('2'));
-        assert_eq!(app.unlock_mode, UnlockMode::Restore);
-        // Picking a mode must not steal focus, or the next digit would
-        // be typed into the seed instead of picking another mode.
-        assert_eq!(app.focus, None);
-        press(&ctx, &mut app, KeyCode::Char('3'));
-        assert_eq!(app.unlock_mode, UnlockMode::Open);
-        // Tab is what enters the form, and in restore mode that lands on
-        // the seed because that is what gets pasted.
-        press(&ctx, &mut app, KeyCode::Char('2'));
-        press(&ctx, &mut app, KeyCode::Tab);
-        assert_eq!(app.focus, Some(Focus::USeed));
-
-        // The same keys mean panes once a wallet is open — but only
-        // out of a field, so escape out of the seed first.
-        app.unlocked = true;
+        assert!(!app.form_open, "a digit is not a command");
+        assert_eq!(app.unlock_mode, UnlockMode::Create);
         press(&ctx, &mut app, KeyCode::Esc);
-        press(&ctx, &mut app, KeyCode::Char('4'));
-        assert_eq!(app.pane, Pane::Swap);
-        press(&ctx, &mut app, KeyCode::Char('9'));
-        assert_eq!(app.pane, Pane::Swap, "out-of-range key is inert");
+        type_str(&ctx, &mut app, "/create");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.form_open, "/create opens the form");
+        assert_eq!(app.focus, Some(Focus::UName));
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(!app.form_open, "esc returns to the dashboard");
+    }
+
+    #[test]
+    fn slash_debug_and_exit() {
+        let ctx = ctx();
+        let mut app = App::new();
+        type_str(&ctx, &mut app, "/debug");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(app.pane, Pane::Debug);
+        app.flash(crate::theme::Severity::Err, "connect: refused");
+        type_str(&ctx, &mut app, "clear");
+        press(&ctx, &mut app, KeyCode::Enter);
+        let out = super::draw(&app, 80, 24);
+        assert!(!out.contains("connect: refused"), "clear empties the log:\n{out}");
+        type_str(&ctx, &mut app, "/exit");
+        assert!(press(&ctx, &mut app, KeyCode::Enter), "/exit quits");
     }
 
     #[test]
@@ -362,9 +356,7 @@ mod keys {
         app.unlocked = true;
         app.set_pane(Pane::Swap);
         press(&ctx, &mut app, KeyCode::Char('?'));
-        assert!(app.show_help);
-        press(&ctx, &mut app, KeyCode::Char('?'));
-        assert!(!app.show_help);
+        assert_eq!(app.prompt, "/", "? opens the slash palette");
         press(&ctx, &mut app, KeyCode::Esc);
         assert_eq!(app.pane, Pane::Balance);
     }

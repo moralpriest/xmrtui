@@ -8,7 +8,7 @@
 //!     is no fake `▌` span anywhere
 //!   * values are clipped to their column instead of spilling over it
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
@@ -35,9 +35,6 @@ const STATUS_SECS: u64 = 6;
 const MENU_MAX: usize = 8;
 /// Braille spinner frame time. The 100ms draw loop advances it free.
 const SPIN_MS: u128 = 110;
-/// Below this the tab bar is dropped and `/` becomes the only nav.
-const NARROW: u16 = 60;
-const SHORT: u16 = 20;
 /// Rows a page-up/down moves a selection.
 const PAGE: i32 = 8;
 
@@ -90,18 +87,8 @@ pub enum UnlockMode {
     Open,
 }
 
-impl UnlockMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Create => "create",
-            Self::Restore => "restore",
-            Self::Open => "open",
-        }
-    }
-}
-
-/// The top-level surfaces. Number keys jump straight to one; `/` stays
-/// as a palette on top rather than being the only door.
+/// A command screen. The dashboard is not one of these: `/` is the
+/// only way onto one, and esc is the only way back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
     Balance,
@@ -109,37 +96,7 @@ pub enum Pane {
     Receive,
     Swap,
     Node,
-}
-
-impl Pane {
-    pub const ALL: [Pane; 5] = [
-        Self::Balance,
-        Self::Send,
-        Self::Receive,
-        Self::Swap,
-        Self::Node,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Balance => "Balance",
-            Self::Send => "Send",
-            Self::Receive => "Receive",
-            Self::Swap => "Swap",
-            Self::Node => "Node",
-        }
-    }
-
-    pub fn number(self) -> u8 {
-        Self::ALL.iter().position(|p| *p == self).unwrap_or(0) as u8 + 1
-    }
-
-    pub fn from_number(n: u8) -> Option<Self> {
-        if n == 0 {
-            return None;
-        }
-        Self::ALL.get(n as usize - 1).copied()
-    }
+    Debug,
 }
 
 /// Which single-line input is focused. `None` = the `/` prompt owns the
@@ -171,6 +128,16 @@ pub struct SendConfirm {
     pub n_inputs: usize,
 }
 
+/// One line of the debug console. Notices used to overwrite each
+/// other; the console is the only place the history survives.
+struct LogLine {
+    at: String,
+    sev: Severity,
+    text: String,
+}
+
+const LOG_MAX: usize = 200;
+
 /// Footer status: transient, severity-coloured, right-aligned so it
 /// never steals a row from a pane.
 struct Status {
@@ -190,6 +157,9 @@ pub struct App {
     pub lock_pane: Option<Pane>,
     pub show_help: bool,
     pub unlock_mode: UnlockMode,
+    /// The create/open/restore form. Off until a `/` command asks for it,
+    /// so the first screen is the dashboard and not a form.
+    pub form_open: bool,
     pub focus: Option<Focus>,
     /// `/` prompt (owns the keyboard when no field is focused).
     pub prompt: String,
@@ -221,6 +191,9 @@ pub struct App {
     pub swap_paid_for: Option<String>,
     /// Fresh seed shown once after creation. Enter acknowledges.
     pub pending_backup: Option<String>,
+    log: Vec<LogLine>,
+    /// Lines above the newest still in view. 0 = pinned to the bottom.
+    log_scroll: usize,
     status: Status,
     /// Persistent message inside a pane — form errors must survive
     /// redraws, unlike the transient footer status.
@@ -237,6 +210,7 @@ impl App {
             lock_pane: None,
             show_help: false,
             unlock_mode: UnlockMode::Create,
+            form_open: false,
             focus: None,
             prompt: String::new(),
             menu_sel: 0,
@@ -264,6 +238,8 @@ impl App {
             view: WalletView::default(),
             swap_paid_for: None,
             pending_backup: None,
+            log: Vec::new(),
+            log_scroll: 0,
             status: Status {
                 text: String::new(),
                 sev: Severity::Info,
@@ -291,6 +267,25 @@ impl App {
             Some(Instant::now())
         };
         self.status.last = msg.to_string();
+        if !msg.is_empty() {
+            self.push_log(sev, msg);
+        }
+    }
+
+    fn push_log(&mut self, sev: Severity, msg: &str) {
+        self.log.push(LogLine {
+            at: clock(),
+            sev,
+            text: msg.to_string(),
+        });
+        if self.log.len() > LOG_MAX {
+            self.log.remove(0);
+        }
+    }
+
+    pub fn clear_log(&mut self) {
+        self.log.clear();
+        self.log_scroll = 0;
     }
 
     /// Status pushed by the worker through the shared notice channel.
@@ -336,6 +331,8 @@ impl App {
 
     pub fn set_pane(&mut self, p: Pane) {
         self.pane = p;
+        self.lock_pane = None;
+        self.form_open = false;
         self.focus = None;
         self.show_tx = false;
         self.send_confirm = None;
@@ -352,6 +349,7 @@ impl App {
             return;
         }
         self.lock_pane = None;
+        self.form_open = false;
         self.show_tx = false;
         self.focus = None;
         self.prompt.clear();
@@ -371,6 +369,9 @@ impl App {
             };
         }
         if !self.unlocked {
+            if !self.form_open {
+                return vec![];
+            }
             return match self.unlock_mode {
                 UnlockMode::Create => vec![Focus::UName, Focus::UPassword, Focus::UDaemon],
                 UnlockMode::Restore => vec![
@@ -472,6 +473,15 @@ impl App {
                     let n = self.view.history.len();
                     self.hist_sel = clamp(self.hist_sel as i32 + delta, n);
                 }
+                Pane::Debug => {
+                    // Up sees older lines. delta is negative for Up.
+                    if delta < 0 {
+                        self.log_scroll = (self.log_scroll + delta.unsigned_abs() as usize)
+                            .min(self.log.len());
+                    } else {
+                        self.log_scroll = self.log_scroll.saturating_sub(delta as usize);
+                    }
+                }
                 Pane::Swap => {
                     let n = self
                         .swap
@@ -530,56 +540,51 @@ impl App {
         } else {
             0
         };
-        // Tiny terminals lose the tab bar and fall back to the palette.
-        let chrome = area.width >= NARROW && area.height >= SHORT;
+        // Title, body, palette, footer. No tab row: a feature the user
+        // has not asked for does not get a permanent place on screen.
         let rows = Layout::vertical([
-            Constraint::Length(1),                          // title
-            Constraint::Length(if chrome { 1 } else { 0 }), // tabs / modes
-            Constraint::Min(0),                             // pane
-            Constraint::Length(palette),                    // palette
-            Constraint::Length(1),                          // footer
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(palette),
+            Constraint::Length(1),
         ])
         .split(area);
 
         self.draw_title(f, rows[0]);
-        if rows[1].height > 0 {
-            if self.unlocked {
-                self.draw_tabs(f, rows[1]);
-            } else if let Some(p) = self.lock_pane {
-                // The node picker replaces the form, so the unlock mode
-                // row would be a lie here.
-                self.draw_lock_pane_bar(f, rows[1], p);
-            } else {
-                self.draw_modes(f, rows[1]);
-            }
-        }
+        let body = rows[1];
 
         let mut cursor = None;
         if self.pending_backup.is_some() {
-            self.draw_backup(f, rows[2]);
+            self.draw_backup(f, body);
         } else if self.show_help {
-            // Help is global: it has to work before a wallet exists too,
-            // or the keymap it lists is undiscoverable on the first screen.
-            self.draw_help(f, rows[2]);
+            self.draw_help(f, body);
         } else if !self.unlocked {
             cursor = match self.lock_pane {
-                Some(Pane::Node) => self.draw_node(f, rows[2]),
-                _ => self.draw_unlock(f, rows[2]),
+                Some(Pane::Node) => self.draw_node(f, body),
+                _ if self.form_open => self.draw_unlock(f, body),
+                _ if self.pane == Pane::Debug => self.draw_debug(f, body),
+                _ => {
+                    self.draw_welcome(f, body);
+                    None
+                }
             };
+        } else if self.pane == Pane::Balance && !self.show_tx {
+            self.draw_welcome(f, body);
         } else {
             cursor = match self.pane {
-                Pane::Balance => self.draw_balance(f, rows[2]),
-                Pane::Send => self.draw_send(f, rows[2]),
-                Pane::Receive => self.draw_receive(f, rows[2]),
-                Pane::Swap => self.draw_swap(f, rows[2]),
-                Pane::Node => self.draw_node(f, rows[2]),
+                Pane::Balance => self.draw_balance(f, body),
+                Pane::Send => self.draw_send(f, body),
+                Pane::Receive => self.draw_receive(f, body),
+                Pane::Swap => self.draw_swap(f, body),
+                Pane::Node => self.draw_node(f, body),
+                Pane::Debug => self.draw_debug(f, body),
             };
         }
 
         if palette > 0 {
-            self.draw_palette(f, rows[3]);
+            self.draw_palette(f, rows[2]);
         }
-        let footer_cursor = self.draw_footer(f, rows[4]);
+        let footer_cursor = self.draw_footer(f, rows[3]);
         // One cursor, and it belongs to whatever owns the keyboard: the
         // focused field, else the `/` prompt.
         let cursor = if self.focus.is_some() {
@@ -649,69 +654,6 @@ impl App {
         }
     }
 
-    fn draw_tabs(&self, f: &mut Frame, area: Rect) {
-        let mut spans = vec![Span::raw(" ")];
-        for p in Pane::ALL {
-            let active = self.pane == p;
-            spans.push(Span::styled(
-                format!(" {} {} ", p.number(), p.label()),
-                if active {
-                    theme::chip()
-                } else {
-                    theme::muted()
-                },
-            ));
-            spans.push(Span::raw(" "));
-        }
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
-    /// The unlock screen's row two is a mode switch, not navigation:
-    /// create / restore / open are the three ways in.
-    fn draw_modes(&self, f: &mut Frame, area: Rect) {
-        let modes = [
-            (1, UnlockMode::Create),
-            (2, UnlockMode::Restore),
-            (3, UnlockMode::Open),
-        ];
-        let mut spans = vec![Span::raw(" ")];
-        for (n, m) in modes {
-            let active = self.unlock_mode == m;
-            spans.push(Span::styled(
-                format!(" {n} {} ", m.label()),
-                if active {
-                    theme::chip()
-                } else {
-                    theme::muted()
-                },
-            ));
-            spans.push(Span::raw(" "));
-        }
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
-        f.render_widget(
-            Paragraph::new(Line::styled(" wallets live in ~/.xmrtui ", theme::muted()))
-                .alignment(Alignment::Right),
-            area,
-        );
-    }
-
-    /// A pane that replaced the unlock form gets its own row-two: the
-    /// mode switch would be a lie while the form isn't on screen.
-    fn draw_lock_pane_bar(&self, f: &mut Frame, area: Rect, p: Pane) {
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::raw(" "),
-                Span::styled(format!(" {} ", p.label()), theme::chip()),
-                Span::styled("  pick a daemon before unlocking", theme::muted()),
-            ])),
-            area,
-        );
-        f.render_widget(
-            Paragraph::new(Line::styled(" ~/.xmrtui ", theme::muted())).alignment(Alignment::Right),
-            area,
-        );
-    }
-
     fn draw_palette(&self, f: &mut Frame, area: Rect) {
         let matches = self.menu_matches();
         let sel = self.menu_sel.min(matches.len().saturating_sub(1));
@@ -774,27 +716,166 @@ impl App {
             return "enter  acknowledge — these words are not saved anywhere else";
         }
         if self.show_help {
-            return "? / esc  close      1-5  panes      ⌃c  quit";
+            return "esc back";
         }
-        if let Some(p) = self.lock_pane {
-            return match p {
-                Pane::Node => "↑↓ pick  enter connect  tab custom  esc back  ? help",
-                _ => "esc  back  ? help",
-            };
+        if self.lock_pane == Some(Pane::Node) {
+            return "↑↓ pick  enter connect  esc back";
         }
-        if !self.unlocked {
-            return "1/2/3 mode  tab field  enter unlock  /node  ? help";
+        if self.form_open {
+            return "tab field  enter  esc back";
         }
         if self.focus.is_some() {
-            return "tab next field  enter act  esc back  ? help";
+            return "tab next field  enter  esc back";
         }
         match self.pane {
-            Pane::Balance => "1-5 pane  ↑↓ select  enter detail  c copy  ? help",
-            Pane::Send => "tab field  enter review  c paste  esc back  ? help",
-            Pane::Receive => "c copy address  esc back  ? help",
-            Pane::Swap => "tab field  enter quote  ↑↓ pick quote  esc back  ? help",
-            Pane::Node => "↑↓ pick  enter connect  tab custom  esc back  ? help",
+            Pane::Balance => "type /",
+            Pane::Send => "tab field  enter review  esc back",
+            Pane::Receive => "c copy  esc back",
+            Pane::Swap => "tab field  enter quote  ↑↓ pick  esc back",
+            Pane::Node => "↑↓ pick  enter connect  esc back",
+            Pane::Debug => "clear  ·  status  ·  esc back",
         }
+    }
+
+    // -- dashboard -------------------------------------------------------
+
+    /// Centered mark, and nothing else until a `/` command is asked for.
+    /// Once a wallet is open the same screen shows *their* money — state,
+    /// not a menu of features.
+    fn draw_welcome(&self, f: &mut Frame, area: Rect) {
+        let logo_y = area.y + 1;
+        let logo_x = area.x + area.width.saturating_sub(LOGO_W) / 2;
+        if area.height > LOGO_H + 2 {
+            self.draw_logo(f, Rect::new(logo_x, logo_y, LOGO_W, LOGO_H));
+        }
+        let cap_y = logo_y + LOGO_H;
+        if cap_y < area.y + area.height {
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::styled("xmrtui", theme::accent_bold()),
+                    Line::styled("type / for commands", theme::muted()),
+                ])
+                .alignment(Alignment::Center),
+                Rect::new(
+                    area.x,
+                    cap_y,
+                    area.width,
+                    (area.y + area.height).saturating_sub(cap_y).min(2),
+                ),
+            );
+        }
+        if !self.unlocked {
+            return;
+        }
+        let used = (cap_y + 2).saturating_sub(area.y);
+        let facts = Rect::new(
+            area.x,
+            area.y + used,
+            area.width,
+            area.height.saturating_sub(used),
+        );
+        if facts.height == 0 {
+            return;
+        }
+        let v = &self.view;
+        let mut form = Form::new(facts);
+        form.kv(
+            "balance",
+            &format!("{} XMR", format_xmr_short(v.balance)),
+            theme::text(),
+        );
+        form.kv(
+            "unlocked",
+            &format!("{} XMR", format_xmr_short(v.unlocked)),
+            theme::muted(),
+        );
+        form.kv("address", &theme::clip(&v.address, 46), theme::text());
+        if !v.history.is_empty() && facts.height > 5 {
+            form.blank();
+            form.heading_count("Recent activity", v.history.len());
+            for h in v.history.iter().rev().take(6) {
+                let (glyph, st) = if h.kind == '+' {
+                    (theme::IN, theme::ok())
+                } else {
+                    (theme::OUT, theme::text())
+                };
+                form.raw(
+                    &format!(
+                        "{glyph} {:>12}  {}  {}",
+                        format_xmr_short(h.amount),
+                        theme::num(h.height),
+                        theme::clip(&h.tx_hash, 16)
+                    ),
+                    st,
+                );
+            }
+        }
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), facts);
+    }
+
+    fn draw_debug(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let d = &self.daemon;
+        let mut head = Form::new(area);
+        head.heading("debug");
+        head.kv(
+            "daemon",
+            if d.url.is_empty() {
+                "not connected"
+            } else {
+                d.url.as_str()
+            },
+            theme::text(),
+        );
+        head.kv(
+            "chain",
+            &format!(
+                "tip {}  scanned {}  {}",
+                theme::num(d.height),
+                theme::num(d.scanned),
+                if d.synced { "synced" } else { "syncing" }
+            ),
+            theme::muted(),
+        );
+        head.kv(
+            "wallet",
+            if self.unlocked { "open" } else { "locked" },
+            if self.unlocked {
+                theme::ok()
+            } else {
+                theme::muted()
+            },
+        );
+        head.kv("network", self.network_name(), theme::accent_bold());
+        let (lines, _) = head.finish();
+        let head_h = (lines.len() as u16).min(area.height);
+        f.render_widget(
+            Paragraph::new(lines),
+            Rect::new(area.x, area.y, area.width, head_h),
+        );
+        let log_area = Rect::new(
+            area.x,
+            area.y + head_h,
+            area.width,
+            area.height.saturating_sub(head_h),
+        );
+        if log_area.height == 0 {
+            return None;
+        }
+        let shown = log_area.height as usize;
+        let end = self.log.len().saturating_sub(self.log_scroll);
+        let start = end.saturating_sub(shown);
+        for (i, line) in self.log.iter().skip(start).take(end - start).enumerate() {
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(format!("  {} ", line.at), theme::muted()),
+                    Span::styled(line.sev.glyph(), line.sev.style()),
+                    Span::styled(format!(" {}", line.text), line.sev.style()),
+                ])),
+                Rect::new(log_area.x, log_area.y + i as u16, log_area.width, 1),
+            );
+        }
+        None
     }
 
     // -- unlock ----------------------------------------------------------
@@ -1522,6 +1603,19 @@ const HELP_LOCK: &[(&str, &str, &str, &str)] = &[
     ("tab", "next field", "enter", "unlock"),
     ("esc", "clear", "?", "help"),
 ];
+
+fn clock() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!(
+        "{:02}:{:02}:{:02}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
 
 fn clamp(v: i32, n: usize) -> usize {
     if n == 0 {

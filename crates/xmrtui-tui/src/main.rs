@@ -302,17 +302,15 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             app.close();
             false
         }
+        // `?` is not a second door. It opens the same palette `/` does.
         KeyCode::Char('?') if idle(app) => {
-            app.show_help = !app.show_help;
+            app.prompt = "/".to_string();
+            app.menu_sel = 0;
             false
         }
-        // 1-5 jump straight to a pane; before a wallet is open the same
-        // keys pick create / restore / open.
-        KeyCode::Char(c) if idle(app) && c.is_ascii_digit() => {
-            number_key(app, c);
-            false
-        }
-        KeyCode::Char('c') if idle(app) => {
+        // On the debug console `c` starts `clear`, so the copy shortcut
+        // stays off that screen.
+        KeyCode::Char('c') if idle(app) && app.pane != Pane::Debug => {
             copy_key(ctx, app);
             false
         }
@@ -374,23 +372,6 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
 /// Big enough to slam a selection to either end of any list.
 const PAGE_JUMP: i32 = 1_000_000;
 
-fn number_key(app: &mut App, c: char) {
-    let n = c as u8 - b'0';
-    if app.unlocked {
-        if let Some(p) = Pane::from_number(n) {
-            app.set_pane(p);
-        }
-    } else if app.lock_pane.is_none() {
-        app.unlock_mode = match n {
-            1 => tui::UnlockMode::Create,
-            2 => tui::UnlockMode::Restore,
-            3 => tui::UnlockMode::Open,
-            _ => return,
-        };
-        app.clear_note();
-    }
-}
-
 /// `c` copies whatever the current surface is actually showing: the tx
 /// hash in the activity detail, a swap deposit address, else the wallet
 /// address. Guessing wrong here is worse than doing nothing, so an empty
@@ -423,7 +404,9 @@ fn resolve_prompt(app: &App) -> Option<cmd::Parsed> {
     if !p.starts_with('/') {
         return None;
     }
-    if p.contains(' ') {
+    // An exact command wins, so /exit and /quit work even when the
+    // palette row is named differently. The highlight is for prefixes.
+    if p.contains(' ') || cmd::parse(p).is_some() {
         return cmd::parse(p);
     }
     let matches = app.menu_matches();
@@ -448,16 +431,18 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
             run_command_locked(ctx, app, c)
         };
     }
-    // Before a wallet exists the only surfaces are the unlock form and
-    // the node picker.
+    if app.pane == Pane::Debug {
+        debug_line(app);
+        return false;
+    }
+    // Enter on the welcome screen does nothing. The form only exists
+    // after /create, /open or /restore, and that is what Enter submits.
     if !app.unlocked {
         if app.lock_pane == Some(Pane::Node) {
             return node_enter(ctx, app);
         }
-        if app.prompt.trim().is_empty() {
+        if app.form_open && app.prompt.trim().is_empty() {
             do_unlock(ctx, app);
-        } else {
-            app.note(Severity::Err, "type / for commands");
         }
         return false;
     }
@@ -478,6 +463,7 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
         Pane::Node => {
             node_enter(ctx, app);
         }
+        Pane::Debug => debug_line(app),
         Pane::Balance => {
             if app.prompt.trim().is_empty() {
                 if app.view.history.is_empty() {
@@ -493,10 +479,25 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
     false
 }
 
-/// Enter on the node pane: the custom field wins when it has focus,
-/// otherwise the highlighted pick. Works locked too — connecting is just
-/// HTTP — and the URL is stashed so unlock auto-connects to the same
-/// node.
+fn open_debug(app: &mut App, clear: bool) {
+    if clear {
+        app.clear_log();
+    }
+    app.set_pane(Pane::Debug);
+}
+
+fn debug_line(app: &mut App) {
+    match app.prompt.trim() {
+        "" | "status" => {}
+        "clear" => {
+            app.clear_log();
+            app.flash(Severity::Info, "");
+        }
+        _ => app.note(Severity::Err, "unknown — status, clear, or /command"),
+    }
+    app.prompt.clear();
+}
+
 fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
     let custom = !app.node_url.trim().is_empty();
     let url = if custom {
@@ -533,8 +534,16 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                 cmd::UnlockModeCmd::Restore => tui::UnlockMode::Restore,
                 cmd::UnlockModeCmd::Open => tui::UnlockMode::Open,
             };
+            app.form_open = true;
+            app.lock_pane = None;
+            app.pane = Pane::Balance;
             app.clear_note();
+            app.focus = Some(match app.unlock_mode {
+                tui::UnlockMode::Restore => tui::Focus::USeed,
+                _ => tui::Focus::UName,
+            });
         }
+        cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
             #[cfg(feature = "local-node")]
@@ -619,6 +628,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::UnlockMode(_) => toast_err(ctx, "wallet already open"),
+        cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Quit => return true,
     }
     false

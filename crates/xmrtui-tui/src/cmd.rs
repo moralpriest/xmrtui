@@ -12,6 +12,21 @@ pub struct MenuItem {
 
 pub const COMMANDS: &[MenuItem] = &[
     MenuItem {
+        name: "create",
+        desc: "new wallet",
+        locked_ok: true,
+    },
+    MenuItem {
+        name: "restore",
+        desc: "restore from seed",
+        locked_ok: true,
+    },
+    MenuItem {
+        name: "open",
+        desc: "open wallet file",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "send",
         desc: "pay someone — /send [amount] [address]",
         locked_ok: false,
@@ -52,23 +67,13 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
-        name: "create",
-        desc: "new wallet (unlock screen)",
+        name: "debug",
+        desc: "event log — /debug [clear]",
         locked_ok: true,
     },
     MenuItem {
-        name: "restore",
-        desc: "restore from seed (unlock screen)",
-        locked_ok: true,
-    },
-    MenuItem {
-        name: "open",
-        desc: "open wallet file (unlock screen)",
-        locked_ok: true,
-    },
-    MenuItem {
-        name: "quit",
-        desc: "save + exit",
+        name: "exit",
+        desc: "save + leave",
         locked_ok: true,
     },
 ];
@@ -93,6 +98,9 @@ pub enum Parsed {
     Copy,
     Save,
     UnlockMode(UnlockModeCmd),
+    Debug {
+        clear: bool,
+    },
     Quit,
 }
 
@@ -108,7 +116,16 @@ pub fn filter_menu<'a>(query: &str, unlocked: bool) -> Vec<&'a MenuItem> {
     let q = query.to_lowercase();
     COMMANDS
         .iter()
-        .filter(|m| unlocked || m.locked_ok)
+        .filter(|m| {
+            // create/restore/open are how you get in. Once a wallet is
+            // open they are not a feature, so they leave the palette.
+            let door = matches!(m.name, "create" | "restore" | "open");
+            if unlocked {
+                !door
+            } else {
+                m.locked_ok
+            }
+        })
         .filter(|m| m.name.contains(&q) || m.desc.to_lowercase().contains(&q))
         .collect()
 }
@@ -137,6 +154,9 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "create" => Some(Parsed::UnlockMode(UnlockModeCmd::Create)),
         "restore" => Some(Parsed::UnlockMode(UnlockModeCmd::Restore)),
         "open" => Some(Parsed::UnlockMode(UnlockModeCmd::Open)),
+        "debug" => Some(Parsed::Debug {
+            clear: arg(0).as_deref() == Some("clear"),
+        }),
         "quit" | "q" | "exit" => Some(Parsed::Quit),
         _ => None,
     }
@@ -150,7 +170,11 @@ mod tests {
         assert!(filter_menu("se", true).iter().any(|m| m.name == "send"));
         assert!(filter_menu("se", true).iter().any(|m| m.name == "set"));
         assert!(!filter_menu("se", false).iter().any(|m| m.name == "send"));
-        assert!(filter_menu("", false).iter().any(|m| m.name == "quit"));
+        assert!(filter_menu("", false).iter().any(|m| m.name == "exit"));
+        assert!(filter_menu("", false).iter().any(|m| m.name == "debug"));
+        assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
+        assert!(matches!(parse("/exit"), Some(Parsed::Quit)));
+        assert!(matches!(parse("/debug clear"), Some(Parsed::Debug { clear: true })));
     }
 
     #[test]
