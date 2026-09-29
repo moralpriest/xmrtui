@@ -78,6 +78,36 @@ fn chrome_shows_identity_network_and_every_pane() {
 }
 
 #[test]
+fn title_names_the_connection_state() {
+    use crate::daemon::ConnStatus;
+    // No URL, no tip: nothing dialled yet.
+    let app = App::new();
+    let out = draw(&app, 100, 24);
+    assert!(out.lines().next().unwrap().contains("○ no daemon"));
+    assert!(!out.contains("syncing 0%"), "no phantom progress:\n{out}");
+    // URL set, no tip: still dialling — a host, never a percentage.
+    let mut app = App::new();
+    app.daemon.url = "http://node.sethforprivacy.com:18089".to_string();
+    app.daemon.status = ConnStatus::Connecting;
+    let out = draw(&app, 100, 24);
+    let title = out.lines().next().unwrap().to_string();
+    assert!(title.contains("connecting"), "in-flight:\n{out}");
+    assert!(!out.contains("syncing 0%"), "no phantom progress:\n{out}");
+    // Failed: the reason, in the title, with the URL behind it.
+    app.daemon.status = ConnStatus::Failed;
+    app.daemon.error = "connection refused".to_string();
+    let out = draw(&app, 100, 24);
+    let title = out.lines().next().unwrap().to_string();
+    assert!(title.contains("✗ connection refused"), "failed:\n{out}");
+    assert!(!out.contains("syncing"), "a failure is not sync:\n{out}");
+    // A real tip is the only thing that earns a percentage.
+    let app = unlocked();
+    let out = draw(&app, 100, 40);
+    let title = out.lines().next().unwrap().to_string();
+    assert!(title.contains("syncing 99%"), "real progress:\n{title}");
+}
+
+#[test]
 fn balance_pane_shows_money_address_and_activity() {
     let app = unlocked();
     // 40 rows: the 18-row mark leaves room for activity. A 24-row

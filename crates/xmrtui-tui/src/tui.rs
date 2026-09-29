@@ -22,7 +22,7 @@ use ratatui_image::{protocol::Protocol, Image as RatImage};
 
 use crate::{
     cmd,
-    daemon::DaemonState,
+    daemon::{ConnStatus, DaemonState},
     theme::{self, Severity},
 };
 use xmrtui_core::{
@@ -618,19 +618,45 @@ impl App {
                 theme::accent_bold(),
             ));
         }
-        if self.daemon.url.is_empty() {
-            left.push(Span::styled("○ no daemon", theme::muted()));
-        } else if v.tip > 0 && v.scanned >= v.tip {
-            left.push(Span::styled("● synced", theme::ok()));
-        } else {
-            // The draw loop already ticks every 100ms, so the spinner
-            // advances without any extra wakeup.
-            let i = (self.born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
-            let pct = v.scanned.min(v.tip).checked_mul(100).unwrap_or(0) / v.tip.max(1);
-            left.push(Span::styled(
-                format!("{} syncing {pct}%", theme::SPIN[i]),
-                theme::accent(),
-            ));
+        // The status is tracked, not inferred: a set URL with no tip is
+        // either still dialling or already failed, never "0% progress".
+        match (&self.daemon.status, self.daemon.url.is_empty(), v.tip) {
+            (_, true, _) => {
+                left.push(Span::styled("○ no daemon", theme::muted()));
+            }
+            (ConnStatus::Failed, _, _) => {
+                let why = if self.daemon.error.is_empty() {
+                    "failed".to_string()
+                } else {
+                    self.daemon.error.clone()
+                };
+                left.push(Span::styled(format!("✗ {why}"), theme::err()));
+            }
+            (_, _, tip) if tip > 0 && v.scanned >= tip => {
+                left.push(Span::styled("● synced", theme::ok()));
+            }
+            (_, _, 0) => {
+                let host = self
+                    .daemon
+                    .url
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://");
+                left.push(Span::styled(
+                    format!("… connecting {}", theme::clip(host, 32)),
+                    theme::muted(),
+                ));
+            }
+            _ => {
+                // The draw loop already ticks every 100ms, so the spinner
+                // advances without any extra wakeup.
+                let i =
+                    (self.born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
+                let pct = v.scanned.min(v.tip).checked_mul(100).unwrap_or(0) / v.tip.max(1);
+                left.push(Span::styled(
+                    format!("{} syncing {pct}%", theme::SPIN[i]),
+                    theme::accent(),
+                ));
+            }
         }
         let mut right: Vec<String> = if v.tip > 0 {
             vec![

@@ -39,6 +39,8 @@ pub struct Shared {
     pub wallet: Option<Arc<tokio::sync::Mutex<OpenWallet>>>,
     pub daemon: Option<Daemon>,
     pub daemon_url: String,
+    pub daemon_status: daemon::ConnStatus,
+    pub daemon_error: String,
     pub network: Network,
     pub tip: u64,
     pub notice: String,
@@ -74,6 +76,8 @@ impl Default for Shared {
             wallet: None,
             daemon: None,
             daemon_url: String::new(),
+            daemon_status: daemon::ConnStatus::Idle,
+            daemon_error: String::new(),
             network: Network::Mainnet,
             tip: 0,
             notice: String::new(),
@@ -163,6 +167,8 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     let mut sh = shared.lock().unwrap();
     app.daemon.url = sh.daemon_url.clone();
     app.daemon.height = sh.tip;
+    app.daemon.status = sh.daemon_status.clone();
+    app.daemon.error = sh.daemon_error.clone();
     // The embedded node is the only "local" mode, and `Shared` is what
     // actually knows whether one is running. Without the feature there
     // can never be one, so the flag simply stays false.
@@ -767,11 +773,30 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
 
 // --- daemon + scan -----------------------------------------------------
 
+/// One line for the title bar. Full detail stays in the footer and
+/// `/debug`; up there only the shape of the failure fits.
+fn short_error(e: &str) -> String {
+    let e = e.split("message:").next().unwrap_or(e);
+    let e = e.trim().trim_end_matches(['.', ',']);
+    if e.contains("refused") {
+        return "connection refused".to_string();
+    }
+    if e.contains("timed out") || e.contains("timeout") {
+        return "timed out".to_string();
+    }
+    if e.contains("dns") || e.contains("resolve") || e.contains("Name or service") {
+        return "dns failed".to_string();
+    }
+    theme::clip(e, 48)
+}
+
 fn connect_daemon(ctx: &Ctx, url: String) {
     let shared = ctx.shared.clone();
     {
         let mut sh = shared.lock().unwrap();
         sh.daemon_url = url.clone();
+        sh.daemon_status = daemon::ConnStatus::Connecting;
+        sh.daemon_error.clear();
         sh.say(Severity::Info, format!("connecting {url}…"));
     }
     ctx.rt.spawn(async move {
@@ -784,24 +809,26 @@ fn connect_daemon(ctx: &Ctx, url: String) {
                             let mut sh = shared.lock().unwrap();
                             sh.daemon = Some(daemon.clone());
                             sh.tip = tip as u64;
+                            sh.daemon_status = daemon::ConnStatus::Ready;
+                            sh.daemon_error.clear();
                             sh.say(Severity::Ok, format!("connected, tip {tip}"));
                             sh.bump_gen()
                         };
                         tokio::spawn(scan_loop(shared.clone(), daemon, gen));
                     }
                     Err(e) => {
-                        shared.lock().unwrap().say(
-                            Severity::Err,
-                            format!("tip {url}: {e}"),
-                        );
+                        let mut sh = shared.lock().unwrap();
+                        sh.daemon_status = daemon::ConnStatus::Failed;
+                        sh.daemon_error = short_error(&e.to_string());
+                        sh.say(Severity::Err, format!("tip {url}: {e}"));
                     }
                 }
             }
             Err(e) => {
-                shared.lock().unwrap().say(
-                    Severity::Err,
-                    format!("connect {url}: {e}"),
-                );
+                let mut sh = shared.lock().unwrap();
+                sh.daemon_status = daemon::ConnStatus::Failed;
+                sh.daemon_error = short_error(&e.to_string());
+                sh.say(Severity::Err, format!("connect {url}: {e}"));
             }
         }
     });
@@ -1110,6 +1137,8 @@ fn launch_local(ctx: &Ctx, network: String) {
     {
         let mut sh = shared.lock().unwrap();
         sh.daemon_url = local::default_rpc_url(&network);
+        sh.daemon_status = daemon::ConnStatus::Connecting;
+        sh.daemon_error.clear();
         sh.say(
             Severity::Info,
             format!("launching embedded cuprate ({network}, ~200GB mainnet)…"),
@@ -1128,7 +1157,10 @@ fn launch_local(ctx: &Ctx, network: String) {
                     connect_daemon_inner(shared.clone(), url).await;
                 }
                 Err(e) => {
-                    shared.lock().unwrap().say(Severity::Err, format!("local launch: {e}"));
+                    let mut sh = shared.lock().unwrap();
+                    sh.daemon_status = daemon::ConnStatus::Failed;
+                    sh.daemon_error = short_error(&e.to_string());
+                    sh.say(Severity::Err, format!("local launch: {e}"));
                 }
             }
         });
@@ -1146,18 +1178,26 @@ async fn connect_daemon_inner(shared: Arc<Mutex<Shared>>, url: String) {
                         let mut sh = shared.lock().unwrap();
                         sh.daemon = Some(daemon.clone());
                         sh.tip = tip as u64;
+                        sh.daemon_status = daemon::ConnStatus::Ready;
+                        sh.daemon_error.clear();
                         sh.say(Severity::Ok, format!("local node up, tip {tip}"));
                         sh.bump_gen()
                     };
                     tokio::spawn(scan_loop(shared.clone(), daemon, gen));
                 }
                 Err(e) => {
-                    shared.lock().unwrap().say(Severity::Err, format!("local tip: {e}"));
+                    let mut sh = shared.lock().unwrap();
+                    sh.daemon_status = daemon::ConnStatus::Failed;
+                    sh.daemon_error = short_error(&e.to_string());
+                    sh.say(Severity::Err, format!("local tip: {e}"));
                 }
             }
         }
         Err(e) => {
-            shared.lock().unwrap().say(Severity::Err, format!("local rpc: {e}"));
+            let mut sh = shared.lock().unwrap();
+            sh.daemon_status = daemon::ConnStatus::Failed;
+            sh.daemon_error = short_error(&e.to_string());
+            sh.say(Severity::Err, format!("local rpc: {e}"));
         }
     }
 }
