@@ -5,6 +5,11 @@ members = [
     "crates/xmrtui-tui",
     "crates/xmrtui-mcp",
 ]
+# Bare `cargo run` resolves to the TUI. The MCP server stays one
+# explicit flag away: `cargo run -p xmrtui-mcp`.
+default-members = [
+    "crates/xmrtui-tui",
+]
 
 # Note: `--features local-node` is no longer a root-level flag. A virtual
 # manifest has no features of its own, so name the package:
