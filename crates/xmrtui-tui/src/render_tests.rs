@@ -100,8 +100,21 @@ fn title_names_the_connection_state() {
     let title = out.lines().next().unwrap().to_string();
     assert!(title.contains("✗ connection refused"), "failed:\n{out}");
     assert!(!out.contains("syncing"), "a failure is not sync:\n{out}");
-    // A real tip is the only thing that earns a percentage.
-    let app = unlocked();
+    // A tip with no wallet open: connected, never a percentage —
+    // `scanned` is 0 until a wallet exists, so any ratio would be 0%.
+    let mut app = unlocked();
+    app.unlocked = false;
+    app.daemon.url = "http://node.sethforprivacy.com:18089".to_string();
+    app.daemon.status = crate::daemon::ConnStatus::Ready;
+    let out = draw(&app, 100, 40);
+    let title = out.lines().next().unwrap().to_string();
+    assert!(title.contains("● connected"), "locked:\n{title}");
+    assert!(!out.contains("syncing"), "nothing syncs without a wallet:\n{out}");
+    assert!(out.contains("tip 2,845,102"), "tip still shown:\n{out}");
+    assert!(!out.contains("scanned"), "no phantom scanned 0:\n{out}");
+    // A real tip plus an open wallet is the only thing that earns a
+    // percentage.
+    app.unlocked = true;
     let out = draw(&app, 100, 40);
     let title = out.lines().next().unwrap().to_string();
     assert!(title.contains("syncing 99%"), "real progress:\n{title}");

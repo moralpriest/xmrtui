@@ -632,6 +632,12 @@ impl App {
                 };
                 left.push(Span::styled(format!("✗ {why}"), theme::err()));
             }
+            (_, _, tip) if tip > 0 && !self.unlocked => {
+                // A tip with no wallet open: the chain is reachable, but
+                // nothing is syncing — sync means wallet scanning, and
+                // `scanned` is 0 until a wallet exists.
+                left.push(Span::styled("● connected", theme::ok()));
+            }
             (_, _, tip) if tip > 0 && v.scanned >= tip => {
                 left.push(Span::styled("● synced", theme::ok()));
             }
@@ -658,11 +664,15 @@ impl App {
                 ));
             }
         }
-        let mut right: Vec<String> = if v.tip > 0 {
+        // `scanned` only exists once a wallet is open; before that it
+        // is a permanent 0 that reads as stuck progress.
+        let mut right: Vec<String> = if v.tip > 0 && self.unlocked {
             vec![
                 format!("tip {}", theme::num(v.tip)),
                 format!("scanned {}", theme::num(v.scanned)),
             ]
+        } else if v.tip > 0 {
+            vec![format!("tip {}", theme::num(v.tip))]
         } else {
             vec!["waiting for a daemon".to_string()]
         };
