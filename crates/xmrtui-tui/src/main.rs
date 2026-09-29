@@ -112,8 +112,9 @@ fn main() -> io::Result<()> {
     };
     let mut app = App::new();
     // Terminal query must run before raw mode / alternate screen.
-    let (logo, gfx) = init_logo();
+    let (logo, logo_sm, gfx) = init_logo();
     app.logo = logo;
+    app.logo_sm = logo_sm;
     app.flash(Severity::Info, &gfx);
 
     enable_raw_mode()?;
@@ -232,10 +233,10 @@ fn toast_err(ctx: &Ctx, msg: impl Into<String>) {
 /// Ghostty (two stacked copies, one gray) and ratatui-image has no
 /// delete API, so stateful graphics aren't worth it for a static mark.
 /// None → block-art fallback.
-fn init_logo() -> (Option<Protocol>, String) {
+fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
     let img = match image::load_from_memory(include_bytes!("../assets/xmr-symbol.png")) {
         Ok(img) => img,
-        Err(_) => return (None, "gfx: bad png (ascii)".to_string()),
+        Err(_) => return (None, None, "gfx: bad png (ascii)".to_string()),
     };
     // Composite transparent PNG onto the TUI background (0x1A1B1E) before
     // handing to ratatui-image. The halfblocks encoder does `to_rgb8()`
@@ -267,13 +268,22 @@ fn init_logo() -> (Option<Protocol>, String) {
     }
     let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
     let composited = image::DynamicImage::ImageRgb8(rgb);
-    match ratatui_image::protocol::halfblocks::Halfblocks::new(
-        composited,
-        ratatui::layout::Rect::new(0, 0, tui::LOGO_W, tui::LOGO_H),
-    ) {
-        Ok(hb) => (Some(Protocol::Halfblocks(hb)), "gfx: halfblocks".to_string()),
-        Err(_) => (None, "gfx: encode failed (ascii)".to_string()),
-    }
+    let encode = |w, h| {
+        ratatui_image::protocol::halfblocks::Halfblocks::new(
+            composited.clone(),
+            ratatui::layout::Rect::new(0, 0, w, h),
+        )
+        .ok()
+        .map(Protocol::Halfblocks)
+    };
+    let large = encode(tui::LOGO_W, tui::LOGO_H);
+    let small = encode(tui::LOGO_SM_W, tui::LOGO_SM_H);
+    let msg = if large.is_some() {
+        "gfx: halfblocks"
+    } else {
+        "gfx: encode failed (ascii)"
+    };
+    (large, small, msg.to_string())
 }
 
 /// Single-key shortcuts are live only when nothing is being typed into:

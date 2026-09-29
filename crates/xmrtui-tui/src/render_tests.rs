@@ -72,7 +72,7 @@ fn chrome_shows_identity_network_and_every_pane() {
     assert!(row.contains("xmrtui"), "title: {row:?}");
     assert!(row.contains("Mainnet"), "network: {row:?}");
     assert!(row.contains("tip 2,845,102"), "tip: {row:?}");
-    assert!(out.contains("type / for commands"), "dashboard prompt:\n{out}");
+    assert!(out.contains("type /"), "dashboard prompt:\n{out}");
     assert!(!out.contains("1 Balance"), "no tab bar:\n{out}");
     assert!(!out.contains("2 Send"), "send stays behind /:\n{out}");
 }
@@ -80,7 +80,9 @@ fn chrome_shows_identity_network_and_every_pane() {
 #[test]
 fn balance_pane_shows_money_address_and_activity() {
     let app = unlocked();
-    let out = draw(&app, 100, 24);
+    // 40 rows: the 18-row mark leaves room for activity. A 24-row
+    // terminal still shows the balance, just not the list.
+    let out = draw(&app, 100, 40);
     assert!(out.contains("14.4831 XMR"), "balance:\n{out}");
     assert!(out.contains("unlocked"), "unlocked row:\n{out}");
     assert!(out.contains("address"), "address row:\n{out}");
@@ -164,7 +166,7 @@ fn tx_detail_replaces_the_table() {
 fn welcome_is_a_dashboard_not_a_form() {
     let app = App::new();
     let wide = draw(&app, 100, 24);
-    assert!(wide.contains("type / for commands"), "welcome:\n{wide}");
+    assert!(wide.contains("type /"), "welcome:\n{wide}");
     assert!(!wide.contains("password"), "no form until /create:\n{wide}");
     assert!(!wide.contains("1 create"), "no mode chips:\n{wide}");
 

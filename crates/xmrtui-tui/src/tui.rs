@@ -55,9 +55,12 @@ const ASCII_LOGO: &[&str] = &[
     "     ▀▀▀▀▀▀▀     ",
 ];
 
-/// Cell size the startup picker encodes the logo for.
-pub const LOGO_W: u16 = 22;
-pub const LOGO_H: u16 = 10;
+/// Dashboard mark. Halfblocks are encoded once at this size.
+pub const LOGO_W: u16 = 40;
+pub const LOGO_H: u16 = 18;
+/// Side mark on the create/open form.
+pub const LOGO_SM_W: u16 = 22;
+pub const LOGO_SM_H: u16 = 10;
 
 /// Snapshot of wallet state for rendering (updated by the worker).
 #[derive(Default, Clone)]
@@ -184,8 +187,10 @@ pub struct App {
     // node
     pub node_url: String,
     pub daemon: DaemonState,
-    /// Rendered XMR logo (halfblocks). None = ASCII block art.
+    /// Dashboard mark. None = ASCII block art.
     pub logo: Option<Protocol>,
+    /// Form side mark.
+    pub logo_sm: Option<Protocol>,
     /// Live wallet snapshot for rendering.
     pub view: WalletView,
     pub swap_paid_for: Option<String>,
@@ -235,6 +240,7 @@ impl App {
             node_url: "http://127.0.0.1:18081".to_string(),
             daemon: DaemonState::default(),
             logo: None,
+            logo_sm: None,
             view: WalletView::default(),
             swap_paid_for: None,
             pending_backup: None,
@@ -743,31 +749,25 @@ impl App {
     /// Once a wallet is open the same screen shows *their* money — state,
     /// not a menu of features.
     fn draw_welcome(&self, f: &mut Frame, area: Rect) {
-        let logo_y = area.y + 1;
-        let logo_x = area.x + area.width.saturating_sub(LOGO_W) / 2;
-        if area.height > LOGO_H + 2 {
-            self.draw_logo(f, Rect::new(logo_x, logo_y, LOGO_W, LOGO_H));
-        }
-        let cap_y = logo_y + LOGO_H;
-        if cap_y < area.y + area.height {
-            f.render_widget(
-                Paragraph::new(vec![
-                    Line::styled("xmrtui", theme::accent_bold()),
-                    Line::styled("type / for commands", theme::muted()),
-                ])
-                .alignment(Alignment::Center),
-                Rect::new(
-                    area.x,
-                    cap_y,
-                    area.width,
-                    (area.y + area.height).saturating_sub(cap_y).min(2),
-                ),
-            );
-        }
+        // Large mark when it fits. The footer already says "type /".
+        let facts_room = if self.unlocked { 4 } else { 0 };
+        let large = area.width >= LOGO_W && area.height >= LOGO_H + facts_room;
+        let (w, h) = if large {
+            (LOGO_W, LOGO_H)
+        } else {
+            (LOGO_SM_W, LOGO_SM_H)
+        };
+        let logo_y = if self.unlocked {
+            area.y
+        } else {
+            area.y + area.height.saturating_sub(h) / 2
+        };
+        let logo_x = area.x + area.width.saturating_sub(w.min(area.width)) / 2;
+        self.draw_mark(f, Rect::new(logo_x, logo_y, w, h), large);
         if !self.unlocked {
             return;
         }
-        let used = (cap_y + 2).saturating_sub(area.y);
+        let used = h;
         let facts = Rect::new(
             area.x,
             area.y + used,
@@ -880,16 +880,15 @@ impl App {
 
     // -- unlock ----------------------------------------------------------
 
-    fn draw_logo(&self, f: &mut Frame, area: Rect) {
-        // Exact encode size: v8's fixed-size Image does not react to area
-        // resizes, and a bigger box produced a second ghost copy on Ghostty.
-        let la = Rect::new(
-            area.x,
-            area.y,
-            area.width.min(LOGO_W),
-            area.height.min(LOGO_H),
-        );
-        match &self.logo {
+    fn draw_mark(&self, f: &mut Frame, area: Rect, large: bool) {
+        // Exact encode size. Halfblocks do not scale.
+        let (w, h, proto) = if large {
+            (LOGO_W, LOGO_H, &self.logo)
+        } else {
+            (LOGO_SM_W, LOGO_SM_H, &self.logo_sm)
+        };
+        let la = Rect::new(area.x, area.y, area.width.min(w), area.height.min(h));
+        match proto {
             // halfblocks, picked at startup
             Some(proto) => {
                 f.render_widget(RatImage::new(proto), la);
@@ -908,8 +907,8 @@ impl App {
         // The logo is a right-hand column, and only when there is room:
         // the form is the thing that must never be clipped.
         let (form_area, logo_area) = if area.width >= 64 {
-            let c =
-                Layout::horizontal([Constraint::Min(0), Constraint::Length(LOGO_W)]).split(area);
+            let c = Layout::horizontal([Constraint::Min(0), Constraint::Length(LOGO_SM_W)])
+                .split(area);
             (c[0], Some(c[1]))
         } else {
             (area, None)
@@ -957,8 +956,12 @@ impl App {
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), form_area);
         if let Some(la) = logo_area {
-            let pad = la.height.saturating_sub(LOGO_H) / 2;
-            self.draw_logo(f, Rect::new(la.x, la.y + pad, la.width, la.height - pad));
+            let pad = la.height.saturating_sub(LOGO_SM_H) / 2;
+            self.draw_mark(
+                f,
+                Rect::new(la.x, la.y + pad, la.width, la.height - pad),
+                false,
+            );
         }
         cursor
     }
