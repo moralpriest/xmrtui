@@ -75,7 +75,9 @@ pub enum TradeStatus {
 }
 
 impl TradeStatus {
-    pub fn from_str(s: &str) -> Self {
+    /// Infallible by design (unknown strings map to a default), so this
+    /// is deliberately not `FromStr` — hence not named `from_str`.
+    pub fn parse(s: &str) -> Self {
         match s {
             "new" => Self::New,
             "waiting" => Self::Waiting,
@@ -130,7 +132,7 @@ pub struct Trade {
 fn parse_trade(v: &Value) -> Trade {
     Trade {
         trade_id: str_field(v, "trade_id"),
-        status: TradeStatus::from_str(&str_field(v, "status")),
+        status: TradeStatus::parse(&str_field(v, "status")),
         deposit_addr: str_field(v, "address_provider"),
         deposit_memo: str_field(v, "address_provider_memo"),
         payout_addr: str_field(v, "address_user"),

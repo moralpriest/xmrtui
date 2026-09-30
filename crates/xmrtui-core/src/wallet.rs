@@ -65,6 +65,12 @@ impl Keys {
 
     /// Restore from 25 (or 24) English mnemonic words.
     pub fn from_seed_words(words: &str) -> Result<Self, String> {
+        // Count first: the parser panics (not Err) on any other length,
+        // and a truncated paste must be a message, not a crash.
+        let n = words.split_whitespace().count();
+        if n != 24 && n != 25 {
+            return Err(format!("expected 24 or 25 words, got {n}"));
+        }
         let seed = Seed::from_string(
             Language::English,
             Zeroizing::new(words.trim().to_string()),
@@ -754,6 +760,50 @@ mod tests {
         let again = Keys::from_seed_words(&words).unwrap();
         assert_eq!(keys.spend.to_bytes(), again.spend.to_bytes());
         assert_eq!(keys.view.to_bytes(), again.view.to_bytes());
+    }
+
+    #[test]
+    fn seed_wrong_word_count_rejected_without_panic() {
+        // A truncated paste must be an Err, not a panic: monero-seed's
+        // parser panics on anything but 24/25 words.
+        let words: Vec<&str> = VECTOR_WORDS.split_whitespace().collect();
+        assert_eq!(words.len(), 25);
+        // 24 words (checksum word dropped) still parses — the checksum
+        // is only checked when present.
+        assert!(Keys::from_seed_words(&words[..24].join(" ")).is_ok());
+        assert!(Keys::from_seed_words(&words[..23].join(" ")).is_err());
+        assert!(Keys::from_seed_words(
+            &format!("{} extra", VECTOR_WORDS)
+        )
+        .is_err());
+        assert!(Keys::from_seed_words("").is_err());
+        assert!(Keys::from_seed_words("not a seed at all").is_err());
+    }
+
+    #[test]
+    fn restore_save_open_roundtrip() {
+        // The full restore path minus the daemon: seed -> keys -> wallet
+        // at height H -> encrypted file -> open -> same address, same
+        // scan position.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "xmrtui-restore-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("w.xmrw");
+        w.password = Zeroizing::new("restore-pw".to_string());
+        let addr = w.address();
+        save(&w).expect("save restored wallet");
+        let opened = open(&w.file, "restore-pw", Some(Network::Stagenet)).expect("open");
+        assert_eq!(opened.address(), addr);
+        assert_eq!(opened.restore_height, 1_000_000);
+        assert_eq!(opened.scanned, 1_000_000);
+        assert!(open(&w.file, "wrong-pw", None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
