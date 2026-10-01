@@ -220,6 +220,26 @@ fn welcome_is_a_dashboard_not_a_form() {
 }
 
 #[test]
+fn open_picker_lists_files_and_empty_state() {
+    let mut form = App::new();
+    form.form_open = true;
+    form.unlock_mode = crate::tui::UnlockMode::Open;
+    form.wallet_files = vec!["amy".to_string(), "zed".to_string()];
+    form.wallet_sel = 1;
+    form.u_name = "zed".to_string();
+    let out = draw(&form, 100, 30);
+    assert!(out.contains("wallets · 2"), "picker heading:\n{out}");
+    assert!(out.contains("amy") && out.contains("zed"), "files:\n{out}");
+    assert!(out.contains("pick a file"), "hint:\n{out}");
+
+    let mut empty = App::new();
+    empty.form_open = true;
+    empty.unlock_mode = crate::tui::UnlockMode::Open;
+    let out = draw(&empty, 100, 30);
+    assert!(out.contains("no wallet files yet"), "empty state:\n{out}");
+}
+
+#[test]
 fn debug_console_is_a_command_screen() {
     let mut app = App::new();
     app.set_pane(Pane::Debug);
@@ -319,6 +339,31 @@ mod keys {
         assert_eq!(app.focus, Some(Focus::UName));
         press(&ctx, &mut app, KeyCode::Esc);
         assert!(!app.form_open, "esc returns to the dashboard");
+    }
+
+    #[test]
+    fn open_picker_drives_the_name_field() {
+        let ctx = ctx();
+        let mut app = App::new();
+        type_str(&ctx, &mut app, "/open");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.form_open);
+        assert_eq!(app.unlock_mode, UnlockMode::Open);
+        // Files come from the real wallet dir; the highlight owns the
+        // arrows regardless of what is on disk.
+        app.wallet_files = vec!["amy".to_string(), "zed".to_string()];
+        app.wallet_sel = 0;
+        app.u_name = "amy".to_string();
+        app.focus = None;
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(app.u_name, "zed", "highlight fills the name field");
+        press(&ctx, &mut app, KeyCode::Up);
+        assert_eq!(app.u_name, "amy");
+        // An explicit name survives when no file matches it.
+        press(&ctx, &mut app, KeyCode::Esc);
+        type_str(&ctx, &mut app, "/open ghost");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(app.u_name, "ghost");
     }
 
     #[test]

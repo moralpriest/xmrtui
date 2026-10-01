@@ -171,6 +171,9 @@ pub struct App {
     pub show_tx: bool,
     pub quote_sel: usize,
     pub node_sel: usize,
+    /// `~/.xmrtui/wallets` listing for the /open picker.
+    pub wallet_files: Vec<String>,
+    pub wallet_sel: usize,
     // unlock buffers
     pub u_name: String,
     pub u_password: String,
@@ -223,6 +226,8 @@ impl App {
             show_tx: false,
             quote_sel: 0,
             node_sel: 0,
+            wallet_files: Vec::new(),
+            wallet_sel: 0,
             u_name: "main".to_string(),
             u_password: String::new(),
             u_seed: String::new(),
@@ -473,7 +478,12 @@ impl App {
                 let n = nodes::for_network_idx(self.network_idx).len();
                 self.node_sel = clamp(self.node_sel as i32 + delta, n);
             }
-            _ if !self.unlocked => {}
+            _ if !self.unlocked => {
+                // The /open picker owns the arrows while its form is up.
+                if self.form_open && self.unlock_mode == UnlockMode::Open {
+                    self.select_wallet(delta);
+                }
+            }
             _ => match self.pane {
                 Pane::Balance => {
                     let n = self.view.history.len();
@@ -508,6 +518,34 @@ impl App {
 
     pub fn selected_tx(&self) -> Option<&HistoryRow> {
         self.view.history.get(self.hist_sel)
+    }
+
+    /// Reload the /open picker. Keeps the current name when it still
+    /// names a file, otherwise the highlight — and the name field with
+    /// it — lands on the first file.
+    pub fn refresh_wallets(&mut self) {
+        self.wallet_files = wallet::list_wallets();
+        self.wallet_sel = self
+            .wallet_files
+            .iter()
+            .position(|n| *n == self.u_name)
+            .unwrap_or(0);
+        self.sync_wallet_name();
+    }
+
+    /// Move the /open highlight and keep the name field on it, so what
+    /// Enter submits is always what the highlight shows.
+    pub fn select_wallet(&mut self, delta: i32) {
+        self.wallet_sel = clamp(self.wallet_sel as i32 + delta, self.wallet_files.len());
+        self.sync_wallet_name();
+    }
+
+    fn sync_wallet_name(&mut self) {
+        if self.unlock_mode == UnlockMode::Open {
+            if let Some(name) = self.wallet_files.get(self.wallet_sel) {
+                self.u_name = name.clone();
+            }
+        }
     }
 
     // -- palette ---------------------------------------------------------
@@ -954,6 +992,9 @@ impl App {
         form.kv("network", self.network_name(), theme::accent_bold());
         form.blank();
         form.field("name", Focus::UName, &self.u_name, false);
+        if self.unlock_mode == UnlockMode::Open {
+            self.draw_wallet_picker(&mut form);
+        }
         form.field("password", Focus::UPassword, &self.u_password, true);
         if self.unlock_mode == UnlockMode::Restore {
             // Live word count: catches truncated pastes before unlock.
@@ -987,7 +1028,7 @@ impl App {
         form.hint(match self.unlock_mode {
             UnlockMode::Create => "enter creates a new wallet — you will be shown its 25 words",
             UnlockMode::Restore => "enter restores from the seed above (or a spend:view hex pair)",
-            UnlockMode::Open => "enter opens the named wallet file with your password",
+            UnlockMode::Open => "↑↓ pick a file · enter opens it with your password",
         });
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), form_area);
@@ -1000,6 +1041,38 @@ impl App {
             );
         }
         cursor
+    }
+
+    /// The /open file list. A sliding window so a long wallet shelf
+    /// never pushes the password field off screen.
+    fn draw_wallet_picker(&self, form: &mut Form) {
+        const SHOWN: usize = 6;
+        if self.wallet_files.is_empty() {
+            form.dim("no wallet files yet — /create one");
+            return;
+        }
+        let sel = self.wallet_sel.min(self.wallet_files.len() - 1);
+        let start = sel.saturating_sub(SHOWN - 1).min(self.wallet_files.len().saturating_sub(SHOWN));
+        form.blank();
+        form.heading_count("wallets", self.wallet_files.len());
+        for (i, name) in self.wallet_files.iter().skip(start).take(SHOWN).enumerate() {
+            let active = start + i == sel;
+            let mut spans = form.lead();
+            spans.push(Span::styled(
+                if active {
+                    theme::SEL.to_string()
+                } else {
+                    " ".to_string()
+                },
+                theme::accent_bold(),
+            ));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                theme::clip(name, 40),
+                if active { theme::accent_bold() } else { theme::text() },
+            ));
+            form.rows(spans);
+        }
     }
 
     // -- seed backup -----------------------------------------------------

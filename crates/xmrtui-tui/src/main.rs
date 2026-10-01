@@ -550,7 +550,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
     app.prompt.clear();
     app.menu_sel = 0;
     match c {
-        cmd::Parsed::UnlockMode(m) => {
+        cmd::Parsed::UnlockMode(m, name_arg) => {
             app.unlock_mode = match m {
                 cmd::UnlockModeCmd::Create => tui::UnlockMode::Create,
                 cmd::UnlockModeCmd::Restore => tui::UnlockMode::Restore,
@@ -562,6 +562,25 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             app.clear_note();
             app.focus = Some(match app.unlock_mode {
                 tui::UnlockMode::Restore => tui::Focus::USeed,
+                tui::UnlockMode::Open => {
+                    app.refresh_wallets();
+                    // An explicit `/open name` wins over the highlight. A
+                    // name with no file stays typed so Enter can report
+                    // it missing instead of opening something else.
+                    if let Some(name) = name_arg {
+                        app.u_name = name;
+                    }
+                    if let Some(i) =
+                        app.wallet_files.iter().position(|n| *n == app.u_name)
+                    {
+                        app.wallet_sel = i;
+                    }
+                    if app.wallet_files.is_empty() {
+                        tui::Focus::UName
+                    } else {
+                        tui::Focus::UPassword
+                    }
+                }
                 _ => tui::Focus::UName,
             });
         }
@@ -649,7 +668,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         },
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
-        cmd::Parsed::UnlockMode(_) => toast_err(ctx, "wallet already open"),
+        cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "wallet already open"),
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Quit => return true,
     }
@@ -689,6 +708,12 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
     let name = app.u_name.trim().to_string();
     let pass = app.u_password.clone();
     if name.is_empty() || pass.is_empty() {
+        // Land where the missing piece goes instead of just saying so.
+        app.focus = Some(if name.is_empty() {
+            tui::Focus::UName
+        } else {
+            tui::Focus::UPassword
+        });
         app.note(Severity::Err, "name and password required");
         return;
     }

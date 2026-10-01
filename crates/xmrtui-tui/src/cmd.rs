@@ -23,7 +23,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "open",
-        desc: "open wallet file",
+        desc: "open wallet file — /open [name]",
         locked_ok: true,
     },
     MenuItem {
@@ -97,7 +97,7 @@ pub enum Parsed {
     },
     Copy,
     Save,
-    UnlockMode(UnlockModeCmd),
+    UnlockMode(UnlockModeCmd, Option<String>),
     Debug {
         clear: bool,
     },
@@ -151,9 +151,9 @@ pub fn parse(input: &str) -> Option<Parsed> {
         },
         "copy" => Some(Parsed::Copy),
         "save" => Some(Parsed::Save),
-        "create" => Some(Parsed::UnlockMode(UnlockModeCmd::Create)),
-        "restore" => Some(Parsed::UnlockMode(UnlockModeCmd::Restore)),
-        "open" => Some(Parsed::UnlockMode(UnlockModeCmd::Open)),
+        "create" => Some(Parsed::UnlockMode(UnlockModeCmd::Create, None)),
+        "restore" => Some(Parsed::UnlockMode(UnlockModeCmd::Restore, None)),
+        "open" => Some(Parsed::UnlockMode(UnlockModeCmd::Open, arg(0))),
         "debug" => Some(Parsed::Debug {
             clear: arg(0).as_deref() == Some("clear"),
         }),
@@ -175,6 +175,10 @@ mod tests {
         assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
         assert!(matches!(parse("/exit"), Some(Parsed::Quit)));
         assert!(matches!(parse("/debug clear"), Some(Parsed::Debug { clear: true })));
+        assert!(matches!(
+            parse("/open main"),
+            Some(Parsed::UnlockMode(UnlockModeCmd::Open, Some(_)))
+        ));
     }
 
     #[test]

@@ -450,6 +450,25 @@ pub fn default_file(name: &str) -> PathBuf {
     default_dir().join(format!("{name}.xmrw"))
 }
 
+/// Wallet names in `~/.xmrtui/wallets`, sorted, without the extension.
+/// A missing directory is not an error — it just means no wallets yet.
+pub fn list_wallets() -> Vec<String> {
+    list_wallets_in(&default_dir())
+}
+
+fn list_wallets_in(dir: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter_map(|n| n.strip_suffix(".xmrw").map(str::to_string))
+        .collect();
+    names.sort();
+    names
+}
+
 fn put_u64(v: &mut Vec<u8>, x: u64) {
     v.extend_from_slice(&x.to_le_bytes());
 }
@@ -803,6 +822,23 @@ mod tests {
         assert_eq!(opened.restore_height, 1_000_000);
         assert_eq!(opened.scanned, 1_000_000);
         assert!(open(&w.file, "wrong-pw", None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_wallets_sorted_xmrw_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "xmrtui-list-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Missing directory is empty, not an error.
+        assert!(list_wallets_in(&dir).is_empty());
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["zed.xmrw", "amy.xmrw", "notes.txt", "mid.xmrw.bak"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        assert_eq!(list_wallets_in(&dir), vec!["amy", "zed"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
