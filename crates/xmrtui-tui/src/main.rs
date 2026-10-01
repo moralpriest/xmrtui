@@ -880,8 +880,11 @@ async fn scan_loop(shared: Arc<Mutex<Shared>>, daemon: Daemon, gen: u64) {
             }
             continue;
         }
+        // Small batches: the wallet lock is held for the whole batch,
+        // and refresh_view can only copy the balance while it is free.
+        // 200-block batches freeze the UI for minutes on slow links.
         let mut w = wallet.lock().await;
-        match scan_batch(&daemon, &mut w, from_h, 200).await {
+        match scan_batch(&daemon, &mut w, from_h, 50).await {
             Ok(batch) => {
                 since_save += batch.to_height.saturating_sub(from_h);
                 let scanned = w.scanned;

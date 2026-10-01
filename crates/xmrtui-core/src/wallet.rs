@@ -825,6 +825,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Live health map of every curated remote: transport, tip, and the
+    /// exact block-fetch step `scan_batch` starts with. Run explicitly:
+    /// `cargo test -p xmrtui-core -- --ignored live_ --nocapture`.
+    /// Skipped otherwise: needs network and public RPCs.
+    #[tokio::test]
+    #[ignore]
+    async fn live_scannable_block_probe() {
+        use monero_wallet::interface::ProvidesBlockchainMeta;
+        use std::time::Duration;
+        for r in crate::nodes::for_network_idx(0) {
+            if r.label == "localhost" {
+                continue;
+            }
+            let url = r.url();
+            let one = async {
+                let daemon = SimpleRequestTransport::with_custom_timeout(
+                    url.clone(),
+                    Duration::from_secs(8),
+                )
+                .await
+                .map_err(|e| format!("transport: {e:?}"))?;
+                let tip = daemon
+                    .latest_block_number()
+                    .await
+                    .map_err(|e| format!("tip: {e:?}"))? as u64;
+                let block = daemon
+                    .scannable_block_by_number(tip.saturating_sub(2) as usize)
+                    .await
+                    .map_err(|e| format!("block: {e:?}"))?;
+                Ok::<_, String>((tip, block.transactions.len()))
+            };
+            match tokio::time::timeout(Duration::from_secs(15), one).await {
+                Ok(Ok((tip, txs))) => println!("OK   {url} tip {tip} block-txs {txs}"),
+                Ok(Err(e)) => println!("FAIL {url} {e}"),
+                Err(_) => println!("FAIL {url} outer timeout"),
+            }
+        }
+    }
+
+    /// Live end-to-end scan: fresh wallet near the tip, one real
+    /// `scan_batch` (the exact call `scan_loop` makes), assert the scan
+    /// position advances. Run explicitly with `-- --ignored live_`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_scan_batch_advances() {
+        use monero_wallet::interface::ProvidesBlockchainMeta;
+        use std::time::Duration;
+        let url = "http://xmr-node.cakewallet.com:18081".to_string();
+        let daemon =
+            SimpleRequestTransport::with_custom_timeout(url, Duration::from_secs(10))
+                .await
+                .expect("transport");
+        let tip = daemon.latest_block_number().await.expect("tip") as u64;
+        let (keys, _) = Keys::generate_mnemonic();
+        let mut w = OpenWallet::new(keys, Network::Mainnet, tip.saturating_sub(12));
+        let from = w.scanned;
+        let batch = tokio::time::timeout(
+            Duration::from_secs(120),
+            scan_batch(&daemon, &mut w, from, 10),
+        )
+        .await
+        .expect("batch timeout")
+        .expect("scan_batch");
+        assert!(w.scanned >= tip.saturating_sub(2), "scanned {}", w.scanned);
+        println!("scanned to {} (+{} outputs)", batch.to_height, batch.new_outputs);
+    }
+
     #[test]
     fn list_wallets_sorted_xmrw_only() {
         let dir = std::env::temp_dir().join(format!(
