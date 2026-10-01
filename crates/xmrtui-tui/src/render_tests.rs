@@ -240,6 +240,30 @@ fn open_picker_lists_files_and_empty_state() {
 }
 
 #[test]
+fn open_has_no_daemon_field_create_keeps_it() {
+    // Skip the title row: "no daemon" there is the connection
+    // state, not the form field this test is about.
+    let body = |app: &App| {
+        draw(app, 100, 30)
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut open = App::new();
+    open.form_open = true;
+    open.unlock_mode = crate::tui::UnlockMode::Open;
+    let out = body(&open);
+    assert!(!out.contains("daemon"), "no daemon in /open:\n{out}");
+
+    let mut create = App::new();
+    create.form_open = true;
+    create.unlock_mode = crate::tui::UnlockMode::Create;
+    let out = body(&create);
+    assert!(out.contains("daemon"), "daemon stays in /create:\n{out}");
+}
+
+#[test]
 fn debug_console_is_a_command_screen() {
     let mut app = App::new();
     app.set_pane(Pane::Debug);

@@ -232,7 +232,7 @@ impl App {
             u_password: String::new(),
             u_seed: String::new(),
             u_height: String::new(),
-            u_daemon: "http://127.0.0.1:18081".to_string(),
+            u_daemon: String::new(),
             network_idx: 0,
             s_addr: String::new(),
             s_amount: String::new(),
@@ -392,7 +392,10 @@ impl App {
                     Focus::UHeight,
                     Focus::UDaemon,
                 ],
-                UnlockMode::Open => vec![Focus::UName, Focus::UPassword, Focus::UDaemon],
+                // Open has no daemon field: connecting is /connect's job.
+                // The picker still stashes its URL into u_daemon, so a
+                // /connect before /open auto-connects on unlock.
+                UnlockMode::Open => vec![Focus::UName, Focus::UPassword],
             };
         }
         match self.pane {
@@ -1007,7 +1010,9 @@ impl App {
             form.field_wrapped(&label, Focus::USeed, &self.u_seed);
             form.field("restore height", Focus::UHeight, &self.u_height, false);
         }
-        form.field("daemon", Focus::UDaemon, &self.u_daemon, false);
+        if self.unlock_mode != UnlockMode::Open {
+            form.field("daemon", Focus::UDaemon, &self.u_daemon, false);
+        }
         form.blank();
         let names: Vec<&str> = nodes::for_network_idx(self.network_idx)
             .iter()
