@@ -28,11 +28,17 @@ use crate::{
 use xmrtui_core::{
     nodes,
     swap::{SwapState, FEE_NOTE},
-    wallet::{self, format_xmr_short},
+    wallet::{self, format_xmr_short, ScanPhase},
 };
 
 const STATUS_SECS: u64 = 6;
 const MENU_MAX: usize = 8;
+/// Seconds of averaging for the scan-speed estimate: long enough to ride
+/// out one slow batch, short enough that a real slowdown shows up.
+const RATE_TAU: f64 = 12.0;
+/// Below this the estimate is noise, and an ETA from noise is worse than
+/// no ETA: "1.2 blk/s" over a chain reads as days and is never right.
+const RATE_FLOOR: f64 = 0.05;
 /// Braille spinner frame time. The 100ms draw loop advances it free.
 const SPIN_MS: u128 = 110;
 /// Rows a page-up/down moves a selection.
@@ -70,7 +76,20 @@ pub struct WalletView {
     pub balance: u64,
     pub unlocked: u64,
     pub scanned: u64,
+    /// A two-phase scan still has a gap, so the balance is provisional.
+    pub partial: bool,
+    pub phase: ScanPhase,
+    /// Percent of the region being scanned, not of the whole chain: the
+    /// near-tip pass is a fraction of a percent of it, and `scanned`
+    /// stalls while that pass runs, so either would read as stuck at 0%.
+    pub scan_pct: u16,
     pub tip: u64,
+    /// Measured scan speed in blocks per second; 0 until two readings
+    /// have shown the chain move. Smoothed, so it does not flicker.
+    pub rate: f64,
+    /// Time left in the region being scanned, derived from `rate`. None
+    /// while the speed is unknown or the wallet is caught up.
+    pub eta: Option<Duration>,
     pub history: Vec<HistoryRow>,
 }
 
@@ -90,6 +109,107 @@ pub enum UnlockMode {
     Open,
 }
 
+/// Scan speed, measured rather than assumed.
+///
+/// Samples are `(done, total)` of the phase being scanned, and they
+/// arrive in bursts: the wallet lock is held for a whole batch, so
+/// `refresh_view` can only read the cursor between batches. The
+/// instantaneous rate is folded into an exponential average weighted by
+/// the sample's own age, so a 20-second gap and a 0.1-second gap carry
+/// their correct shares — one slow batch does not read as "0 blk/s",
+/// and a stalled scan decays to "no estimate" instead of keeping its
+/// best speed forever.
+struct ScanRate {
+    phase: Option<ScanPhase>,
+    done: u64,
+    at: Instant,
+    per_sec: f64,
+}
+
+impl Default for ScanRate {
+    fn default() -> Self {
+        Self {
+            phase: None,
+            done: 0,
+            at: Instant::now(),
+            per_sec: 0.0,
+        }
+    }
+}
+
+impl ScanRate {
+    /// Fold one reading of `done` (blocks finished in the current
+    /// phase) into the average. A phase change or a cursor that moved
+    /// backwards is a different scan: the old speed says nothing about
+    /// it, so the estimate starts over rather than carrying across.
+    fn sample(&mut self, now: Instant, phase: ScanPhase, done: u64) {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        if self.phase != Some(phase) || done < self.done {
+            self.phase = Some(phase);
+            self.done = done;
+            self.at = now;
+            self.per_sec = 0.0;
+            return;
+        }
+        // No movement is a reading too: it is how a stall pulls the
+        // average down. `done` only ever climbs here.
+        let inst = if done > self.done && dt > 0.0 {
+            (done - self.done) as f64 / dt
+        } else {
+            0.0
+        };
+        self.done = done;
+        self.at = now;
+        if dt <= 0.0 {
+            return;
+        }
+        // The first movement after a reset is the only honest sample
+        // there is; damping it would report a speed several times too
+        // low for the first half minute of a restore.
+        self.per_sec = if self.per_sec <= 0.0 {
+            inst
+        } else {
+            let alpha = 1.0 - (-dt / RATE_TAU).exp();
+            self.per_sec + alpha * (inst - self.per_sec)
+        };
+    }
+}
+
+/// `120 blk/s`, `1.5 blk/s`. Below ten the fraction is the difference
+/// between a two-minute wait and a three-minute one, and a slow scan is
+/// exactly where the estimate is read.
+pub fn rate_text(rate: f64) -> String {
+    if rate < 10.0 {
+        format!("{rate:.1} blk/s")
+    } else {
+        format!("{rate:.0} blk/s")
+    }
+}
+
+/// `45s`, `4m 20s`, `1h 12m`, `3d 4h`. Whole units only: a scan is not
+/// read to the second, and a trailing `0s` on an hour is noise.
+pub fn eta_text(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3_600 {
+        match s % 60 {
+            0 => format!("{}m", s / 60),
+            r => format!("{}m {r}s", s / 60),
+        }
+    } else if s < 86_400 {
+        match (s % 3_600) / 60 {
+            0 => format!("{}h", s / 3_600),
+            m => format!("{}h {m}m", s / 3_600),
+        }
+    } else {
+        match (s % 86_400) / 3_600 {
+            0 => format!("{}d", s / 86_400),
+            h => format!("{}d {h}h", s / 86_400),
+        }
+    }
+}
+
 /// A command screen. The dashboard is not one of these: `/` is the
 /// only way onto one, and esc is the only way back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,6 +221,10 @@ pub enum Pane {
     Node,
     Debug,
 }
+
+/// Longest paste an input field accepts. A 25-word seed is ~200 chars;
+/// anything past this is a clipboard accident, not a value.
+const PASTE_MAX: usize = 8 * 1024;
 
 /// Which single-line input is focused. `None` = the `/` prompt owns the
 /// keyboard.
@@ -207,6 +331,8 @@ pub struct App {
     /// redraws, unlike the transient footer status.
     note: Option<(Severity, String)>,
     born: Instant,
+    /// Scan speed / ETA, measured from successive `refresh_view` reads.
+    scan_rate: ScanRate,
 }
 
 impl App {
@@ -259,7 +385,47 @@ impl App {
             },
             note: None,
             born: Instant::now(),
+            scan_rate: ScanRate::default(),
         }
+    }
+
+    /// Feed one reading of the scan cursor in, and store the speed and
+    /// the time left on the view the chrome reads. Called from
+    /// `refresh_view` once per frame the wallet lock is free.
+    pub fn observe_scan(&mut self, phase: ScanPhase, done: u64, total: u64) {
+        self.scan_rate.sample(Instant::now(), phase, done);
+        let rate = self.scan_rate.per_sec;
+        self.view.rate = if rate > RATE_FLOOR { rate } else { 0.0 };
+        let left = total.saturating_sub(done);
+        self.view.eta = if self.view.rate > 0.0 && left > 0 {
+            Some(Duration::from_secs((left as f64 / rate).ceil() as u64))
+        } else {
+            None
+        };
+    }
+
+    /// Measured speed and time left for the footer.
+    /// `stalled` while a scan has not moved yet — a hidden zero reads as
+    /// a missing feature. Empty once the wallet is caught up. An ETA is
+    /// still only shown after a real measurement.
+    fn sync_status(&self) -> Option<String> {
+        let v = &self.view;
+        if !self.unlocked || v.tip == 0 {
+            return None;
+        }
+        if !v.partial && v.scanned > v.tip {
+            return None;
+        }
+        let mut s = if v.rate > 0.0 {
+            rate_text(v.rate)
+        } else {
+            "stalled".to_string()
+        };
+        if let Some(eta) = v.eta {
+            s.push_str(&format!("  ·  eta {}", eta_text(eta)));
+        }
+        s.push_str(&format!("  ·  scanned {}", theme::num(v.scanned)));
+        Some(s)
     }
 
     pub fn network_name(&self) -> &'static str {
@@ -322,20 +488,30 @@ impl App {
     }
 
     fn status_line(&self) -> Line<'static> {
+        let mut spans = Vec::new();
         let show = self
             .status
             .at
             .map(|t| t.elapsed() < Duration::from_secs(STATUS_SECS))
             .unwrap_or(false);
-        if !show || self.status.text.is_empty() {
-            return Line::raw("");
+        if show && !self.status.text.is_empty() {
+            let s = &self.status;
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(s.sev.glyph().to_string(), s.sev.style()));
+            spans.push(Span::styled(format!(" {} ", s.text), s.sev.style()));
         }
-        let s = &self.status;
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled(s.sev.glyph().to_string(), s.sev.style()),
-            Span::styled(format!(" {} ", s.text), s.sev.style()),
-        ])
+        // A notice expires after six seconds; the scan does not. The
+        // speed and ETA ride on the same row so that watching a restore
+        // does not depend on a message arriving.
+        if let Some(sync) = self.sync_status() {
+            spans.push(if spans.is_empty() {
+                Span::raw(" ")
+            } else {
+                Span::styled(" · ", theme::rule())
+            });
+            spans.push(Span::styled(sync, theme::muted()));
+        }
+        Line::from(spans)
     }
 
     // -- navigation ------------------------------------------------------
@@ -444,6 +620,34 @@ impl App {
         }
     }
 
+    /// Insert a whole paste as one edit. Whitespace runs collapse to a
+    /// single space: a seed copied out of a chat window wraps, and a
+    /// trailing newline would otherwise read as Enter and submit.
+    pub fn insert_text(&mut self, text: &str) {
+        // The backup gate owns the keyboard; a stray paste must not type
+        // into a form the user cannot see.
+        if self.pending_backup.is_some() {
+            return;
+        }
+        // A clipboard can hold megabytes; a field only ever needs a line.
+        let capped: String = text.chars().take(PASTE_MAX).collect();
+        let flat = capped.split_whitespace().collect::<Vec<_>>().join(" ");
+        if flat.is_empty() {
+            return;
+        }
+        match self.focus {
+            Some(f) => {
+                if let Some(b) = self.buf_mut(f) {
+                    b.push_str(&flat);
+                }
+            }
+            None => {
+                self.prompt.push_str(&flat);
+                self.menu_sel = 0;
+            }
+        }
+    }
+
     pub fn backspace(&mut self) {
         if let Some(f) = self.focus {
             if let Some(b) = self.buf_mut(f) {
@@ -495,8 +699,8 @@ impl App {
                 Pane::Debug => {
                     // Up sees older lines. delta is negative for Up.
                     if delta < 0 {
-                        self.log_scroll = (self.log_scroll + delta.unsigned_abs() as usize)
-                            .min(self.log.len());
+                        self.log_scroll =
+                            (self.log_scroll + delta.unsigned_abs() as usize).min(self.log.len());
                     } else {
                         self.log_scroll = self.log_scroll.saturating_sub(delta as usize);
                     }
@@ -509,6 +713,13 @@ impl App {
                         .map(|r| r.quotes.len().min(6))
                         .unwrap_or(0);
                     self.quote_sel = clamp(self.quote_sel as i32 + delta, n);
+                }
+                // Same list as the locked picker. Without this arm, `/connect`
+                // after `/open` draws the rows but ↑↓ never move the highlight,
+                // so Enter can only dial the first row (localhost).
+                Pane::Node => {
+                    let n = nodes::for_network_idx(self.network_idx).len();
+                    self.node_sel = clamp(self.node_sel as i32 + delta, n);
                 }
                 _ => {}
             },
@@ -679,7 +890,9 @@ impl App {
                 // `scanned` is 0 until a wallet exists.
                 left.push(Span::styled("● connected", theme::ok()));
             }
-            (_, _, tip) if tip > 0 && v.scanned >= tip => {
+            // `scanned` is one past the last scanned block, so a wallet
+            // that has the tip block is only done at `tip + 1`.
+            (_, _, tip) if tip > 0 && !v.partial && v.scanned > tip => {
                 left.push(Span::styled("● synced", theme::ok()));
             }
             (_, _, 0) => {
@@ -696,27 +909,37 @@ impl App {
             _ => {
                 // The draw loop already ticks every 100ms, so the spinner
                 // advances without any extra wakeup.
-                let i =
-                    (self.born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
-                let pct = v.scanned.min(v.tip).checked_mul(100).unwrap_or(0) / v.tip.max(1);
+                let i = (self.born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
                 left.push(Span::styled(
-                    format!("{} syncing {pct}%", theme::SPIN[i]),
+                    format!("{} {} {}%", theme::SPIN[i], v.phase.word(), v.scan_pct),
                     theme::accent(),
                 ));
             }
         }
         // `scanned` only exists once a wallet is open; before that it
-        // is a permanent 0 that reads as stuck progress.
-        let mut right: Vec<String> = if v.tip > 0 && self.unlocked {
-            vec![
-                format!("tip {}", theme::num(v.tip)),
-                format!("scanned {}", theme::num(v.scanned)),
-            ]
+        // is a permanent 0 that reads as stuck progress. Speed is pushed
+        // first so a narrow pane drops tip and scanned before it.
+        let mut right: Vec<String> = Vec::new();
+        if v.tip > 0 && self.unlocked {
+            // Only while there is work left: a caught-up wallet has no
+            // time to count down, whatever the last measurement said.
+            if v.partial || v.scanned <= v.tip {
+                if v.rate > 0.0 {
+                    right.push(rate_text(v.rate));
+                } else {
+                    right.push("stalled".to_string());
+                }
+                if let Some(eta) = v.eta {
+                    right.push(format!("eta {}", eta_text(eta)));
+                }
+            }
+            right.push(format!("tip {}", theme::num(v.tip)));
+            right.push(format!("scanned {}", theme::num(v.scanned)));
         } else if v.tip > 0 {
-            vec![format!("tip {}", theme::num(v.tip))]
+            right.push(format!("tip {}", theme::num(v.tip)));
         } else {
-            vec!["waiting for a daemon".to_string()]
-        };
+            right.push("waiting for a daemon".to_string());
+        }
         let left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
         let mut right_text = right.join(" · ");
         // Trim from the end until the two halves leave a space between.
@@ -782,7 +1005,14 @@ impl App {
             Line::styled(format!(" {}", self.hints()), theme::muted())
         };
         f.render_widget(Paragraph::new(left).style(theme::bar()), area);
-        f.render_widget(Paragraph::new(self.status_line()).style(theme::bar()), area);
+        // Right-aligned so a long scan status does not paint over the
+        // hint on the left of the same row.
+        f.render_widget(
+            Paragraph::new(self.status_line())
+                .style(theme::bar())
+                .alignment(Alignment::Right),
+            area,
+        );
         // The prompt cursor only matters when no field has the keyboard.
         if typing && self.focus.is_none() {
             let col = 1 + self.prompt.chars().count() as u16;
@@ -866,6 +1096,11 @@ impl App {
             &format!("{} XMR", format_xmr_short(v.unlocked)),
             theme::muted(),
         );
+        if v.partial {
+            // An old output may be missing from this number, and a spend
+            // of one cannot be matched until the backfill reaches it.
+            form.dim("balance provisional — backfilling older history");
+        }
         form.kv("address", &theme::clip(&v.address, 46), theme::text());
         if !v.history.is_empty() && facts.height > 5 {
             form.blank();
@@ -910,8 +1145,23 @@ impl App {
                 "tip {}  scanned {}  {}",
                 theme::num(d.height),
                 theme::num(d.scanned),
-                if d.synced { "synced" } else { "syncing" }
+                if d.synced {
+                    "synced"
+                } else if d.partial {
+                    "backfilling (balance provisional)"
+                } else {
+                    "syncing"
+                }
             ),
+            theme::muted(),
+        );
+        head.kv(
+            "batch",
+            if d.stats.is_empty() {
+                "—"
+            } else {
+                d.stats.as_str()
+            },
             theme::muted(),
         );
         head.kv(
@@ -984,8 +1234,8 @@ impl App {
         // The logo is a right-hand column, and only when there is room:
         // the form is the thing that must never be clipped.
         let (form_area, logo_area) = if area.width >= 64 {
-            let c = Layout::horizontal([Constraint::Min(0), Constraint::Length(LOGO_SM_W)])
-                .split(area);
+            let c =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(LOGO_SM_W)]).split(area);
             (c[0], Some(c[1]))
         } else {
             (area, None)
@@ -1003,9 +1253,9 @@ impl App {
             // Live word count: catches truncated pastes before unlock.
             let n = self.u_seed.split_whitespace().count();
             let label = if n > 0 {
-                format!("seed {n}/25")
+                format!("seed {n} words")
             } else {
-                "seed 25 words".to_string()
+                "seed 24 or 25 words".to_string()
             };
             form.field_wrapped(&label, Focus::USeed, &self.u_seed);
             form.field("restore height", Focus::UHeight, &self.u_height, false);
@@ -1032,7 +1282,9 @@ impl App {
         form.blank();
         form.hint(match self.unlock_mode {
             UnlockMode::Create => "enter creates a new wallet — you will be shown its 25 words",
-            UnlockMode::Restore => "enter restores from the seed above (or a spend:view hex pair)",
+            UnlockMode::Restore => {
+                "enter restores · ctrl+v pastes 24/25 words · height / date / txid"
+            }
             UnlockMode::Open => "↑↓ pick a file · enter opens it with your password",
         });
         let (lines, cursor) = form.finish();
@@ -1057,7 +1309,9 @@ impl App {
             return;
         }
         let sel = self.wallet_sel.min(self.wallet_files.len() - 1);
-        let start = sel.saturating_sub(SHOWN - 1).min(self.wallet_files.len().saturating_sub(SHOWN));
+        let start = sel
+            .saturating_sub(SHOWN - 1)
+            .min(self.wallet_files.len().saturating_sub(SHOWN));
         form.blank();
         form.heading_count("wallets", self.wallet_files.len());
         for (i, name) in self.wallet_files.iter().skip(start).take(SHOWN).enumerate() {
@@ -1074,7 +1328,11 @@ impl App {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
                 theme::clip(name, 40),
-                if active { theme::accent_bold() } else { theme::text() },
+                if active {
+                    theme::accent_bold()
+                } else {
+                    theme::text()
+                },
             ));
             form.rows(spans);
         }
@@ -1355,10 +1613,15 @@ impl App {
                 &format!("{} XMR", format_xmr_short(v.unlocked)),
                 theme::muted(),
             );
-            let ready = !addr.is_empty()
+            let ready = !v.partial
+                && !addr.is_empty()
                 && wallet::addr_valid(net, addr)
                 && wallet::parse_xmr(amt).is_ok_and(|p| p > 0 && p <= v.unlocked);
-            if !ready {
+            if v.partial {
+                // The inputs this would pick are chosen from a balance
+                // that may be missing an old output.
+                form.hint("still backfilling — sends unlock when history is complete");
+            } else if !ready {
                 form.hint("fill both fields, then [enter] to review");
             }
         }
@@ -1670,6 +1933,9 @@ impl App {
                 theme::num(d.scanned),
                 if d.synced { "synced" } else { "syncing" }
             ));
+            if d.partial {
+                form.dim("balance provisional — older history still scanning");
+            }
         }
         #[cfg(feature = "local-node")]
         form.dim("or /connect local — embedded cuprate (~200GB mainnet, stagenet first)");
@@ -1986,5 +2252,65 @@ impl Form {
 
     fn finish(self) -> (Vec<Line<'static>>, Option<Position>) {
         (self.lines, self.cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eta_text_switches_units() {
+        assert_eq!(eta_text(Duration::from_secs(0)), "0s");
+        assert_eq!(eta_text(Duration::from_secs(45)), "45s");
+        assert_eq!(eta_text(Duration::from_secs(240)), "4m");
+        assert_eq!(eta_text(Duration::from_secs(260)), "4m 20s");
+        assert_eq!(eta_text(Duration::from_secs(3_600)), "1h");
+        assert_eq!(eta_text(Duration::from_secs(4_320)), "1h 12m");
+        assert_eq!(eta_text(Duration::from_secs(90_000)), "1d 1h");
+    }
+
+    #[test]
+    fn rate_keeps_a_decimal_while_it_is_slow() {
+        assert_eq!(rate_text(120.4), "120 blk/s");
+        assert_eq!(rate_text(10.0), "10 blk/s");
+        assert_eq!(rate_text(1.53), "1.5 blk/s");
+        assert_eq!(rate_text(0.4), "0.4 blk/s");
+    }
+
+    #[test]
+    fn rate_needs_two_readings_and_resets_on_a_new_scan() {
+        let mut r = ScanRate::default();
+        let t0 = Instant::now();
+        // The first reading has nothing to compare against.
+        r.sample(t0, ScanPhase::Plain, 0);
+        assert_eq!(r.per_sec, 0.0);
+        // 100 blocks in two seconds is 50/s, and it is taken as-is:
+        // damping the first measurement would understate a restore.
+        r.sample(t0 + Duration::from_secs(2), ScanPhase::Plain, 100);
+        assert!((r.per_sec - 50.0).abs() < 1e-6, "{}", r.per_sec);
+        // A phase change is a different region at a different speed.
+        r.sample(t0 + Duration::from_secs(4), ScanPhase::Backfill, 0);
+        assert_eq!(r.per_sec, 0.0);
+        r.sample(t0 + Duration::from_secs(6), ScanPhase::Backfill, 80);
+        assert!(r.per_sec > 0.0);
+        // A cursor that went backwards is a new scan, not a stall.
+        r.sample(t0 + Duration::from_secs(8), ScanPhase::Backfill, 10);
+        assert_eq!(r.per_sec, 0.0);
+    }
+
+    /// A node that stops answering must not leave a two-day estimate on
+    /// screen forever: with no movement the average decays on its own.
+    #[test]
+    fn a_stall_pulls_the_rate_down() {
+        let mut r = ScanRate::default();
+        let t0 = Instant::now();
+        r.sample(t0, ScanPhase::Backfill, 0);
+        r.sample(t0 + Duration::from_secs(2), ScanPhase::Backfill, 100);
+        let fast = r.per_sec;
+        for s in 1..=20 {
+            r.sample(t0 + Duration::from_secs(2 + s), ScanPhase::Backfill, 100);
+        }
+        assert!(r.per_sec < fast * 0.5, "{} vs {fast}", r.per_sec);
     }
 }

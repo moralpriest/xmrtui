@@ -187,9 +187,7 @@ impl Trocador {
             let body = res.text().await.unwrap_or_default();
             return Err(format!("trocador: {body}"));
         }
-        res.json::<Value>()
-            .await
-            .map_err(|e| format!("json: {e}"))
+        res.json::<Value>().await.map_err(|e| format!("json: {e}"))
     }
 
     /// Best-rate quote + full provider list for comparison.
@@ -256,7 +254,10 @@ impl Trocador {
             ("amount_from".to_string(), amount_from.to_string()),
             ("address".to_string(), address.to_string()),
             ("provider".to_string(), provider.to_string()),
-            ("fixed".to_string(), if fixed { "True" } else { "False" }.to_string()),
+            (
+                "fixed".to_string(),
+                if fixed { "True" } else { "False" }.to_string(),
+            ),
         ];
         if !rate_id.is_empty() {
             extra.push(("id".to_string(), rate_id.to_string()));
@@ -276,10 +277,7 @@ impl Trocador {
 
     pub async fn status(&self, trade_id: &str) -> Result<Trade, String> {
         let v = self
-            .get(
-                "/api/trade",
-                vec![("id".to_string(), trade_id.to_string())],
-            )
+            .get("/api/trade", vec![("id".to_string(), trade_id.to_string())])
             .await?;
         let first = v
             .as_array()

@@ -67,7 +67,9 @@ pub async fn launch(network: &str) -> Result<LocalNode, String> {
     let cfg_path = write_config(&dir, network)?;
     let mut cfg = Config::read_from_path(&cfg_path).map_err(|e| format!("config: {e}"))?;
     cuprated::config::resolve_max_memory(&mut cfg);
-    let node = Node::launch(cfg).await.map_err(|e| format!("launch: {e}"))?;
+    let node = Node::launch(cfg)
+        .await
+        .map_err(|e| format!("launch: {e}"))?;
     Ok(LocalNode {
         _node: node,
         rpc_url: default_rpc_url(network),

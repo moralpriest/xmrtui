@@ -5,8 +5,12 @@
 //! subaddress registration yet).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use argon2::Argon2;
@@ -14,28 +18,52 @@ use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
 use curve25519_dalek::{EdwardsPoint, Scalar as DalekScalar};
 use monero_seed::{Language, Seed};
 use rand::rngs::OsRng;
+use tokio::task::JoinSet;
 use zeroize::{Zeroize, Zeroizing};
 
 use monero_address::Network;
 use monero_daemon_rpc::MoneroDaemon;
+use monero_oxide::{
+    ringct::RctType,
+    transaction::{Input, Transaction},
+};
 use monero_simple_request_rpc::SimpleRequestTransport;
 use monero_wallet::{
     address::MoneroAddress,
     ed25519::{Point, Scalar},
     interface::{
-        FeePriority, ProvidesBlockchainMeta, ProvidesScannableBlocks, ProvidesUnvalidatedFeeRates,
-        PublishTransaction,
+        FeePriority, ProvidesUnvalidatedBlockchain, ProvidesUnvalidatedFeeRates,
+        ProvidesUnvalidatedOutputs, ProvidesUnvalidatedScannableBlocks,
+        ProvidesUnvalidatedTransactions, PublishTransaction, ScannableBlock,
     },
     send::{Change, SignableTransaction},
     OutputWithDecoys, Scanner, ViewPair, WalletOutput,
 };
-use monero_oxide::{ringct::RctType, transaction::Input};
 
 pub type Daemon = MoneroDaemon<SimpleRequestTransport>;
 
 /// Monero's 10-block spend lock for new outputs.
 pub const UNLOCK_WINDOW: u64 = 10;
 pub const RING_LEN: u8 = 16;
+/// Connections used to fetch blocks while syncing. One transport makes
+/// exactly one request at a time. A current daemon answers a whole chunk
+/// in that request (`get_blocks.bin`); an old one still costs a round
+/// trip per block, which is when extra lanes buy throughput. Measured
+/// on a cooperative public node, before the bulk fetch: 8 lanes
+/// 18 blocks/s, 16 lanes 22, 24 lanes 27, 48 lanes 45 over 100-block
+/// batches, and ~100 blocks/s at 48 lanes when the batch is large enough
+/// (2,000) to keep every lane busy. A different node gave 17 at 48 lanes
+/// over 5,000 blocks, so the path and the node matter as much as the lane
+/// count. 16 is the default to stay a reasonable guest: past that the
+/// gain is a node's patience, not our code.
+pub const FETCH_LANES: usize = 16;
+
+/// Blocks per `get_blocks.bin` request, and the unit one lane takes.
+///
+/// One response is the whole chunk. A public node that still sends an
+/// all-zero `prunable_hash` falls back to per-block JSON inside that
+/// same call; 250 stays under a typical response cap either way.
+pub const FETCH_CHUNK: u64 = 250;
 const MAGIC: &[u8; 8] = b"XMRWAL01";
 
 // --- keys ---------------------------------------------------------------
@@ -52,6 +80,40 @@ fn derive_view(spend: &DalekScalar) -> DalekScalar {
     Scalar::hash(spend.to_bytes()).into()
 }
 
+/// Mnemonic languages, English first: the first list that parses wins.
+const SEED_LANGUAGES: [Language; 13] = [
+    Language::English,
+    Language::Chinese,
+    Language::Dutch,
+    Language::French,
+    Language::Spanish,
+    Language::German,
+    Language::Italian,
+    Language::Portuguese,
+    Language::Japanese,
+    Language::Russian,
+    Language::Esperanto,
+    Language::Lojban,
+    Language::DeprecatedEnglish,
+];
+
+/// Collapse runs of whitespace (a seed pasted out of a chat window wraps
+/// over several lines) and drop zero-width characters, which are invisible
+/// in a paste but not part of any word.
+fn normalize_seed(words: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(words.len()));
+    for word in words.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(
+            word.chars()
+                .filter(|c| !matches!(c, '\u{feff}' | '\u{200b}')),
+        );
+    }
+    out
+}
+
 impl Keys {
     /// Fresh wallet: random 25-word English mnemonic. Returns the keys plus
     /// the words, shown once for backup.
@@ -63,25 +125,44 @@ impl Keys {
         (keys, words)
     }
 
-    /// Restore from 25 (or 24) English mnemonic words.
+    /// Restore from 25 (or 24) mnemonic words.
+    ///
+    /// The language is detected from the words: Monero's word lists are
+    /// disjoint enough that a checksum-bearing seed only parses under its
+    /// own, and a 24-word seed only matches a list containing all of them.
+    /// English is tried first because it is by far the common case.
     pub fn from_seed_words(words: &str) -> Result<Self, String> {
+        let words = normalize_seed(words);
         // Count first: the parser panics (not Err) on any other length,
         // and a truncated paste must be a message, not a crash.
         let n = words.split_whitespace().count();
         if n != 24 && n != 25 {
             return Err(format!("expected 24 or 25 words, got {n}"));
         }
-        let seed = Seed::from_string(
-            Language::English,
-            Zeroizing::new(words.trim().to_string()),
-        )
-        .map_err(|e| format!("invalid seed: {e}"))?;
-        let entropy = seed.entropy();
-        let spend = Option::from(DalekScalar::from_canonical_bytes(*entropy))
-            .ok_or_else(|| "seed out of range".to_string())?;
-        Ok(Self {
-            spend: Zeroizing::new(spend),
-            view: Zeroizing::new(derive_view(&spend)),
+        // Try the words as pasted, then lowercased: most lists are
+        // lowercase (so an up-cased copy still restores) while German's
+        // nouns are capitalised (so lowering it must not be the only try).
+        if let Some(keys) = Self::from_normalized_seed(&words) {
+            return Ok(keys);
+        }
+        let lowered = Zeroizing::new(words.to_lowercase());
+        if *lowered != *words {
+            if let Some(keys) = Self::from_normalized_seed(&lowered) {
+                return Ok(keys);
+            }
+        }
+        Err("invalid seed — check the word count, spelling, order and checksum word".to_string())
+    }
+
+    fn from_normalized_seed(words: &str) -> Option<Self> {
+        SEED_LANGUAGES.iter().find_map(|&language| {
+            let seed = Seed::from_string(language, Zeroizing::new(words.to_string())).ok()?;
+            let entropy = seed.entropy();
+            let spend = Option::from(DalekScalar::from_canonical_bytes(*entropy))?;
+            Some(Self {
+                spend: Zeroizing::new(spend),
+                view: Zeroizing::new(derive_view(&spend)),
+            })
         })
     }
 
@@ -129,6 +210,323 @@ pub fn key_image(keys: &Keys, output: &WalletOutput) -> [u8; 32] {
     (priv_key * hp).compress().to_bytes()
 }
 
+// --- restore height -----------------------------------------------------
+//
+// A seed has no birthday. Derivation yields two keys and nothing about
+// when the wallet was funded, so without a height the only sound start is
+// genesis — days of scanning. Three cheaper sources, most exact first:
+//
+// 1. the earliest receive this machine has already seen for that address,
+// 2. the txid of the first deposit (the daemon knows its block),
+// 3. the date of the first deposit (block timestamps, binary searched).
+
+/// Blocks scanned near the tip before the older history is backfilled.
+///
+/// A region's result is only complete once all of it is scanned (spends
+/// need the outputs they spend), so this is the time-to-first-answer:
+/// 5,000 blocks is about a week of chain, a quarter of an hour at
+/// typical sync rates, against days for a mainnet restore from block 0.
+///
+/// The two regions are disjoint, so the near-tip pass leaves a gap: a
+/// spend of an output from inside that gap cannot be matched yet, which
+/// is why the balance stays provisional until the backfill joins up.
+pub const FAST_WINDOW: u64 = 5_000;
+
+/// Blocks of back-off before a timestamp-derived height: 720 is a day at
+/// Monero's two-minute target, enough to absorb clock skew and a date-only
+/// answer. Starting early costs a day of scan; starting late hides funds.
+pub const RESTORE_MARGIN: u64 = 720;
+
+/// The plaintext `fingerprint -> earliest receive height` index, beside
+/// the wallet directory. It stores a truncated hash of the (public)
+/// address, never a key, so restoring a seed this machine has scanned
+/// before starts at its first receive instead of at block 0.
+pub fn restore_index_path() -> PathBuf {
+    default_dir()
+        .parent()
+        .map(|p| p.join("restore-index"))
+        .unwrap_or_else(|| PathBuf::from("restore-index"))
+}
+
+/// FNV-1a over the main address. Only used to recognise a wallet: a
+/// collision can only make a restore start earlier (the index keeps the
+/// minimum), never later.
+fn fingerprint(address: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in address.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn read_index(path: &Path) -> BTreeMap<u64, u64> {
+    let mut out = BTreeMap::new();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    for line in raw.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(key), Some(height)) = (it.next(), it.next()) else {
+            continue; // hand-edited or truncated: skip the line, keep the rest
+        };
+        let (Ok(key), Ok(height)) = (u64::from_str_radix(key, 16), height.parse::<u64>()) else {
+            continue;
+        };
+        out.insert(key, height);
+    }
+    out
+}
+
+/// Earliest receive height recorded for `address`, if this machine has
+/// already scanned that wallet.
+pub fn indexed_restore_height(address: &str) -> Option<u64> {
+    indexed_restore_height_in(&restore_index_path(), address)
+}
+
+fn indexed_restore_height_in(path: &Path, address: &str) -> Option<u64> {
+    read_index(path).get(&fingerprint(address)).copied()
+}
+
+/// Record the earliest receive height for `address`, keeping the minimum
+/// so a later restore can never start after the funds. Best effort: an
+/// unwritable home directory must not stop a sync.
+pub fn remember_restore_height(address: &str, height: u64) {
+    let _ = remember_restore_height_in(&restore_index_path(), address, height);
+}
+
+fn remember_restore_height_in(path: &Path, address: &str, height: u64) -> std::io::Result<()> {
+    let fp = fingerprint(address);
+    let mut index = read_index(path);
+    if index.get(&fp).is_some_and(|&known| known <= height) {
+        return Ok(());
+    }
+    index.insert(fp, height);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body: String = index
+        .iter()
+        .map(|(k, v)| format!("{k:016x} {v}\n"))
+        .collect();
+    // Write then rename: a crash mid-write must not leave a torn index.
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// What the restore field held when it was not a plain height.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartHint {
+    /// Unix seconds of the first deposit.
+    Date(u64),
+    Txid([u8; 32]),
+}
+
+/// A parsed restore field: a height the wallet can use right away, or a
+/// hint only a daemon can turn into one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RestoreStart {
+    Height(u64),
+    Hint(StartHint),
+}
+
+/// Accept a height, a date (`2021-05-04`, `2021-05`, `2021`) or the txid
+/// of the first deposit — the three things a person actually knows.
+pub fn parse_restore_start(s: &str) -> Result<RestoreStart, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("enter a height, a date (2021-05-04) or the first txid".to_string());
+    }
+    if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        let mut txid = [0u8; 32];
+        hex::decode_to_slice(s, &mut txid).map_err(|_| "bad txid".to_string())?;
+        return Ok(RestoreStart::Hint(StartHint::Txid(txid)));
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        return s
+            .parse::<u64>()
+            .map(RestoreStart::Height)
+            .map_err(|_| "restore height out of range".to_string());
+    }
+    match date_to_unix(s) {
+        Some(ts) => Ok(RestoreStart::Hint(StartHint::Date(ts))),
+        None => Err("restore height must be a block height, a date (2021-05-04) or a txid".into()),
+    }
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        _ => 28,
+    }
+}
+
+/// `YYYY-MM-DD` (or `YYYY-MM`, `YYYY`) as unix seconds, UTC midnight.
+/// Hinnant's civil-date algorithm; no calendar crate is worth a dependency
+/// for one function.
+pub fn date_to_unix(s: &str) -> Option<u64> {
+    let s = s.replace('/', "-");
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let year: i64 = parts[0].parse().ok()?;
+    if !(1970..=2100).contains(&year) {
+        return None;
+    }
+    let month: u32 = if parts.len() > 1 {
+        parts[1].parse().ok()?
+    } else {
+        1
+    };
+    let day: u32 = if parts.len() > 2 {
+        parts[2].parse().ok()?
+    } else {
+        1
+    };
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (i64::from(month) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days).ok().map(|d| d * 86_400)
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("http: {e}"))
+}
+
+/// One block header's timestamp over plain JSON-RPC. The typed client's
+/// `block_by_number` downloads the whole block, ~100x the bytes for the
+/// single field this search needs.
+async fn block_timestamp(client: &reqwest::Client, url: &str, height: u64) -> Result<u64, String> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "0",
+        "method": "get_block_header_by_height",
+        "params": { "height": height },
+    });
+    let res: serde_json::Value = client
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("header {height}: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("header {height}: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("header {height}: {e}"))?;
+    if let Some(e) = res.get("error") {
+        return Err(format!("header {height}: {e}"));
+    }
+    res.pointer("/result/block_header/timestamp")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("header {height}: no timestamp"))
+}
+
+/// Height of the first block whose timestamp is at or after `ts`.
+///
+/// Binary search over block headers: ~23 small requests on mainnet and no
+/// local chain data. A `ts` past the tip clamps to the tip.
+pub async fn height_for_timestamp(daemon_url: &str, tip: u64, ts: u64) -> Result<u64, String> {
+    if tip == 0 {
+        return Err("no tip yet".to_string());
+    }
+    let url = format!("{}/json_rpc", daemon_url.trim_end_matches('/'));
+    let client = http_client()?;
+    search_height(tip, ts, |h| {
+        let client = client.clone();
+        let url = url.clone();
+        async move { block_timestamp(&client, &url, h).await }
+    })
+    .await
+}
+
+async fn search_height<F, Fut>(tip: u64, ts: u64, mut at: F) -> Result<u64, String>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<u64, String>>,
+{
+    if at(tip).await? < ts {
+        return Ok(tip);
+    }
+    let (mut lo, mut hi) = (0u64, tip);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if at(mid).await? >= ts {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo)
+}
+
+/// Height of a confirmed transaction, asked of the daemon directly:
+/// `get_transactions` carries `block_height`, and the typed interface has
+/// no "where is this tx" call. One POST, no chain data.
+///
+/// It is a *path* RPC: monerod does not dispatch `get_transactions`
+/// through `/json_rpc` (it answers "Method not found"), so the body is
+/// the params alone and the method lives in the path.
+pub async fn height_of_transaction(daemon_url: &str, txid: &str) -> Result<u64, String> {
+    let url = format!("{}/get_transactions", daemon_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "txs_hashes": [txid.trim().to_lowercase()],
+    });
+    let client = http_client()?;
+    let res: serde_json::Value = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("get_transactions: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("get_transactions: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("get_transactions: {e}"))?;
+    if let Some(e) = res.get("error") {
+        return Err(format!("get_transactions: {e}"));
+    }
+    if let Some(status) = res.get("status").and_then(|s| s.as_str()) {
+        if status != "OK" {
+            return Err(format!("get_transactions: {status}"));
+        }
+    }
+    res.pointer("/txs/0/block_height")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "transaction not found or not mined yet".to_string())
+}
+
+/// Turn whatever the restore field held into a height `tip`-capped.
+/// Date answers are backed off by `RESTORE_MARGIN`; a txid is exact.
+pub async fn resolve_restore_start(daemon_url: &str, hint: &str, tip: u64) -> Result<u64, String> {
+    match parse_restore_start(hint)? {
+        RestoreStart::Height(h) => Ok(h.min(tip)),
+        RestoreStart::Hint(StartHint::Date(ts)) => Ok(height_for_timestamp(daemon_url, tip, ts)
+            .await?
+            .saturating_sub(RESTORE_MARGIN)),
+        RestoreStart::Hint(StartHint::Txid(txid)) => {
+            Ok(height_of_transaction(daemon_url, &hex::encode(txid))
+                .await?
+                .min(tip))
+        }
+    }
+}
+
 // --- history / outputs --------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,11 +553,55 @@ pub struct StoredOutput {
     pub key_image: [u8; 32],
 }
 
+/// The near-tip region of a two-phase scan: `[lo, done)` is scanned, and
+/// `[restore_height, lo)` is not (yet). Both cursors only move up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FastScan {
+    pub lo: u64,
+    pub done: u64,
+}
+
+/// Which part of the chain the next batch belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ScanPhase {
+    /// First pass over the near-tip window, so a balance appears fast.
+    Recent,
+    /// Filling the gap between `restore_height` and the window.
+    Backfill,
+    /// One contiguous cursor from `restore_height`: nothing left behind.
+    #[default]
+    Plain,
+}
+
+impl ScanPhase {
+    /// One word for the title bar: what the scan is doing right now.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Recent => "scanning recent",
+            Self::Backfill => "backfilling",
+            Self::Plain => "syncing",
+        }
+    }
+}
+
 pub struct OpenWallet {
     pub keys: Keys,
     pub network: Network,
     pub restore_height: u64,
+    /// One past the highest block scanned contiguously from
+    /// `restore_height`. With a near-tip pass in flight this stalls while
+    /// `fast` advances, because the two regions must not overlap.
     pub scanned: u64,
+    /// The near-tip pass, when one is in flight.
+    pub fast: Option<FastScan>,
+    /// The restore field as typed when it was a date or a txid. Kept in
+    /// the file so the height can be resolved on the next daemon connect
+    /// (a restore has no daemon to ask yet). Empty means "no hint".
+    pub start_hint: String,
+    /// Set for a wallet generated here while no tip was known yet: the
+    /// first block that can hold its funds is the one after the tip, and
+    /// only a daemon can say what that is. Cleared once it is applied.
+    pub start_at_tip: bool,
     pub scanner: Scanner,
     pub outputs: Vec<StoredOutput>,
     pub seen_keys: HashSet<[u8; 32]>,
@@ -167,6 +609,11 @@ pub struct OpenWallet {
     pub history: Vec<HistoryEntry>,
     pub file: PathBuf,
     pub password: Zeroizing<String>,
+    /// Exclusive lock on `<file>.lock`, held by [`open_locked`] for as
+    /// long as this handle lives. Advisory: it stops a second instance
+    /// from saving over the same file, which is what an orphan left by
+    /// a dead terminal would do on the next launch.
+    lock: Option<std::fs::File>,
 }
 
 impl OpenWallet {
@@ -177,6 +624,9 @@ impl OpenWallet {
             network,
             restore_height,
             scanned: restore_height,
+            fast: None,
+            start_hint: String::new(),
+            start_at_tip: false,
             scanner: Scanner::new(pair),
             outputs: vec![],
             seen_keys: HashSet::new(),
@@ -184,7 +634,27 @@ impl OpenWallet {
             history: vec![],
             file: PathBuf::new(),
             password: Zeroizing::new(String::new()),
+            lock: None,
         }
+    }
+
+    /// A wallet generated on this machine. Nobody can have paid it before
+    /// it existed, so every block up to and including `tip` is certain to
+    /// be empty for it: the scan starts at `tip + 1` instead of replaying
+    /// the chain. `tip == 0` means no daemon has answered yet, which is a
+    /// fact about the connection rather than the wallet — it is kept in
+    /// the file so the first connect fills the height in rather than
+    /// letting the scan default to genesis.
+    pub fn new_at_tip(keys: Keys, network: Network, tip: u64) -> Self {
+        let mut w = Self::new(keys, network, tip.saturating_add(1));
+        if tip == 0 {
+            // No tip yet: leave the cursor at zero, but say why, so the
+            // first connect replaces it before a single block is fetched.
+            w.restore_height = 0;
+            w.scanned = 0;
+            w.start_at_tip = true;
+        }
+        w
     }
 
     pub fn address(&self) -> String {
@@ -205,6 +675,50 @@ impl OpenWallet {
             .filter(|o| !o.spent && o.seen_height + UNLOCK_WINDOW <= tip)
             .map(|o| o.amount)
             .sum()
+    }
+
+    /// True while an unscanned gap sits below the near-tip window: the
+    /// balance may be missing old outputs, and a spend of one of them
+    /// cannot be seen yet — so it is a lower *and upper* bound, not a
+    /// balance.
+    pub fn is_partial(&self) -> bool {
+        self.fast.is_some_and(|f| self.scanned < f.lo)
+    }
+
+    /// Which region the next batch would come from.
+    pub fn phase(&self, tip: u64) -> ScanPhase {
+        match self.fast {
+            None => ScanPhase::Plain,
+            Some(f) if f.done <= tip => ScanPhase::Recent,
+            Some(_) => ScanPhase::Backfill,
+        }
+    }
+
+    /// `(done, total)` blocks since `restore_height`, both regions
+    /// counted: how much of the whole chain restore is finished.
+    pub fn scan_progress(&self, tip: u64) -> (u64, u64) {
+        let done = self.scanned.saturating_sub(self.restore_height)
+            + self.fast.map_or(0, |f| f.done.saturating_sub(f.lo));
+        let total = tip.saturating_add(1).saturating_sub(self.restore_height);
+        (done.min(total), total)
+    }
+
+    /// `(done, total)` within the region being scanned right now. A
+    /// percent of the whole chain would sit at 0% for the entire
+    /// near-tip pass, which reads as a hung sync; this one moves.
+    pub fn phase_progress(&self, tip: u64) -> (u64, u64) {
+        let top = tip.saturating_add(1);
+        match self.fast {
+            Some(f) if f.done <= tip => (f.done.saturating_sub(f.lo), top.saturating_sub(f.lo)),
+            Some(f) => (
+                self.scanned.saturating_sub(self.restore_height),
+                f.lo.saturating_sub(self.restore_height),
+            ),
+            None => (
+                self.scanned.saturating_sub(self.restore_height),
+                top.saturating_sub(self.restore_height),
+            ),
+        }
     }
 
     /// Ingest freshly scanned outputs (burning-bug duplicates skipped).
@@ -261,58 +775,660 @@ impl OpenWallet {
 
 // --- scanning -----------------------------------------------------------
 
-pub struct ScanBatch {
-    pub to_height: u64,
-    pub new_outputs: usize,
+/// A batch's blocks, fetched but not yet applied.
+///
+/// Fetching is where a batch spends its time and it needs nothing from
+/// the wallet, so the halves are separate: a caller may drop the wallet
+/// lock across [`fetch_batch`] and take it only for [`apply_batch`].
+/// Holding that lock over the network froze the progress percentage on
+/// screen and made a quit wait for a whole batch.
+pub struct FetchedBatch {
+    /// One past the last block in `blocks`, capped at the tip.
+    pub to: u64,
+    pub blocks: Vec<ScannableBlock>,
 }
 
-/// Scan blocks `[from, from + count)`, capped at the tip.
-pub async fn scan_batch(
-    daemon: &Daemon,
-    wallet: &mut OpenWallet,
-    from: u64,
-    count: u64,
-) -> Result<ScanBatch, String> {
-    let tip = daemon
-        .latest_block_number()
-        .await
-        .map_err(|e| format!("tip: {e}"))? as u64;
-    let end = (from + count).min(tip + 1);
-    let mut new_outputs = 0;
-    for h in from..end {
-        let block = daemon
-            .scannable_block_by_number(h as usize)
-            .await
-            .map_err(|e| format!("block {h}: {e}"))?;
-        // Collect key images to detect our spends (miner tx only
-        // creates coins, so only non-miner transactions can spend).
-        let mut images = vec![];
-        for tx in block.transactions.iter() {
-            for input in tx.prefix().inputs.iter() {
-                if let Input::ToKey { key_image, .. } = input {
-                    images.push(key_image.to_bytes());
-                }
+/// A few independent connections to one daemon used to fetch blocks.
+///
+/// `SimpleRequestTransport` reads each response before it will send the
+/// next request, so one connection serialises a sync no matter how much
+/// work is queued. Several connections let a batch overlap the two
+/// round trips (block, then its transactions) a block costs.
+pub struct FetchLanes {
+    lanes: Vec<Daemon>,
+    /// Set false when this node rejects `get_blocks.bin`. Later batches
+    /// then use per-block JSON across the lanes instead of waiting out
+    /// the bulk timeout on every chunk. A new `connect` tries bulk again,
+    /// so switching nodes is not stuck on the previous node's answer.
+    /// `rebuild` keeps the flag: replacing dead sockets must not turn a
+    /// refused bulk download back on.
+    bulk: Arc<AtomicBool>,
+}
+
+impl FetchLanes {
+    /// Reuse `daemon` as the first lane and open `extra` more connections
+    /// to `url`. A lane that fails to open is skipped — fewer lanes is
+    /// slower, not broken.
+    pub async fn connect(url: &str, daemon: Daemon, extra: usize) -> Self {
+        let mut lanes = vec![daemon];
+        for _ in 0..extra {
+            match SimpleRequestTransport::new(url.to_string()).await {
+                Ok(lane) => lanes.push(lane),
+                Err(_) => break,
             }
         }
-        if !images.is_empty() {
-            wallet.mark_spent_images(&images, h);
+        Self {
+            lanes,
+            bulk: Arc::new(AtomicBool::new(true)),
         }
-        let found: Vec<(WalletOutput, u64)> = wallet
-            .scanner
-            .scan(block)
-            .map_err(|e| format!("scan {h}: {e}"))?
-            .ignore_additional_timelock()
-            .into_iter()
-            .map(|o| (o, h))
-            .collect();
-        new_outputs += found.len();
-        wallet.ingest(found);
     }
-    wallet.scanned = wallet.scanned.max(end);
-    Ok(ScanBatch {
-        to_height: end,
+
+    pub fn primary(&self) -> &Daemon {
+        &self.lanes[0]
+    }
+
+    /// Replace the lane set after a failed fetch.
+    ///
+    /// A lane that has gone away (node restart, idle timeout, a rate
+    /// limit) fails every batch it is handed, so retrying the same
+    /// connections turns one bad lane into a permanently stuck sync.
+    /// Fresh transports are opened against `url`; if even the primary
+    /// refuses, the old handle is kept so the retry still has somewhere
+    /// to go rather than leaving a sync with no lanes at all.
+    pub fn uses_bulk(&self) -> bool {
+        self.bulk.load(Ordering::Relaxed)
+    }
+
+    /// The node refused or hung the bulk download. Later batches stay on
+    /// per-block JSON until a new `connect`.
+    pub fn abandon_bulk(&self) {
+        self.bulk.store(false, Ordering::Relaxed);
+    }
+
+    pub async fn rebuild(&mut self, url: &str, extra: usize) {
+        let keep_bulk = self.uses_bulk();
+        let primary = match SimpleRequestTransport::new(url.to_string()).await {
+            Ok(daemon) => daemon,
+            Err(_) => self.lanes[0].clone(),
+        };
+        *self = Self::connect(url, primary, extra).await;
+        if !keep_bulk {
+            self.abandon_bulk();
+        }
+    }
+
+    /// Round-robin over chunks, not heights: a chunk is one ranged
+    /// request, and no two in-flight chunks may share a connection.
+    fn for_chunk(&self, chunk: usize) -> Daemon {
+        self.lanes[chunk % self.lanes.len()].clone()
+    }
+
+    pub fn count(&self) -> usize {
+        self.lanes.len()
+    }
+}
+
+/// Fetch the contiguous blocks `plan` asks for, capped at `tip`.
+///
+/// Blocks are fetched a chunk at a time across the lanes and returned in
+/// height order, so the wallet stays a faithful replay of the chain. The
+/// daemon still sees one request at a time per connection.
+///
+/// Holds no wallet state: nothing here reads or writes the wallet, which
+/// is what lets a caller drop its lock across the network.
+pub async fn fetch_batch(
+    lanes: &FetchLanes,
+    plan: ScanPlan,
+    tip: u64,
+) -> Result<FetchedBatch, String> {
+    let from = plan.from;
+    let end = from.saturating_add(plan.count).min(tip.saturating_add(1));
+    if from >= end {
+        return Ok(FetchedBatch {
+            to: end,
+            blocks: Vec::new(),
+        });
+    }
+
+    // A node that answers `get_blocks.bin` gets one large request: slicing
+    // it into lane-sized crumbs throws the bulk response away. A node that
+    // rejects it has `bulk` cleared, and the batch is split across the
+    // lanes the way the per-block path needs.
+    let window = lanes.count().max(1);
+    let span = end - from;
+    let chunk = if lanes.bulk.load(Ordering::Relaxed) {
+        FETCH_CHUNK.min(span).max(1)
+    } else {
+        FETCH_CHUNK.min(span.div_ceil(window as u64)).max(1)
+    };
+    let mut chunks: Vec<(u64, u64)> = Vec::new();
+    let mut lo = from;
+    while lo < end {
+        let hi = (lo + chunk - 1).min(end - 1);
+        chunks.push((lo, hi));
+        lo = hi + 1;
+    }
+    let mut tasks = JoinSet::new();
+    let mut ready: BTreeMap<u64, Vec<ScannableBlock>> = BTreeMap::new();
+    let mut next_chunk = 0usize;
+    let mut next_block = from;
+    let mut blocks = Vec::with_capacity((end - from) as usize);
+
+    while next_block < end {
+        while next_chunk < chunks.len() && tasks.len() < window {
+            let (lo, hi) = chunks[next_chunk];
+            let daemon = lanes.for_chunk(next_chunk);
+            let bulk = Arc::clone(&lanes.bulk);
+            tasks.spawn(async move {
+                fetch_chunk(&daemon, lo, hi, &bulk)
+                    .await
+                    .map(|found| (lo, found))
+                    .map_err(|e| (lo, e))
+            });
+            next_chunk += 1;
+        }
+        if let Some(mut got) = ready.remove(&next_block) {
+            next_block += got.len() as u64;
+            blocks.append(&mut got);
+            continue;
+        }
+        match tasks.join_next().await {
+            Some(Ok(Ok((lo, found)))) => {
+                if found.is_empty() {
+                    return Err(format!("chunk {lo}: no blocks returned"));
+                }
+                ready.insert(lo, found);
+            }
+            Some(Ok(Err((lo, e)))) => return Err(format!("chunk {lo}: {e}")),
+            Some(Err(e)) => return Err(format!("chunk fetch: {e}")),
+            None => return Err("chunk fetch stopped early".to_string()),
+        }
+    }
+
+    Ok(FetchedBatch { to: end, blocks })
+}
+
+/// Apply a fetched batch in height order and move the cursors.
+///
+/// This is the CPU half: scanning a block is where the wallet lock must
+/// be held, and it is short compared with the fetch that produced it.
+pub fn apply_batch(
+    wallet: &mut OpenWallet,
+    plan: ScanPlan,
+    fetched: FetchedBatch,
+    tip: u64,
+) -> Result<SyncStep, String> {
+    let was_partial = wallet.is_partial();
+    let FetchedBatch { to, blocks } = fetched;
+    let mut new_outputs = 0usize;
+    for (i, block) in blocks.into_iter().enumerate() {
+        new_outputs += scan_block(wallet, block, plan.from + i as u64)?;
+    }
+
+    let (fast, scanned) = apply_scan(plan.fast, wallet.scanned, plan.phase, to);
+    wallet.fast = fast;
+    wallet.scanned = scanned;
+
+    // Keep the restore index current, but only when the scan is whole:
+    // mid-backfill the earliest receive *seen* is not the earliest there
+    // is, and recording it would send a future restore past old funds.
+    // The transition out of partial counts too: the newest outputs may
+    // have all arrived in the recent pass, which could not record them.
+    if !wallet.is_partial() && (new_outputs > 0 || was_partial) {
+        if let Some(first) = wallet.outputs.iter().map(|o| o.seen_height).min() {
+            remember_restore_height(&wallet.address(), first);
+        }
+    }
+
+    Ok(SyncStep {
+        phase: plan.phase,
+        from: plan.from,
+        to,
         new_outputs,
+        complete: !wallet.is_partial() && wallet.scanned > tip,
     })
+}
+
+/// The next batch to fetch, decided from the wallet's cursors alone.
+pub fn next_batch(wallet: &OpenWallet, tip: u64, batch: u64) -> ScanPlan {
+    scan_plan(
+        wallet.restore_height,
+        wallet.scanned,
+        wallet.fast,
+        tip,
+        batch,
+    )
+}
+
+/// Where the next batch comes from, given the wallet's two cursors.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScanPlan {
+    pub phase: ScanPhase,
+    pub from: u64,
+    pub count: u64,
+    /// The near-tip region *before* scanning: a pass may open here.
+    pub fast: Option<FastScan>,
+}
+
+/// Decide the next batch. Pure, so the ordering rules can be tested
+/// without a chain.
+///
+/// The near-tip pass goes first because its whole purpose is a fast
+/// answer; afterwards it costs only the few blocks mined since the last
+/// step to keep it current, and the backfill gets the rest of the time.
+pub fn scan_plan(
+    restore_height: u64,
+    scanned: u64,
+    fast: Option<FastScan>,
+    tip: u64,
+    batch: u64,
+) -> ScanPlan {
+    let batch = batch.max(1);
+    let top = tip.saturating_add(1);
+    // A restore from genesis (or any height more than a window back) opens
+    // the near-tip pass once; a wallet younger than the window has no gap
+    // to skip and scans straight through. A cursor already inside the
+    // window has nothing to skip either — never rescan backwards for it.
+    let fast = fast.or_else(|| {
+        let lo = tip.saturating_sub(FAST_WINDOW);
+        (restore_height < lo && scanned < lo).then_some(FastScan { lo, done: lo })
+    });
+    match fast {
+        Some(f) if f.done < top => ScanPlan {
+            phase: ScanPhase::Recent,
+            from: f.done,
+            count: (top - f.done).min(batch),
+            fast: Some(f),
+        },
+        Some(f) if scanned < f.lo => ScanPlan {
+            phase: ScanPhase::Backfill,
+            from: scanned,
+            count: (f.lo - scanned).min(batch),
+            fast: Some(f),
+        },
+        // Both regions are done: join them and carry on as one cursor.
+        Some(f) => ScanPlan {
+            phase: ScanPhase::Backfill,
+            from: f.lo,
+            count: 0,
+            fast: Some(f),
+        },
+        None => ScanPlan {
+            phase: ScanPhase::Plain,
+            from: scanned,
+            count: top.saturating_sub(scanned).min(batch),
+            fast: None,
+        },
+    }
+}
+
+/// Apply a finished batch to the cursors: move the one that owns the
+/// scanned region, and join the two when the backfill reaches the window.
+/// `to` is where the scan actually stopped, not where it was asked to.
+pub fn apply_scan(
+    fast: Option<FastScan>,
+    scanned: u64,
+    phase: ScanPhase,
+    to: u64,
+) -> (Option<FastScan>, u64) {
+    match (phase, fast) {
+        (ScanPhase::Recent, Some(f)) => (
+            Some(FastScan {
+                lo: f.lo,
+                done: f.done.max(to),
+            }),
+            scanned,
+        ),
+        (ScanPhase::Backfill, Some(f)) if to >= f.lo => (None, f.done.max(scanned)),
+        (ScanPhase::Backfill, fast) => (fast, scanned.max(to)),
+        (ScanPhase::Plain, _) | (ScanPhase::Recent, None) => (None, scanned.max(to)),
+    }
+}
+
+/// One step of a two-phase sync. `complete` means every block at or
+/// below `tip` has been scanned and no gap is left, so the balance is
+/// final rather than provisional.
+pub struct SyncStep {
+    pub phase: ScanPhase,
+    pub from: u64,
+    pub to: u64,
+    pub new_outputs: usize,
+    pub complete: bool,
+}
+
+/// Scan one batch in whichever region comes next, then advance the
+/// cursors. The single entry point for every syncing caller (TUI,
+/// headless session, agent) so they cannot disagree about the order.
+pub async fn sync_once(
+    lanes: &FetchLanes,
+    wallet: &mut OpenWallet,
+    tip: u64,
+    batch: u64,
+) -> Result<SyncStep, String> {
+    let plan = next_batch(wallet, tip, batch);
+    let fetched = fetch_batch(lanes, plan, tip).await?;
+    apply_batch(wallet, plan, fetched, tip)
+}
+
+/// A node that resets or times out `get_blocks.bin` is still a usable
+/// daemon. Those failures mean "this download shape is refused", not
+/// "the chain is unreachable". A hash mismatch is the opposite: the node
+/// answered, and the answer did not match the block.
+/// How long a bulk download may sit with no answer before the scan
+/// gives up on that shape and uses per-block JSON. A working node
+/// returns a 250-block chunk well inside this; a hung one used to
+/// hold the only lane until the transport's 30s timeout, then retry
+/// the same request.
+const BULK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// True when `err` means the node will not serve `get_blocks.bin`, so
+/// the scan should switch paths instead of waiting and retrying it.
+pub fn bulk_gave_up(err: &str) -> bool {
+    bulk_rejected(err)
+}
+
+fn bulk_rejected(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    !e.contains("is not")
+        && (e.contains("reset")
+            || e.contains("timeout")
+            || e.contains("timed out")
+            || e.contains("closed")
+            || e.contains("connection")
+            || e.contains("eof")
+            || e.contains("refused")
+            || e.contains("incomplete")
+            || e.contains("prunable"))
+}
+
+/// Fetch blocks `[from, to]` as scannable blocks.
+///
+/// Tries `get_blocks.bin` first. Any curated remote node is valid; one
+/// that rejects the bulk download is remembered on `bulk` and scanned
+/// with per-block JSON instead. Switching nodes builds a fresh
+/// [`FetchLanes`], which tries the bulk download again.
+async fn fetch_chunk(
+    daemon: &Daemon,
+    from: u64,
+    to: u64,
+    bulk: &AtomicBool,
+) -> Result<Vec<ScannableBlock>, String> {
+    if bulk.load(Ordering::Relaxed) {
+        // Drop the bulk attempt on the timeout. The caller rebuilds the
+        // lanes, so the half-read connection is not reused for the
+        // per-block fallback — one transport will not send the next
+        // request until this response is finished.
+        match tokio::time::timeout(BULK_WAIT, fetch_chunk_bin(daemon, from, to)).await {
+            Ok(Ok(blocks)) => return Ok(blocks),
+            Ok(Err(e)) if bulk_rejected(&e) => {
+                bulk.store(false, Ordering::Relaxed);
+                return Err(e);
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                bulk.store(false, Ordering::Relaxed);
+                return Err("bulk download timed out".to_string());
+            }
+        }
+    }
+    fetch_chunk_json(daemon, from, to).await
+}
+
+/// One `get_blocks.bin` response for `[from, to]`.
+///
+/// The library already falls back to JSON when the node sends an all-zero
+/// `prunable_hash`. A reset or a timeout surfaces as an error, which
+/// [`fetch_chunk`] turns into the explicit JSON path.
+async fn fetch_chunk_bin(
+    daemon: &Daemon,
+    from: u64,
+    to: u64,
+) -> Result<Vec<ScannableBlock>, String> {
+    let want = to - from + 1;
+    let raw = ProvidesUnvalidatedScannableBlocks::contiguous_scannable_blocks(
+        daemon,
+        from as usize..=to as usize,
+    )
+    .await
+    .map_err(|e| format!("blocks {from}-{to}: {e}"))?;
+    if raw.len() as u64 != want {
+        return Err(format!(
+            "blocks {from}-{to}: got {} instead of {want}",
+            raw.len()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(raw.len());
+    for (offset, got) in raw.into_iter().enumerate() {
+        let height = from + offset as u64;
+        if got.block.number() != height as usize {
+            return Err(format!(
+                "block {height}: daemon returned {}",
+                got.block.number()
+            ));
+        }
+        if got.transactions.len() != got.block.transactions.len() {
+            return Err(format!(
+                "block {height}: {} transactions for {} hashes",
+                got.transactions.len(),
+                got.block.transactions.len()
+            ));
+        }
+        let mut transactions = Vec::with_capacity(got.transactions.len());
+        for (hash, tx) in got.block.transactions.iter().copied().zip(got.transactions) {
+            let tx = tx.verify_as_possible(hash).map_err(|actual| {
+                format!(
+                    "block {height}: transaction {} is not {} at its position",
+                    hex::encode(actual),
+                    hex::encode(hash)
+                )
+            })?;
+            transactions.push(tx);
+        }
+        let first_index = match got.output_index_for_first_ringct_output {
+            Some(index) => Some(index),
+            None => anchor_index(daemon, &got.block, &transactions).await?,
+        };
+        out.push(ScannableBlock {
+            block: got.block,
+            transactions,
+            output_index_for_first_ringct_output: first_index,
+        });
+    }
+    Ok(out)
+}
+
+/// Per-block JSON fetch for a node that will not serve `get_blocks.bin`.
+///
+/// One request per block for the header, transactions batched, and a
+/// single output-index anchor for the chunk. Slower than the bulk path,
+/// and the way every remote node still scans.
+async fn fetch_chunk_json(
+    daemon: &Daemon,
+    from: u64,
+    to: u64,
+) -> Result<Vec<ScannableBlock>, String> {
+    const TX_BATCH: usize = 256;
+    let want = to - from + 1;
+    let blocks =
+        ProvidesUnvalidatedBlockchain::contiguous_blocks(daemon, from as usize..=to as usize)
+            .await
+            .map_err(|e| format!("blocks {from}-{to}: {e}"))?;
+    if blocks.len() as u64 != want {
+        return Err(format!(
+            "blocks {from}-{to}: got {} instead of {want}",
+            blocks.len()
+        ));
+    }
+
+    let hashes: Vec<[u8; 32]> = blocks
+        .iter()
+        .flat_map(|block| block.transactions.iter().copied())
+        .collect();
+    let mut fetched = Vec::with_capacity(hashes.len());
+    for window in hashes.chunks(TX_BATCH) {
+        let mut got = ProvidesUnvalidatedTransactions::pruned_transactions(daemon, window)
+            .await
+            .map_err(|e| format!("transactions {from}-{to}: {e}"))?;
+        fetched.append(&mut got);
+    }
+    let mut next_tx = fetched.into_iter();
+
+    let mut next_index: Option<u64> = None;
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let mut first_index = None;
+        let miner = block.miner_transaction();
+        advance_index(
+            daemon,
+            &mut next_index,
+            &mut first_index,
+            miner.hash(),
+            matches!(miner, Transaction::V1 { .. }),
+            miner.prefix().outputs.len(),
+        )
+        .await?;
+
+        let mut transactions = Vec::with_capacity(block.transactions.len());
+        for hash in block.transactions.clone() {
+            let Some(tx) = next_tx.next() else {
+                return Err(format!("block {}: transactions ran out", block.number()));
+            };
+            let is_v1 = matches!(tx.as_ref(), Transaction::V1 { .. });
+            let outputs = tx.as_ref().prefix().outputs.len();
+            let tx = tx.verify_as_possible(hash).map_err(|actual| {
+                format!(
+                    "block {}: transaction {} is not {} at its position",
+                    block.number(),
+                    hex::encode(actual),
+                    hex::encode(hash)
+                )
+            })?;
+            advance_index(
+                daemon,
+                &mut next_index,
+                &mut first_index,
+                hash,
+                is_v1,
+                outputs,
+            )
+            .await?;
+            transactions.push(tx);
+        }
+        out.push(ScannableBlock {
+            block,
+            transactions,
+            output_index_for_first_ringct_output: first_index,
+        });
+    }
+    Ok(out)
+}
+
+/// The RingCT output index for a block the bulk fetch did not anchor.
+///
+/// One `get_o_indexes` for the first RingCT transaction, then the output
+/// counts. Used only when `get_blocks.bin` omitted the index.
+async fn anchor_index(
+    daemon: &Daemon,
+    block: &monero_oxide::block::Block,
+    transactions: &[Transaction<monero_oxide::transaction::Pruned>],
+) -> Result<Option<u64>, String> {
+    let mut next = None;
+    let mut first = None;
+    let miner = block.miner_transaction();
+    advance_index(
+        daemon,
+        &mut next,
+        &mut first,
+        miner.hash(),
+        matches!(miner, Transaction::V1 { .. }),
+        miner.prefix().outputs.len(),
+    )
+    .await?;
+    for (hash, tx) in block.transactions.iter().copied().zip(transactions) {
+        if first.is_some() {
+            break;
+        }
+        advance_index(
+            daemon,
+            &mut next,
+            &mut first,
+            hash,
+            matches!(tx, Transaction::V1 { .. }),
+            tx.prefix().outputs.len(),
+        )
+        .await?;
+    }
+    Ok(first)
+}
+
+/// Advance the running RingCT output index past one transaction, asking
+/// the daemon for the absolute index the first time it is needed and
+/// deriving every later one from the output counts.
+async fn advance_index(
+    daemon: &Daemon,
+    next: &mut Option<u64>,
+    first: &mut Option<u64>,
+    hash: [u8; 32],
+    is_v1: bool,
+    outputs: usize,
+) -> Result<(), String> {
+    if is_v1 {
+        return Ok(());
+    }
+    if next.is_none() && outputs > 0 {
+        let indexes = ProvidesUnvalidatedOutputs::output_indexes(daemon, hash)
+            .await
+            .map_err(|e| format!("output indexes {}: {e}", hex::encode(hash)))?;
+        if indexes.len() != outputs {
+            return Err(format!(
+                "transaction {} has {outputs} outputs but the daemon returned {}",
+                hex::encode(hash),
+                indexes.len()
+            ));
+        }
+        *next = Some(indexes[0]);
+    }
+    *first = first.or(*next);
+    if let Some(n) = next {
+        let outputs = u64::try_from(outputs).map_err(|_| "too many outputs".to_string())?;
+        *n = n
+            .checked_add(outputs)
+            .ok_or_else(|| "output index overflowed u64".to_string())?;
+    }
+    Ok(())
+}
+
+/// Apply one fetched block: detect spends, scan for our outputs, ingest.
+fn scan_block(
+    wallet: &mut OpenWallet,
+    block: ScannableBlock,
+    height: u64,
+) -> Result<usize, String> {
+    // Collect key images to detect our spends (miner tx only creates
+    // coins, so only non-miner transactions can spend).
+    let mut images = vec![];
+    for tx in block.transactions.iter() {
+        for input in tx.prefix().inputs.iter() {
+            if let Input::ToKey { key_image, .. } = input {
+                images.push(key_image.to_bytes());
+            }
+        }
+    }
+    if !images.is_empty() {
+        wallet.mark_spent_images(&images, height);
+    }
+    let found: Vec<(WalletOutput, u64)> = wallet
+        .scanner
+        .scan(block)
+        .map_err(|e| format!("scan {height}: {e}"))?
+        .ignore_additional_timelock()
+        .into_iter()
+        .map(|o| (o, height))
+        .collect();
+    let count = found.len();
+    wallet.ingest(found);
+    Ok(count)
 }
 
 // --- sending ------------------------------------------------------------
@@ -332,6 +1448,12 @@ pub async fn build_and_send(
     amount: u64,
     tip: u64,
 ) -> Result<SendResult, String> {
+    // Spending against a provisional balance is how a wallet signs an
+    // input set that misses an old output: the send fails on the daemon,
+    // or the change looks wrong afterwards. Wait for the backfill.
+    if wallet.is_partial() {
+        return Err("wallet is still backfilling history — wait for it to finish".to_string());
+    }
     let mut candidates: Vec<usize> = wallet
         .outputs
         .iter()
@@ -360,10 +1482,9 @@ pub async fn build_and_send(
         let mut inputs = Vec::with_capacity(idxs.len());
         for &i in idxs {
             let out = wallet.outputs[i].output.clone();
-            let with_decoys =
-                OutputWithDecoys::new(&mut rng, daemon, RING_LEN, tip as usize, out)
-                    .await
-                    .map_err(|e| format!("decoys: {e}"))?;
+            let with_decoys = OutputWithDecoys::new(&mut rng, daemon, RING_LEN, tip as usize, out)
+                .await
+                .map_err(|e| format!("decoys: {e}"))?;
             inputs.push(with_decoys);
         }
         let change = Change::new(pair.clone(), None);
@@ -519,6 +1640,19 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
         put_u64(&mut p, h.label.len() as u64);
         p.extend_from_slice(h.label.as_bytes());
     }
+    // A pending restore hint rides after the history as a length-prefixed
+    // string. Files written before it existed just end here, so no magic
+    // bump and old wallets still open.
+    put_u64(&mut p, wallet.start_hint.len() as u64);
+    p.extend_from_slice(wallet.start_hint.as_bytes());
+    // Then the "start at the tip once one is known" flag, one byte. Same
+    // reasoning as the hint: a file that ends earlier is simply older.
+    p.push(wallet.start_at_tip as u8);
+    // Then the near-tip pass, two heights (0/0 = none). A fast region is
+    // never at height 0 — one is only opened above `restore_height`.
+    let (lo, done) = wallet.fast.map_or((0, 0), |f| (f.lo, f.done));
+    put_u64(&mut p, lo);
+    put_u64(&mut p, done);
 
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
@@ -665,6 +1799,24 @@ pub fn open(
             label,
         });
     }
+    let mut start_hint = String::new();
+    let mut start_at_tip = false;
+    if pos < pt.len() {
+        let hlen = get_u64(&pt, &mut pos)? as usize;
+        if pos + hlen <= pt.len() {
+            start_hint = String::from_utf8_lossy(&pt[pos..pos + hlen]).into_owned();
+            pos += hlen;
+            start_at_tip = pos < pt.len() && pt[pos] != 0;
+            pos += 1;
+        }
+    }
+    let fast = if pos + 16 <= pt.len() {
+        let lo = get_u64(&pt, &mut pos)?;
+        let done = get_u64(&pt, &mut pos)?;
+        (lo > 0).then_some(FastScan { lo, done })
+    } else {
+        None
+    };
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
     wallet.scanned = scanned;
@@ -676,9 +1828,66 @@ pub fn open(
     wallet.outputs = outputs;
     wallet.seen_keys = seen_keys;
     wallet.history = history;
+    wallet.start_hint = start_hint;
+    wallet.start_at_tip = start_at_tip;
+    wallet.fast = fast;
     wallet.file = path.to_path_buf();
     wallet.password = Zeroizing::new(password.to_string());
     Ok(wallet)
+}
+
+/// Open a wallet and hold an exclusive lock on it for as long as the
+/// handle lives.
+///
+/// A terminal that dies (a GPU reset took Warp out on this machine) can
+/// leave an invisible scanner running. Without the lock the next launch
+/// writes the same wallet file from two processes and the later save
+/// wins, which rolls the scan back. The lock is advisory, released by
+/// the kernel when the process exits however it exits.
+pub fn open_locked(
+    path: &Path,
+    password: &str,
+    address_check: Option<Network>,
+) -> Result<OpenWallet, String> {
+    let lock = lock_wallet(path)?;
+    let mut wallet = open(path, password, address_check)?;
+    wallet.lock = Some(lock);
+    Ok(wallet)
+}
+
+/// Take `<wallet>.lock`. A stale pid in the file does not matter: the
+/// lock itself is what is checked, and the kernel drops it on exit.
+fn lock_wallet(path: &Path) -> Result<std::fs::File, String> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let lock_path = PathBuf::from(name);
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => {
+            let pid = std::fs::read_to_string(&lock_path).unwrap_or_default();
+            let pid = pid.trim();
+            if pid.is_empty() {
+                "wallet is open in another xmrtui process".to_string()
+            } else {
+                format!("wallet is open in another xmrtui process (pid {pid})")
+            }
+        }
+        std::fs::TryLockError::Error(e) => {
+            format!("lock {}: {e}", lock_path.display())
+        }
+    })?;
+    // Best effort, for the message above on the next launch.
+    let _ = std::fs::write(&lock_path, std::process::id().to_string());
+    Ok(file)
 }
 
 // --- amount helpers -----------------------------------------------------
@@ -734,14 +1943,21 @@ pub fn format_xmr_short(pico: u64) -> String {
         return "0".to_string();
     }
     let s = format_xmr(pico);
-    s.trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 // ponytail: runnable checks for the money paths (amounts, seeds).
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reset_is_a_rejected_bulk_download_a_bad_hash_is_not() {
+        assert!(super::bulk_rejected("connection reset by peer"));
+        assert!(super::bulk_rejected("timeout reached"));
+        assert!(!super::bulk_rejected(
+            "block 12: transaction aa is not bb at its position"
+        ));
+    }
+
     use super::*;
     #[test]
     fn money_round_trip() {
@@ -756,20 +1972,83 @@ mod tests {
     }
 
     /// wallet2-compatible vector from monero-seed's own test suite
-    /// (English, 24 words, no checksum word).
+    /// (English, 25 words including the checksum).
     const VECTOR_WORDS: &str = "washing thirsty occur lectures tuesday fainted toxic adapt \
         abnormal memoir nylon mostly building shrugged online ember northern \
         ruby woes dauntless boil family illness inroads northern";
-    const VECTOR_SPEND: &str =
-        "c0af65c0dd837e666b9d0dfed62745f4df35aed7ea619b2798a709f0fe545403";
-    const VECTOR_VIEW: &str =
-        "513ba91c538a5a9069e0094de90e927c0cd147fa10428ce3ac1afd49f63e3b01";
+    const VECTOR_SPEND: &str = "c0af65c0dd837e666b9d0dfed62745f4df35aed7ea619b2798a709f0fe545403";
+    const VECTOR_VIEW: &str = "513ba91c538a5a9069e0094de90e927c0cd147fa10428ce3ac1afd49f63e3b01";
+    /// Independently derived from the keys above (ed25519 + Keccak +
+    /// Monero base58), so a drift in derivation or address encoding fails
+    /// here instead of producing a wallet nobody can send to.
+    const VECTOR_ADDRESS: &str =
+        "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY";
 
     #[test]
     fn mnemonic_vector_matches_wallet2() {
         let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
         assert_eq!(hex::encode(keys.spend.to_bytes()), VECTOR_SPEND);
         assert_eq!(hex::encode(keys.view.to_bytes()), VECTOR_VIEW);
+        assert_eq!(keys.main_address(Network::Mainnet), VECTOR_ADDRESS);
+    }
+
+    #[test]
+    fn restore_without_checksum_word_matches_full_seed() {
+        let words: Vec<&str> = VECTOR_WORDS.split_whitespace().collect();
+        let full = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let short = Keys::from_seed_words(&words[..24].join(" ")).unwrap();
+        assert_eq!(full.spend.to_bytes(), short.spend.to_bytes());
+        assert_eq!(full.view.to_bytes(), short.view.to_bytes());
+        assert_eq!(
+            short.main_address(Network::Mainnet),
+            VECTOR_ADDRESS,
+            "dropping the checksum word must not change the wallet"
+        );
+    }
+
+    #[test]
+    fn restore_accepts_pasted_formatting() {
+        // A seed copied out of a chat window comes wrapped, up-cased, or
+        // with stray zero-width characters. All are the same wallet.
+        let words: Vec<&str> = VECTOR_WORDS.split_whitespace().collect();
+        let wrapped = words
+            .chunks(6)
+            .map(|line| line.join("  "))
+            .collect::<Vec<_>>()
+            .join("\n\t");
+        let upcased = wrapped.to_uppercase();
+        let dirty = format!("\u{feff} {} \u{200b}", wrapped.replace(' ', " \u{200b}"));
+        for input in [wrapped, upcased, dirty] {
+            let keys = Keys::from_seed_words(&input).unwrap();
+            assert_eq!(keys.main_address(Network::Mainnet), VECTOR_ADDRESS);
+        }
+    }
+
+    /// One non-English vector per script shape: German words are
+    /// capitalised (lowercasing must not be required) and Chinese has no
+    /// ASCII at all. Both come from monero-seed's wallet2 vectors.
+    #[test]
+    fn restore_non_english_seeds() {
+        let german = "Kaliber Gabelung Tapir Liveband Favorit Specht Enklave Nabel \
+            Jupiter Foliant Chronik nisten löten Vase Aussage Rekord \
+            Yeti Gesetz Eleganz Alraune Künstler Almweide Jahr Kastanie Almweide";
+        let chinese = "摇 曲 艺 武 滴 然 效 似 赏 式 祥 歌 买 疑 小 碧 堆 博 键 房 鲜 悲 付 喷 武";
+        for (words, spend, view) in [
+            (
+                german,
+                "79801b7a1b9796856e2397d862a113862e1fdc289a205e79d8d70995b276db06",
+                "99f0ec556643bd9c038a4ed86edcb9c6c16032c4622ed2e000299d527a792701",
+            ),
+            (
+                chinese,
+                "a5e4fff1706ef9212993a69f246f5c95ad6d84371692d63e9bb0ea112a58340d",
+                "1176c43ce541477ea2f3ef0b49b25112b084e26b8a843e1304ac4677b74cdf02",
+            ),
+        ] {
+            let keys = Keys::from_seed_words(words).unwrap();
+            assert_eq!(hex::encode(keys.spend.to_bytes()), spend);
+            assert_eq!(hex::encode(keys.view.to_bytes()), view);
+        }
     }
 
     #[test]
@@ -791,10 +2070,7 @@ mod tests {
         // is only checked when present.
         assert!(Keys::from_seed_words(&words[..24].join(" ")).is_ok());
         assert!(Keys::from_seed_words(&words[..23].join(" ")).is_err());
-        assert!(Keys::from_seed_words(
-            &format!("{} extra", VECTOR_WORDS)
-        )
-        .is_err());
+        assert!(Keys::from_seed_words(&format!("{} extra", VECTOR_WORDS)).is_err());
         assert!(Keys::from_seed_words("").is_err());
         assert!(Keys::from_seed_words("not a seed at all").is_err());
     }
@@ -825,6 +2101,421 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One live process per wallet file: a terminal that dies must not
+    /// leave an invisible scanner fighting the next launch over the same
+    /// checkpoint.
+    #[test]
+    fn one_live_process_per_wallet_file() {
+        let dir = tmp_dir("lock");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 0);
+        w.file = dir.join("held.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        save(&w).expect("save");
+        let first = open_locked(&w.file, "pw", None).expect("first holder");
+        let err = match open_locked(&w.file, "pw", None) {
+            Ok(_) => panic!("a second handle must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.contains("another xmrtui process"), "{err}");
+        assert!(
+            err.contains(&std::process::id().to_string()),
+            "names the holder: {err}"
+        );
+        drop(first);
+        open_locked(&w.file, "pw", None).expect("released with the holder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "xmrtui-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    /// The restore field takes what a person actually knows. A height is
+    /// usable immediately; a date or txid is only a hint until a daemon
+    /// answers, and neither may be mistaken for the other.
+    #[test]
+    fn restore_field_parses_height_date_and_txid() {
+        assert_eq!(
+            parse_restore_start(" 3100000 "),
+            Ok(RestoreStart::Height(3_100_000))
+        );
+        assert_eq!(parse_restore_start("0"), Ok(RestoreStart::Height(0)));
+        assert_eq!(
+            parse_restore_start("2021-05-04"),
+            Ok(RestoreStart::Hint(StartHint::Date(1_620_086_400)))
+        );
+        assert_eq!(
+            parse_restore_start("2021/05/04"),
+            parse_restore_start("2021-05-04")
+        );
+        let txid = "ab".repeat(32);
+        assert_eq!(
+            parse_restore_start(&txid),
+            Ok(RestoreStart::Hint(StartHint::Txid([0xab; 32])))
+        );
+        // Hex case is not a different transaction.
+        assert_eq!(
+            parse_restore_start(&txid.to_uppercase()),
+            parse_restore_start(&txid)
+        );
+        for bad in ["", "soon", "2021-02-30", "2021-13-01", "1860-01-01", "12ab"] {
+            assert!(parse_restore_start(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn date_to_unix_is_utc_midnight() {
+        assert_eq!(date_to_unix("1970-01-01"), Some(0));
+        assert_eq!(date_to_unix("2000-01-01"), Some(946_684_800));
+        assert_eq!(date_to_unix("2024-02-29"), Some(1_709_164_800));
+        assert_eq!(date_to_unix("2023-02-29"), None, "2023 is not a leap year");
+        assert_eq!(date_to_unix("2021-05"), Some(1_619_827_200), "01 May");
+        assert_eq!(date_to_unix("2021"), Some(1_609_459_200), "01 Jan");
+    }
+
+    /// The index is the only free source: it must keep the earliest
+    /// receive, stay per-address, and not be poisoned by a bad line.
+    #[test]
+    fn restore_index_remembers_the_earliest_receive() {
+        let dir = tmp_dir("index");
+        let path = dir.join("restore-index");
+        let a = VECTOR_ADDRESS;
+        let b = "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A";
+        assert_eq!(indexed_restore_height_in(&path, a), None, "no index yet");
+        remember_restore_height_in(&path, a, 2_500_000).expect("write index");
+        assert_eq!(indexed_restore_height_in(&path, a), Some(2_500_000));
+        // A later receive must never move the start forward...
+        remember_restore_height_in(&path, a, 2_600_000).expect("merge");
+        assert_eq!(indexed_restore_height_in(&path, a), Some(2_500_000));
+        // ...but an earlier one is new information.
+        remember_restore_height_in(&path, a, 2_400_000).expect("merge");
+        assert_eq!(indexed_restore_height_in(&path, a), Some(2_400_000));
+        assert_eq!(indexed_restore_height_in(&path, b), None, "per address");
+        remember_restore_height_in(&path, b, 1_000_000).expect("write index");
+        // A hand-edited or truncated line must not hide the valid ones.
+        let body = std::fs::read_to_string(&path).expect("read index");
+        std::fs::write(&path, format!("garbage\nzzzz 1_000\n{body}")).expect("corrupt index");
+        assert_eq!(indexed_restore_height_in(&path, a), Some(2_400_000));
+        assert_eq!(indexed_restore_height_in(&path, b), Some(1_000_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wallet restored by date or txid is saved before any daemon is
+    /// reachable, so the hint has to survive the file and clear once the
+    /// height is known.
+    #[test]
+    fn pending_restore_hint_survives_save_open() {
+        let dir = tmp_dir("hint");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Mainnet, 0);
+        w.file = dir.join("hinted.xmrw");
+        w.password = Zeroizing::new("hint-pw".to_string());
+        w.start_hint = "2021-05-04".to_string();
+        save(&w).expect("save hinted wallet");
+        let mut opened = open(&w.file, "hint-pw", None).expect("open hinted wallet");
+        assert_eq!(opened.start_hint, "2021-05-04");
+        assert_eq!(opened.scanned, 0, "no height until the daemon answers");
+        opened.start_hint.clear();
+        opened.restore_height = 1_620_000;
+        opened.scanned = 1_620_000;
+        save(&opened).expect("save resolved wallet");
+        let reopened = open(&opened.file, "hint-pw", None).expect("reopen");
+        assert_eq!(reopened.start_hint, "");
+        assert_eq!(reopened.restore_height, 1_620_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wallet generated here has nothing to find in any block that
+    /// already exists, and no tip exists to compare against before a
+    /// daemon answers. Both halves have to survive the file, or the first
+    /// scan quietly starts at genesis again.
+    #[test]
+    fn new_wallet_starts_at_tip_not_genesis() {
+        let w = OpenWallet::new_at_tip(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Mainnet,
+            3_000_000,
+        );
+        assert_eq!(w.restore_height, 3_000_001, "first block after the tip");
+        assert_eq!(w.scanned, 3_000_001, "nothing to scan yet");
+        assert!(!w.start_at_tip, "the height is already known");
+
+        let dir = tmp_dir("newtip");
+        let mut w = OpenWallet::new_at_tip(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Mainnet,
+            0,
+        );
+        assert!(
+            w.start_at_tip,
+            "no tip yet: the intent travels with the file"
+        );
+        assert_eq!(w.scanned, 0);
+        w.file = dir.join("fresh.xmrw");
+        w.password = Zeroizing::new("fresh-pw".to_string());
+        save(&w).expect("save fresh wallet");
+        let mut opened = open(&w.file, "fresh-pw", None).expect("open fresh wallet");
+        assert!(opened.start_at_tip, "flag survives the file");
+        // Applied at first connect, then never again.
+        opened.restore_height = 3_000_001;
+        opened.scanned = 3_000_001;
+        opened.start_at_tip = false;
+        save(&opened).expect("save applied wallet");
+        let reopened = open(&opened.file, "fresh-pw", None).expect("reopen");
+        assert!(!reopened.start_at_tip, "cleared once applied");
+        assert_eq!(reopened.restore_height, 3_000_001);
+        assert_eq!(reopened.scanned, 3_000_001);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Drive the planner the way `sync_once` does, without a daemon:
+    /// returns the ranges scanned, in order, and the final state.
+    fn drive(
+        restore: u64,
+        tip: u64,
+        batch: u64,
+    ) -> (Vec<(ScanPhase, u64, u64)>, u64, Option<FastScan>) {
+        let (mut scanned, mut fast) = (restore, None);
+        let mut done = vec![];
+        for _ in 0..1_000_000 {
+            let plan = scan_plan(restore, scanned, fast, tip, batch);
+            let to = plan.from + plan.count;
+            if plan.count > 0 {
+                done.push((plan.phase, plan.from, to));
+            }
+            let (nf, ns) = apply_scan(plan.fast, scanned, plan.phase, to);
+            fast = nf;
+            scanned = ns;
+            if fast.is_none() && scanned > tip {
+                break;
+            }
+        }
+        (done, scanned, fast)
+    }
+
+    /// The whole point: a restore with no birthday looks near the tip
+    /// first, so a recent deposit shows up in seconds instead of days.
+    #[test]
+    fn two_phase_scan_starts_in_the_recent_window() {
+        let tip = 3_000_000;
+        let plan = scan_plan(0, 0, None, tip, 25);
+        let lo = tip - FAST_WINDOW;
+        assert_eq!(plan.phase, ScanPhase::Recent);
+        assert_eq!(plan.fast, Some(FastScan { lo, done: lo }));
+        assert_eq!((plan.from, plan.count), (lo, 25));
+        // Provisional until the two regions meet: the balance may be
+        // missing old outputs, and their spends cannot be matched yet.
+        let (fast, scanned) = apply_scan(plan.fast, 0, plan.phase, lo + 25);
+        assert!(fast.is_some_and(|f| scanned < f.lo));
+    }
+
+    /// Every block from the restore height to the tip is scanned exactly
+    /// once: the window is not a shortcut that leaves a hole behind.
+    #[test]
+    fn two_phase_scan_covers_the_chain_once() {
+        let (restore, tip, batch) = (1_000u64, 60_000u64, 7u64);
+        let (steps, scanned, fast) = drive(restore, tip, batch);
+        assert!(fast.is_none(), "the window is joined at the end");
+        assert_eq!(scanned, tip + 1);
+
+        let mut covered = vec![0u32; (tip + 1 - restore) as usize];
+        for (phase, from, to) in &steps {
+            assert!(
+                from >= &restore && to <= &(tip + 1),
+                "{phase:?} {from}..{to} out of range"
+            );
+            for h in *from..*to {
+                covered[(h - restore) as usize] += 1;
+            }
+        }
+        assert!(
+            covered.iter().all(|&n| n == 1),
+            "a block was skipped or rescanned"
+        );
+
+        // The window is filled before the backfill touches the gap.
+        let first_backfill = steps
+            .iter()
+            .position(|(p, _, _)| *p == ScanPhase::Backfill)
+            .expect("a backfill happens");
+        let window = tip - FAST_WINDOW;
+        assert!(steps[..first_backfill]
+            .iter()
+            .all(|(_, _, to)| *to <= tip + 1));
+        assert!(steps[first_backfill..]
+            .iter()
+            .all(|(_, from, _)| *from >= restore));
+        assert!(steps[..first_backfill]
+            .iter()
+            .any(|(_, from, _)| *from >= window));
+    }
+
+    /// A wallet generated here starts after the tip, so there is no gap
+    /// to skip and the scan stays a single cursor.
+    #[test]
+    fn new_wallet_at_tip_has_no_two_phase() {
+        let tip = 3_000_000;
+        let plan = scan_plan(tip + 1, tip + 1, None, tip, 25);
+        assert_eq!(plan.phase, ScanPhase::Plain);
+        assert_eq!(plan.fast, None);
+        assert_eq!(plan.count, 0, "nothing at or below the tip can be ours");
+    }
+
+    /// A cursor already inside the window must not be dragged backwards
+    /// to rescan it: an older wallet catching up after a year offline.
+    #[test]
+    fn cursor_inside_the_window_is_not_rescanned() {
+        let tip = 3_000_000;
+        let scanned = tip - 1_000;
+        let plan = scan_plan(0, scanned, None, tip, 25);
+        assert_eq!(plan.phase, ScanPhase::Plain);
+        assert_eq!(plan.from, scanned);
+    }
+
+    /// The near-tip pass, the gap and the join all survive the file, so
+    /// quitting mid-backfill resumes instead of restarting.
+    #[test]
+    fn two_phase_state_survives_the_file() {
+        let dir = tmp_dir("twophase");
+        let mut w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Mainnet,
+            0,
+        );
+        w.scanned = 40_000;
+        w.fast = Some(FastScan {
+            lo: 2_950_000,
+            done: 2_951_200,
+        });
+        assert!(w.is_partial());
+        // The window is still short of the tip, so it is topped up first.
+        assert_eq!(w.phase(3_000_000), ScanPhase::Recent);
+        assert_eq!(w.scan_progress(3_000_000), (41_200, 3_000_001));
+        assert_eq!(w.phase_progress(3_000_000), (1_200, 50_001));
+        w.fast = Some(FastScan {
+            lo: 2_950_000,
+            done: 3_000_001,
+        });
+        assert_eq!(w.phase(3_000_000), ScanPhase::Backfill);
+        assert_eq!(w.phase_progress(3_000_000), (40_000, 2_950_000));
+        w.file = dir.join("partial.xmrw");
+        w.password = Zeroizing::new("partial-pw".to_string());
+        save(&w).expect("save");
+
+        let opened = open(&w.file, "partial-pw", None).expect("open");
+        assert_eq!(opened.fast, w.fast);
+        assert_eq!(opened.scanned, 40_000);
+        assert!(opened.is_partial());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The timestamp search is where a silently-late answer would hide
+    /// funds, so pin it against a synthetic 120s-block chain.
+    #[tokio::test]
+    async fn height_search_finds_first_block_at_or_after_timestamp() {
+        const GENESIS: u64 = 1_600_000_000;
+        const TIP: u64 = 1_000;
+        for target in [0u64, 1, 5, 119, 120, 121, 601, 120_000] {
+            let want = if target <= GENESIS {
+                0
+            } else {
+                (target - GENESIS).div_ceil(120)
+            };
+            let got = search_height(TIP, target, |h| async move {
+                Ok::<u64, String>(GENESIS + h * 120)
+            })
+            .await
+            .unwrap();
+            assert_eq!(got, want.min(TIP), "timestamp {target}");
+        }
+    }
+
+    /// Live: both daemon-backed sources against real chain data. A height
+    /// from a timestamp must land on that block (or the one before it,
+    /// same-second blocks), and a txid must come back with its own block.
+    #[tokio::test]
+    #[ignore]
+    async fn live_restore_height_sources() {
+        use monero_wallet::interface::{ProvidesBlockchainMeta, ProvidesUnvalidatedBlockchain};
+        use std::time::Duration;
+        let mut daemon = None;
+        let mut url = String::new();
+        for r in crate::nodes::for_network_idx(0) {
+            if r.label == "localhost" {
+                continue;
+            }
+            let candidate = r.url();
+            if let Ok(Ok(d)) = tokio::time::timeout(
+                Duration::from_secs(10),
+                SimpleRequestTransport::new(candidate.clone()),
+            )
+            .await
+            {
+                daemon = Some(d);
+                url = candidate;
+                break;
+            }
+        }
+        let daemon = daemon.expect("no reachable node");
+        let tip = daemon.latest_block_number().await.expect("tip") as u64;
+        let probe = tip.saturating_sub(1_000);
+        let block = ProvidesUnvalidatedBlockchain::block_by_number(&daemon, probe as usize)
+            .await
+            .expect("block");
+        let ts = block.header.timestamp;
+        let h = height_for_timestamp(&url, tip, ts).await.expect("height");
+        assert!(
+            h <= probe && probe - h < 5,
+            "{url}: timestamp {ts} -> {h}, block {probe}"
+        );
+        match block.transactions.first() {
+            Some(txid) => {
+                let got = height_of_transaction(&url, &hex::encode(txid))
+                    .await
+                    .expect("txid height");
+                assert_eq!(got, probe, "{url}: txid in block {probe}");
+                println!("OK   {url} ts {ts} -> {h}, txid -> {got}");
+            }
+            None => println!("SKIP {url}: block {probe} has no non-miner tx"),
+        }
+
+        // The whole hint path as the UI drives it: a date typed at restore
+        // time, saved before any daemon exists, then resolved after the
+        // wallet is reopened — the height must land in 2021.
+        let dir = tmp_dir("live-hint");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Mainnet, 0);
+        w.file = dir.join("hinted.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        w.start_hint = "2021-05-04".to_string();
+        save(&w).expect("save hinted");
+        let mut w = open(&w.file, "pw", Some(Network::Mainnet)).expect("open hinted");
+        assert_eq!(w.scanned, 0);
+        let h = resolve_restore_start(&url, &w.start_hint, tip)
+            .await
+            .expect("resolve date");
+        assert!(
+            (2_300_000..2_400_000).contains(&h),
+            "{url}: 2021-05-04 -> {h}"
+        );
+        w.restore_height = h;
+        w.scanned = h;
+        w.start_hint.clear();
+        save(&w).expect("save resolved");
+        let again = open(&w.file, "pw", None).expect("reopen");
+        assert_eq!(again.scanned, h);
+        assert!(again.start_hint.is_empty(), "hint must clear once resolved");
+        println!("OK   {url} 2021-05-04 -> {h} (saved, reopened)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Live health map of every curated remote: transport, tip, and the
     /// exact block-fetch step `scan_batch` starts with. Run explicitly:
     /// `cargo test -p xmrtui-core -- --ignored live_ --nocapture`.
@@ -832,7 +2523,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_scannable_block_probe() {
-        use monero_wallet::interface::ProvidesBlockchainMeta;
+        use monero_wallet::interface::{ProvidesBlockchainMeta, ProvidesUnvalidatedBlockchain};
         use std::time::Duration;
         for r in crate::nodes::for_network_idx(0) {
             if r.label == "localhost" {
@@ -850,10 +2541,12 @@ mod tests {
                     .latest_block_number()
                     .await
                     .map_err(|e| format!("tip: {e:?}"))? as u64;
-                let block = daemon
-                    .scannable_block_by_number(tip.saturating_sub(2) as usize)
-                    .await
-                    .map_err(|e| format!("block: {e:?}"))?;
+                let block = ProvidesUnvalidatedBlockchain::block_by_number(
+                    &daemon,
+                    tip.saturating_sub(2) as usize,
+                )
+                .await
+                .map_err(|e| format!("block: {e:?}"))?;
                 Ok::<_, String>((tip, block.transactions.len()))
             };
             match tokio::time::timeout(Duration::from_secs(15), one).await {
@@ -865,7 +2558,7 @@ mod tests {
     }
 
     /// Live end-to-end scan: fresh wallet near the tip, one real
-    /// `scan_batch` (the exact call `scan_loop` makes), assert the scan
+    /// `sync_once` (the exact call `scan_loop` makes), assert the scan
     /// position advances. Run explicitly with `-- --ignored live_`.
     #[tokio::test]
     #[ignore]
@@ -874,30 +2567,92 @@ mod tests {
         use std::time::Duration;
         let url = "http://xmr-node.cakewallet.com:18081".to_string();
         let daemon =
-            SimpleRequestTransport::with_custom_timeout(url, Duration::from_secs(10))
+            SimpleRequestTransport::with_custom_timeout(url.clone(), Duration::from_secs(10))
                 .await
                 .expect("transport");
         let tip = daemon.latest_block_number().await.expect("tip") as u64;
         let (keys, _) = Keys::generate_mnemonic();
         let mut w = OpenWallet::new(keys, Network::Mainnet, tip.saturating_sub(12));
-        let from = w.scanned;
-        let batch = tokio::time::timeout(
-            Duration::from_secs(120),
-            scan_batch(&daemon, &mut w, from, 10),
+        let lanes = FetchLanes::connect(&url, daemon.clone(), FETCH_LANES - 1).await;
+        let step =
+            tokio::time::timeout(Duration::from_secs(120), sync_once(&lanes, &mut w, tip, 10))
+                .await
+                .expect("batch timeout")
+                .expect("sync_once");
+        assert!(w.scanned >= tip.saturating_sub(2), "scanned {}", w.scanned);
+        assert!(!w.is_partial(), "a 12-block catch-up needs no window");
+        println!("scanned to {} (+{} outputs)", step.to, step.new_outputs);
+    }
+
+    /// Live: the RingCT output index we advance ourselves must match what
+    /// the daemon reports per block, or scanned outputs are stored at the
+    /// wrong place on the chain. Run explicitly with
+    /// `cargo test -p xmrtui-core -- --ignored live_output_index --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_output_index_matches_daemon() {
+        use monero_wallet::interface::ProvidesBlockchainMeta;
+        use std::time::Duration;
+        let url = "http://xmr-node.cakewallet.com:18081".to_string();
+        let daemon =
+            SimpleRequestTransport::with_custom_timeout(url.clone(), Duration::from_secs(15))
+                .await
+                .expect("transport");
+        let tip = daemon.latest_block_number().await.expect("tip") as u64;
+        let from = tip.saturating_sub(15);
+        let blocks = fetch_chunk(
+            &daemon,
+            from,
+            tip,
+            &std::sync::atomic::AtomicBool::new(true),
         )
         .await
-        .expect("batch timeout")
-        .expect("scan_batch");
-        assert!(w.scanned >= tip.saturating_sub(2), "scanned {}", w.scanned);
-        println!("scanned to {} (+{} outputs)", batch.to_height, batch.new_outputs);
+        .expect("chunk");
+        assert_eq!(blocks.len() as u64, tip - from + 1);
+        for (i, scannable) in blocks.iter().enumerate() {
+            // Ask the daemon directly for the block's first RingCT output:
+            // the miner transaction, then the block's transactions in order.
+            let miner = scannable.block.miner_transaction();
+            let miner_is_ringct = !matches!(miner, Transaction::V1 { .. });
+            let mut expected = None;
+            if miner_is_ringct && !miner.prefix().outputs.is_empty() {
+                expected = Some(
+                    ProvidesUnvalidatedOutputs::output_indexes(&daemon, miner.hash())
+                        .await
+                        .expect("miner indexes")[0],
+                );
+            } else {
+                for (hash, tx) in scannable
+                    .block
+                    .transactions
+                    .iter()
+                    .zip(&scannable.transactions)
+                {
+                    if matches!(tx, Transaction::V1 { .. }) || tx.prefix().outputs.is_empty() {
+                        continue;
+                    }
+                    expected = Some(
+                        ProvidesUnvalidatedOutputs::output_indexes(&daemon, *hash)
+                            .await
+                            .expect("indexes")[0],
+                    );
+                    break;
+                }
+            }
+            assert_eq!(
+                scannable.output_index_for_first_ringct_output,
+                expected,
+                "block {} of {} ({from}..={tip}, position {i})",
+                scannable.block.number(),
+                tip + 1
+            );
+        }
+        println!("OK   {url} {from}..={tip}: derived indexes match get_o_indexes");
     }
 
     #[test]
     fn list_wallets_sorted_xmrw_only() {
-        let dir = std::env::temp_dir().join(format!(
-            "xmrtui-list-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("xmrtui-list-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // Missing directory is empty, not an error.
         assert!(list_wallets_in(&dir).is_empty());
@@ -912,9 +2667,14 @@ mod tests {
     #[test]
     fn mnemonic_bad_checksum_rejected() {
         let (_, words) = Keys::generate_mnemonic();
-        // Swap two words: checksum (bound to order) must fail.
+        // Swap two distinct words: checksum (bound to order) must fail.
+        // A repeated word would make this a no-op and the seed valid.
         let mut w: Vec<&str> = words.split_whitespace().collect();
-        w.swap(0, 1);
+        let i = w
+            .iter()
+            .position(|word| *word != w[0])
+            .expect("distinct words");
+        w.swap(0, i);
         assert!(Keys::from_seed_words(&w.join(" ")).is_err());
     }
 }

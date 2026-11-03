@@ -25,8 +25,15 @@ pub struct DaemonState {
     pub height: u64,
     pub scanned: u64,
     pub synced: bool,
+    /// A near-tip pass is done but the older history is still being
+    /// filled in: `scanned` is not the whole story yet.
+    pub partial: bool,
     pub status: ConnStatus,
     pub error: String,
+    /// Timing of the last scan batch (fetch/apply split, blocks per
+    /// second). Empty until a batch has run; shown on `/debug` so a slow
+    /// sync can be diagnosed without a profiler.
+    pub stats: String,
 }
 
 impl DaemonState {

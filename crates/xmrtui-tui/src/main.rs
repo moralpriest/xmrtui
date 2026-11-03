@@ -1,39 +1,57 @@
 mod cmd;
 mod daemon;
-mod theme;
-mod tui;
 #[cfg(test)]
 mod render_tests;
+mod theme;
+mod tui;
 
 // The wallet, daemon transport, curated node list and swap client are
 // UI-free and live in `xmrtui-core`, so the MCP server shares them
 // rather than a second copy.
-use xmrtui_core::{nodes, swap, wallet};
 #[cfg(feature = "local-node")]
 use xmrtui_core::local;
+use xmrtui_core::{nodes, swap, wallet};
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::*,
 };
 use ratatui::prelude::*;
 use std::{
     io::{self, Write},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
 
 use monero_address::Network;
 use monero_simple_request_rpc::SimpleRequestTransport;
-use ratatui_image::protocol::Protocol;
 use monero_wallet::address::MoneroAddress;
+use ratatui_image::protocol::Protocol;
 use theme::Severity;
 use tui::{App, HistoryRow, Pane};
 use wallet::{
-    build_and_send, default_file, open, parse_xmr, save, scan_batch, Daemon, Keys, OpenWallet,
+    apply_batch, build_and_send, default_file, fetch_batch, next_batch, open_locked, parse_xmr,
+    save, Daemon, FetchLanes, Keys, OpenWallet, ScanPhase, FETCH_LANES,
 };
+
+/// Blocks per batch in the TUI. One batch is one `get_blocks.bin` request
+/// (`FETCH_CHUNK`), fetched without the wallet lock and applied under it.
+/// 250 is that request: large enough that a round trip covers real ground,
+/// small enough that the apply hold does not freeze the percent.
+const SCAN_BATCH: u64 = 250;
+
+/// Wall-clock checkpoint interval for the wallet file. The block-count
+/// save (every 2000) is not enough during a restore: a kill, a lost
+/// terminal or a reboot would throw away up to an hour of scanning.
+const SAVE_EVERY: Duration = Duration::from_secs(60);
 
 pub struct Shared {
     pub wallet: Option<Arc<tokio::sync::Mutex<OpenWallet>>>,
@@ -48,6 +66,10 @@ pub struct Shared {
     /// instead of showing them as progress.
     pub notice_sev: Severity,
     pub gen: u64,
+    /// Timing of the last scan batch, for `/debug`: the fetch/apply split
+    /// is what separates a slow node from slow scanning. Empty until a
+    /// batch has run.
+    pub scan_stats: String,
     pub swap_rate: Option<swap::Rate>,
     pub swap_trade: Option<swap::Trade>,
     pub swap_msg: String,
@@ -83,6 +105,7 @@ impl Default for Shared {
             notice: String::new(),
             notice_sev: Severity::Info,
             gen: 0,
+            scan_stats: String::new(),
             swap_rate: None,
             swap_trade: None,
             swap_msg: String::new(),
@@ -97,6 +120,97 @@ impl Default for Shared {
 struct Ctx {
     rt: Runtime,
     shared: Arc<Mutex<Shared>>,
+    stop: Arc<Stop>,
+}
+
+/// A one-way "stop now" that a signal can set and the event loop, or an
+/// in-flight batch fetch, can wait on. Without it a SIGHUP (a closing
+/// terminal) killed the process mid-batch with no checkpoint and the
+/// terminal still in raw mode.
+struct Stop {
+    flag: AtomicBool,
+    bell: tokio::sync::Notify,
+}
+
+impl Stop {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            flag: AtomicBool::new(false),
+            bell: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn requested(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn request(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.bell.notify_waiters();
+    }
+
+    /// Completes once `request` has run. The flag is checked first so a
+    /// signal that arrived before this future existed is not missed.
+    async fn wait(&self) {
+        if self.requested() {
+            return;
+        }
+        self.bell.notified().await;
+    }
+}
+
+/// Turn SIGTERM and SIGHUP into the same clean exit Ctrl+C takes. Ctrl+C
+/// itself never arrives as a signal: raw mode turns it into a key event
+/// (`handle_key`), which is why it must also work while a batch is busy.
+fn spawn_signal_watch(ctx: &Ctx) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let stop = Arc::clone(&ctx.stop);
+        ctx.rt.spawn(async move {
+            let (Ok(mut term), Ok(mut hup)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) else {
+                return;
+            };
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = hup.recv() => {}
+            }
+            stop.request();
+        });
+    }
+}
+
+/// How long a quit waits for the wallet lock before giving up. The scan
+/// task holds it only while applying a batch, so a couple of seconds is
+/// generous — and skipping the save is safe because of `SAVE_EVERY`.
+const QUIT_SAVE_WAIT: Duration = Duration::from_secs(2);
+
+/// A panic scrolls away with the terminal. Keep one line on disk so the
+/// next crash report is evidence instead of a memory of what was on
+/// screen. `~/.xmrtui/crash.log`, epoch seconds, appended.
+fn log_crash(info: &std::panic::PanicHookInfo<'_>) {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let dir = std::path::PathBuf::from(home).join(".xmrtui");
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("crash.log"))
+    else {
+        return;
+    };
+    use std::io::Write as _;
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(f, "{at} panic: {info}");
+    if let Some(loc) = info.location() {
+        let _ = writeln!(f, "  at {}:{}", loc.file(), loc.line());
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -105,14 +219,16 @@ fn main() -> io::Result<()> {
     // print the panic normally.
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        log_crash(info);
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste);
         orig_hook(info);
     }));
     let rt = Runtime::new().expect("tokio runtime");
     let ctx = Ctx {
         rt,
         shared: Arc::new(Mutex::new(Shared::default())),
+        stop: Stop::new(),
     };
     let mut app = App::new();
     // Terminal query must run before raw mode / alternate screen.
@@ -123,41 +239,61 @@ fn main() -> io::Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    // Bracketed paste turns a paste into one `Event::Paste` instead of a
+    // stream of keystrokes, so the newlines in a copied seed cannot be
+    // read as Enter and submit a half-filled form.
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
+
+    spawn_signal_watch(&ctx);
 
     loop {
         refresh_view(&ctx.shared, &mut app);
         terminal.draw(|f| app.draw(f))?;
         if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                // Release events double every keystroke on some
-                // terminals (kitty keyboard protocol, Windows).
-                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                    continue;
+            match event::read()? {
+                Event::Key(key) => {
+                    // Release events double every keystroke on some
+                    // terminals (kitty keyboard protocol, Windows).
+                    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                        continue;
+                    }
+                    if handle_key(&ctx, &mut app, key.code, key.modifiers) {
+                        break;
+                    }
                 }
-                if handle_key(&ctx, &mut app, key.code, key.modifiers) {
-                    break;
-                }
+                Event::Paste(text) => app.insert_text(&text),
+                _ => {}
             }
         }
-        if app.should_quit {
+        if app.should_quit || ctx.stop.requested() {
             break;
         }
     }
 
-    // Save on quit (best effort).
+    // Save on quit, but never *block* on it: the scan task can hold the
+    // wallet while it applies a batch, and an unbounded wait behind that
+    // lock reads as a hung app — the very bug this replaces. So the wait
+    // is capped and a busy wallet is simply skipped; the timed checkpoint
+    // in the scan loop means a skipped save costs at most `SAVE_EVERY`.
     let w = ctx.shared.lock().unwrap().wallet.clone();
     if let Some(w) = w {
         ctx.rt.block_on(async {
-            let w = w.lock().await;
-            let _ = save(&w);
+            // Busy (Err) is fine: the timed checkpoint on the scan loop
+            // already has everything up to the last minute of work.
+            if let Ok(w) = tokio::time::timeout(QUIT_SAVE_WAIT, w.lock()).await {
+                let _ = save(&w);
+            }
         });
     }
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableBracketedPaste
+    )?;
     terminal.show_cursor()?;
     Ok(())
 }
@@ -169,6 +305,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     app.daemon.height = sh.tip;
     app.daemon.status = sh.daemon_status.clone();
     app.daemon.error = sh.daemon_error.clone();
+    app.daemon.stats = sh.scan_stats.clone();
     // The embedded node is the only "local" mode, and `Shared` is what
     // actually knows whether one is running. Without the feature there
     // can never be one, so the flag simply stays false.
@@ -188,7 +325,10 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             app.s_addr = t.deposit_addr.clone();
             app.s_amount = format!("{:.12}", t.amount_from);
             app.send_confirm = None;
-            app.flash(Severity::Ok, "swap deposit filled — 2 Send to review + broadcast");
+            app.flash(
+                Severity::Ok,
+                "swap deposit filled — 2 Send to review + broadcast",
+            );
         }
     }
     sh.swap_key = app.swap.trocador_key.clone();
@@ -200,9 +340,28 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             app.view.address = w.address();
             app.view.balance = w.balance();
             app.view.unlocked = w.unlocked_balance(app.view.tip);
+            // Percent is of the region being scanned: the near-tip pass
+            // is 1% of the chain, so a whole-chain percent would sit at
+            // 0% for its entire run.
+            let (scan_done, scan_total) = w.phase_progress(app.view.tip);
+            let phase = w.phase(app.view.tip);
             app.view.scanned = w.scanned;
+            app.view.partial = w.is_partial();
+            app.view.phase = phase;
+            app.view.scan_pct = scan_done
+                .saturating_mul(100)
+                .checked_div(scan_total)
+                .unwrap_or(100)
+                .min(100) as u16;
             app.daemon.scanned = w.scanned;
-            app.daemon.synced = app.view.tip > 0 && w.scanned >= app.view.tip;
+            app.daemon.partial = app.view.partial;
+            // Speed is measured from the cursor the frame above sees, so
+            // the ETA describes the scan that is actually running, not a
+            // rate assumed from the request tuning.
+            app.observe_scan(phase, scan_done, scan_total);
+            // `scanned` is exclusive: having the tip block means reaching
+            // `tip + 1`, and the chrome and the ETA both read that.
+            app.daemon.synced = app.view.tip > 0 && !app.view.partial && w.scanned > app.view.tip;
             app.view.history = w
                 .history
                 .iter()
@@ -303,7 +462,17 @@ fn idle(app: &App) -> bool {
 /// Returns true when the app should exit.
 fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     if mods.contains(KeyModifiers::CONTROL) {
-        return code == KeyCode::Char('c');
+        // Ctrl+V reads the clipboard in-process. A terminal's own paste
+        // key goes through the multiplexer first (herdr, tmux, screen),
+        // and when that layer drops the bracketed-paste markers the seed
+        // arrives as a burst of keystrokes instead of one paste.
+        return match code {
+            KeyCode::Char('v' | 'V') => {
+                paste_clipboard(ctx, app);
+                false
+            }
+            _ => code == KeyCode::Char('c'),
+        };
     }
     // The seed gate takes the whole keyboard: Enter acknowledges, and
     // nothing may navigate away from an unbacked-up seed.
@@ -570,9 +739,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                     if let Some(name) = name_arg {
                         app.u_name = name;
                     }
-                    if let Some(i) =
-                        app.wallet_files.iter().position(|n| *n == app.u_name)
-                    {
+                    if let Some(i) = app.wallet_files.iter().position(|n| *n == app.u_name) {
                         app.wallet_sel = i;
                     }
                     if app.wallet_files.is_empty() {
@@ -588,13 +755,12 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
             #[cfg(feature = "local-node")]
-            Some("local") => {
-                app.note(Severity::Err, "open a wallet first — then 5 Node → local")
-            }
+            Some("local") => app.note(Severity::Err, "open a wallet first — then 5 Node → local"),
             #[cfg(not(feature = "local-node"))]
-            Some("local") => {
-                app.note(Severity::Err, "embedded node needs `--features local-node` build")
-            }
+            Some("local") => app.note(
+                Severity::Err,
+                "embedded node needs `--features local-node` build",
+            ),
             Some(a) => {
                 let url = nodes::resolve(app.network_idx, a);
                 app.u_daemon = url.clone();
@@ -641,9 +807,10 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             #[cfg(feature = "local-node")]
             Some("local") => launch_local(ctx, app.network_name().to_string()),
             #[cfg(not(feature = "local-node"))]
-            Some("local") => {
-                toast_err(ctx, "embedded node needs `--features local-node` (AGPL) build")
-            }
+            Some("local") => toast_err(
+                ctx,
+                "embedded node needs `--features local-node` (AGPL) build",
+            ),
             Some(a) => {
                 let url = nodes::resolve(app.network_idx, a);
                 app.node_url = url.clone();
@@ -692,10 +859,7 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
             app.note(Severity::Err, "usage: /network mainnet|stagenet|testnet");
         }
         None => {
-            app.note(
-                Severity::Info,
-                format!("network: {}", app.network_name()),
-            );
+            app.note(Severity::Info, format!("network: {}", app.network_name()));
         }
     }
     app.prompt.clear();
@@ -718,13 +882,25 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
         return;
     }
     let file = default_file(&name);
+    let mut open_msg = "wallet open".to_string();
     let res: Result<OpenWallet, String> = match app.unlock_mode {
         tui::UnlockMode::Create => {
             if file.exists() {
                 Err("wallet file exists — use open mode".to_string())
             } else {
                 let (keys, words) = Keys::generate_mnemonic();
-                let mut w = OpenWallet::new(keys, network, 0);
+                // Nothing can have been paid to a wallet that did not
+                // exist, so every block up to the tip is certain to be
+                // empty: start at the tip instead of replaying the chain.
+                // `tip == 0` means no daemon has answered yet; the wallet
+                // remembers to do this at its first connect.
+                let tip = ctx.shared.lock().unwrap().tip;
+                let mut w = OpenWallet::new_at_tip(keys, network, tip);
+                open_msg = if tip > 0 {
+                    format!("new wallet — scanning from tip {}", theme::num(tip + 1))
+                } else {
+                    "new wallet — starts at the tip once a daemon connects".to_string()
+                };
                 w.file = file;
                 w.password = zeroize::Zeroizing::new(pass);
                 match save(&w) {
@@ -737,6 +913,14 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             }
         }
         tui::UnlockMode::Restore => {
+            // Restoring into an existing name would replace that wallet's
+            // cached outputs and history with a different seed's.
+            if file.exists() {
+                return app.note(
+                    Severity::Err,
+                    "wallet file exists — use open mode, or pick another name",
+                );
+            }
             // Auto-detect: spaces = mnemonic, colon = legacy hex pair.
             let keys = if app.u_seed.contains(':') {
                 match Keys::from_pair_hex(&app.u_seed) {
@@ -749,19 +933,44 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                     Err(e) => return app.note(Severity::Err, e),
                 }
             };
-            let restore = if app.u_height.trim().is_empty() {
-                0
-            } else {
-                match app.u_height.trim().parse() {
-                    Ok(h) => h,
-                    Err(_) => {
-                        app.note(Severity::Err, "bad restore height");
-                        return;
+            // A height, a date or a txid. Only the height is usable
+            // before a daemon exists; the other two become a hint that is
+            // resolved on connect, before the first block is fetched.
+            let typed = app.u_height.trim().to_string();
+            let mut hint = String::new();
+            let restore = if typed.is_empty() {
+                // What this machine already learned about the address is
+                // free and exact; genesis is days of scanning.
+                match wallet::indexed_restore_height(&keys.main_address(network)) {
+                    Some(h) => h,
+                    None => {
+                        // Deliberately an error with an escape hatch: a
+                        // blank field must not silently start a week-long
+                        // scan. `0` means "all of it".
+                        return app.note(
+                            Severity::Err,
+                            "no restore height — type one, a date, a txid, or 0 for all",
+                        );
                     }
                 }
+            } else {
+                match wallet::parse_restore_start(&typed) {
+                    Ok(wallet::RestoreStart::Height(h)) => h,
+                    Ok(wallet::RestoreStart::Hint(_)) => {
+                        hint = typed;
+                        0
+                    }
+                    Err(e) => return app.note(Severity::Err, e),
+                }
+            };
+            open_msg = if hint.is_empty() {
+                format!("wallet open — scanning from {}", theme::num(restore))
+            } else {
+                "wallet open — resolving restore height…".to_string()
             };
             let mut w = OpenWallet::new(keys, network, restore);
             w.scanned = restore;
+            w.start_hint = hint;
             w.file = file;
             w.password = zeroize::Zeroizing::new(pass);
             match save(&w) {
@@ -769,7 +978,7 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                 Err(e) => Err(e),
             }
         }
-        tui::UnlockMode::Open => open(&file, &pass, Some(network)),
+        tui::UnlockMode::Open => open_locked(&file, &pass, Some(network)),
     };
     match res {
         Ok(w) => {
@@ -778,7 +987,7 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                 let mut sh = ctx.shared.lock().unwrap();
                 sh.network = network;
                 sh.wallet = Some(Arc::new(tokio::sync::Mutex::new(w)));
-                sh.say(Severity::Ok, "wallet open");
+                sh.say(Severity::Ok, open_msg);
             }
             app.unlocked = true;
             app.view.address = addr;
@@ -815,8 +1024,69 @@ fn short_error(e: &str) -> String {
     theme::clip(e, 48)
 }
 
+/// A height that is not known until a daemon answers: a date or txid
+/// typed at restore time, or the tip a freshly generated wallet starts
+/// at. Resolved before the scan loop may start, so a pending start never
+/// turns into a genesis scan; on failure the hint stays and `scan_loop`
+/// keeps waiting instead of guessing.
+async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) -> Option<u64> {
+    let pending = shared.lock().unwrap().wallet.clone()?;
+    let (hint, at_tip) = {
+        let w = pending.lock().await;
+        (w.start_hint.clone(), w.start_at_tip)
+    };
+    if hint.is_empty() && !at_tip {
+        return None;
+    }
+    let mut w = pending.lock().await;
+    if at_tip {
+        // A wallet generated a moment ago holds nothing in a block that
+        // already exists, so the first block worth scanning is the one
+        // after the tip. Without a tip there is nothing to apply.
+        if tip == 0 {
+            return None;
+        }
+        let h = tip + 1;
+        w.restore_height = h;
+        w.scanned = h;
+        w.fast = None;
+        w.start_at_tip = false;
+        let _ = save(&w);
+        drop(w);
+        shared.lock().unwrap().say(
+            Severity::Ok,
+            format!("new wallet — scanning from tip {}", theme::num(tip)),
+        );
+        return Some(h);
+    }
+    match wallet::resolve_restore_start(url, &hint, tip).await {
+        Ok(h) => {
+            w.restore_height = h;
+            w.scanned = h;
+            w.fast = None;
+            w.start_hint.clear();
+            let _ = save(&w);
+            drop(w);
+            shared.lock().unwrap().say(
+                Severity::Ok,
+                format!("restore height {} ({hint})", theme::num(h)),
+            );
+            Some(h)
+        }
+        Err(e) => {
+            drop(w);
+            shared.lock().unwrap().say(
+                Severity::Err,
+                format!("restore height {hint}: {e} — scanning paused"),
+            );
+            None
+        }
+    }
+}
+
 fn connect_daemon(ctx: &Ctx, url: String) {
     let shared = ctx.shared.clone();
+    let stop = Arc::clone(&ctx.stop);
     {
         let mut sh = shared.lock().unwrap();
         sh.daemon_url = url.clone();
@@ -839,7 +1109,15 @@ fn connect_daemon(ctx: &Ctx, url: String) {
                             sh.say(Severity::Ok, format!("connected, tip {tip}"));
                             sh.bump_gen()
                         };
-                        tokio::spawn(scan_loop(shared.clone(), daemon, gen));
+                        resolve_restore_hint(&shared, &url, tip as u64).await;
+                        let lanes = FetchLanes::connect(&url, daemon, FETCH_LANES - 1).await;
+                        tokio::spawn(scan_loop(
+                            shared.clone(),
+                            lanes,
+                            url.clone(),
+                            gen,
+                            stop.clone(),
+                        ));
                     }
                     Err(e) => {
                         let mut sh = shared.lock().unwrap();
@@ -859,10 +1137,20 @@ fn connect_daemon(ctx: &Ctx, url: String) {
     });
 }
 
-async fn scan_loop(shared: Arc<Mutex<Shared>>, daemon: Daemon, gen: u64) {
+async fn scan_loop(
+    shared: Arc<Mutex<Shared>>,
+    mut lanes: FetchLanes,
+    url: String,
+    gen: u64,
+    stop: Arc<Stop>,
+) {
     use monero_wallet::interface::ProvidesBlockchainMeta;
     let mut since_save = 0u64;
+    let mut saved_at = Instant::now();
     loop {
+        if stop.requested() {
+            return;
+        }
         let wallet = {
             let sh = shared.lock().unwrap();
             if sh.gen != gen {
@@ -871,43 +1159,168 @@ async fn scan_loop(shared: Arc<Mutex<Shared>>, daemon: Daemon, gen: u64) {
             sh.wallet.clone()
         };
         let Some(wallet) = wallet else { return };
-        let from_h = wallet.lock().await.scanned;
         let tip = shared.lock().unwrap().tip;
-        if tip > 0 && from_h > tip {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            if let Ok(t) = daemon.latest_block_number().await {
-                shared.lock().unwrap().tip = t as u64;
+        let pending = {
+            let w = wallet.lock().await;
+            !w.start_hint.is_empty() || w.start_at_tip
+        };
+        if pending {
+            // A date or txid restore has no height yet and only the chain
+            // can supply one. Scanning from 0 here would quietly claim the
+            // whole chain, so ask (again, if connect_daemon could not) and
+            // keep waiting instead of guessing.
+            if resolve_restore_hint(&shared, &url, tip).await.is_none() {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
             }
-            continue;
         }
-        // Small batches: the wallet lock is held for the whole batch,
-        // and refresh_view can only copy the balance while it is free.
-        // 200-block batches freeze the UI for minutes on slow links.
-        let mut w = wallet.lock().await;
-        match scan_batch(&daemon, &mut w, from_h, 50).await {
-            Ok(batch) => {
-                since_save += batch.to_height.saturating_sub(from_h);
-                let scanned = w.scanned;
-                drop(w);
-                {
-                    let mut sh = shared.lock().unwrap();
-                    let mut notice = format!("scanned {}", theme::num(scanned));
-                    if batch.new_outputs > 0 {
-                        notice += &format!(" (+{} outputs)", batch.new_outputs);
+        // Fetch first, with no wallet lock held: the network is where a
+        // batch spends its time, and holding the lock across it froze the
+        // percentage on screen (refresh_view can only read with try_lock)
+        // and made a quit wait for the whole batch. Only the CPU half,
+        // `apply_batch`, takes the lock — and only for a moment.
+        let plan = {
+            let w = wallet.lock().await;
+            next_batch(&w, tip, SCAN_BATCH)
+        };
+        // A quit must not wait for the network: the batch is abandoned
+        // rather than applied, and the checkpoint the loop keeps makes
+        // that cost at most `SAVE_EVERY`.
+        let fetch_started = Instant::now();
+        let fetched = tokio::select! {
+            got = fetch_batch(&lanes, plan, tip) => match got {
+                Ok(fetched) => fetched,
+                Err(e) => {
+                    let fetch_ms = fetch_started.elapsed().as_millis();
+                    // A refused bulk download is not a dead node. Remember
+                    // it before the rebuild, which keeps the flag, and
+                    // retry at once on fresh sockets via per-block JSON.
+                    // Any other failure still waits: hammering a node that
+                    // just reset is how a sync gets itself banned.
+                    let gave_up = wallet::bulk_gave_up(&e);
+                    if gave_up {
+                        lanes.abandon_bulk();
                     }
-                    sh.say(Severity::Info, notice);
+                    lanes.rebuild(&url, FETCH_LANES - 1).await;
+                    {
+                        let mut sh = shared.lock().unwrap();
+                        sh.scan_stats = format!(
+                            "fetch failed after {fetch_ms}ms — lanes rebuilt ({})",
+                            lanes.count()
+                        );
+                        if gave_up {
+                            sh.say(
+                                Severity::Info,
+                                "bulk download stalled — scanning per block",
+                            );
+                        } else {
+                            sh.say(Severity::Err, format!("scan: {e}"));
+                        }
+                    }
+                    if !gave_up {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                    }
+                    continue;
                 }
-                if since_save >= 2000 {
-                    since_save = 0;
-                    let w = wallet.lock().await;
-                    let _ = save(&w);
-                }
-            }
+            },
+            _ = stop.wait() => return,
+        };
+        let fetch_ms = fetch_started.elapsed().as_millis();
+
+        let lock_asked = Instant::now();
+        let mut w = wallet.lock().await;
+        let lock_ms = lock_asked.elapsed().as_millis();
+        let apply_started = Instant::now();
+        let was_partial = w.is_partial();
+        let step = match apply_batch(&mut w, plan, fetched, tip) {
+            Ok(step) => step,
             Err(e) => {
                 drop(w);
-                shared.lock().unwrap().say(Severity::Err, format!("scan: {e}"));
+                shared
+                    .lock()
+                    .unwrap()
+                    .say(Severity::Err, format!("scan: {e}"));
                 tokio::time::sleep(Duration::from_secs(15)).await;
+                continue;
             }
+        };
+        // Split by phase on purpose: a batch that is all fetch and little
+        // apply is a node/latency problem, the reverse is our scanning.
+        // `/debug` shows this so a slow sync can be diagnosed without
+        // guessing, or a profiler.
+        let apply_ms = apply_started.elapsed().as_millis();
+        let blocks = step.to.saturating_sub(step.from);
+        let took_ms = fetch_started.elapsed().as_millis().max(1);
+        let via = if lanes.uses_bulk() {
+            "bulk"
+        } else {
+            "per-block"
+        };
+        let stats = format!(
+            "{blocks} blk · {via} · fetch {fetch_ms}ms · apply {apply_ms}ms · wait {lock_ms}ms · {:.0} blk/s · {} lanes",
+            blocks as f64 * 1000.0 / took_ms as f64,
+            lanes.count()
+        );
+        if step.to > step.from {
+            since_save += step.to - step.from;
+        }
+        // A checkpoint on the clock as well as on the block count: a kill
+        // or a lost terminal should cost a minute of scanning, not two
+        // thousand blocks.
+        if since_save >= 2000 || saved_at.elapsed() >= SAVE_EVERY {
+            since_save = 0;
+            saved_at = Instant::now();
+            let _ = save(&w);
+        }
+        let scanned = w.scanned;
+        let (done, total) = w.scan_progress(tip);
+        let partial = w.is_partial();
+        drop(w);
+        {
+            let mut sh = shared.lock().unwrap();
+            sh.scan_stats = stats;
+            if was_partial && !partial {
+                // The number stops moving here: old outputs are
+                // in, and spends of them can be matched at last.
+                sh.say(
+                    Severity::Ok,
+                    format!(
+                        "backfill complete — balance final at {}",
+                        theme::num(scanned)
+                    ),
+                );
+            } else if step.new_outputs > 0 || step.to > step.from {
+                let mut notice = match step.phase {
+                    ScanPhase::Recent => format!("scanning recent — {}", theme::num(step.to)),
+                    _ => format!("scanned {}", theme::num(scanned)),
+                };
+                if partial && total > 0 {
+                    notice += &format!(" ({}% of chain)", done * 100 / total);
+                }
+                if step.new_outputs > 0 {
+                    notice += &format!(" (+{} outputs)", step.new_outputs);
+                }
+                sh.say(Severity::Info, notice);
+            }
+        }
+        if step.complete {
+            // Caught up: nothing to do until a new block lands.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if let Ok(t) = lanes.primary().latest_block_number().await {
+                shared.lock().unwrap().tip = t as u64;
+            }
+        } else if step.to <= step.from {
+            // Nothing moved: the node's tip is behind the window
+            // (a lagging or pruned daemon). Do not spin on it.
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            if let Ok(t) = lanes.primary().latest_block_number().await {
+                shared.lock().unwrap().tip = t as u64;
+            }
+        } else {
+            // The pass that just finished held the wallet lock for its
+            // scan: one draw tick of air so `refresh_view` can copy the
+            // new balance before the next batch takes it again.
+            tokio::time::sleep(Duration::from_millis(120)).await;
         }
     }
 }
@@ -927,6 +1340,16 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         app.note(Severity::Err, "wallet busy, try again");
         return;
     };
+    // Signing against a provisional balance picks an input set that can
+    // miss an old output entirely: the broadcast fails, or the change
+    // reads wrong afterwards. Refuse until the backfill joins up.
+    if w.is_partial() {
+        app.note(
+            Severity::Err,
+            "still backfilling history — balance is provisional, retry when synced",
+        );
+        return;
+    }
     let dest = match MoneroAddress::from_str(network, app.s_addr.trim()) {
         Ok(a) => a,
         Err(_) => {
@@ -989,7 +1412,10 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
             (sh.wallet.clone(), sh.daemon.clone(), sh.tip)
         };
         let (Some(wallet), Some(daemon)) = (wallet, daemon) else {
-            shared.lock().unwrap().say(Severity::Err, "no wallet/daemon");
+            shared
+                .lock()
+                .unwrap()
+                .say(Severity::Err, "no wallet/daemon");
             return;
         };
         let mut w = wallet.lock().await;
@@ -1008,7 +1434,10 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
                 );
             }
             Err(e) => {
-                shared.lock().unwrap().say(Severity::Err, format!("send failed: {e}"));
+                shared
+                    .lock()
+                    .unwrap()
+                    .say(Severity::Err, format!("send failed: {e}"));
             }
         }
     });
@@ -1055,7 +1484,13 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
     }
     ctx.rt.spawn(async move {
         let msg = match t
-            .quote(&from, &to, swap::ticker_net(&from), swap::ticker_net(&to), amount)
+            .quote(
+                &from,
+                &to,
+                swap::ticker_net(&from),
+                swap::ticker_net(&to),
+                amount,
+            )
             .await
         {
             Ok(rate) => {
@@ -1131,7 +1566,11 @@ fn swap_refresh(ctx: &Ctx) {
     let shared = ctx.shared.clone();
     let (t, id) = {
         let sh = shared.lock().unwrap();
-        let id = sh.swap_trade.clone().map(|t| t.trade_id).unwrap_or_default();
+        let id = sh
+            .swap_trade
+            .clone()
+            .map(|t| t.trade_id)
+            .unwrap_or_default();
         if id.is_empty() {
             return;
         }
@@ -1162,6 +1601,7 @@ fn launch_local(ctx: &Ctx, network: String) {
     // dedicated OS thread driving block_on instead of a tokio task.
     let handle = ctx.rt.handle().clone();
     let shared = ctx.shared.clone();
+    let stop = Arc::clone(&ctx.stop);
     {
         let mut sh = shared.lock().unwrap();
         sh.daemon_url = local::default_rpc_url(&network);
@@ -1182,7 +1622,7 @@ fn launch_local(ctx: &Ctx, network: String) {
                         sh.local = Some(node);
                         sh.daemon_url = url.clone();
                     }
-                    connect_daemon_inner(shared.clone(), url).await;
+                    connect_daemon_inner(shared.clone(), url, stop).await;
                 }
                 Err(e) => {
                     let mut sh = shared.lock().unwrap();
@@ -1196,8 +1636,8 @@ fn launch_local(ctx: &Ctx, network: String) {
 }
 
 #[cfg(feature = "local-node")]
-async fn connect_daemon_inner(shared: Arc<Mutex<Shared>>, url: String) {
-    match SimpleRequestTransport::new(url).await {
+async fn connect_daemon_inner(shared: Arc<Mutex<Shared>>, url: String, stop: Arc<Stop>) {
+    match SimpleRequestTransport::new(url.clone()).await {
         Ok(daemon) => {
             use monero_wallet::interface::ProvidesBlockchainMeta;
             match daemon.latest_block_number().await {
@@ -1211,7 +1651,15 @@ async fn connect_daemon_inner(shared: Arc<Mutex<Shared>>, url: String) {
                         sh.say(Severity::Ok, format!("local node up, tip {tip}"));
                         sh.bump_gen()
                     };
-                    tokio::spawn(scan_loop(shared.clone(), daemon, gen));
+                    resolve_restore_hint(&shared, &url, tip as u64).await;
+                    let lanes = FetchLanes::connect(&url, daemon, FETCH_LANES - 1).await;
+                    tokio::spawn(scan_loop(
+                        shared.clone(),
+                        lanes,
+                        url.clone(),
+                        gen,
+                        stop.clone(),
+                    ));
                 }
                 Err(e) => {
                     let mut sh = shared.lock().unwrap();
@@ -1235,6 +1683,42 @@ async fn connect_daemon_inner(shared: Arc<Mutex<Shared>>, url: String) {
 fn launch_local(_ctx: &Ctx, _network: String) {}
 
 // --- receive copy ---------------------------------------------------------
+
+/// Clipboard readers, first hit wins. `wl-paste` comes first because a
+/// Wayland session often still exports a DISPLAY that points at XWayland,
+/// where `xclip` would read a different (stale) clipboard.
+const CLIPBOARD_CMDS: &[(&str, &[&str])] = &[
+    ("wl-paste", &["--no-newline"]),
+    ("xclip", &["-o", "-selection", "clipboard"]),
+    ("xsel", &["-b"]),
+    ("pbpaste", &[]),
+];
+
+/// `ctrl+v`: read the clipboard ourselves instead of waiting for a paste
+/// event that the terminal or multiplexer may never send.
+fn paste_clipboard(ctx: &Ctx, app: &mut App) {
+    if app.pending_backup.is_some() {
+        return;
+    }
+    for (cmd, args) in CLIPBOARD_CMDS {
+        let Ok(out) = std::process::Command::new(cmd).args(*args).output() else {
+            continue; // not installed on this machine
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.trim().is_empty() {
+            continue;
+        }
+        app.insert_text(&text);
+        return;
+    }
+    toast_err(
+        ctx,
+        "clipboard empty or no reader — use your terminal's paste",
+    );
+}
 
 fn copy_osc52(text: &str) {
     use base64::Engine as _;

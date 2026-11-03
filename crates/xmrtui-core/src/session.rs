@@ -14,15 +14,13 @@ use std::path::PathBuf;
 
 use monero_address::Network;
 use monero_simple_request_rpc::SimpleRequestTransport;
-use monero_wallet::{
-    address::MoneroAddress,
-    interface::ProvidesBlockchainMeta,
-};
+use monero_wallet::{address::MoneroAddress, interface::ProvidesBlockchainMeta};
 
-use crate::wallet::{self, Daemon, OpenWallet, SendResult};
+use crate::wallet::{self, Daemon, FetchLanes, OpenWallet, SendResult, FETCH_LANES};
 
-/// Default blocks per scan batch when headless. The TUI uses 200; there
-/// is no render loop here so nothing starves while it catches up.
+/// Default blocks per scan batch when headless. The TUI keeps batches
+/// small so its render loop can read the balance between them; there is
+/// no render loop here so nothing starves while it catches up.
 pub const DEFAULT_BATCH: u64 = 500;
 
 pub fn network_name(n: Network) -> &'static str {
@@ -38,7 +36,9 @@ pub fn network_from_name(s: &str) -> Result<Network, String> {
         "mainnet" | "main" | "" => Ok(Network::Mainnet),
         "stagenet" | "stage" => Ok(Network::Stagenet),
         "testnet" | "test" => Ok(Network::Testnet),
-        other => Err(format!("unknown network {other:?} (mainnet|stagenet|testnet)")),
+        other => Err(format!(
+            "unknown network {other:?} (mainnet|stagenet|testnet)"
+        )),
     }
 }
 
@@ -67,8 +67,8 @@ pub fn password_from_env() -> Result<zeroize::Zeroizing<String>, String> {
     if let Ok(path) = std::env::var("XMRTUI_PASSWORD_FILE") {
         let path = path.trim();
         if !path.is_empty() {
-            let raw = std::fs::read_to_string(path)
-                .map_err(|e| format!("XMRTUI_PASSWORD_FILE: {e}"))?;
+            let raw =
+                std::fs::read_to_string(path).map_err(|e| format!("XMRTUI_PASSWORD_FILE: {e}"))?;
             // Trailing newline from `echo`/editors is not part of it.
             let pass = raw.trim_end_matches(['\n', '\r']).to_string();
             if pass.is_empty() {
@@ -98,6 +98,9 @@ pub fn daemon_url_from_env() -> String {
 pub struct Session {
     pub wallet: OpenWallet,
     pub daemon: Daemon,
+    /// The same daemon over several connections, so a sync is not one
+    /// round trip at a time.
+    pub lanes: FetchLanes,
     pub network: Network,
     pub daemon_url: String,
     /// Chain tip as of the last `refresh_tip`.
@@ -123,11 +126,15 @@ impl Session {
         network: Network,
         daemon_url: &str,
     ) -> Result<Self, String> {
-        let wallet = wallet::open(wallet_file, password, Some(network))?;
+        let wallet = wallet::open_locked(wallet_file, password, Some(network))?;
         let daemon = Self::connect(daemon_url).await?;
+        // Extra connections are best-effort: if the node only allows one,
+        // the sync is slower rather than dead.
+        let lanes = FetchLanes::connect(daemon_url, daemon.clone(), FETCH_LANES - 1).await;
         Ok(Self {
             wallet,
             daemon,
+            lanes,
             network,
             daemon_url: daemon_url.to_string(),
             tip: 0,
@@ -171,25 +178,57 @@ impl Session {
 
     /// Scan toward the tip, at most `max_batches` batches so a caller
     /// waiting on a tool call can't be held hostage by a first sync of
-    /// the whole chain. Returns `(new_outputs, reached_tip)`.
+    /// the whole chain. Returns `(new_outputs, fully_synced)`: the second
+    /// is true only when no gap is left, not merely when the recent
+    /// window is current.
     pub async fn sync(&mut self, batch: u64, max_batches: u32) -> Result<(u64, bool), String> {
         let tip = self.refresh_tip().await?;
+        // A wallet generated here cannot hold funds from before it existed,
+        // so it starts at the block after the tip instead of at genesis. The
+        // tip is only knowable here, which is why it is applied here.
+        if self.wallet.start_at_tip {
+            let h = tip.saturating_add(1);
+            self.wallet.restore_height = h;
+            self.wallet.scanned = h;
+            self.wallet.start_at_tip = false;
+            wallet::save(&self.wallet)?;
+        }
+        // A restore hint (date or txid) can only be answered by a daemon.
+        // Resolve it before the first batch so a headless sync never starts
+        // at block 0 just because the UI could not ask.
+        if !self.wallet.start_hint.is_empty() {
+            let hint = self.wallet.start_hint.clone();
+            let h = wallet::resolve_restore_start(&self.daemon_url, &hint, tip).await?;
+            self.wallet.restore_height = h;
+            self.wallet.scanned = h;
+            self.wallet.start_hint.clear();
+            wallet::save(&self.wallet)?;
+        }
         let mut new_outputs = 0u64;
         let mut batches = 0u32;
-        while self.wallet.scanned < tip && batches < max_batches {
-            let from = self.wallet.scanned;
-            let done = wallet::scan_batch(&self.daemon, &mut self.wallet, from, batch).await?;
-            new_outputs += done.new_outputs as u64;
+        // The same two-phase order the TUI uses: near the tip first, then
+        // the older history. `synced` means both are done, not just that
+        // the recent window is current.
+        while batches < max_batches {
+            let before = self.wallet.scanned + self.wallet.fast.map_or(0, |f| f.done);
+            let step = wallet::sync_once(&self.lanes, &mut self.wallet, tip, batch).await?;
+            new_outputs += step.new_outputs as u64;
             batches += 1;
-            // No forward progress would loop forever; trust the wallet's
-            // own height rather than the batch report.
-            if self.wallet.scanned <= from {
+            // No forward progress anywhere would loop forever.
+            let after = self.wallet.scanned + self.wallet.fast.map_or(0, |f| f.done);
+            if after <= before {
+                break;
+            }
+            if step.complete {
                 break;
             }
         }
         // Persist the scan cursor, so a restart doesn't rescan it all.
         wallet::save(&self.wallet)?;
-        Ok((new_outputs, self.wallet.scanned >= tip))
+        Ok((
+            new_outputs,
+            !self.wallet.is_partial() && self.wallet.scanned > tip,
+        ))
     }
 
     /// Build, sign, publish and persist. Sends `amount` piconero.

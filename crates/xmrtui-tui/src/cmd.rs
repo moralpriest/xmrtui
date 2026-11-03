@@ -174,7 +174,10 @@ mod tests {
         assert!(filter_menu("", false).iter().any(|m| m.name == "debug"));
         assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
         assert!(matches!(parse("/exit"), Some(Parsed::Quit)));
-        assert!(matches!(parse("/debug clear"), Some(Parsed::Debug { clear: true })));
+        assert!(matches!(
+            parse("/debug clear"),
+            Some(Parsed::Debug { clear: true })
+        ));
         assert!(matches!(
             parse("/open main"),
             Some(Parsed::UnlockMode(UnlockModeCmd::Open, Some(_)))

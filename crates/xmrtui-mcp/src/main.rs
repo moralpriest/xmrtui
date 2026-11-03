@@ -164,6 +164,10 @@ impl XmrForAgents {
 
         let tip = s.tip;
         let scanned = s.wallet.scanned;
+        // A near-tip pass can be current while older history is still
+        // missing, and then the balance is only provisional: an agent
+        // must not treat it as final, so say so explicitly.
+        let partial = s.wallet.is_partial();
         let mut out = serde_json::json!({
             "address": s.address(),
             "network": session::network_name(s.network),
@@ -171,7 +175,8 @@ impl XmrForAgents {
             "unlocked_xmr": wallet::format_xmr_short(s.unlocked_balance()),
             "scanned_height": scanned,
             "chain_height": tip,
-            "synced": tip > 0 && scanned >= tip,
+            "synced": tip > 0 && !partial && scanned >= tip,
+            "partial": partial,
             "new_outputs": new_outputs,
             "daemon": s.daemon_url,
             "wallet_file": s.file(),

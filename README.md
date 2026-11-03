@@ -23,8 +23,8 @@ ends, which is the whole point of the split.
 ## Build and run
 
 ```bash
-# TUI
-cargo run -p xmrtui-tui
+# TUI — release: scanning is CPU-bound
+cargo run --release -p xmrtui-tui
 
 # MCP server
 cargo build -p xmrtui-mcp && ./target/debug/xmrtui-mcp
@@ -32,6 +32,11 @@ cargo build -p xmrtui-mcp && ./target/debug/xmrtui-mcp
 # tests
 cargo test --workspace
 ```
+
+Anything past a smoke test wants `--release`: scanning is CPU work in
+monero's curve arithmetic, and an unoptimised build measured about 14×
+slower than an optimised one on the same node (1.5 vs 21 blocks/s). The
+network is not the limit — it is the second thing to blame.
 
 The root is a virtual workspace, so it has no features of its own. Name
 the package when using the embedded node:
@@ -110,6 +115,18 @@ Balances are bounded by a batch cap (`SCAN_BATCH` × `SCAN_BATCHES` in
 never hold a tool call open indefinitely. A sync failure is reported
 alongside the balances rather than instead of them — stale numbers with
 a warning beat no answer.
+
+Sync has two phases. The last `FAST_WINDOW` blocks are scanned first, so
+a restore produces a recent balance in minutes instead of replaying the
+chain for days; the older history is backfilled behind that window. That
+window is 5,001 blocks and measured 15–22 blocks/s against public nodes
+(so a few minutes for the window) over `FETCH_LANES` connections, in a
+release build, against ~4 blocks/s on a single connection; the cost is
+one request per block, which is what the JSON interface offers, so more
+lanes are what buy speed.
+While the gap is open the balance is provisional — `get_balance` says
+`"partial": true` and sends are refused, because an old output, or a
+spend of one, has not been seen yet.
 
 ## Headless use
 

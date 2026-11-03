@@ -4,6 +4,8 @@
 //! screenshot that works headless — run with `--nocapture` to see
 //! exactly what a terminal would show.
 
+use std::time::Duration;
+
 use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
 
 use crate::tui::{App, Focus, HistoryRow, Pane, WalletView};
@@ -38,7 +40,12 @@ fn unlocked() -> App {
         balance: 14_483_100_000_000,
         unlocked: 2_000_000_000_000,
         scanned: 2_845_100,
+        partial: false,
+        phase: xmrtui_core::wallet::ScanPhase::Plain,
+        scan_pct: 99,
         tip: 2_845_102,
+        rate: 0.0,
+        eta: None,
         history: vec![
             HistoryRow {
                 kind: '+',
@@ -109,7 +116,10 @@ fn title_names_the_connection_state() {
     let out = draw(&app, 100, 40);
     let title = out.lines().next().unwrap().to_string();
     assert!(title.contains("● connected"), "locked:\n{title}");
-    assert!(!out.contains("syncing"), "nothing syncs without a wallet:\n{out}");
+    assert!(
+        !out.contains("syncing"),
+        "nothing syncs without a wallet:\n{out}"
+    );
     assert!(out.contains("tip 2,845,102"), "tip still shown:\n{out}");
     assert!(!out.contains("scanned"), "no phantom scanned 0:\n{out}");
     // A real tip plus an open wallet is the only thing that earns a
@@ -136,6 +146,80 @@ fn balance_pane_shows_money_address_and_activity() {
     assert!(out.contains("2,845,098"), "grouped height:\n{out}");
 }
 
+/// A two-phase scan leaves a gap, so the balance may be missing an old
+/// output: the screen has to say so and hold the send path back.
+#[test]
+fn provisional_balance_is_labelled_and_sends_are_held() {
+    let mut app = unlocked();
+    app.view.partial = true;
+    app.view.phase = xmrtui_core::wallet::ScanPhase::Backfill;
+    app.view.scan_pct = 37;
+    let out = draw(&app, 100, 40);
+    let title = out.lines().next().unwrap().to_string();
+    assert!(
+        title.contains("backfilling 37%"),
+        "phase + progress:\n{title}"
+    );
+    assert!(!title.contains("synced"), "not synced yet:\n{title}");
+    assert!(out.contains("balance provisional"), "labelled:\n{out}");
+
+    app.set_pane(Pane::Send);
+    let out = draw(&app, 100, 24);
+    assert!(out.contains("still backfilling"), "send held:\n{out}");
+}
+
+/// A restore of the whole chain is a wait measured in hours: the screen
+/// has to say how long, from the speed it actually measured.
+#[test]
+fn scan_shows_measured_speed_and_eta() {
+    let mut app = unlocked();
+    app.view.partial = true;
+    app.view.phase = xmrtui_core::wallet::ScanPhase::Backfill;
+    app.view.scan_pct = 20;
+    app.view.rate = 120.0;
+    app.view.eta = Some(Duration::from_secs(1_200));
+    let out = draw(&app, 100, 30);
+    let title = out.lines().next().unwrap().to_string();
+    assert!(title.contains("eta 20m"), "title eta: {title:?}");
+    assert!(title.contains("120 blk/s"), "title rate: {title:?}");
+    assert!(title.contains("tip 2,845,102"), "tip survives: {title:?}");
+    // The footer carries it too, so a notice expiring after six seconds
+    // never takes the countdown with it.
+    assert!(out.contains("120 blk/s  ·  eta 20m"), "footer:\n{out}");
+
+    // Days are a real answer for a genesis backfill; they stay readable.
+    app.view.rate = 6.0;
+    app.view.eta = Some(Duration::from_secs(2 * 86_400 + 3_600));
+    let out = draw(&app, 100, 30);
+    assert!(out.contains("eta 2d 1h"), "long wait:\n{out}");
+}
+
+/// No measurement, no countdown: the first frames of a scan must not
+/// invent one, and a caught-up wallet has nothing left to count down.
+#[test]
+fn no_eta_without_a_measurement_or_work_left() {
+    let mut app = unlocked();
+    app.view.partial = true;
+    let out = draw(&app, 100, 30);
+    assert!(!out.contains("eta "), "no invented eta:\n{out}");
+    assert!(!out.contains("blk/s"), "no invented rate:\n{out}");
+    assert!(
+        out.contains("stalled"),
+        "a scan that is not moving says so:\n{out}"
+    );
+
+    // Caught up (the cursor sits one past the tip block), with a stale
+    // measurement still in the view.
+    app.view.partial = false;
+    app.view.scanned = app.view.tip + 1;
+    app.view.rate = 120.0;
+    app.view.eta = Some(Duration::from_secs(30));
+    let out = draw(&app, 100, 30);
+    assert!(!out.contains("eta "), "nothing left to wait for:\n{out}");
+    assert!(!out.contains("blk/s"), "no speed when synced:\n{out}");
+    assert!(out.contains("● synced"), "still says synced:\n{out}");
+}
+
 #[test]
 fn narrow_terminal_drops_the_tab_bar() {
     let app = unlocked();
@@ -156,7 +240,8 @@ fn send_pane_validates_as_you_type() {
     app.focus = Some(Focus::SAddr);
     // A real address, not a lookalike: the checksum is the point.
     let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
-    let real = xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0).address();
+    let real =
+        xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0).address();
     app.s_addr = real.clone();
     let good = draw(&app, 100, 24);
     assert!(good.contains("✓ valid"), "valid address:\n{good}");
@@ -336,6 +421,7 @@ mod keys {
         Ctx {
             rt: tokio::runtime::Runtime::new().expect("rt"),
             shared: Arc::new(Mutex::new(Shared::default())),
+            stop: crate::Stop::new(),
         }
     }
 
@@ -401,7 +487,10 @@ mod keys {
         type_str(&ctx, &mut app, "clear");
         press(&ctx, &mut app, KeyCode::Enter);
         let out = super::draw(&app, 80, 24);
-        assert!(!out.contains("connect: refused"), "clear empties the log:\n{out}");
+        assert!(
+            !out.contains("connect: refused"),
+            "clear empties the log:\n{out}"
+        );
         type_str(&ctx, &mut app, "/exit");
         assert!(press(&ctx, &mut app, KeyCode::Enter), "/exit quits");
     }
@@ -455,6 +544,13 @@ mod keys {
 
         let mut app = unlocked();
         app.unlocked = true;
+        app.set_pane(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Down);
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(app.node_sel, 2, "arrows move the node list after unlock");
+
+        let mut app = unlocked();
+        app.unlocked = true;
         press(&ctx, &mut app, KeyCode::Down);
         assert_eq!(app.hist_sel, 1);
         press(&ctx, &mut app, KeyCode::Enter);
@@ -486,6 +582,43 @@ mod keys {
         assert_eq!(app.prompt, "", "keystrokes are swallowed");
         press(&ctx, &mut app, KeyCode::Enter);
         assert!(app.pending_backup.is_none(), "enter acknowledges");
+    }
+
+    #[test]
+    fn restore_paste_flattens_a_wrapped_seed() {
+        let ctx = ctx();
+        let mut app = App::new();
+        type_str(&ctx, &mut app, "/restore");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(app.focus, Some(Focus::USeed), "/restore focuses the seed");
+        app.insert_text(
+            "washing thirsty occur lectures tuesday\r\nfainted toxic adapt   abnormal\n",
+        );
+        assert_eq!(
+            app.u_seed, "washing thirsty occur lectures tuesday fainted toxic adapt abnormal",
+            "newlines and runs of spaces collapse to one line"
+        );
+        assert_eq!(app.u_seed.split_whitespace().count(), 9);
+        assert_eq!(app.prompt, "", "a paste never leaks into the prompt");
+    }
+
+    #[test]
+    fn paste_without_a_focused_field_lands_in_the_prompt() {
+        let mut app = App::new();
+        app.insert_text("/debug\n");
+        assert_eq!(app.prompt, "/debug", "trailing newline is not Enter");
+        app.insert_text("   ");
+        assert_eq!(app.prompt, "/debug", "blank paste is a no-op");
+    }
+
+    #[test]
+    fn paste_cannot_type_through_the_seed_gate() {
+        let mut app = App::new();
+        app.focus = Some(Focus::UName);
+        app.u_name.clear();
+        app.pending_backup = Some("one two three".to_string());
+        app.insert_text("hunter2");
+        assert_eq!(app.u_name, "", "the gate swallows paste too");
     }
 
     #[test]
@@ -531,4 +664,105 @@ mod keys {
             KeyModifiers::CONTROL
         ));
     }
+}
+
+/// Live: the ETA on screen has to come from the call chain the app
+/// actually runs (`sync_once` → `refresh_view` → chrome), not from a
+/// rate assumed elsewhere — a wrong sample site shows a plausible number
+/// that is wrong. Run explicitly:
+/// `cargo test -p xmrtui-tui -- --ignored live_ --nocapture`.
+#[test]
+#[ignore]
+fn live_scan_reports_a_measured_eta() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant as Clock;
+    use xmrtui_core::wallet::{sync_once, FetchLanes, Keys, OpenWallet, FETCH_LANES};
+
+    use crate::{refresh_view, Shared};
+
+    let url = "http://xmr-node.cakewallet.com:18081".to_string();
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let (daemon, tip) = rt.block_on(async {
+        use monero_wallet::interface::ProvidesBlockchainMeta;
+        let d = monero_simple_request_rpc::SimpleRequestTransport::new(url.clone())
+            .await
+            .expect("transport");
+        let tip = d.latest_block_number().await.expect("tip") as u64;
+        (d, tip)
+    });
+    // A few hundred blocks of history: long enough to measure a speed,
+    // short enough to finish inside one test. The scan runs in the
+    // app's own batch size, so phases behave as they do live.
+    let from = tip.saturating_sub(400);
+    let (keys, _) = Keys::generate_mnemonic();
+    let wallet = OpenWallet::new(keys, monero_address::Network::Mainnet, from);
+    let lanes = rt.block_on(FetchLanes::connect(&url, daemon.clone(), FETCH_LANES - 1));
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    {
+        let mut sh = shared.lock().unwrap();
+        sh.tip = tip;
+        sh.daemon_url = url.clone();
+        sh.daemon = Some(daemon);
+        sh.wallet = Some(Arc::new(tokio::sync::Mutex::new(wallet)));
+    }
+
+    let mut app = App::new();
+    app.unlocked = true;
+    let started = Clock::now();
+    // Last frame drawn while there was still work left: that is the one
+    // a user watching a restore would have read.
+    let mut mid: Option<(String, f64, Option<Duration>, u64)> = None;
+    for _ in 0..3 {
+        let w = shared.lock().unwrap().wallet.clone().unwrap();
+        let step = rt
+            .block_on(async {
+                let mut w = w.lock().await;
+                sync_once(&lanes, &mut w, tip, 100).await
+            })
+            .expect("sync_once");
+        refresh_view(&shared, &mut app);
+        if !step.complete {
+            // Blocks still to scan: the cursor is exclusive.
+            let left = (tip + 1).saturating_sub(app.view.scanned);
+            mid = Some((
+                draw(&app, 100, 24).lines().next().unwrap().to_string(),
+                app.view.rate,
+                app.view.eta,
+                left,
+            ));
+        }
+        // Two batches is enough to have measured a speed; the scan does
+        // not have to finish for the readout to be checked.
+        if step.complete || mid.as_ref().is_some_and(|m| m.1 > 0.0) {
+            break;
+        }
+    }
+    let took = started.elapsed().as_secs_f64();
+    let done = app.view.scanned.saturating_sub(from) as f64;
+    let out = draw(&app, 100, 24);
+    println!("{out}");
+    println!(
+        "scanned {done:.0} blocks in {took:.1}s → {:.1} blk/s reported as {:.1}",
+        done / took,
+        app.view.rate
+    );
+    let (title, rate, eta, left) = mid.expect("the scan finished before any frame was measured");
+    println!("mid-scan title: {title}");
+    println!("left {left}, rate {rate:.1}, eta {eta:?}");
+    assert!(rate > 0.0, "no speed was measured");
+    assert!(title.contains("blk/s"), "title: {title:?}");
+    assert!(title.contains("eta "), "title: {title:?}");
+    // The readout has to agree with the clock, not just look like a
+    // number: the same blocks over the same seconds.
+    let measured = done / took;
+    assert!(
+        rate > measured * 0.4 && rate < measured * 2.5,
+        "reported {rate:.1} vs measured {measured:.1}"
+    );
+    let eta = eta.expect("a frame with blocks left needs an ETA");
+    let predicted = left as f64 / rate;
+    assert!(
+        (eta.as_secs_f64() - predicted).abs() <= predicted.max(1.0) * 0.6 + 1.0,
+        "eta {eta:?} vs {predicted:.1}s"
+    );
 }
