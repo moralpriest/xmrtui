@@ -214,6 +214,10 @@ fn log_crash(info: &std::panic::PanicHookInfo<'_>) {
 }
 
 fn main() -> io::Result<()> {
+    // Before the runtime: scanning allocates a batch inside whichever
+    // worker thread fetched it, and an uncapped glibc keeps that memory in
+    // a per-thread arena forever.
+    xmrtui_core::cap_malloc_arenas();
     // A panic mid-loop would otherwise leave the terminal in raw mode on
     // the alternate screen: restore it first, then let the default hook
     // print the panic normally.
@@ -1276,6 +1280,9 @@ async fn scan_loop(
         let (done, total) = w.scan_progress(tip);
         let partial = w.is_partial();
         drop(w);
+        // The batch's blocks just became garbage. Return those pages now
+        // rather than letting the arena hold them until the next batch.
+        xmrtui_core::trim_heap();
         {
             let mut sh = shared.lock().unwrap();
             sh.scan_stats = stats;

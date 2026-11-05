@@ -8357,6 +8357,7 @@ dependencies = [
  "cuprated",
  "curve25519-dalek",
  "hex",
+ "libc",
  "monero-address 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "monero-daemon-rpc 0.2.0",
  "monero-oxide 0.1.0",
