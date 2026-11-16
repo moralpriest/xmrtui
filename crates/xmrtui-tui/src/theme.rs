@@ -2,20 +2,28 @@
 //!
 //! The rules the whole UI leans on:
 //!   * accent orange means *interactive* — focus, selection, keys, the
-//!     active tab. Nothing else, so it stays meaningful.
+//!     active pane title. Nothing else, so it stays meaningful.
 //!   * green means money in / ok. Red means *error only*, so an outgoing
 //!     payment never looks like a failure.
+//!   * every surface is a rounded card on a near-black desk; the card
+//!     border is structure, not decoration.
 //!   * one glyph vocabulary, one gutter, one label column.
 
 use ratatui::style::{Color, Modifier, Style};
 
-pub const ACCENT: Color = Color::Rgb(0xFF, 0x66, 0x00);
-pub const BG: Color = Color::Rgb(0x1A, 0x1B, 0x1E);
-pub const SURFACE: Color = Color::Rgb(0x25, 0x26, 0x2B);
-pub const TEXT: Color = Color::Rgb(0xE8, 0xE6, 0xE3);
-pub const MUTED: Color = Color::Rgb(0x8A, 0x8B, 0x93);
+pub const ACCENT: Color = Color::Rgb(0xFF, 0x7A, 0x18);
+/// Soft end of the balance gradient. One step, not a theme: the hero
+/// number is the only thing that gets it.
+pub const ACCENT_SOFT: Color = Color::Rgb(0xFF, 0xD6, 0xA3);
+pub const BG: Color = Color::Rgb(0x10, 0x11, 0x15);
+/// Panel fill: one step above the desk, so cards read as raised.
+pub const CARD: Color = Color::Rgb(0x18, 0x1A, 0x20);
+pub const SURFACE: Color = Color::Rgb(0x23, 0x26, 0x2E);
+pub const BORDER: Color = Color::Rgb(0x30, 0x34, 0x3E);
+pub const TEXT: Color = Color::Rgb(0xEC, 0xEA, 0xE6);
+pub const MUTED: Color = Color::Rgb(0x8F, 0x95, 0xA3);
 pub const OK: Color = Color::Rgb(0x4A, 0xD0, 0x8A);
-pub const ERR: Color = Color::Rgb(0xE0, 0x55, 0x55);
+pub const ERR: Color = Color::Rgb(0xE8, 0x5D, 0x5D);
 
 /// Left gutter for every pane, and the value column inside a form field.
 pub const GUTTER: u16 = 2;
@@ -39,6 +47,9 @@ pub fn accent() -> Style {
 }
 pub fn accent_bold() -> Style {
     accent().add_modifier(Modifier::BOLD)
+}
+pub fn accent_soft() -> Style {
+    Style::default().fg(ACCENT_SOFT)
 }
 pub fn text() -> Style {
     Style::default().fg(TEXT)
@@ -64,6 +75,18 @@ pub fn chip() -> Style {
 }
 /// Bar background for the title and footer rows.
 pub fn bar() -> Style {
+    Style::default().bg(SURFACE)
+}
+/// Card outline: every pane is a rounded box on this.
+pub fn border() -> Style {
+    Style::default().fg(BORDER)
+}
+/// Card fill, applied to the block so the inside matches the outline.
+pub fn card() -> Style {
+    Style::default().bg(CARD)
+}
+/// Focus fill for an editable field.
+pub fn field() -> Style {
     Style::default().bg(SURFACE)
 }
 

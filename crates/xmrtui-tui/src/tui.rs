@@ -1,9 +1,10 @@
-//! Terminal UI: a fixed chrome (title / tabs / footer) with one pane at
+//! Terminal UI: a fixed chrome (title / body / footer) with one pane at
 //! a time. No modals — every surface keeps a stable address on screen.
 //!
 //! The design rules live in `crate::theme`. What matters here:
-//!   * panes are borderless; `Borders::ALL` appears only on the seed
-//!     backup gate, which is deliberately a modal moment
+//!   * every pane is a rounded card: one outline, one title in the top
+//!     border, one fill. The dashboard is a hero balance card over an
+//!     address card and an activity card
 //!   * the real terminal cursor is placed in the focused field, so there
 //!     is no fake `▌` span anywhere
 //!   * values are clipped to their column instead of spilling over it
@@ -12,9 +13,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState},
+    widgets::{
+        Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState,
+    },
     Frame,
 };
 
@@ -793,17 +796,21 @@ impl App {
         // independent of the one before it.
         f.render_widget(Clear, area);
 
-        let palette = if self.menu_open() {
+        let palette_rows = if self.menu_open() {
             self.menu_matches().len().min(MENU_MAX) as u16
         } else {
             0
         };
-        // Title, body, palette, footer. No tab row: a feature the user
-        // has not asked for does not get a permanent place on screen.
+        // Title, body, palette card, footer. No tab row: a feature the
+        // user has not asked for does not get a permanent place on screen.
         let rows = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(palette),
+            Constraint::Length(if palette_rows > 0 {
+                palette_rows + 2
+            } else {
+                0
+            }),
             Constraint::Length(1),
         ])
         .split(area);
@@ -839,7 +846,7 @@ impl App {
             };
         }
 
-        if palette > 0 {
+        if palette_rows > 0 {
             self.draw_palette(f, rows[2]);
         }
         let footer_cursor = self.draw_footer(f, rows[3]);
@@ -961,14 +968,18 @@ impl App {
     }
 
     fn draw_palette(&self, f: &mut Frame, area: Rect) {
+        let inner = card(f, area, "commands");
         let matches = self.menu_matches();
         let sel = self.menu_sel.min(matches.len().saturating_sub(1));
         for (i, m) in matches.iter().take(MENU_MAX).enumerate() {
+            if i as u16 >= inner.height {
+                break;
+            }
             let active = i == sel;
             let name = format!("/{}", m.name);
             let desc = theme::clip(
                 m.desc,
-                (area.width as usize).saturating_sub(name.chars().count() + 8),
+                (inner.width as usize).saturating_sub(name.chars().count() + 8),
             );
             let (name_st, desc_st) = if active {
                 (theme::chip(), theme::chip())
@@ -985,11 +996,11 @@ impl App {
                 // chip reads as a solid bar.
                 let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
                 spans.push(Span::styled(
-                    " ".repeat((area.width as usize).saturating_sub(used)),
+                    " ".repeat((inner.width as usize).saturating_sub(used)),
                     theme::chip(),
                 ));
             }
-            let row = Rect::new(area.x, area.y + i as u16, area.width, 1);
+            let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
             f.render_widget(Paragraph::new(Line::from(spans)), row);
         }
     }
@@ -1052,84 +1063,247 @@ impl App {
 
     // -- dashboard -------------------------------------------------------
 
-    /// Centered mark, and nothing else until a `/` command is asked for.
-    /// Once a wallet is open the same screen shows *their* money — state,
-    /// not a menu of features.
+    /// Once a wallet is open the screen shows *their* money — a hero
+    /// balance over the address and the activity, not a menu of features.
+    /// Locked, it is a single centered card holding the mark.
     fn draw_welcome(&self, f: &mut Frame, area: Rect) {
-        // Large mark when it fits. The footer already says "type /".
-        let facts_room = if self.unlocked { 4 } else { 0 };
-        let large = area.width >= LOGO_W && area.height >= LOGO_H + facts_room;
-        let (w, h) = if large {
-            (LOGO_W, LOGO_H)
-        } else {
-            (LOGO_SM_W, LOGO_SM_H)
-        };
-        let logo_y = if self.unlocked {
-            area.y
-        } else {
-            area.y + area.height.saturating_sub(h) / 2
-        };
-        let logo_x = area.x + area.width.saturating_sub(w.min(area.width)) / 2;
-        self.draw_mark(f, Rect::new(logo_x, logo_y, w, h), large);
         if !self.unlocked {
-            return;
-        }
-        let used = h;
-        let facts = Rect::new(
-            area.x,
-            area.y + used,
-            area.width,
-            area.height.saturating_sub(used),
-        );
-        if facts.height == 0 {
+            self.draw_locked(f, area);
             return;
         }
         let v = &self.view;
-        let mut form = Form::new(facts);
-        form.kv(
-            "balance",
-            &format!("{} XMR", format_xmr_short(v.balance)),
-            theme::text(),
-        );
-        form.kv(
-            "unlocked",
-            &format!("{} XMR", format_xmr_short(v.unlocked)),
-            theme::muted(),
-        );
-        if v.partial {
-            // An old output may be missing from this number, and a spend
-            // of one cannot be matched until the backfill reaches it.
-            form.dim("balance provisional — backfilling older history");
+        let hero_h = if v.partial { 8 } else { 7 }.min(area.height);
+        let rows = Layout::vertical([
+            Constraint::Length(hero_h),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .split(area);
+        self.draw_hero(f, rows[0]);
+        if rows[2].height < 3 {
+            return;
         }
-        form.kv("address", &theme::clip(&v.address, 46), theme::text());
-        if !v.history.is_empty() && facts.height > 5 {
-            form.blank();
-            form.heading_count("Recent activity", v.history.len());
-            for h in v.history.iter().rev().take(6) {
-                let (glyph, st) = if h.kind == '+' {
+        // Wide terminals read the address and the activity side by side;
+        // narrow ones stack them so the balance is never pushed off.
+        if area.width >= 78 {
+            let side = (area.width / 3).clamp(30, 44);
+            let cols = Layout::horizontal([
+                Constraint::Length(side),
+                Constraint::Length(2),
+                Constraint::Min(0),
+            ])
+            .split(rows[2]);
+            self.draw_address_card(f, cols[0]);
+            self.draw_activity_card(f, cols[2]);
+        } else {
+            let address_h = 6.min(rows[2].height.saturating_sub(3));
+            let stack = Layout::vertical([Constraint::Length(address_h), Constraint::Min(0)])
+                .split(rows[2]);
+            if address_h > 0 {
+                self.draw_address_card(f, stack[0]);
+            }
+            self.draw_activity_card(f, stack[1]);
+        }
+    }
+
+    fn draw_locked(&self, f: &mut Frame, area: Rect) {
+        let w = area.width.saturating_sub(2).min(62);
+        let h = area.height.saturating_sub(2).min(22);
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, card_area, "xmrtui");
+        let show_logo = inner.height >= LOGO_SM_H + 3 && inner.width >= LOGO_SM_W;
+        // Mark and tagline are one block, centered as a unit.
+        let group_h = if show_logo { LOGO_SM_H + 2 } else { 2 };
+        let pad = inner.height.saturating_sub(group_h) / 2;
+        if show_logo {
+            let mark_w = LOGO_SM_W.min(inner.width);
+            self.draw_mark(
+                f,
+                Rect::new(
+                    inner.x + inner.width.saturating_sub(mark_w) / 2,
+                    inner.y + pad,
+                    mark_w,
+                    LOGO_SM_H,
+                ),
+                false,
+            );
+        }
+        let y = inner.y + pad + if show_logo { LOGO_SM_H } else { 0 };
+        let body = Rect::new(
+            inner.x,
+            y,
+            inner.width,
+            inner.height.saturating_sub(y - inner.y),
+        );
+        let lines = vec![
+            Line::from(Span::styled("your keys, your coins", theme::accent_bold())),
+            Line::from(Span::styled(
+                "type / to create, restore or open a wallet",
+                theme::muted(),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), body);
+    }
+
+    /// The one number the screen exists for: centered, gradient-lit, with
+    /// the unlocked/environment line underneath.
+    fn draw_hero(&self, f: &mut Frame, area: Rect) {
+        let v = &self.view;
+        let inner = card(f, area, "wallet");
+        let mut lines = vec![
+            Line::from(Span::styled("Available balance", theme::muted())),
+            Line::from(balance_spans(&format_xmr_short(v.balance))),
+        ];
+        let mut sub = vec![
+            Span::styled("unlocked ", theme::muted()),
+            Span::styled(
+                format!("{} XMR", format_xmr_short(v.unlocked)),
+                theme::text(),
+            ),
+            Span::styled("  ·  ", theme::rule()),
+            Span::styled(self.network_name(), theme::accent_soft()),
+        ];
+        // "Up to date" is a claim about the chain, not about a wallet
+        // being open: without a daemon or a tip there is nothing to be
+        // current with, and while blocks remain the wallet is behind.
+        let (status, style) = if self.daemon.url.is_empty() {
+            ("no daemon", theme::muted())
+        } else if self.daemon.status == ConnStatus::Failed {
+            ("daemon offline", theme::err())
+        } else if v.tip == 0 {
+            ("connecting", theme::muted())
+        } else if v.partial {
+            ("partial scan", theme::accent_soft())
+        } else if v.loaded && v.scanned > v.tip {
+            ("up to date", theme::ok())
+        } else {
+            ("syncing", theme::accent_soft())
+        };
+        sub.push(Span::styled("  ·  ", theme::rule()));
+        sub.push(Span::styled(status, style));
+        lines.push(Line::from(sub));
+        if v.partial {
+            lines.push(Line::from(Span::styled(
+                "balance provisional — backfilling older history",
+                theme::muted(),
+            )));
+        }
+        let h = (lines.len() as u16).min(inner.height);
+        let y = inner.y + inner.height.saturating_sub(h) / 2;
+        f.render_widget(
+            Paragraph::new(lines).alignment(Alignment::Center),
+            Rect::new(inner.x, y, inner.width, h),
+        );
+    }
+
+    fn draw_address_card(&self, f: &mut Frame, area: Rect) {
+        let inner = card(f, area, "address");
+        let addr = &self.view.address;
+        if addr.is_empty() {
+            f.render_widget(
+                Paragraph::new(Line::styled("no address yet", theme::muted())),
+                inner,
+            );
+            return;
+        }
+        let w = inner.width.max(8) as usize;
+        let chars: Vec<char> = addr.chars().collect();
+        let mut lines: Vec<Line> = chars
+            .chunks(w)
+            .take(inner.height.saturating_sub(1) as usize)
+            .map(|c| Line::styled(c.iter().collect::<String>(), theme::text()))
+            .collect();
+        lines.push(Line::from(vec![
+            Span::styled("c copy", theme::accent_bold()),
+            Span::styled(" · /receive QR", theme::muted()),
+        ]));
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_activity_card(&self, f: &mut Frame, area: Rect) {
+        let v = &self.view;
+        let inner = card(f, area, &format!("Recent activity · {}", v.history.len()));
+        if inner.height == 0 {
+            return;
+        }
+        if v.history.is_empty() {
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    if v.loaded {
+                        "no transactions yet"
+                    } else {
+                        "waiting for the wallet to open"
+                    },
+                    theme::muted(),
+                )),
+                inner,
+            );
+            return;
+        }
+        // Amount and height are the columns that always fit; the hash
+        // takes what is left so a narrow card never shreds the numbers.
+        let widths = [
+            Constraint::Length(2),
+            Constraint::Length(13),
+            Constraint::Length(10),
+            Constraint::Min(8),
+        ];
+        let header = Row::new(vec![
+            Cell::from(""),
+            Cell::from(format!("{:>13}", "amount XMR")),
+            Cell::from(format!("{:>10}", "height")),
+            Cell::from("hash"),
+        ])
+        .style(theme::muted());
+        let items: Vec<Row> = v
+            .history
+            .iter()
+            .map(|h| {
+                let incoming = h.kind == '+';
+                let (glyph, gstyle) = if incoming {
                     (theme::IN, theme::ok())
                 } else {
-                    (theme::OUT, theme::text())
+                    (theme::OUT, theme::muted())
                 };
-                form.raw(
-                    &format!(
-                        "{glyph} {:>12}  {}  {}",
-                        format_xmr_short(h.amount),
-                        theme::num(h.height),
-                        theme::clip(&h.tx_hash, 16)
-                    ),
-                    st,
-                );
-            }
+                Row::new(vec![
+                    Cell::from(Span::styled(glyph, gstyle)),
+                    Cell::from(format!("{:>13}", format_xmr_short(h.amount))),
+                    Cell::from(format!("{:>10}", theme::num(h.height))),
+                    Cell::from(theme::clip(&h.tx_hash, 18)),
+                ])
+                .style(theme::text())
+            })
+            .collect();
+        let mut table = Table::new(items, widths)
+            .column_spacing(2)
+            .highlight_symbol(Span::styled(
+                format!("{} ", theme::SEL),
+                theme::accent_bold(),
+            ))
+            .row_highlight_style(
+                Style::default()
+                    .bg(theme::SURFACE)
+                    .add_modifier(Modifier::BOLD),
+            );
+        // A short card spends its last two rows on the header and shows
+        // no transactions at all. Rows are the point; labels are not.
+        if inner.height >= 3 {
+            table = table.header(header);
         }
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), facts);
+        let mut state = TableState::default();
+        state.select(Some(self.hist_sel));
+        f.render_stateful_widget(table, inner, &mut state);
     }
 
     fn draw_debug(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let d = &self.daemon;
+        let area = card(f, area, "debug");
         let mut head = Form::new(area);
-        head.heading("debug");
         head.kv(
             "daemon",
             if d.url.is_empty() {
@@ -1231,14 +1405,31 @@ impl App {
     }
 
     fn draw_unlock(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        // The logo is a right-hand column, and only when there is room:
-        // the form is the thing that must never be clipped.
-        let (form_area, logo_area) = if area.width >= 64 {
-            let c =
-                Layout::horizontal([Constraint::Min(0), Constraint::Length(LOGO_SM_W)]).split(area);
+        // One centered card, capped at a comfortable reading width. The
+        // logo is a right-hand column and only when there is room: the
+        // form is the thing that must never be clipped.
+        let w = area.width.min(96);
+        let h = area.height.min(24);
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let title = match self.unlock_mode {
+            UnlockMode::Create => "create wallet",
+            UnlockMode::Restore => "restore wallet",
+            UnlockMode::Open => "open wallet",
+        };
+        let inner = card(f, card_area, title);
+        // The mark is a column only when it does not squeeze the form:
+        // hint lines and a 25-word seed need their columns more.
+        let (form_area, logo_area) = if inner.width >= 86 {
+            let c = Layout::horizontal([Constraint::Min(0), Constraint::Length(LOGO_SM_W)])
+                .split(inner);
             (c[0], Some(c[1]))
         } else {
-            (area, None)
+            (inner, None)
         };
         let mut form = Form::new(form_area);
         form.set_focus(self.focus);
@@ -1371,9 +1562,14 @@ impl App {
         // modal, and a frame is the clearest way to say "stop here".
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(theme::rule())
-            .style(Style::default().bg(theme::BG))
-            .padding(Padding::horizontal(1));
+            .border_type(BorderType::Rounded)
+            .border_style(theme::accent())
+            .style(theme::card())
+            .title(Span::styled(
+                " seed backup ",
+                theme::err().add_modifier(Modifier::BOLD),
+            ))
+            .padding(Padding::horizontal(2));
         let inner = block.inner(area);
         f.render_widget(block, area);
         f.render_widget(Paragraph::new(lines), inner);
@@ -1382,120 +1578,9 @@ impl App {
     // -- panes -----------------------------------------------------------
 
     fn draw_balance(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        if self.show_tx {
-            return self.draw_tx(f, area);
-        }
-        let v = &self.view;
-        let rows = Layout::vertical([
-            Constraint::Length(1), // heading
-            Constraint::Length(3), // balance / unlocked / address
-            Constraint::Length(1), // hairline
-            Constraint::Length(1), // activity heading
-            Constraint::Min(0),    // table
-        ])
-        .split(area);
-
-        let mut head = Form::new(rows[0]);
-        head.heading("Balance");
-        f.render_widget(Paragraph::new(head.lines), rows[0]);
-
-        let mut kv = Form::new(rows[1]);
-        kv.kv(
-            "balance",
-            &format!("{} XMR", format_xmr_short(v.balance)),
-            theme::text(),
-        );
-        kv.kv(
-            "unlocked",
-            &format!("{} XMR", format_xmr_short(v.unlocked)),
-            theme::muted(),
-        );
-        kv.kv_end(
-            "address",
-            &theme::clip(&v.address, 46),
-            theme::text(),
-            Some(("[c] copy".to_string(), theme::muted())),
-        );
-        f.render_widget(Paragraph::new(kv.lines), rows[1]);
-        f.render_widget(self.hairline(rows[2]), rows[2]);
-
-        let mut act = Form::new(rows[3]);
-        act.heading_count("Recent activity", v.history.len());
-        f.render_widget(Paragraph::new(act.lines), rows[3]);
-
-        if v.history.is_empty() {
-            let mut empty = Form::new(rows[4]);
-            empty.blank();
-            empty.dim(if v.loaded {
-                "no transactions yet"
-            } else {
-                "waiting for the wallet to open"
-            });
-            f.render_widget(Paragraph::new(empty.lines), rows[4]);
-            return None;
-        }
-
-        let widths = [
-            Constraint::Length(2),
-            Constraint::Length(14),
-            Constraint::Length(11),
-            Constraint::Length(18),
-            Constraint::Min(8),
-        ];
-        // Numeric headers carry the same padding as their column, or a
-        // left-aligned "amount XMR" floats away from its right-aligned
-        // values.
-        let header = Row::new(vec![
-            Cell::from(""),
-            Cell::from(format!("{:>14}", "amount XMR")),
-            Cell::from(format!("{:>11}", "height")),
-            Cell::from("hash"),
-            Cell::from("label"),
-        ])
-        .style(theme::muted());
-        let items: Vec<Row> = v
-            .history
-            .iter()
-            .map(|h| {
-                let incoming = h.kind == '+';
-                let (glyph, gstyle) = if incoming {
-                    (theme::IN, theme::ok())
-                } else {
-                    (theme::OUT, theme::text())
-                };
-                Row::new(vec![
-                    Cell::from(Span::styled(glyph, gstyle)),
-                    Cell::from(format!("{:>14}", format_xmr_short(h.amount))),
-                    Cell::from(format!("{:>11}", theme::num(h.height))),
-                    Cell::from(theme::clip(&h.tx_hash, 18)),
-                    Cell::from(theme::clip(&h.label, 44)),
-                ])
-                .style(theme::text())
-            })
-            .collect();
-        let table = Table::new(items, widths)
-            .header(header)
-            .column_spacing(2)
-            .highlight_symbol(Span::styled(
-                format!("{} ", theme::SEL),
-                theme::accent_bold(),
-            ))
-            .row_highlight_style(
-                Style::default()
-                    .bg(theme::SURFACE)
-                    .add_modifier(Modifier::BOLD),
-            );
-        let mut state = TableState::default();
-        state.select(Some(self.hist_sel));
-        // Indent the table so its columns line up with the form above.
-        let table_area = Rect::new(
-            rows[4].x + theme::GUTTER,
-            rows[4].y,
-            rows[4].width.saturating_sub(theme::GUTTER),
-            rows[4].height,
-        );
-        f.render_stateful_widget(table, table_area, &mut state);
-        None
+        // The dashboard owns the empty state; this pane is reachable only
+        // with a selected transaction.
+        self.draw_tx(f, area)
     }
 
     /// `enter` on an activity row: the full hash is useless clipped to
@@ -1503,8 +1588,9 @@ impl App {
     fn draw_tx(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let h = self.selected_tx()?;
         let incoming = h.kind == '+';
-        let mut form = Form::new(area);
-        form.heading(&format!("Transaction · {}", theme::clip(&h.tx_hash, 24)));
+        let title = format!("Transaction · {}", theme::clip(&h.tx_hash, 24));
+        let inner = card(f, area, &title);
+        let mut form = Form::new(inner);
         form.blank();
         form.kv(
             "direction",
@@ -1535,16 +1621,16 @@ impl App {
         form.blank();
         form.hint("c copy hash  ·  enter / esc back to activity");
         let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), area);
+        f.render_widget(Paragraph::new(lines), inner);
         None
     }
 
     fn draw_send(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let v = &self.view;
         let net = nodes::network_of(self.network_idx);
-        let mut form = Form::new(area);
+        let inner = card(f, area, "send");
+        let mut form = Form::new(inner);
         form.set_focus(self.focus);
-        form.heading("Send");
 
         // Live checks reuse the broadcast path's parsers, so the pane
         // can never disagree with what actually gets signed.
@@ -1630,7 +1716,7 @@ impl App {
             form.note(sev, msg);
         }
         let (lines, cursor) = form.finish();
-        f.render_widget(Paragraph::new(lines), area);
+        f.render_widget(Paragraph::new(lines), inner);
         cursor
     }
 
@@ -1640,14 +1726,19 @@ impl App {
     /// narrow terminal stacks them.
     fn draw_receive(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let addr = &self.view.address;
-        let (text_area, qr_area) = if area.width >= 76 {
-            let c = Layout::horizontal([Constraint::Min(0), Constraint::Length(46)]).split(area);
-            (c[0], Some(c[1]))
+        let (text_rect, qr_rect) = if area.width >= 76 {
+            let c = Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(2),
+                Constraint::Length(48),
+            ])
+            .split(area);
+            (c[0], Some(c[2]))
         } else {
             (area, None)
         };
+        let text_area = card(f, text_rect, "receive");
         let mut form = Form::new(text_area);
-        form.heading("Receive");
         form.kv("address", "main", theme::muted());
         if addr.is_empty() {
             form.blank();
@@ -1665,7 +1756,8 @@ impl App {
         form.hint("c copy address  ·  esc back");
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), text_area);
-        if let Some(qa) = qr_area {
+        if let Some(qa) = qr_rect {
+            let qa = card_pad(f, qa, "scan", 0);
             self.draw_qr(f, addr, qa);
         }
         None
@@ -1712,16 +1804,16 @@ impl App {
         // form (heading + 4 fields) · quotes · trade
         let table_rows = if n_quotes > 0 { 1 + n_quotes } else { 0 };
         let mid = 1 + 1 + table_rows + 1;
+        let inner = card(f, area, "swap");
         let rows = Layout::vertical([
-            Constraint::Length(5),
+            Constraint::Length(4),
             Constraint::Length(mid as u16),
             Constraint::Min(0),
         ])
-        .split(area);
+        .split(inner);
 
         let mut form = Form::new(rows[0]);
         form.set_focus(self.focus);
-        form.heading("Swap");
         form.field("from", Focus::SwFrom, &s.from, false);
         form.field("to", Focus::SwTo, &s.to, false);
         form.field("amount from", Focus::SwAmount, &s.amount, false);
@@ -1867,7 +1959,8 @@ impl App {
     fn draw_node(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let d = &self.daemon;
         let remotes = nodes::for_network_idx(self.network_idx);
-        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).split(area);
+        let inner = card(f, area, "nodes");
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).split(inner);
         let widths = [
             Constraint::Length(15),
             Constraint::Min(10),
@@ -1947,8 +2040,8 @@ impl App {
     }
 
     fn draw_help(&self, f: &mut Frame, area: Rect) {
-        let mut form = Form::new(area);
-        form.heading("Keys");
+        let inner = card(f, area, "keys");
+        let mut form = Form::new(inner);
         for (k1, d1, k2, d2) in HELP {
             form.help_row(k1, d1, k2, d2);
         }
@@ -1960,7 +2053,7 @@ impl App {
         form.blank();
         form.dim("? or esc closes this");
         let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), area);
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn hairline(&self, area: Rect) -> Paragraph<'static> {
@@ -2006,6 +2099,64 @@ fn clamp(v: i32, n: usize) -> usize {
     } else {
         (v.max(0) as usize).min(n - 1)
     }
+}
+
+/// Every pane is one rounded card: outline, title in the top border, and
+/// the card fill painted underneath the content. Returns the inner rect.
+fn card(f: &mut Frame, area: Rect, title: &str) -> Rect {
+    card_pad(f, area, title, 2)
+}
+
+/// `pad` columns of breathing room on each side. The QR card uses none:
+/// one column of padding is enough to push a code out of its own box.
+fn card_pad(f: &mut Frame, area: Rect, title: &str, pad: u16) -> Rect {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border())
+        .style(theme::card())
+        .title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(title.to_string(), theme::accent_bold()),
+            Span::raw(" "),
+        ]))
+        .padding(Padding::horizontal(pad));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    inner
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) = (a, b) else {
+        return a;
+    };
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color::Rgb(f(ar, br), f(ag, bg), f(ab, bb))
+}
+
+/// The hero number: orange at the left, warm cream at the right, then the
+/// ticker. Spans so the gradient survives line wrapping and centering.
+fn balance_spans(amount: &str) -> Vec<Span<'static>> {
+    let chars: Vec<char> = amount.chars().collect();
+    let n = chars.len().max(1) as f32;
+    let mut spans: Vec<Span<'static>> = chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let color = lerp_color(theme::ACCENT, theme::ACCENT_SOFT, i as f32 / n);
+            Span::styled(
+                c.to_string(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )
+        })
+        .collect();
+    spans.push(Span::styled(
+        " XMR",
+        Style::default()
+            .fg(theme::ACCENT_SOFT)
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans
 }
 
 /// Builds a pane's lines while tracking where the focused field is:
@@ -2205,6 +2356,20 @@ impl Form {
                 .saturating_sub(VALUE_X as usize + field_w + txt.chars().count() + 1);
             spans.push(Span::raw(" ".repeat(pad)));
             spans.push(Span::styled(txt, st));
+        }
+        // A focused field is a filled input, not just a caret: the whole
+        // row gets the surface fill so the eye lands on the editable line.
+        if focused {
+            for s in &mut spans {
+                s.style = s.style.bg(theme::SURFACE);
+            }
+            let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+            if used < self.w as usize {
+                spans.push(Span::styled(
+                    " ".repeat(self.w as usize - used),
+                    theme::field(),
+                ));
+            }
         }
         self.rows(spans);
     }

@@ -85,6 +85,52 @@ fn chrome_shows_identity_network_and_every_pane() {
 }
 
 #[test]
+fn hero_status_tracks_the_chain_not_just_an_open_wallet() {
+    // An open wallet with no daemon has no chain to be current with.
+    let mut app = unlocked();
+    app.daemon.url.clear();
+    app.view.tip = 0;
+    app.view.scanned = 0;
+    let out = draw(&app, 100, 40);
+    let hero = out
+        .lines()
+        .find(|l| l.contains("unlocked"))
+        .expect("hero line");
+    assert!(hero.contains("no daemon"), "hero no daemon: {hero:?}");
+    assert!(!out.contains("up to date"), "nothing is current:\n{out}");
+
+    // While blocks remain, the hero must not claim completion.
+    let mut app = unlocked();
+    let out = draw(&app, 100, 40);
+    let hero = out
+        .lines()
+        .find(|l| l.contains("unlocked"))
+        .expect("hero line");
+    assert!(hero.contains("syncing"), "hero syncing: {hero:?}");
+    assert!(!out.contains("up to date"), "still behind:\n{out}");
+
+    // A failed daemon is offline, not up to date.
+    app.daemon.status = crate::daemon::ConnStatus::Failed;
+    app.daemon.error = "connection refused".to_string();
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("daemon offline"), "offline hero:\n{out}");
+    assert!(
+        !out.contains("up to date"),
+        "offline is not current:\n{out}"
+    );
+
+    // `scanned` is exclusive: having the tip block means reaching tip + 1.
+    let mut app = unlocked();
+    app.view.scanned = app.view.tip + 1;
+    let out = draw(&app, 100, 40);
+    let hero = out
+        .lines()
+        .find(|l| l.contains("unlocked"))
+        .expect("hero line");
+    assert!(hero.contains("up to date"), "caught up hero: {hero:?}");
+}
+
+#[test]
 fn title_names_the_connection_state() {
     use crate::daemon::ConnStatus;
     // No URL, no tip: nothing dialled yet.
