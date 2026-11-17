@@ -101,6 +101,10 @@ pub struct WalletView {
     /// Unspent balance per address, main first when it holds the most.
     /// Only addresses holding funds, so the list stays short.
     pub holdings: Vec<AddressBalance>,
+    /// Full address string for the selected history row's own side of the
+    /// transfer, derived once per frame: one curve multiplication per row
+    /// would be wasted on a list nobody opened.
+    pub selected_address: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1641,15 +1645,32 @@ impl App {
             theme::text(),
         );
         form.kv("label", &theme::clip(&h.label, 60), theme::muted());
-        if let Some((account, minor)) = h.subaddress {
-            // Which of the wallet's addresses this money touched: a
-            // receive on a subaddress, or the one an input came from.
-            form.kv(
-                "subaddress",
-                &format!("{account}/{minor}"),
-                theme::muted(),
-            );
+        // From and to, as far as the chain goes. A received output is a
+        // one-time key: Monero records no sender address, and it does not
+        // record the recipient of a send either (that takes the tx key,
+        // which a wallet has only for payments it built itself). So the
+        // wallet's own side is the one row that can be filled honestly,
+        // and the other says so rather than guessing at a counterparty.
+        let (own, other) = if incoming {
+            ("to", "from")
+        } else {
+            ("from", "to")
+        };
+        let own_label = if h.subaddress.is_some() {
+            h.sub_label()
+        } else {
+            "main".to_string()
+        };
+        form.kv(own, &own_label, theme::muted());
+        if let Some(addr) = &self.view.selected_address {
+            // Same fixed chunks as the receive pane: an address is copied
+            // in pieces, and the pieces should line up.
+            let w = ((inner.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
+            for chunk in addr.as_bytes().chunks(w) {
+                form.value(&String::from_utf8_lossy(chunk), theme::text());
+            }
         }
+        form.kv(other, "not on chain", theme::muted());
         form.blank();
         form.heading("hash");
         for chunk in h.tx_hash.as_bytes().chunks(40) {

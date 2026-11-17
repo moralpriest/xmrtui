@@ -387,6 +387,11 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             if app.view.history.is_empty() {
                 app.show_tx = false;
             }
+            app.view.selected_address = app
+                .view
+                .history
+                .get(app.hist_sel)
+                .and_then(|h| w.address_for(h.subaddress));
         }
     }
 }

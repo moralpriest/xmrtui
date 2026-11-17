@@ -80,6 +80,7 @@ fn unlocked() -> App {
                 amount: 2_000_000_000_000,
             },
         ],
+        selected_address: None,
     };
     app.daemon.url = "http://node.sethforprivacy.com:18089".to_string();
     app.daemon.height = 2_845_102;
@@ -380,6 +381,9 @@ fn tx_detail_replaces_the_table() {
     assert!(out.contains("a1b2c3d4e5f6071829"), "full hash:\n{out}");
 }
 
+/// A subaddress the history fixture uses for the receive on row 0.
+const SUB_ADDR: &str = "8Bk1nG4d3Yq2mR7vT9pW6xZ5cL8hF3jS4uA2eD7bN1kQ9wE5rT6yU3iO8pL2mK7vB4nH1sD5fG";
+
 #[test]
 fn activity_and_detail_name_the_subaddress() {
     let mut app = unlocked();
@@ -388,10 +392,23 @@ fn activity_and_detail_name_the_subaddress() {
     assert!(out.contains("sub"), "sub column:\n{out}");
     assert!(out.contains("0/12"), "tagged receive:\n{out}");
 
+    app.view.selected_address = Some(SUB_ADDR.to_string());
     app.show_tx = true;
     let out = draw(&app, 110, 30);
-    assert!(out.contains("subaddress"), "detail row:\n{out}");
+    // An incoming payment: the wallet can name where it landed, and
+    // nothing about who sent it — the chain does not carry that.
+    assert!(out.contains("to"), "to row:\n{out}");
+    assert!(out.contains("from"), "from row:\n{out}");
+    assert!(out.contains("not on chain"), "sender is unknowable:\n{out}");
     assert!(out.contains("0/12"), "detail value:\n{out}");
+    // The whole address, in copyable pieces, not just the index.
+    assert!(out.contains(&SUB_ADDR[..40]), "full address:\n{out}");
+
+    // The other direction: a send names where the money left from.
+    app.view.history[0].kind = '-';
+    let out = draw(&app, 110, 30);
+    assert!(out.contains("outgoing"), "direction flips:\n{out}");
+    assert!(out.contains(&SUB_ADDR[..40]), "spent-from address:\n{out}");
 
     // A main-address payment has nothing to name, and does not print a
     // placeholder that would read as an index.

@@ -327,7 +327,7 @@ fn fold_balances(
     let mut out: Vec<AddressBalance> = by_addr.into_values().collect();
     // Ties keep the index order the map already has, so the list does not
     // reshuffle between frames.
-    out.sort_by(|a, b| b.amount.cmp(&a.amount));
+    out.sort_by_key(|a| std::cmp::Reverse(a.amount));
     out
 }
 
@@ -837,6 +837,18 @@ impl OpenWallet {
 
     pub fn address(&self) -> String {
         self.keys.main_address(self.network)
+    }
+
+    /// The address a `(account, minor)` index names, or `None` when it is
+    /// not a subaddress this wallet can derive. The history screen shows
+    /// the string because `1/12` is not something anyone can paste into
+    /// an exchange.
+    pub fn address_for(&self, subaddress: Option<(u32, u32)>) -> Option<String> {
+        match subaddress {
+            None => Some(self.address()),
+            Some((account, minor)) => SubaddressIndex::new(account, minor)
+                .map(|index| self.keys.view_pair().subaddress(self.network, index).to_string()),
+        }
     }
 
     pub fn balance(&self) -> u64 {
