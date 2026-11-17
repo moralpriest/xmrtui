@@ -37,7 +37,7 @@ use monero_wallet::{
     address::{MoneroAddress, SubaddressIndex},
     ed25519::{Point, Scalar},
     interface::{
-        FeePriority, ProvidesUnvalidatedBlockchain, ProvidesUnvalidatedFeeRates,
+        FeePriority, ProvidesBlockchain, ProvidesUnvalidatedBlockchain, ProvidesUnvalidatedFeeRates,
         ProvidesUnvalidatedOutputs, ProvidesUnvalidatedScannableBlocks,
         ProvidesUnvalidatedTransactions, PublishTransaction, ScannableBlock,
     },
@@ -676,6 +676,10 @@ pub struct HistoryEntry {
     /// the outputs, so it is rebuilt on open rather than stored: the
     /// output itself already carries the index.
     pub subaddress: Option<(u32, u32)>,
+    /// Block time in Unix seconds, from the header of the block the
+    /// entry was scanned in. Zero means "not known": a file written
+    /// before times were kept, so the screen must not render it as 1970.
+    pub time: u64,
 }
 
 /// One address's share of the balance: what the `holdings` list on the
@@ -884,6 +888,35 @@ impl OpenWallet {
         }))
     }
 
+    /// Distinct block heights in the history that have no time yet, which
+    /// is every entry of a file written before times were kept. Capped so
+    /// one call is a handful of block fetches, not a thousand.
+    pub fn heights_needing_time(&self, max: usize) -> Vec<u64> {
+        let mut heights: Vec<u64> = self
+            .history
+            .iter()
+            .filter(|h| h.time == 0)
+            .map(|h| h.height)
+            .collect();
+        heights.sort_unstable();
+        heights.dedup();
+        heights.truncate(max);
+        heights
+    }
+
+    /// Set the times of the entries still missing one. Returns how many
+    /// changed, so a caller knows whether the file is worth rewriting.
+    pub fn apply_times(&mut self, times: &[(u64, u64)]) -> usize {
+        let mut changed = 0;
+        for entry in self.history.iter_mut().filter(|e| e.time == 0) {
+            if let Some(&(_, time)) = times.iter().find(|(h, _)| *h == entry.height) {
+                entry.time = time;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
     /// True while an unscanned gap sits below the near-tip window: the
     /// balance may be missing old outputs, and a spend of one of them
     /// cannot be seen yet — so it is a lower *and upper* bound, not a
@@ -982,7 +1015,7 @@ impl OpenWallet {
     }
 
     /// Ingest freshly scanned outputs (burning-bug duplicates skipped).
-    pub fn ingest(&mut self, found: Vec<(WalletOutput, u64)>) {
+    pub fn ingest(&mut self, found: Vec<(WalletOutput, u64)>, time: u64) {
         for (output, height) in found {
             let key = output.key().compress().to_bytes();
             if !self.seen_keys.insert(key) {
@@ -1008,12 +1041,13 @@ impl OpenWallet {
                 tx_hash,
                 label: "received".to_string(),
                 subaddress,
+                time,
             });
         }
     }
 
     /// Mark our outputs spent by key image (detects spends incl. restores).
-    pub fn mark_spent_images(&mut self, images: &[[u8; 32]], height: u64) -> Vec<u64> {
+    pub fn mark_spent_images(&mut self, images: &[[u8; 32]], height: u64, time: u64) -> Vec<u64> {
         let mut newly = vec![];
         for img in images {
             if let Some(&idx) = self.key_images.get(img) {
@@ -1031,12 +1065,46 @@ impl OpenWallet {
                             .output
                             .subaddress()
                             .map(|i| (i.account(), i.address())),
+                        time,
                     });
                 }
             }
         }
         newly
     }
+}
+
+/// Block times dated per pass: enough to chip away at an old history
+/// without turning one sync into a chain of hundreds of fetches.
+pub const TIME_BACKFILL_MAX: usize = 16;
+
+/// Fill in block times for history recorded before times were kept.
+///
+/// One block fetch per distinct height, `max` per call so a long history
+/// trickles in as the scan runs instead of stalling it. Returns how many
+/// entries were dated.
+pub async fn backfill_times(
+    daemon: &Daemon,
+    wallet: &mut OpenWallet,
+    max: usize,
+) -> Result<usize, String> {
+    let heights = wallet.heights_needing_time(max);
+    if heights.is_empty() {
+        return Ok(0);
+    }
+    let mut times = Vec::with_capacity(heights.len());
+    for height in heights {
+        // A full block is heavier than a header, but a block is the only
+        // thing the interface serves, and each height is fetched once in
+        // the life of the file.
+        // Fully qualified: the unvalidated interface has a method of the
+        // same name, and the validated one is the one worth trusting.
+        let block = ProvidesBlockchain::block_by_number(daemon, height as usize)
+            .await
+            .map_err(|e| format!("block {height}: {e}"))?;
+        times.push((height, block.header.timestamp));
+    }
+    Ok(wallet.apply_times(&times))
 }
 
 // --- scanning -----------------------------------------------------------
@@ -1733,8 +1801,11 @@ fn scan_block(
             }
         }
     }
+    // The block header is the only place a timestamp exists: outputs and
+    // transactions carry none, so this is the moment to keep it.
+    let time = block.block.header.timestamp;
     if !images.is_empty() {
-        wallet.mark_spent_images(&images, height);
+        wallet.mark_spent_images(&images, height, time);
     }
     let found: Vec<(WalletOutput, u64)> = wallet
         .scanner
@@ -1745,7 +1816,7 @@ fn scan_block(
         .map(|o| (o, height))
         .collect();
     let count = found.len();
-    wallet.ingest(found);
+    wallet.ingest(found, time);
     Ok(count)
 }
 
@@ -1828,6 +1899,10 @@ pub async fn build_and_send(
                 for &i in idxs {
                     wallet.outputs[i].spent = true;
                 }
+                // A send built here knows its own block: the tip the
+                // daemon reported when the tx was published. Its address
+                // tags come from the inputs below, so the pane does not
+                // claim `main` for a spend out of a subaddress.
                 wallet.history.push(HistoryEntry {
                     kind: EntryKind::Out,
                     height: tip,
@@ -1835,6 +1910,7 @@ pub async fn build_and_send(
                     tx_hash: hash,
                     label: format!("sent to {dest}"),
                     subaddress: None,
+                    time: 0,
                 });
                 return Ok(SendResult {
                     tx_hash: hash,
@@ -1977,6 +2053,13 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     // pass; open() reads the missing field as zero and rewinds once.
     put_u64(&mut p, u64::from(wallet.subaddress_lookahead));
     put_u64(&mut p, u64::from(wallet.subaddress_accounts));
+    // Then one block time per history entry, same order. A file written
+    // before this section just ends earlier, and the reader leaves those
+    // entries at 0 ("time unknown") rather than inventing 1970.
+    put_u64(&mut p, wallet.history.len() as u64);
+    for h in &wallet.history {
+        put_u64(&mut p, h.time);
+    }
 
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
@@ -2122,6 +2205,7 @@ pub fn open(
             tx_hash,
             label,
             subaddress: None, // rebuilt below from the outputs
+            time: 0,           // read from the section after the history
         });
     }
     let mut start_hint = String::new();
@@ -2154,6 +2238,19 @@ pub fn open(
     };
     let saved_lookahead = saved_u32(pos);
     let saved_accounts = saved_u32(pos + 8);
+    // Block times ride after the subaddress range, one per history entry.
+    // Each is optional: a short or missing section leaves the entries it
+    // does not cover at 0.
+    let mut at = pos + 16;
+    if at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut at).unwrap_or(0) as usize;
+        for h in history.iter_mut().take(n) {
+            if at + 8 > pt.len() {
+                break;
+            }
+            h.time = get_u64(&pt, &mut at).unwrap_or(0);
+        }
+    }
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
     wallet.scanned = scanned;
@@ -2560,6 +2657,53 @@ mod tests {
         assert_eq!(opened.scanned, 1_200_000);
         assert_eq!(opened.subaddress_lookahead, 400);
         assert_eq!(opened.subaddress_accounts, 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Block times survive a save/open, and a file that has none is dated
+    /// by the backfill rather than rendered as 1970.
+    #[test]
+    fn history_times_survive_a_save_and_can_be_backfilled() {
+        let dir = std::env::temp_dir().join(format!("xmrtui-times-{}", std::process::id()));
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("t.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        for (i, (kind, height, time)) in [
+            (EntryKind::In, 1_000_002u64, 1_700_000_000u64),
+            (EntryKind::Out, 1_000_003, 1_699_900_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            w.history.push(HistoryEntry {
+                kind,
+                height,
+                amount: 5,
+                tx_hash: [i as u8 + 1; 32],
+                label: "x".to_string(),
+                subaddress: None,
+                time,
+            });
+        }
+        save(&w).expect("save");
+        let mut opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.history[0].time, 1_700_000_000);
+        assert_eq!(opened.history[1].time, 1_699_900_000);
+
+        // A file written before times were kept: nothing is invented, and
+        // the backfill dates each distinct height once.
+        for h in &mut opened.history {
+            h.time = 0;
+        }
+        save(&opened).expect("save");
+        let mut opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.history[0].time, 0);
+        assert_eq!(opened.heights_needing_time(8), vec![1_000_002, 1_000_003]);
+        assert_eq!(opened.heights_needing_time(1), vec![1_000_002]);
+        assert_eq!(opened.apply_times(&[(1_000_002, 11), (1_000_003, 22)]), 2);
+        assert_eq!(opened.history[1].time, 22);
+        assert!(opened.heights_needing_time(8).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

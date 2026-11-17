@@ -57,6 +57,7 @@ fn unlocked() -> App {
                     .to_string(),
                 label: "received".to_string(),
                 subaddress: None,
+                time: 1_700_000_000,
             },
             HistoryRow {
                 kind: '-',
@@ -66,6 +67,7 @@ fn unlocked() -> App {
                     .to_string(),
                 label: "spent".to_string(),
                 subaddress: None,
+                time: 1_699_900_000,
             },
         ],
         // 12.4831 on the main address, 2 on a subaddress the CLI handed
@@ -206,7 +208,7 @@ fn balance_pane_shows_money_address_and_activity() {
     // Amount column is right-aligned and grouped, direction glyphs differ.
     assert!(out.contains("▲"), "in glyph:\n{out}");
     assert!(out.contains("▼"), "out glyph:\n{out}");
-    assert!(out.contains("2,845,098"), "grouped height:\n{out}");
+    assert!(out.contains("11-14 22:13"), "dated row:\n{out}");
 }
 
 /// The balance is one number, but the money sits on separate addresses:
@@ -377,6 +379,8 @@ fn tx_detail_replaces_the_table() {
     assert!(out.contains("Transaction"), "detail heading:\n{out}");
     assert!(out.contains("incoming"), "direction:\n{out}");
     assert!(out.contains("confirmations"), "confirmations:\n{out}");
+    assert!(out.contains("2,845,098"), "grouped height:\n{out}");
+    assert!(out.contains("2023-11-14 22:13 UTC"), "block time:\n{out}");
     // The full hash is the point of the detail view.
     assert!(out.contains("a1b2c3d4e5f6071829"), "full hash:\n{out}");
 }
@@ -385,11 +389,48 @@ fn tx_detail_replaces_the_table() {
 const SUB_ADDR: &str = "8Bk1nG4d3Yq2mR7vT9pW6xZ5cL8hF3jS4uA2eD7bN1kQ9wE5rT6yU3iO8pL2mK7vB4nH1sD5fG";
 
 #[test]
+fn history_rows_carry_a_date_and_name_their_address() {
+    let mut app = unlocked();
+    app.view.history[0].subaddress = Some((0, 12));
+    let out = draw(&app, 120, 30);
+    assert!(out.contains("date"), "date column:\n{out}");
+    // The subaddress receipt: tagged, and dated from the block header.
+    let row = out
+        .lines()
+        .find(|l| l.contains("0/12"))
+        .unwrap_or_else(|| panic!("subaddress row:\n{out}"));
+    assert!(row.contains("11-14 22:13"), "date on the row:\n{out}");
+    // A payment that arrived on the main address says `main`. Leaving it
+    // blank made it look like an address that had never been recorded.
+    let row = out
+        .lines()
+        .find(|l| l.contains("0.5"))
+        .unwrap_or_else(|| panic!("main-address row:\n{out}"));
+    assert!(row.contains("main"), "main is named:\n{out}");
+    assert!(row.contains("11-13 18:26"), "its date:\n{out}");
+
+    // A file with no times shows `unknown`, not 1970.
+    app.view.history[1].time = 0;
+    let out = draw(&app, 120, 30);
+    assert!(out.contains("unknown"), "no invented epoch:\n{out}");
+    assert!(!out.contains("01-01 00:00"), "never 1970:\n{out}");
+}
+
+#[test]
+fn block_time_maths_lands_on_the_right_day() {
+    use crate::tui::utc_parts;
+    assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0));
+    assert_eq!(utc_parts(1_700_000_000), (2023, 11, 14, 22, 13));
+    // A leap day, which is where a naive 365-day year goes wrong.
+    assert_eq!(utc_parts(1_709_164_800), (2024, 2, 29, 0, 0));
+}
+
+#[test]
 fn activity_and_detail_name_the_subaddress() {
     let mut app = unlocked();
     app.view.history[0].subaddress = Some((0, 12));
     let out = draw(&app, 110, 30);
-    assert!(out.contains("sub"), "sub column:\n{out}");
+    assert!(out.contains("address"), "address column:\n{out}");
     assert!(out.contains("0/12"), "tagged receive:\n{out}");
 
     app.view.selected_address = Some(SUB_ADDR.to_string());

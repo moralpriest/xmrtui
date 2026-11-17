@@ -379,6 +379,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     tx_hash: hex::encode(h.tx_hash),
                     label: h.label.clone(),
                     subaddress: h.subaddress,
+                    time: h.time,
                 })
                 .collect();
             app.view.holdings = w.address_balances();
@@ -1170,6 +1171,37 @@ async fn scan_loop(
             sh.wallet.clone()
         };
         let Some(wallet) = wallet else { return };
+        // Entries recorded before block times were kept have none. Fetch
+        // a few per pass, without holding the wallet lock over the
+        // network — `refresh_view` takes that lock every frame.
+        let need = {
+            let w = wallet.lock().await;
+            w.heights_needing_time(wallet::TIME_BACKFILL_MAX)
+        };
+        if !need.is_empty() {
+            let mut times = Vec::with_capacity(need.len());
+            for height in need {
+                // Qualified: the unvalidated interface has a method of the
+                // same name, and the validated one is the one to trust.
+                match monero_wallet::interface::ProvidesBlockchain::block_by_number(
+                    lanes.primary(),
+                    height as usize,
+                )
+                .await
+                {
+                    Ok(block) => times.push((height, block.header.timestamp)),
+                    // A node that cannot serve a block is not a reason to
+                    // stop scanning; the next pass tries again.
+                    Err(_) => break,
+                }
+            }
+            if !times.is_empty() {
+                let mut w = wallet.lock().await;
+                if w.apply_times(&times) > 0 {
+                    let _ = save(&w);
+                }
+            }
+        }
         let tip = shared.lock().unwrap().tip;
         let pending = {
             let w = wallet.lock().await;

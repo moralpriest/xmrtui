@@ -118,14 +118,60 @@ pub struct HistoryRow {
     /// main address: where an incoming payment arrived, or which
     /// subaddress an outgoing one spent from.
     pub subaddress: Option<(u32, u32)>,
+    /// Block time in Unix seconds; 0 when the file predates keeping it.
+    pub time: u64,
 }
 
 impl HistoryRow {
-    /// `1/12`, or empty for the main address.
+    /// `1/12`, or `main`: leaving the main address blank made a row that
+    /// arrived on it indistinguishable from one whose address was never
+    /// recorded.
     pub fn sub_label(&self) -> String {
         self.subaddress
             .map(|(a, m)| format!("{a}/{m}"))
-            .unwrap_or_default()
+            .unwrap_or_else(|| "main".to_string())
+    }
+}
+
+/// Unix seconds to `(year, month, day, hour, minute)` in UTC, via the
+/// civil-from-days algorithm. No date crate: this is one screen's worth
+/// of formatting, and the wallet needs no timezone database to show the
+/// block time the chain already agreed on.
+pub(crate) fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11], March-based
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe as i64 + era * 400 + i64::from(month <= 2);
+    (year, month, day, (rem / 3600) as u32, ((rem % 3600) / 60) as u32)
+}
+
+/// `11-14 22:13` for the activity column: short enough to sit beside the
+/// amount, and a year is visible in the detail view.
+fn utc_short(secs: u64) -> String {
+    let (_, month, day, hour, minute) = utc_parts(secs);
+    format!("{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+/// `2023-11-14 22:13 UTC`. Always UTC: block times are, and a local-time
+/// guess would disagree with every block explorer.
+fn utc_long(secs: u64) -> String {
+    let (year, month, day, hour, minute) = utc_parts(secs);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+/// A date for a row that has none: an old file, not January 1970.
+fn history_date(time: u64) -> String {
+    if time == 0 {
+        "unknown".to_string()
+    } else {
+        utc_short(time)
     }
 }
 
@@ -1270,22 +1316,22 @@ impl App {
             );
             return;
         }
-        // Amount and height are the columns that always fit; the hash
+        // Amount and date are the columns that always fit; the hash
         // takes what is left so a narrow card never shreds the numbers.
-        // `sub` is short on purpose: a wallet's activity is usually all
-        // main address, so the column is blank rather than noisy.
+        // Height lives in the detail view: a date is what a list of
+        // payments is scanned for.
         let widths = [
             Constraint::Length(2),
             Constraint::Length(13),
-            Constraint::Length(10),
+            Constraint::Length(11),
             Constraint::Length(8),
             Constraint::Min(8),
         ];
         let header = Row::new(vec![
             Cell::from(""),
             Cell::from(format!("{:>13}", "amount XMR")),
-            Cell::from(format!("{:>10}", "height")),
-            Cell::from("sub"),
+            Cell::from("date"),
+            Cell::from("address"),
             Cell::from("hash"),
         ])
         .style(theme::muted());
@@ -1299,11 +1345,19 @@ impl App {
                 } else {
                     (theme::OUT, theme::muted())
                 };
+                // A payment that landed on a subaddress the CLI handed
+                // out is the one worth spotting, so it is the one that
+                // gets colour; `main` stays quiet but always says so.
+                let (addr, addr_style) = if h.subaddress.is_some() {
+                    (h.sub_label(), theme::accent())
+                } else {
+                    (h.sub_label(), theme::muted())
+                };
                 Row::new(vec![
                     Cell::from(Span::styled(glyph, gstyle)),
                     Cell::from(format!("{:>13}", format_xmr_short(h.amount))),
-                    Cell::from(format!("{:>10}", theme::num(h.height))),
-                    Cell::from(Span::styled(h.sub_label(), theme::muted())),
+                    Cell::from(Span::styled(history_date(h.time), theme::muted())),
+                    Cell::from(Span::styled(addr, addr_style)),
                     Cell::from(theme::clip(&h.tx_hash, 18)),
                 ])
                 .style(theme::text())
@@ -1636,6 +1690,15 @@ impl App {
                 if incoming { "+" } else { "-" },
                 format_xmr_short(h.amount)
             ),
+            theme::text(),
+        );
+        form.kv(
+            "date",
+            &if h.time == 0 {
+                "unknown".to_string()
+            } else {
+                utc_long(h.time)
+            },
             theme::text(),
         );
         form.kv("height", &theme::num(h.height), theme::text());

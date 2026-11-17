@@ -204,6 +204,17 @@ impl Session {
             self.wallet.start_hint.clear();
             wallet::save(&self.wallet)?;
         }
+        // Older files kept no block times. A few heights per call so the
+        // scan is not held up by a long history; each is fetched once.
+        // Best-effort: a node that will not serve a block must not stop a
+        // sync that otherwise works.
+        if wallet::backfill_times(&self.daemon, &mut self.wallet, wallet::TIME_BACKFILL_MAX)
+            .await
+            .unwrap_or(0)
+            > 0
+        {
+            wallet::save(&self.wallet)?;
+        }
         let mut new_outputs = 0u64;
         let mut batches = 0u32;
         // The same two-phase order the TUI uses: near the tip first, then
