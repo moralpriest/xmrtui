@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
 
+use xmrtui_core::wallet::AddressBalance;
+
 use crate::tui::{App, Focus, HistoryRow, Pane, WalletView};
 
 /// Draw `app` at `w`x`h` and return the frame as text.
@@ -64,6 +66,18 @@ fn unlocked() -> App {
                     .to_string(),
                 label: "spent".to_string(),
                 subaddress: None,
+            },
+        ],
+        // 12.4831 on the main address, 2 on a subaddress the CLI handed
+        // out: the two add up to the balance above.
+        holdings: vec![
+            AddressBalance {
+                subaddress: None,
+                amount: 12_483_100_000_000,
+            },
+            AddressBalance {
+                subaddress: Some((0, 12)),
+                amount: 2_000_000_000_000,
             },
         ],
     };
@@ -192,6 +206,34 @@ fn balance_pane_shows_money_address_and_activity() {
     assert!(out.contains("▲"), "in glyph:\n{out}");
     assert!(out.contains("▼"), "out glyph:\n{out}");
     assert!(out.contains("2,845,098"), "grouped height:\n{out}");
+}
+
+/// The balance is one number, but the money sits on separate addresses:
+/// the receive pane has to name them, and mark the part still locked.
+#[test]
+fn receive_pane_lists_what_each_address_holds() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("holdings"), "holdings heading:\n{out}");
+    assert!(out.contains("0/12"), "subaddress row:\n{out}");
+    assert!(out.contains("2 XMR"), "its balance:\n{out}");
+    assert!(out.contains("main"), "main row:\n{out}");
+    assert!(out.contains("12.4831 XMR"), "main balance:\n{out}");
+
+    // Everything on the main address: no subaddress row to invent.
+    app.view.holdings = vec![AddressBalance {
+        subaddress: None,
+        amount: 2_000_000_000_000,
+    }];
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("holdings"), "heading stays:\n{out}");
+    assert!(!out.contains("0/"), "no subaddress rows:\n{out}");
+
+    // Nothing at all still says so instead of showing an empty box.
+    app.view.holdings.clear();
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("nothing on any address"), "empty state:\n{out}");
 }
 
 /// A two-phase scan leaves a gap, so the balance may be missing an old

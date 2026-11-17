@@ -300,6 +300,37 @@ fn widened_range(
     ))
 }
 
+/// Group `(subaddress, amount, seen_height, spent)` rows by address and
+/// sort them. Pure, so the ordering and the spend-lock split can be
+/// tested without a chain to scan.
+fn fold_balances(
+    rows: impl Iterator<Item = (Option<(u32, u32)>, u64, bool)>,
+) -> Vec<AddressBalance> {
+    let mut by_addr: BTreeMap<Option<(u32, u32)>, AddressBalance> = BTreeMap::new();
+    by_addr.insert(
+        None,
+        AddressBalance {
+            subaddress: None,
+            amount: 0,
+        },
+    );
+    for (subaddress, amount, spent) in rows {
+        if spent {
+            continue;
+        }
+        let entry = by_addr.entry(subaddress).or_insert(AddressBalance {
+            subaddress,
+            amount: 0,
+        });
+        entry.amount += amount;
+    }
+    let mut out: Vec<AddressBalance> = by_addr.into_values().collect();
+    // Ties keep the index order the map already has, so the list does not
+    // reshuffle between frames.
+    out.sort_by(|a, b| b.amount.cmp(&a.amount));
+    out
+}
+
 /// Key image for one of our outputs (marks spends when seen on-chain).
 pub fn key_image(keys: &Keys, output: &WalletOutput) -> [u8; 32] {
     let offset: DalekScalar = output.key_offset().into();
@@ -647,6 +678,29 @@ pub struct HistoryEntry {
     pub subaddress: Option<(u32, u32)>,
 }
 
+/// One address's share of the balance: what the `holdings` list on the
+/// receive screen shows, so a wallet whose subaddresses were handed out
+/// by the CLI can be read without opening it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AddressBalance {
+    /// `(account, minor)` of the subaddress, or `None` for the main
+    /// address.
+    pub subaddress: Option<(u32, u32)>,
+    /// Unspent total sitting on this address.
+    pub amount: u64,
+}
+
+impl AddressBalance {
+    /// `1/12`, or `main`. The word, not `0/0`: the main address is the
+    /// one the wallet calls main everywhere else.
+    pub fn label(&self) -> String {
+        match self.subaddress {
+            Some((a, m)) => format!("{a}/{m}"),
+            None => "main".to_string(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct StoredOutput {
     pub output: WalletOutput,
@@ -799,6 +853,23 @@ impl OpenWallet {
             .filter(|o| !o.spent && o.seen_height + UNLOCK_WINDOW <= tip)
             .map(|o| o.amount)
             .sum()
+    }
+
+    /// Unspent balance per address, biggest holding first, main address
+    /// always present.
+    ///
+    /// Addresses with nothing on them are left out: the scan covers
+    /// thousands of subaddresses, and a list of those would be a page of
+    /// zeros. The amounts add up to [`OpenWallet::balance`] — this is a
+    /// different cut of the same outputs, not a different count.
+    pub fn address_balances(&self) -> Vec<AddressBalance> {
+        fold_balances(self.outputs.iter().map(|o| {
+            (
+                o.output.subaddress().map(|i| (i.account(), i.address())),
+                o.amount,
+                o.spent,
+            )
+        }))
     }
 
     /// True while an unscanned gap sits below the near-tip window: the
@@ -2245,6 +2316,46 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn holdings_fold_by_address_biggest_first() {
+        let rows = vec![
+            (None, 100u64, false),
+            (Some((0, 12)), 500, false),
+            (Some((0, 12)), 250, false),
+            (Some((1, 3)), 50, false),
+            // Spent outputs are history, not holdings.
+            (Some((0, 12)), 9_999, true),
+        ];
+        let got = fold_balances(rows.into_iter());
+        assert_eq!(
+            got,
+            vec![
+                AddressBalance {
+                    subaddress: Some((0, 12)),
+                    amount: 750,
+                },
+                AddressBalance {
+                    subaddress: None,
+                    amount: 100,
+                },
+                AddressBalance {
+                    subaddress: Some((1, 3)),
+                    amount: 50,
+                },
+            ]
+        );
+        // A wallet holding nothing still reports its main address, so the
+        // pane has a row to show instead of an empty list.
+        assert_eq!(
+            fold_balances(std::iter::empty()),
+            vec![AddressBalance {
+                subaddress: None,
+                amount: 0,
+            }]
+        );
+    }
+
     #[test]
     fn money_round_trip() {
         assert_eq!(parse_xmr("1.5").unwrap(), 1_500_000_000_000);

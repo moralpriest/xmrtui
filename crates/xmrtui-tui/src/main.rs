@@ -381,6 +381,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     subaddress: h.subaddress,
                 })
                 .collect();
+            app.view.holdings = w.address_balances();
             // The table's selection must stay inside the list.
             app.hist_sel = app.hist_sel.min(app.view.history.len().saturating_sub(1));
             if app.view.history.is_empty() {

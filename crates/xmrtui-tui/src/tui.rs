@@ -31,7 +31,7 @@ use crate::{
 use xmrtui_core::{
     nodes,
     swap::{SwapState, FEE_NOTE},
-    wallet::{self, format_xmr_short, ScanPhase},
+    wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
 };
 
 const STATUS_SECS: u64 = 6;
@@ -42,6 +42,10 @@ const RATE_TAU: f64 = 12.0;
 /// Below this the estimate is noise, and an ETA from noise is worse than
 /// no ETA: "1.2 blk/s" over a chain reads as days and is never right.
 const RATE_FLOOR: f64 = 0.05;
+/// Rows of the receive pane's holdings list before it is clipped: a
+/// wallet whose subaddresses were handed out one per deposit can hold
+/// hundreds, and that pane is not a table.
+const HOLDINGS_MAX: usize = 6;
 /// Braille spinner frame time. The 100ms draw loop advances it free.
 const SPIN_MS: u128 = 110;
 /// Rows a page-up/down moves a selection.
@@ -94,6 +98,9 @@ pub struct WalletView {
     /// while the speed is unknown or the wallet is caught up.
     pub eta: Option<Duration>,
     pub history: Vec<HistoryRow>,
+    /// Unspent balance per address, main first when it holds the most.
+    /// Only addresses holding funds, so the list stays short.
+    pub holdings: Vec<AddressBalance>,
 }
 
 #[derive(Clone)]
@@ -117,6 +124,7 @@ impl HistoryRow {
             .unwrap_or_default()
     }
 }
+
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnlockMode {
@@ -1779,6 +1787,28 @@ impl App {
             let w = ((text_area.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
             for chunk in addr.as_bytes().chunks(w) {
                 form.value(&String::from_utf8_lossy(chunk), theme::text());
+            }
+        }
+        // Which address actually holds the money. A subaddress that a CLI
+        // handed out is invisible otherwise: the balance above is one
+        // number, and sending spends from all of them. Only funded
+        // addresses are listed, so this stays a few rows.
+        form.hairline();
+        form.heading("holdings");
+        let funded: Vec<&AddressBalance> =
+            self.view.holdings.iter().filter(|h| h.amount > 0).collect();
+        if funded.is_empty() {
+            form.dim("nothing on any address yet");
+        } else {
+            for h in funded.iter().take(HOLDINGS_MAX) {
+                form.kv(
+                    &h.label(),
+                    &format!("{} XMR", format_xmr_short(h.amount)),
+                    theme::text(),
+                );
+            }
+            if funded.len() > HOLDINGS_MAX {
+                form.dim(&format!("+{} more", funded.len() - HOLDINGS_MAX));
             }
         }
         form.hairline();

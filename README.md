@@ -148,7 +148,9 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
   wallet may have created, 200 indices deep each, growing past the
   highest index the chain has used — but the app hands out (and sends
   change to) the main address only, so several agents sharing one wallet
-  cannot be told apart. This blocks serving more than one caller.
+  cannot be told apart. This blocks serving more than one caller. The
+  receive screen lists what each address holds, so the split is at least
+  visible when payments arrived at a subaddress the CLI handed out.
 - **No automatic recovery from a wrong range.** A scan that looks short
   is redone by hand with `/rescan <height>`; nothing notices on its own
   that a payment should have appeared unless it lands on the edge of the
