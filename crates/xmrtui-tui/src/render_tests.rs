@@ -417,6 +417,18 @@ fn history_rows_carry_a_date_and_name_their_address() {
 }
 
 #[test]
+fn a_narrow_card_drops_the_hash_not_the_date() {
+    // 80 columns squeezes the activity card. Truncating the date to
+    // `11-14 22` is worse than losing the hash, which only confirms a row
+    // the user has already selected.
+    let app = unlocked();
+    let out = draw(&app, 80, 24);
+    assert!(out.contains("11-14 22:13"), "date intact at 80 cols:\n{out}");
+    assert!(out.contains("11-13 18:26"), "second date intact:\n{out}");
+    assert!(out.contains("main"), "address still named:\n{out}");
+}
+
+#[test]
 fn block_time_maths_lands_on_the_right_day() {
     use crate::tui::utc_parts;
     assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0));

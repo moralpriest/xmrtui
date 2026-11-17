@@ -1320,21 +1320,46 @@ impl App {
         // takes what is left so a narrow card never shreds the numbers.
         // Height lives in the detail view: a date is what a list of
         // payments is scanned for.
-        let widths = [
-            Constraint::Length(2),
-            Constraint::Length(13),
-            Constraint::Length(11),
-            Constraint::Length(8),
-            Constraint::Min(8),
-        ];
-        let header = Row::new(vec![
-            Cell::from(""),
-            Cell::from(format!("{:>13}", "amount XMR")),
-            Cell::from("date"),
-            Cell::from("address"),
-            Cell::from("hash"),
-        ])
-        .style(theme::muted());
+        // The date gives way to nothing: a squeezed table would cut it
+        // to `11-14 22`, which reads like a time without one. The hash
+        // goes first instead — it confirms a row already picked.
+        let compact = inner.width < 56;
+        let amount_w: usize = if compact { 11 } else { 13 };
+        let amount_col = Constraint::Length(amount_w as u16);
+        let (widths, header) = if compact {
+            (
+                vec![
+                    Constraint::Length(2),
+                    amount_col,
+                    Constraint::Length(11),
+                    Constraint::Length(8),
+                ],
+                Row::new(vec![
+                    Cell::from(""),
+                    Cell::from(format!("{:>amount_w$}", "amount")),
+                    Cell::from("date"),
+                    Cell::from("address"),
+                ]),
+            )
+        } else {
+            (
+                vec![
+                    Constraint::Length(2),
+                    amount_col,
+                    Constraint::Length(11),
+                    Constraint::Length(8),
+                    Constraint::Min(8),
+                ],
+                Row::new(vec![
+                    Cell::from(""),
+                    Cell::from(format!("{:>amount_w$}", "amount XMR")),
+                    Cell::from("date"),
+                    Cell::from("address"),
+                    Cell::from("hash"),
+                ]),
+            )
+        };
+        let header = header.style(theme::muted());
         let items: Vec<Row> = v
             .history
             .iter()
@@ -1353,14 +1378,19 @@ impl App {
                 } else {
                     (h.sub_label(), theme::muted())
                 };
-                Row::new(vec![
+                let mut cells = vec![
                     Cell::from(Span::styled(glyph, gstyle)),
-                    Cell::from(format!("{:>13}", format_xmr_short(h.amount))),
+                    Cell::from(format!(
+                        "{:>amount_w$}",
+                        format_xmr_short(h.amount)
+                    )),
                     Cell::from(Span::styled(history_date(h.time), theme::muted())),
                     Cell::from(Span::styled(addr, addr_style)),
-                    Cell::from(theme::clip(&h.tx_hash, 18)),
-                ])
-                .style(theme::text())
+                ];
+                if !compact {
+                    cells.push(Cell::from(theme::clip(&h.tx_hash, 18)));
+                }
+                Row::new(cells).style(theme::text())
             })
             .collect();
         let mut table = Table::new(items, widths)
