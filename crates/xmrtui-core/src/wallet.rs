@@ -1,10 +1,13 @@
 //! Real wallet logic on top of `monero-wallet`.
 //!
 //! Keys, encrypted store, background scanning, sends. CLSAG only, so
-//! pre-RingCT outputs can't be spent. Payments to the account's
-//! subaddresses are scanned and count toward the balance; the address
-//! handed out for receiving and the change address are still the main
-//! one.
+//! pre-RingCT outputs can't be spent. Payments to the wallet's
+//! subaddresses — account 0's and those of the other accounts a CLI
+//! wallet may have created — are scanned and count toward the balance;
+//! the address handed out for receiving and the change address are still
+//! the main one. The scanned range grows past the highest subaddress the
+//! chain has used, and [`OpenWallet::rescan_from`] re-reads from a height
+//! on demand.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -48,15 +51,24 @@ pub type Daemon = MoneroDaemon<SimpleRequestTransport>;
 pub const UNLOCK_WINDOW: u64 = 10;
 pub const RING_LEN: u8 = 16;
 
-/// Subaddresses scanned per wallet: account 0, indices 1..=200.
+/// Subaddresses scanned per account: minor indices 1..=200 on account 0
+/// and 0..=200 on the other accounts.
 ///
 /// wallet2's default minor lookahead is 200, which is also how far
 /// monero-wallet-cli looks past the last subaddress it has seen. Services
 /// that hand out an address per deposit can use indices far above zero,
 /// so scanning only the main address silently hides their payments.
-/// Account 0 is the only account this app creates or shows; payments to
-/// other accounts are not scanned.
 pub const SUBADDRESS_LOOKAHEAD: u32 = 200;
+/// Accounts scanned: major indices 0..50.
+///
+/// wallet2's default account lookahead, and the range monero-wallet-cli
+/// restores with. This app only ever creates account 0, but a wallet
+/// shared with the CLI can hold funds in any account there, so they are
+/// scanned for rather than assumed empty. Registration is deferred to
+/// the first scan (`prepare_scan`), because it derives a key pair per
+/// subaddress and a wallet opened and closed without scanning should not
+/// pay for it.
+pub const SUBADDRESS_ACCOUNTS: u32 = 50;
 /// Connections used to fetch blocks while syncing. One transport makes
 /// exactly one request at a time. A current daemon answers a whole chunk
 /// in that request (`get_blocks.bin`); an old one still costs a round
@@ -214,21 +226,78 @@ impl Keys {
     }
 }
 
-/// Scanner with the wallet's subaddresses registered up front.
+/// Register the subaddresses in `0..accounts` × `0..=minors` that are
+/// not registered yet, and report whether the range grew.
 ///
 /// Registration derives one spend key per subaddress and then costs
 /// nothing per block: the scan is a map lookup of each output's key, not
 /// a loop over the lookahead. Index (0, 0) is the main address, which
 /// the scanner always knows; registering it would add the wrong key
 /// offset to main-address outputs.
-fn scanner_for(keys: &Keys) -> Scanner {
-    let mut scanner = Scanner::new(keys.view_pair());
-    for minor in 1..=SUBADDRESS_LOOKAHEAD {
-        if let Some(index) = SubaddressIndex::new(0, minor) {
+fn register_subaddresses(
+    scanner: &mut Scanner,
+    registered: (u32, u32),
+    accounts: u32,
+    minors: u32,
+) -> bool {
+    if accounts <= registered.0 && minors <= registered.1 {
+        return false;
+    }
+    let accounts = accounts.max(registered.0);
+    let minors = minors.max(registered.1);
+    for account in 0..accounts {
+        // A new account starts at its own main address (index 0); the
+        // ones already covered only gain the minors above what they had.
+        let from = if account < registered.0 {
+            registered.1 + 1
+        } else {
+            0
+        };
+        for address in from..=minors {
+            let Some(index) = SubaddressIndex::new(account, address) else {
+                continue; // (0, 0) is the main address
+            };
             scanner.register_subaddress(index);
         }
     }
-    scanner
+    true
+}
+
+/// How far the scanned range has to grow to keep [`SUBADDRESS_LOOKAHEAD`]
+/// clear of the highest index the chain has used, or `None` while it
+/// already does.
+///
+/// wallet2 expands its lookahead the same way, from the last index seen.
+/// Growing means blocks already scanned were read without those keys, so
+/// a caller must rewind and read them again; the reward is that a wallet
+/// handed out hundreds of deposit addresses does not go blind at 200.
+fn widened_range(
+    used_account: u32,
+    used_minor: u32,
+    accounts: u32,
+    minors: u32,
+) -> Option<(u32, u32)> {
+    let at_minor_edge = used_minor.saturating_add(1) >= minors;
+    let at_account_edge = used_account.saturating_add(1) >= accounts;
+    if !at_minor_edge && !at_account_edge {
+        return None;
+    }
+    Some((
+        if at_account_edge {
+            used_account
+                .saturating_add(1)
+                .saturating_add(SUBADDRESS_ACCOUNTS)
+        } else {
+            accounts
+        },
+        if at_minor_edge {
+            used_minor
+                .saturating_add(1)
+                .saturating_add(SUBADDRESS_LOOKAHEAD)
+        } else {
+            minors
+        },
+    ))
 }
 
 /// Key image for one of our outputs (marks spends when seen on-chain).
@@ -571,6 +640,11 @@ pub struct HistoryEntry {
     pub amount: u64,
     pub tx_hash: [u8; 32],
     pub label: String,
+    /// The subaddress an incoming payment arrived on, as
+    /// `(account, minor)`, or `None` for the main address. Derived from
+    /// the outputs, so it is rebuilt on open rather than stored: the
+    /// output itself already carries the index.
+    pub subaddress: Option<(u32, u32)>,
 }
 
 #[derive(Clone)]
@@ -631,10 +705,23 @@ pub struct OpenWallet {
     /// first block that can hold its funds is the one after the tip, and
     /// only a daemon can say what that is. Cleared once it is applied.
     pub start_at_tip: bool,
-    /// Subaddress range this file's scan covered. Zero means the cursor
-    /// was moved by a build that only scanned the main address, so it is
-    /// rewound once on open to re-read the chain with subaddresses.
+    /// Subaddress coverage the scan is meant to have: `subaddress_accounts`
+    /// accounts (0..) and minor indices 0..=`subaddress_lookahead`. Zero
+    /// for both means the cursor was moved by a build that only scanned
+    /// the main address, so it is rewound once on open to re-read the
+    /// chain with subaddresses.
     pub subaddress_lookahead: u32,
+    pub subaddress_accounts: u32,
+    /// Bumped whenever the cursor is moved by something other than the
+    /// scan that planned a batch: a `/rescan`, a widened subaddress
+    /// range. A batch carries the number it was planned under, so one
+    /// fetched before the move is dropped instead of applied.
+    pub epoch: u64,
+    /// What the scanner actually holds keys for. A subset of the coverage
+    /// above until the next [`OpenWallet::prepare_scan`]: deriving a key
+    /// pair per subaddress is the cost of registering, and opening a
+    /// wallet is not a reason to pay it.
+    registered: (u32, u32),
     pub scanner: Scanner,
     pub outputs: Vec<StoredOutput>,
     pub seen_keys: HashSet<[u8; 32]>,
@@ -651,7 +738,7 @@ pub struct OpenWallet {
 
 impl OpenWallet {
     pub fn new(keys: Keys, network: Network, restore_height: u64) -> Self {
-        let scanner = scanner_for(&keys);
+        let scanner = Scanner::new(keys.view_pair());
         Self {
             keys,
             network,
@@ -661,6 +748,9 @@ impl OpenWallet {
             start_hint: String::new(),
             start_at_tip: false,
             subaddress_lookahead: SUBADDRESS_LOOKAHEAD,
+            subaddress_accounts: SUBADDRESS_ACCOUNTS,
+            epoch: 0,
+            registered: (0, 0),
             scanner,
             outputs: vec![],
             seen_keys: HashSet::new(),
@@ -755,6 +845,59 @@ impl OpenWallet {
         }
     }
 
+    /// Point the scan at `height` and read forward from there again.
+    ///
+    /// Existing outputs and history are kept: ingest de-duplicates by
+    /// output key, so a rescan costs time, not a balance. Used when a
+    /// payment is known to be invisible for some other reason — a
+    /// subaddress range that has since widened, a restore height that
+    /// turned out too late.
+    pub fn rescan_from(&mut self, height: u64) {
+        self.restore_height = height;
+        self.scanned = height;
+        self.fast = None;
+        self.start_hint.clear();
+        self.start_at_tip = false;
+        self.epoch += 1;
+    }
+
+    /// Register the subaddresses the coverage promises, if this process
+    /// has not done it yet. Called at the top of every batch so no scan
+    /// path (TUI, headless session, agent) can forget to.
+    pub fn prepare_scan(&mut self) {
+        let (accounts, minors) = (self.subaddress_accounts, self.subaddress_lookahead);
+        if register_subaddresses(&mut self.scanner, self.registered, accounts, minors) {
+            self.registered = (accounts, minors);
+        }
+    }
+
+    /// Grow the coverage to keep a full lookahead past the highest
+    /// subaddress the chain has used. Returns true when it grew: blocks
+    /// already scanned were read with fewer keys registered, so the
+    /// caller has to rewind its cursor and read them again.
+    pub fn widen_subaddresses(&mut self) -> bool {
+        let mut used_account = 0;
+        let mut used_minor = 0;
+        for o in &self.outputs {
+            if let Some(i) = o.output.subaddress() {
+                used_account = used_account.max(i.account());
+                used_minor = used_minor.max(i.address());
+            }
+        }
+        let Some((accounts, minors)) = widened_range(
+            used_account,
+            used_minor,
+            self.subaddress_accounts,
+            self.subaddress_lookahead,
+        ) else {
+            return false;
+        };
+        self.subaddress_accounts = accounts;
+        self.subaddress_lookahead = minors;
+        self.epoch += 1;
+        true
+    }
+
     /// Ingest freshly scanned outputs (burning-bug duplicates skipped).
     pub fn ingest(&mut self, found: Vec<(WalletOutput, u64)>) {
         for (output, height) in found {
@@ -764,6 +907,7 @@ impl OpenWallet {
             }
             let amount = output.commitment().amount;
             let tx_hash = output.transaction();
+            let subaddress = output.subaddress().map(|i| (i.account(), i.address()));
             let ki = key_image(&self.keys, &output);
             let idx = self.outputs.len();
             self.key_images.insert(ki, idx);
@@ -780,6 +924,7 @@ impl OpenWallet {
                 amount,
                 tx_hash,
                 label: "received".to_string(),
+                subaddress,
             });
         }
     }
@@ -799,6 +944,10 @@ impl OpenWallet {
                         amount: self.outputs[idx].amount,
                         tx_hash,
                         label: "spent".to_string(),
+                        subaddress: self.outputs[idx]
+                            .output
+                            .subaddress()
+                            .map(|i| (i.account(), i.address())),
                     });
                 }
             }
@@ -992,23 +1141,57 @@ pub fn apply_batch(
     fetched: FetchedBatch,
     tip: u64,
 ) -> Result<SyncStep, String> {
+    // The cursor moved between planning this batch and taking the lock
+    // for it: `/rescan` runs between batches, and a widened range rewinds
+    // from inside one. These blocks are contiguous with the cursor the
+    // plan was made from, not with the current one, so applying them
+    // would skip a range of the chain.
+    if plan.epoch != wallet.epoch {
+        return Ok(SyncStep {
+            phase: plan.phase,
+            from: plan.from,
+            to: plan.from,
+            new_outputs: 0,
+            complete: false,
+            widened: false,
+            stale: true,
+        });
+    }
+
     let was_partial = wallet.is_partial();
     let FetchedBatch { to, blocks } = fetched;
+    if !blocks.is_empty() {
+        // Deferred registration: the keys the coverage promises are
+        // derived here, once per process, not on every open — and only
+        // when there is actually a block to read with them.
+        wallet.prepare_scan();
+    }
     let mut new_outputs = 0usize;
     for (i, block) in blocks.into_iter().enumerate() {
         new_outputs += scan_block(wallet, block, plan.from + i as u64)?;
     }
 
-    let (fast, scanned) = apply_scan(plan.fast, wallet.scanned, plan.phase, to);
-    wallet.fast = fast;
-    wallet.scanned = scanned;
+    // A payment on the edge of the scanned range means this wallet is
+    // handing out more subaddresses than it scans for. Widen, and read
+    // the chain again from the start: the blocks just scanned were read
+    // without the keys for the wider range.
+    let widened = wallet.widen_subaddresses();
+
+    if widened {
+        wallet.scanned = wallet.restore_height;
+        wallet.fast = None;
+    } else {
+        let (fast, scanned) = apply_scan(plan.fast, wallet.scanned, plan.phase, to);
+        wallet.fast = fast;
+        wallet.scanned = scanned;
+    }
 
     // Keep the restore index current, but only when the scan is whole:
     // mid-backfill the earliest receive *seen* is not the earliest there
     // is, and recording it would send a future restore past old funds.
     // The transition out of partial counts too: the newest outputs may
     // have all arrived in the recent pass, which could not record them.
-    if !wallet.is_partial() && (new_outputs > 0 || was_partial) {
+    if !widened && !wallet.is_partial() && (new_outputs > 0 || was_partial) {
         if let Some(first) = wallet.outputs.iter().map(|o| o.seen_height).min() {
             remember_restore_height(&wallet.address(), first);
         }
@@ -1019,19 +1202,24 @@ pub fn apply_batch(
         from: plan.from,
         to,
         new_outputs,
-        complete: !wallet.is_partial() && wallet.scanned > tip,
+        complete: !widened && !wallet.is_partial() && wallet.scanned > tip,
+        widened,
+        stale: false,
     })
 }
 
 /// The next batch to fetch, decided from the wallet's cursors alone.
 pub fn next_batch(wallet: &OpenWallet, tip: u64, batch: u64) -> ScanPlan {
-    scan_plan(
-        wallet.restore_height,
-        wallet.scanned,
-        wallet.fast,
-        tip,
-        batch,
-    )
+    ScanPlan {
+        epoch: wallet.epoch,
+        ..scan_plan(
+            wallet.restore_height,
+            wallet.scanned,
+            wallet.fast,
+            tip,
+            batch,
+        )
+    }
 }
 
 /// Where the next batch comes from, given the wallet's two cursors.
@@ -1042,6 +1230,9 @@ pub struct ScanPlan {
     pub count: u64,
     /// The near-tip region *before* scanning: a pass may open here.
     pub fast: Option<FastScan>,
+    /// The wallet epoch this plan was made under; `next_batch` stamps it
+    /// and `apply_batch` refuses a plan stamped with an older one.
+    pub epoch: u64,
 }
 
 /// Decide the next batch. Pure, so the ordering rules can be tested
@@ -1073,12 +1264,14 @@ pub fn scan_plan(
             from: f.done,
             count: (top - f.done).min(batch),
             fast: Some(f),
+            epoch: 0,
         },
         Some(f) if scanned < f.lo => ScanPlan {
             phase: ScanPhase::Backfill,
             from: scanned,
             count: (f.lo - scanned).min(batch),
             fast: Some(f),
+            epoch: 0,
         },
         // Both regions are done: join them and carry on as one cursor.
         Some(f) => ScanPlan {
@@ -1086,12 +1279,14 @@ pub fn scan_plan(
             from: f.lo,
             count: 0,
             fast: Some(f),
+            epoch: 0,
         },
         None => ScanPlan {
             phase: ScanPhase::Plain,
             from: scanned,
             count: top.saturating_sub(scanned).min(batch),
             fast: None,
+            epoch: 0,
         },
     }
 }
@@ -1128,6 +1323,12 @@ pub struct SyncStep {
     pub to: u64,
     pub new_outputs: usize,
     pub complete: bool,
+    /// The subaddress range was widened, so the scan restarted from
+    /// `restore_height`. The batch's own progress did not count.
+    pub widened: bool,
+    /// The batch was fetched for a cursor that has since moved (a
+    /// `/rescan`, a widened range). Nothing was applied; ask again.
+    pub stale: bool,
 }
 
 /// Scan one batch in whichever region comes next, then advance the
@@ -1550,6 +1751,7 @@ pub async fn build_and_send(
                     amount,
                     tx_hash: hash,
                     label: format!("sent to {dest}"),
+                    subaddress: None,
                 });
                 return Ok(SendResult {
                     tx_hash: hash,
@@ -1687,10 +1889,11 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     let (lo, done) = wallet.fast.map_or((0, 0), |f| (f.lo, f.done));
     put_u64(&mut p, lo);
     put_u64(&mut p, done);
-    // Then how many subaddresses the scan covered. Files written before
-    // this field end after the fast pass; open() reads the missing field
-    // as zero and rewinds once.
+    // Then how many subaddresses, and how many accounts, the scan
+    // covered. Files written before these fields end after the fast
+    // pass; open() reads the missing field as zero and rewinds once.
     put_u64(&mut p, u64::from(wallet.subaddress_lookahead));
+    put_u64(&mut p, u64::from(wallet.subaddress_accounts));
 
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
@@ -1835,6 +2038,7 @@ pub fn open(
             amount,
             tx_hash,
             label,
+            subaddress: None, // rebuilt below from the outputs
         });
     }
     let mut start_hint = String::new();
@@ -1855,11 +2059,18 @@ pub fn open(
     } else {
         None
     };
-    let saved_lookahead = if pos + 8 <= pt.len() {
-        u64::from_le_bytes(pt[pos..pos + 8].try_into().expect("8 bytes"))
-    } else {
-        0
+    let saved_u32 = |pos: usize| -> u32 {
+        if pos + 8 <= pt.len() {
+            u32::try_from(u64::from_le_bytes(
+                pt[pos..pos + 8].try_into().expect("8 bytes"),
+            ))
+            .unwrap_or(u32::MAX)
+        } else {
+            0
+        }
     };
+    let saved_lookahead = saved_u32(pos);
+    let saved_accounts = saved_u32(pos + 8);
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
     wallet.scanned = scanned;
@@ -1874,17 +2085,38 @@ pub fn open(
     wallet.start_hint = start_hint;
     wallet.start_at_tip = start_at_tip;
     wallet.fast = fast;
-    // A file written before subaddresses were registered only has a
-    // cursor for the main address. Rewind to the height it was told to
-    // start from and re-read the chain once; already-found outputs stay
-    // and seen_keys keeps them from being recorded twice.
-    if saved_lookahead < u64::from(SUBADDRESS_LOOKAHEAD)
-        && (wallet.scanned > wallet.restore_height || wallet.fast.is_some())
-    {
+    // A file written before subaddresses were registered, or before the
+    // other accounts were, only has a cursor for part of the range.
+    // Rewind to the height it was told to start from and re-read the
+    // chain once; already-found outputs stay and seen_keys keeps them
+    // from being recorded twice.
+    let covered = saved_lookahead >= SUBADDRESS_LOOKAHEAD && saved_accounts >= SUBADDRESS_ACCOUNTS;
+    if !covered && (wallet.scanned > wallet.restore_height || wallet.fast.is_some()) {
         wallet.scanned = wallet.restore_height;
         wallet.fast = None;
     }
-    wallet.subaddress_lookahead = SUBADDRESS_LOOKAHEAD;
+    // Keep a range the file had grown to: a wallet with hundreds of
+    // subaddresses must not shrink to the default and rewind again.
+    wallet.subaddress_lookahead = saved_lookahead.max(SUBADDRESS_LOOKAHEAD);
+    wallet.subaddress_accounts = saved_accounts.max(SUBADDRESS_ACCOUNTS);
+
+    // Subaddress tags are rebuilt from the outputs rather than stored:
+    // the output carries its index already, and a history row only needs
+    // to point at it. Files written before the tags existed get them
+    // here, without a format change.
+    let tags: HashMap<[u8; 32], (u32, u32)> = wallet
+        .outputs
+        .iter()
+        .filter_map(|o| {
+            let i = o.output.subaddress()?;
+            Some((o.output.transaction(), (i.account(), i.address())))
+        })
+        .collect();
+    for h in wallet.history.iter_mut() {
+        if h.kind == EntryKind::In {
+            h.subaddress = tags.get(&h.tx_hash).copied();
+        }
+    }
     wallet.file = path.to_path_buf();
     wallet.password = Zeroizing::new(password.to_string());
     Ok(wallet)
@@ -2164,8 +2396,9 @@ mod tests {
         let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
         let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
         w.scanned = 1_200_000;
-        // What a file written before the field existed implies.
+        // What a file written before either field existed implies.
         w.subaddress_lookahead = 0;
+        w.subaddress_accounts = 0;
         w.file = dir.join("old.xmrw");
         w.password = Zeroizing::new("pw".to_string());
         save(&w).expect("save");
@@ -2175,15 +2408,124 @@ mod tests {
         assert_eq!(opened.scanned, 1_000_000, "rewinds to the restore height");
         assert_eq!(opened.fast, None);
         assert_eq!(opened.subaddress_lookahead, SUBADDRESS_LOOKAHEAD);
+        assert_eq!(opened.subaddress_accounts, SUBADDRESS_ACCOUNTS);
 
-        // A file that already covered the lookahead keeps its cursor.
+        // A file from the build that scanned account 0 only: 200 minors
+        // were covered, but another account's funds were still invisible.
         w.scanned = 1_200_000;
         w.subaddress_lookahead = SUBADDRESS_LOOKAHEAD;
+        w.subaddress_accounts = 0;
+        save(&w).expect("save");
+        let opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.scanned, 1_000_000, "rewinds for the accounts");
+
+        // A file that already covered the whole range keeps its cursor.
+        w.scanned = 1_200_000;
+        w.subaddress_accounts = SUBADDRESS_ACCOUNTS;
         save(&w).expect("save");
         let opened = open(&w.file, "pw", None).expect("open");
         assert_eq!(opened.scanned, 1_200_000);
         assert_eq!(opened.subaddress_lookahead, SUBADDRESS_LOOKAHEAD);
+        assert_eq!(opened.subaddress_accounts, SUBADDRESS_ACCOUNTS);
+
+        // A range grown past the defaults survives the round trip instead
+        // of shrinking back and rewinding on every open.
+        w.subaddress_lookahead = 400;
+        w.subaddress_accounts = 100;
+        save(&w).expect("save");
+        let opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.scanned, 1_200_000);
+        assert_eq!(opened.subaddress_lookahead, 400);
+        assert_eq!(opened.subaddress_accounts, 100);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/rescan` moves the cursor and drops a restore hint, so the next
+    /// batch starts from the height the user picked.
+    #[test]
+    fn rescanning_from_a_height_restarts_the_scan() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.scanned = 1_100_000;
+        w.fast = Some(FastScan {
+            lo: 1_190_000,
+            done: 1_200_000,
+        });
+        w.start_hint = "2026-01-29".to_string();
+        w.start_at_tip = true;
+        w.rescan_from(1_050_000);
+        assert_eq!(w.restore_height, 1_050_000);
+        assert_eq!(w.scanned, 1_050_000);
+        assert_eq!(w.fast, None);
+        assert!(w.start_hint.is_empty(), "the hint cannot outlive a rescan");
+        assert!(!w.start_at_tip);
+        // Tip close enough that no near-tip pass opens: the very next
+        // batch comes from the chosen height.
+        let plan = next_batch(&w, 1_051_000, 500);
+        assert_eq!(plan.phase, ScanPhase::Plain);
+        assert_eq!(plan.from, 1_050_000);
+    }
+
+    /// A batch planned before a rescan belongs to the old cursor, and
+    /// applying it would skip the blocks between the two heights.
+    #[test]
+    fn a_batch_planned_before_a_rescan_is_dropped() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.scanned = 1_100_000;
+        let tip = 1_200_000;
+        let plan = next_batch(&w, tip, 500);
+        let fetched = FetchedBatch {
+            to: plan.from,
+            blocks: vec![],
+        };
+        // The user picks an earlier height while that batch is in flight.
+        w.rescan_from(1_050_000);
+        let step = apply_batch(&mut w, plan, fetched, tip).expect("apply");
+        assert!(step.stale, "the batch is not applied");
+        assert_eq!(step.new_outputs, 0);
+        assert_eq!(w.scanned, 1_050_000, "the rescan's cursor is kept");
+        // A plan made after the rescan applies normally.
+        let plan = next_batch(&w, tip, 500);
+        let fetched = FetchedBatch {
+            to: plan.from,
+            blocks: vec![],
+        };
+        let step = apply_batch(&mut w, plan, fetched, tip).expect("apply");
+        assert!(!step.stale);
+    }
+
+    /// wallet2 keeps `SUBADDRESS_LOOKAHEAD` minors clear of the highest
+    /// index it has seen; the same rule keeps a wallet handing out deposit
+    /// addresses from going blind at the 200th.
+    #[test]
+    fn the_scanned_range_grows_past_used_subaddresses() {
+        // Comfortably inside the range: nothing to do.
+        assert_eq!(widened_range(0, 150, 50, 200), None);
+        assert_eq!(widened_range(3, 40, 50, 200), None);
+        // An address on the last minor keeps a full lookahead of room.
+        assert_eq!(widened_range(0, 199, 50, 200), Some((50, 400)));
+        // An account at the edge widens the account range too.
+        assert_eq!(widened_range(49, 0, 50, 200), Some((100, 200)));
+        // Both at once.
+        assert_eq!(widened_range(49, 200, 50, 200), Some((100, 401)));
+        // And it cannot overflow on a corrupt index.
+        assert_eq!(
+            widened_range(u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+            Some((u32::MAX, u32::MAX))
+        );
+    }
+
+    /// Registering is idempotent and only derives what is new, so the
+    /// first batch of a session pays for the range once.
+    #[test]
+    fn registering_a_range_derives_only_what_is_new() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut scanner = Scanner::new(keys.view_pair());
+        assert!(register_subaddresses(&mut scanner, (0, 0), 2, 3));
+        assert!(!register_subaddresses(&mut scanner, (2, 3), 2, 3));
+        assert!(!register_subaddresses(&mut scanner, (2, 3), 1, 1));
+        assert!(register_subaddresses(&mut scanner, (2, 3), 3, 4));
     }
 
     /// One live process per wallet file: a terminal that dies must not

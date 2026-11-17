@@ -54,6 +54,7 @@ fn unlocked() -> App {
                 tx_hash: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
                     .to_string(),
                 label: "received".to_string(),
+                subaddress: None,
             },
             HistoryRow {
                 kind: '-',
@@ -62,6 +63,7 @@ fn unlocked() -> App {
                 tx_hash: "0f9e8d7c6b5a493827160f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0"
                     .to_string(),
                 label: "spent".to_string(),
+                subaddress: None,
             },
         ],
     };
@@ -334,6 +336,27 @@ fn tx_detail_replaces_the_table() {
     assert!(out.contains("confirmations"), "confirmations:\n{out}");
     // The full hash is the point of the detail view.
     assert!(out.contains("a1b2c3d4e5f6071829"), "full hash:\n{out}");
+}
+
+#[test]
+fn activity_and_detail_name_the_subaddress() {
+    let mut app = unlocked();
+    app.view.history[0].subaddress = Some((0, 12));
+    let out = draw(&app, 110, 30);
+    assert!(out.contains("sub"), "sub column:\n{out}");
+    assert!(out.contains("0/12"), "tagged receive:\n{out}");
+
+    app.show_tx = true;
+    let out = draw(&app, 110, 30);
+    assert!(out.contains("subaddress"), "detail row:\n{out}");
+    assert!(out.contains("0/12"), "detail value:\n{out}");
+
+    // A main-address payment has nothing to name, and does not print a
+    // placeholder that would read as an index.
+    app.view.history[0].subaddress = None;
+    app.show_tx = false;
+    let out = draw(&app, 110, 30);
+    assert!(!out.contains("0/12"), "no tag for main rows:\n{out}");
 }
 
 #[test]

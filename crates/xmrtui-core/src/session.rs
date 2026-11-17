@@ -214,6 +214,13 @@ impl Session {
             let step = wallet::sync_once(&self.lanes, &mut self.wallet, tip, batch).await?;
             new_outputs += step.new_outputs as u64;
             batches += 1;
+            // A widened subaddress range moved the cursor back, so the
+            // step looks like backwards progress. Keep going: the next
+            // batch reads again with the wider keys. `max_batches` still
+            // bounds the call.
+            if step.widened {
+                continue;
+            }
             // No forward progress anywhere would loop forever.
             let after = self.wallet.scanned + self.wallet.fast.map_or(0, |f| f.done);
             if after <= before {

@@ -103,6 +103,19 @@ pub struct HistoryRow {
     pub amount: u64,
     pub tx_hash: String,
     pub label: String,
+    /// `(account, minor)` of the subaddress involved, or None for the
+    /// main address: where an incoming payment arrived, or which
+    /// subaddress an outgoing one spent from.
+    pub subaddress: Option<(u32, u32)>,
+}
+
+impl HistoryRow {
+    /// `1/12`, or empty for the main address.
+    pub fn sub_label(&self) -> String {
+        self.subaddress
+            .map(|(a, m)| format!("{a}/{m}"))
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1247,16 +1260,20 @@ impl App {
         }
         // Amount and height are the columns that always fit; the hash
         // takes what is left so a narrow card never shreds the numbers.
+        // `sub` is short on purpose: a wallet's activity is usually all
+        // main address, so the column is blank rather than noisy.
         let widths = [
             Constraint::Length(2),
             Constraint::Length(13),
             Constraint::Length(10),
+            Constraint::Length(8),
             Constraint::Min(8),
         ];
         let header = Row::new(vec![
             Cell::from(""),
             Cell::from(format!("{:>13}", "amount XMR")),
             Cell::from(format!("{:>10}", "height")),
+            Cell::from("sub"),
             Cell::from("hash"),
         ])
         .style(theme::muted());
@@ -1274,6 +1291,7 @@ impl App {
                     Cell::from(Span::styled(glyph, gstyle)),
                     Cell::from(format!("{:>13}", format_xmr_short(h.amount))),
                     Cell::from(format!("{:>10}", theme::num(h.height))),
+                    Cell::from(Span::styled(h.sub_label(), theme::muted())),
                     Cell::from(theme::clip(&h.tx_hash, 18)),
                 ])
                 .style(theme::text())
@@ -1615,6 +1633,15 @@ impl App {
             theme::text(),
         );
         form.kv("label", &theme::clip(&h.label, 60), theme::muted());
+        if let Some((account, minor)) = h.subaddress {
+            // Which of the wallet's addresses this money touched: a
+            // receive on a subaddress, or the one an input came from.
+            form.kv(
+                "subaddress",
+                &format!("{account}/{minor}"),
+                theme::muted(),
+            );
+        }
         form.blank();
         form.heading("hash");
         for chunk in h.tx_hash.as_bytes().chunks(40) {

@@ -67,6 +67,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "rescan",
+        desc: "re-read the chain — /rescan <height>",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "debug",
         desc: "event log — /debug [clear]",
         locked_ok: true,
@@ -97,6 +102,9 @@ pub enum Parsed {
     },
     Copy,
     Save,
+    Rescan {
+        height: Option<String>,
+    },
     UnlockMode(UnlockModeCmd, Option<String>),
     Debug {
         clear: bool,
@@ -151,6 +159,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         },
         "copy" => Some(Parsed::Copy),
         "save" => Some(Parsed::Save),
+        "rescan" => Some(Parsed::Rescan { height: arg(0) }),
         "create" => Some(Parsed::UnlockMode(UnlockModeCmd::Create, None)),
         "restore" => Some(Parsed::UnlockMode(UnlockModeCmd::Restore, None)),
         "open" => Some(Parsed::UnlockMode(UnlockModeCmd::Open, arg(0))),
@@ -181,6 +190,14 @@ mod tests {
         assert!(matches!(
             parse("/open main"),
             Some(Parsed::UnlockMode(UnlockModeCmd::Open, Some(_)))
+        ));
+        assert!(matches!(
+            parse("/rescan 3598592"),
+            Some(Parsed::Rescan { height: Some(_) })
+        ));
+        assert!(matches!(
+            parse("/rescan"),
+            Some(Parsed::Rescan { height: None })
         ));
     }
 

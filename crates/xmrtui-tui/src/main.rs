@@ -378,6 +378,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     amount: h.amount,
                     tx_hash: hex::encode(h.tx_hash),
                     label: h.label.clone(),
+                    subaddress: h.subaddress,
                 })
                 .collect();
             // The table's selection must stay inside the list.
@@ -839,6 +840,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         },
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
+        cmd::Parsed::Rescan { height } => rescan(ctx, height),
         cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "wallet already open"),
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Quit => return true,
@@ -1247,6 +1249,12 @@ async fn scan_loop(
                 continue;
             }
         };
+        if step.stale {
+            // A /rescan moved the cursor after this batch was planned;
+            // its blocks belong to the old cursor. Plan again.
+            drop(w);
+            continue;
+        }
         // Split by phase on purpose: a batch that is all fetch and little
         // apply is a node/latency problem, the reverse is our scanning.
         // `/debug` shows this so a slow sync can be diagnosed without
@@ -1285,7 +1293,18 @@ async fn scan_loop(
         {
             let mut sh = shared.lock().unwrap();
             sh.scan_stats = stats;
-            if was_partial && !partial {
+            if step.widened {
+                // The batch found a payment on the edge of the scanned
+                // range, so the range grew and the cursor went back: say
+                // why the percentage dropped.
+                sh.say(
+                    Severity::Info,
+                    format!(
+                        "subaddress range widened — re-reading from {}",
+                        theme::num(scanned)
+                    ),
+                );
+            } else if was_partial && !partial {
                 // The number stops moving here: old outputs are
                 // in, and spends of them can be matched at last.
                 sh.say(
@@ -1492,6 +1511,49 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
             }
         }
     });
+}
+
+/// `/rescan <height>`: move the scan cursor back and read from there.
+/// Existing outputs are kept (ingest de-duplicates), so this can only
+/// find more, never lose a balance.
+fn rescan(ctx: &Ctx, arg: Option<String>) {
+    let Some(raw) = arg else {
+        toast_err(ctx, "usage: /rescan <block height>");
+        return;
+    };
+    // Copy-pasted heights come with separators.
+    let cleaned = raw.replace(['_', ',', ' '], "");
+    let Ok(height) = cleaned.parse::<u64>() else {
+        toast_err(ctx, format!("not a block height: {raw}"));
+        return;
+    };
+    let (wallet, tip) = {
+        let sh = ctx.shared.lock().unwrap();
+        (sh.wallet.clone(), sh.tip)
+    };
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    if tip > 0 && height > tip {
+        toast_err(
+            ctx,
+            format!("height {height} is past the tip ({}) — nothing to scan", theme::num(tip)),
+        );
+        return;
+    }
+    let Ok(mut w) = wallet.try_lock() else {
+        toast_err(ctx, "wallet busy scanning — try again");
+        return;
+    };
+    w.rescan_from(height);
+    match save(&w) {
+        Ok(()) => toast(
+            ctx,
+            format!("rescanning from {} — balance updates as blocks come in", theme::num(height)),
+        ),
+        Err(e) => toast_err(ctx, format!("rescan set, but save failed: {e}")),
+    }
 }
 
 fn save_now(ctx: &Ctx) {

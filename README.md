@@ -143,10 +143,16 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
 
 ## Known gaps
 
-- **No subaddress receiving.** Payments to account 0 subaddresses are
-  scanned and count toward the balance, but the app hands out (and sends
+- **No subaddress receiving.** Payments to subaddresses are scanned and
+  count toward the balance — account 0 and the other accounts a CLI
+  wallet may have created, 200 indices deep each, growing past the
+  highest index the chain has used — but the app hands out (and sends
   change to) the main address only, so several agents sharing one wallet
   cannot be told apart. This blocks serving more than one caller.
+- **No automatic recovery from a wrong range.** A scan that looks short
+  is redone by hand with `/rescan <height>`; nothing notices on its own
+  that a payment should have appeared unless it lands on the edge of the
+  scanned range.
 - **No swap status tool.** The flow is quote → create → send, with no way
   to poll a trade to completion from an agent.
 - **No spend gate.** See the warning above.
@@ -157,6 +163,16 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
 wallet2-compatible vector), node-list resolution, layout via
 `TestBackend`, and key routing — so a shortcut that eats a keystroke a
 buffer needed fails as a test instead of as a mistyped address.
+
+## Slash commands
+
+Typing `/` lists them. The two that change wallet state beyond a pane:
+`/save` writes the wallet now (the scan checkpoints on its own every
+`SAVE_EVERY` and 2,000 blocks), and `/rescan <height>` moves the scan
+cursor back to that height and reads forward again. Outputs found
+before are kept — ingest de-duplicates — so a rescan costs time, not a
+balance. A batch already fetched when the rescan lands is dropped
+instead of being applied to the new cursor.
 
 Every screen renders as text, no terminal required:
 
