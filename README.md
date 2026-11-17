@@ -143,8 +143,10 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
 
 ## Known gaps
 
-- **No subaddresses.** Main address only, so several agents sharing one
-  wallet cannot be told apart. This blocks serving more than one caller.
+- **No subaddress receiving.** Payments to account 0 subaddresses are
+  scanned and count toward the balance, but the app hands out (and sends
+  change to) the main address only, so several agents sharing one wallet
+  cannot be told apart. This blocks serving more than one caller.
 - **No swap status tool.** The flow is quote → create → send, with no way
   to poll a trade to completion from an agent.
 - **No spend gate.** See the warning above.

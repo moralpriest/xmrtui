@@ -1,8 +1,10 @@
 //! Real wallet logic on top of `monero-wallet`.
 //!
 //! Keys, encrypted store, background scanning, sends. CLSAG only, so
-//! pre-RingCT outputs can't be spent. Main address only in v1 (no
-//! subaddress registration yet).
+//! pre-RingCT outputs can't be spent. Payments to the account's
+//! subaddresses are scanned and count toward the balance; the address
+//! handed out for receiving and the change address are still the main
+//! one.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -29,7 +31,7 @@ use monero_oxide::{
 };
 use monero_simple_request_rpc::SimpleRequestTransport;
 use monero_wallet::{
-    address::MoneroAddress,
+    address::{MoneroAddress, SubaddressIndex},
     ed25519::{Point, Scalar},
     interface::{
         FeePriority, ProvidesUnvalidatedBlockchain, ProvidesUnvalidatedFeeRates,
@@ -45,6 +47,16 @@ pub type Daemon = MoneroDaemon<SimpleRequestTransport>;
 /// Monero's 10-block spend lock for new outputs.
 pub const UNLOCK_WINDOW: u64 = 10;
 pub const RING_LEN: u8 = 16;
+
+/// Subaddresses scanned per wallet: account 0, indices 1..=200.
+///
+/// wallet2's default minor lookahead is 200, which is also how far
+/// monero-wallet-cli looks past the last subaddress it has seen. Services
+/// that hand out an address per deposit can use indices far above zero,
+/// so scanning only the main address silently hides their payments.
+/// Account 0 is the only account this app creates or shows; payments to
+/// other accounts are not scanned.
+pub const SUBADDRESS_LOOKAHEAD: u32 = 200;
 /// Connections used to fetch blocks while syncing. One transport makes
 /// exactly one request at a time. A current daemon answers a whole chunk
 /// in that request (`get_blocks.bin`); an old one still costs a round
@@ -200,6 +212,23 @@ impl Keys {
     pub fn main_address(&self, network: Network) -> String {
         self.view_pair().legacy_address(network).to_string()
     }
+}
+
+/// Scanner with the wallet's subaddresses registered up front.
+///
+/// Registration derives one spend key per subaddress and then costs
+/// nothing per block: the scan is a map lookup of each output's key, not
+/// a loop over the lookahead. Index (0, 0) is the main address, which
+/// the scanner always knows; registering it would add the wrong key
+/// offset to main-address outputs.
+fn scanner_for(keys: &Keys) -> Scanner {
+    let mut scanner = Scanner::new(keys.view_pair());
+    for minor in 1..=SUBADDRESS_LOOKAHEAD {
+        if let Some(index) = SubaddressIndex::new(0, minor) {
+            scanner.register_subaddress(index);
+        }
+    }
+    scanner
 }
 
 /// Key image for one of our outputs (marks spends when seen on-chain).
@@ -602,6 +631,10 @@ pub struct OpenWallet {
     /// first block that can hold its funds is the one after the tip, and
     /// only a daemon can say what that is. Cleared once it is applied.
     pub start_at_tip: bool,
+    /// Subaddress range this file's scan covered. Zero means the cursor
+    /// was moved by a build that only scanned the main address, so it is
+    /// rewound once on open to re-read the chain with subaddresses.
+    pub subaddress_lookahead: u32,
     pub scanner: Scanner,
     pub outputs: Vec<StoredOutput>,
     pub seen_keys: HashSet<[u8; 32]>,
@@ -618,7 +651,7 @@ pub struct OpenWallet {
 
 impl OpenWallet {
     pub fn new(keys: Keys, network: Network, restore_height: u64) -> Self {
-        let pair = keys.view_pair();
+        let scanner = scanner_for(&keys);
         Self {
             keys,
             network,
@@ -627,7 +660,8 @@ impl OpenWallet {
             fast: None,
             start_hint: String::new(),
             start_at_tip: false,
-            scanner: Scanner::new(pair),
+            subaddress_lookahead: SUBADDRESS_LOOKAHEAD,
+            scanner,
             outputs: vec![],
             seen_keys: HashSet::new(),
             key_images: HashMap::new(),
@@ -1653,6 +1687,10 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     let (lo, done) = wallet.fast.map_or((0, 0), |f| (f.lo, f.done));
     put_u64(&mut p, lo);
     put_u64(&mut p, done);
+    // Then how many subaddresses the scan covered. Files written before
+    // this field end after the fast pass; open() reads the missing field
+    // as zero and rewinds once.
+    put_u64(&mut p, u64::from(wallet.subaddress_lookahead));
 
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
@@ -1817,6 +1855,11 @@ pub fn open(
     } else {
         None
     };
+    let saved_lookahead = if pos + 8 <= pt.len() {
+        u64::from_le_bytes(pt[pos..pos + 8].try_into().expect("8 bytes"))
+    } else {
+        0
+    };
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
     wallet.scanned = scanned;
@@ -1831,6 +1874,17 @@ pub fn open(
     wallet.start_hint = start_hint;
     wallet.start_at_tip = start_at_tip;
     wallet.fast = fast;
+    // A file written before subaddresses were registered only has a
+    // cursor for the main address. Rewind to the height it was told to
+    // start from and re-read the chain once; already-found outputs stay
+    // and seen_keys keeps them from being recorded twice.
+    if saved_lookahead < u64::from(SUBADDRESS_LOOKAHEAD)
+        && (wallet.scanned > wallet.restore_height || wallet.fast.is_some())
+    {
+        wallet.scanned = wallet.restore_height;
+        wallet.fast = None;
+    }
+    wallet.subaddress_lookahead = SUBADDRESS_LOOKAHEAD;
     wallet.file = path.to_path_buf();
     wallet.password = Zeroizing::new(password.to_string());
     Ok(wallet)
@@ -2098,6 +2152,37 @@ mod tests {
         assert_eq!(opened.restore_height, 1_000_000);
         assert_eq!(opened.scanned, 1_000_000);
         assert!(open(&w.file, "wrong-pw", None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cursor moved by a build that only scanned the main address must
+    /// be re-read once subaddresses are registered, or payments to them
+    /// stay invisible behind a "synced" label.
+    #[test]
+    fn a_main_address_only_cursor_rewinds_for_subaddresses() {
+        let dir = tmp_dir("subaddr");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.scanned = 1_200_000;
+        // What a file written before the field existed implies.
+        w.subaddress_lookahead = 0;
+        w.file = dir.join("old.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        save(&w).expect("save");
+
+        let opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.restore_height, 1_000_000);
+        assert_eq!(opened.scanned, 1_000_000, "rewinds to the restore height");
+        assert_eq!(opened.fast, None);
+        assert_eq!(opened.subaddress_lookahead, SUBADDRESS_LOOKAHEAD);
+
+        // A file that already covered the lookahead keeps its cursor.
+        w.scanned = 1_200_000;
+        w.subaddress_lookahead = SUBADDRESS_LOOKAHEAD;
+        save(&w).expect("save");
+        let opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.scanned, 1_200_000);
+        assert_eq!(opened.subaddress_lookahead, SUBADDRESS_LOOKAHEAD);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
