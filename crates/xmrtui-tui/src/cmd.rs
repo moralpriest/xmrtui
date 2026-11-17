@@ -52,8 +52,13 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: true,
     },
     MenuItem {
+        name: "theme",
+        desc: "colour scheme — /theme [ember|mint|ice|plum|paper]",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "set",
-        desc: "settings — /set key|markup <value>",
+        desc: "settings — /set key|markup|theme <value>",
         locked_ok: false,
     },
     MenuItem {
@@ -95,6 +100,9 @@ pub enum Parsed {
     },
     Network {
         arg: Option<String>,
+    },
+    Theme {
+        name: Option<String>,
     },
     Set {
         key: String,
@@ -153,6 +161,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "swap" => Some(Parsed::Swap),
         "connect" | "node" => Some(Parsed::Connect { arg: arg(0) }),
         "network" => Some(Parsed::Network { arg: arg(0) }),
+        "theme" => Some(Parsed::Theme { name: arg(0) }),
         "set" => match (arg(0), arg(1)) {
             (Some(k), Some(v)) => Some(Parsed::Set { key: k, value: v }),
             _ => None,

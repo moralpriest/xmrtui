@@ -228,6 +228,8 @@ fn main() -> io::Result<()> {
         let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste);
         orig_hook(info);
     }));
+    // Before the first frame, so a chosen palette never flickers.
+    load_theme();
     let rt = Runtime::new().expect("tokio runtime");
     let ctx = Ctx {
         rt,
@@ -834,6 +836,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             }
         },
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
+        cmd::Parsed::Theme { name } => theme_cmd(ctx, name),
         cmd::Parsed::Set { key, value } => match key.as_str() {
             "key" => {
                 app.swap.trocador_key = value;
@@ -843,7 +846,8 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                 app.swap.markup = value;
                 toast(ctx, "markup set (0/1/1.65/3, empty = share)");
             }
-            _ => toast_err(ctx, "usage: /set key|markup <value>"),
+            "theme" => theme_cmd(ctx, Some(value)),
+            _ => toast_err(ctx, "usage: /set key|markup|theme <value>"),
         },
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
@@ -876,6 +880,43 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
         }
     }
     app.prompt.clear();
+}
+
+/// `~/.xmrtui/theme`: the last palette chosen, one name, no config file to
+/// parse. A theme is a preference, not state — a missing or unreadable
+/// file just means the default.
+fn theme_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home).join(".xmrtui").join("theme")
+}
+
+fn load_theme() {
+    let Ok(name) = std::fs::read_to_string(theme_path()) else {
+        return;
+    };
+    theme::set(&name);
+}
+
+/// `/theme` recolours the running app on the next frame: every style is
+/// built from `theme::palette()` at draw time, so nothing is cached and no
+/// restart is needed. The choice is remembered for the next launch.
+fn theme_cmd(ctx: &Ctx, name: Option<String>) {
+    let list = theme::names().collect::<Vec<_>>().join(" ");
+    let Some(name) = name else {
+        toast(ctx, format!("theme: {} — {list}", theme::palette().name));
+        return;
+    };
+    match theme::set(&name) {
+        Some(chosen) => {
+            let path = theme_path();
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, chosen);
+            toast(ctx, format!("theme: {chosen}"));
+        }
+        None => toast_err(ctx, format!("no theme \"{name}\" — {list}")),
+    }
 }
 
 // --- unlock -----------------------------------------------------------

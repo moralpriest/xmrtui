@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 
 use xmrtui_core::wallet::AddressBalance;
 
@@ -946,4 +946,46 @@ fn live_scan_reports_a_measured_eta() {
         (eta.as_secs_f64() - predicted).abs() <= predicted.max(1.0) * 0.6 + 1.0,
         "eta {eta:?} vs {predicted:.1}s"
     );
+}
+
+/// Switching palettes must not leave a glyph on the terminal's default
+/// foreground: that is light-on-dark on every dark theme and would be
+/// invisible on `paper`. Only spaces may go unstyled — they inherit the
+/// desk fill underneath.
+#[test]
+fn every_palette_paints_every_glyph() {
+    let was = crate::theme::palette().name;
+    let panes = [
+        Pane::Balance,
+        Pane::Send,
+        Pane::Receive,
+        Pane::Swap,
+        Pane::Node,
+        Pane::Debug,
+    ];
+    for name in crate::theme::names().collect::<Vec<_>>() {
+        crate::theme::set(name);
+        for pane in panes {
+            let mut app = unlocked();
+            app.set_pane(pane);
+            let mut term = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+            term.draw(|f| app.draw(f)).expect("draw");
+            let buf = term.backend().buffer();
+            for y in 0..buf.area().height {
+                for x in 0..buf.area().width {
+                    let cell = &buf[(x, y)];
+                    if cell.symbol().trim().is_empty() {
+                        continue;
+                    }
+                    assert_ne!(
+                        cell.fg,
+                        Color::Reset,
+                        "{name} {pane:?}: ({x},{y}) {:?} has no colour",
+                        cell.symbol()
+                    );
+                }
+            }
+        }
+    }
+    crate::theme::set(was);
 }

@@ -860,7 +860,10 @@ impl App {
 
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
-        f.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
+        f.render_widget(
+            Block::default().style(Style::default().bg(theme::palette().bg)),
+            area,
+        );
         // Full repaint every frame. A Paragraph only paints its own lines,
         // so a shrinking pane could otherwise leave the tail of a longer
         // previous frame on screen. Clearing first makes every frame
@@ -1401,7 +1404,7 @@ impl App {
             ))
             .row_highlight_style(
                 Style::default()
-                    .bg(theme::SURFACE)
+                    .bg(theme::palette().surface)
                     .add_modifier(Modifier::BOLD),
             );
         // A short card spends its last two rows on the header and shows
@@ -2074,7 +2077,7 @@ impl App {
                 ))
                 .row_highlight_style(
                     Style::default()
-                        .bg(theme::SURFACE)
+                        .bg(theme::palette().surface)
                         .add_modifier(Modifier::BOLD),
                 );
             let mut state = TableState::default();
@@ -2172,7 +2175,7 @@ impl App {
             ))
             .row_highlight_style(
                 Style::default()
-                    .bg(theme::SURFACE)
+                    .bg(theme::palette().surface)
                     .add_modifier(Modifier::BOLD),
             );
         let mut state = TableState::default();
@@ -2319,11 +2322,15 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
 fn balance_spans(amount: &str) -> Vec<Span<'static>> {
     let chars: Vec<char> = amount.chars().collect();
     let n = chars.len().max(1) as f32;
+    let (from, to) = {
+        let p = theme::palette();
+        (p.accent, p.accent_soft)
+    };
     let mut spans: Vec<Span<'static>> = chars
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let color = lerp_color(theme::ACCENT, theme::ACCENT_SOFT, i as f32 / n);
+            let color = lerp_color(from, to, i as f32 / n);
             Span::styled(
                 c.to_string(),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -2333,7 +2340,7 @@ fn balance_spans(amount: &str) -> Vec<Span<'static>> {
     spans.push(Span::styled(
         " XMR",
         Style::default()
-            .fg(theme::ACCENT_SOFT)
+            .fg(to)
             .add_modifier(Modifier::BOLD),
     ));
     spans
@@ -2541,7 +2548,7 @@ impl Form {
         // row gets the surface fill so the eye lands on the editable line.
         if focused {
             for s in &mut spans {
-                s.style = s.style.bg(theme::SURFACE);
+                s.style = s.style.bg(theme::palette().surface);
             }
             let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
             if used < self.w as usize {
