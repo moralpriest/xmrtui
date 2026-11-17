@@ -1319,7 +1319,9 @@ impl App {
                 "tip {}  scanned {}  {}",
                 theme::num(d.height),
                 theme::num(d.scanned),
-                if d.synced {
+                if d.status == ConnStatus::Failed {
+                    "offline"
+                } else if d.synced {
                     "synced"
                 } else if d.partial {
                     "backfilling (balance provisional)"
@@ -1975,7 +1977,8 @@ impl App {
         let items: Vec<Row> = remotes
             .iter()
             .map(|r| {
-                let connected = !d.url.is_empty() && d.url == r.url();
+                let connected =
+                    !d.url.is_empty() && d.url == r.url() && d.status != ConnStatus::Failed;
                 let (state, st) = if connected {
                     ("● connected", theme::ok())
                 } else {
@@ -2024,7 +2027,13 @@ impl App {
                 d.url,
                 theme::num(d.height),
                 theme::num(d.scanned),
-                if d.synced { "synced" } else { "syncing" }
+                if d.status == ConnStatus::Failed {
+                    "offline"
+                } else if d.synced {
+                    "synced"
+                } else {
+                    "syncing"
+                }
             ));
             if d.partial {
                 form.dim("balance provisional — older history still scanning");

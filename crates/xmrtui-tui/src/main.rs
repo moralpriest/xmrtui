@@ -1148,7 +1148,6 @@ async fn scan_loop(
     gen: u64,
     stop: Arc<Stop>,
 ) {
-    use monero_wallet::interface::ProvidesBlockchainMeta;
     let mut since_save = 0u64;
     let mut saved_at = Instant::now();
     loop {
@@ -1311,23 +1310,68 @@ async fn scan_loop(
             }
         }
         if step.complete {
+            // The tip used for this batch may be old by the time the
+            // wallet catches up. Re-read it before calling the wallet
+            // synced: `scanned > tip` against a stale tip is exactly how
+            // the screen ends up saying "up to date" with an old balance.
+            match refresh_tip(&shared, &mut lanes, &url).await {
+                Some(t) if t > tip => continue, // scan the new blocks now
+                _ => {}
+            }
             // Caught up: nothing to do until a new block lands.
             tokio::time::sleep(Duration::from_secs(30)).await;
-            if let Ok(t) = lanes.primary().latest_block_number().await {
-                shared.lock().unwrap().tip = t as u64;
-            }
         } else if step.to <= step.from {
             // Nothing moved: the node's tip is behind the window
-            // (a lagging or pruned daemon). Do not spin on it.
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            if let Ok(t) = lanes.primary().latest_block_number().await {
-                shared.lock().unwrap().tip = t as u64;
+            // (a lagging or pruned daemon). Do not spin on it, but do
+            // pick up a tip that has moved before sleeping.
+            match refresh_tip(&shared, &mut lanes, &url).await {
+                Some(t) if t > tip => continue,
+                _ => {}
             }
+            tokio::time::sleep(Duration::from_secs(15)).await;
         } else {
             // The pass that just finished held the wallet lock for its
             // scan: one draw tick of air so `refresh_view` can copy the
             // new balance before the next batch takes it again.
             tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+}
+
+/// Re-read the node tip after a pass finishes.
+///
+/// The tip is the yardstick every "synced" claim uses, so it has to be
+/// current before the UI is allowed to make one. A failure is recorded
+/// on the daemon status rather than ignored: staying quiet here means
+/// the screen keeps saying "up to date" for a node it can no longer
+/// reach. The lane set is rebuilt so the next attempt is not stuck on
+/// dead sockets, and a later successful check clears the failure.
+async fn refresh_tip(
+    shared: &Arc<Mutex<Shared>>,
+    lanes: &mut FetchLanes,
+    url: &str,
+) -> Option<u64> {
+    use monero_wallet::interface::ProvidesBlockchainMeta;
+    match lanes.primary().latest_block_number().await {
+        Ok(t) => {
+            let t = t as u64;
+            let mut sh = shared.lock().unwrap();
+            sh.tip = t;
+            if sh.daemon_status == daemon::ConnStatus::Failed {
+                sh.daemon_status = daemon::ConnStatus::Ready;
+                sh.daemon_error.clear();
+            }
+            Some(t)
+        }
+        Err(e) => {
+            {
+                let mut sh = shared.lock().unwrap();
+                sh.daemon_status = daemon::ConnStatus::Failed;
+                sh.daemon_error = short_error(&e.to_string());
+                sh.say(Severity::Err, format!("tip check: {e}"));
+            }
+            lanes.rebuild(url, FETCH_LANES - 1).await;
+            None
         }
     }
 }
