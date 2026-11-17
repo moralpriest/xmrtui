@@ -714,6 +714,16 @@ pub struct StoredOutput {
     pub key_image: [u8; 32],
 }
 
+impl StoredOutput {
+    /// The address this output sits on, as `(account, minor)`: `None` is
+    /// the main address, which the output itself does not tag.
+    pub fn subaddress_tag(&self) -> Option<(u32, u32)> {
+        self.output
+            .subaddress()
+            .map(|i| (i.account(), i.address()))
+    }
+}
+
 /// The near-tip region of a two-phase scan: `[lo, done)` is scanned, and
 /// `[restore_height, lo)` is not (yet). Both cursors only move up.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1899,17 +1909,29 @@ pub async fn build_and_send(
                 for &i in idxs {
                     wallet.outputs[i].spent = true;
                 }
-                // A send built here knows its own block: the tip the
-                // daemon reported when the tx was published. Its address
-                // tags come from the inputs below, so the pane does not
-                // claim `main` for a spend out of a subaddress.
+                // Which address the money left from, when the inputs all
+                // came from one: a spend that draws on several has no
+                // single answer, and the tag falls back to `main` rather
+                // than naming one of them as if it were the source.
+                let mut sources = idxs
+                    .iter()
+                    .map(|&i| wallet.outputs[i].subaddress_tag());
+                let common = sources.next().flatten();
+                let subaddress = if sources.all(|s| s == common) {
+                    common
+                } else {
+                    None
+                };
+                // The date is the block this was published against, not
+                // necessarily the block that mined it; the scan fills in
+                // the real height if it ever sees the tx itself.
                 wallet.history.push(HistoryEntry {
                     kind: EntryKind::Out,
                     height: tip,
                     amount,
                     tx_hash: hash,
                     label: format!("sent to {dest}"),
-                    subaddress: None,
+                    subaddress,
                     time: 0,
                 });
                 return Ok(SendResult {
