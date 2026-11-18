@@ -143,14 +143,23 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
 
 ## Known gaps
 
-- **No subaddress receiving.** Payments to subaddresses are scanned and
-  count toward the balance — account 0 and the other accounts a CLI
-  wallet may have created, 200 indices deep each, growing past the
-  highest index the chain has used — but the app hands out (and sends
-  change to) the main address only, so several agents sharing one wallet
-  cannot be told apart. This blocks serving more than one caller. The
-  receive screen lists what each address holds, so the split is at least
-  visible when payments arrived at a subaddress the CLI handed out.
+- **Subaddresses are for receiving, not for paying out of.** The receive
+  screen hands out one subaddress per payer (`n`, or `/receive new`) and
+  remembers which ones it gave away, so two payers can be told apart; each
+  payment is tagged with its `0/n` in the activity list and counted on
+  that address in the holdings list. `↑↓` (or the wheel) walks main and
+  every address that exists — including ones a CLI wallet used before
+  this app ever ran — and `c` copies the one on screen, so an address
+  with history can be handed out again instead of a new one minted next
+  to it. What is missing is the rest of what
+  a full wallet does with them: change and spends come out of the
+  aggregate balance, not the address chosen, and an address has no label
+  beyond its index.
+- **A handed-out address past the lookahead costs a rescan.** Issuing
+  index 201 on a wallet that has only scanned 200 deep widens the range
+  and re-reads the chain from the restore height, because payments to
+  that address may already be on chain. Inside the range, issuing is
+  free.
 - **No automatic recovery from a wrong range.** A scan that looks short
   is redone by hand with `/rescan <height>`; nothing notices on its own
   that a payment should have appeared unless it lands on the edge of the

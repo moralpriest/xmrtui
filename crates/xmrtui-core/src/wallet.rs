@@ -780,6 +780,12 @@ pub struct OpenWallet {
     /// chain with subaddresses.
     pub subaddress_lookahead: u32,
     pub subaddress_accounts: u32,
+    /// Next subaddress minor index to hand out on account 0. Issued in
+    /// order and kept in the file, so a payer given `0/3` is never given
+    /// it again, even after a restart. 1 or 0 both mean "none issued
+    /// yet": [`OpenWallet::new_subaddress`] never hands out `0/0`, which
+    /// is the main address.
+    pub subaddress_cursor: u32,
     /// Bumped whenever the cursor is moved by something other than the
     /// scan that planned a batch: a `/rescan`, a widened subaddress
     /// range. A batch carries the number it was planned under, so one
@@ -817,6 +823,7 @@ impl OpenWallet {
             start_at_tip: false,
             subaddress_lookahead: SUBADDRESS_LOOKAHEAD,
             subaddress_accounts: SUBADDRESS_ACCOUNTS,
+            subaddress_cursor: 1,
             epoch: 0,
             registered: (0, 0),
             scanner,
@@ -863,6 +870,71 @@ impl OpenWallet {
             Some((account, minor)) => SubaddressIndex::new(account, minor)
                 .map(|index| self.keys.view_pair().subaddress(self.network, index).to_string()),
         }
+    }
+
+    /// How many subaddresses have been handed out. Zero is a wallet that
+    /// still only has its main address to offer.
+    pub fn issued_subaddresses(&self) -> u32 {
+        self.subaddress_cursor.saturating_sub(1)
+    }
+
+    /// The `(account, minor)` of the most recently handed-out subaddress,
+    /// or None when there is none.
+    pub fn last_subaddress(&self) -> Option<(u32, u32)> {
+        (self.issued_subaddresses() > 0).then(|| (0, self.issued_subaddresses()))
+    }
+
+    /// The highest account-0 index the chain already shows. History keeps
+    /// the tag of every receipt, so this covers addresses this app never
+    /// issued — ones a CLI wallet handed out, and ones paid before the
+    /// receive pane existed.
+    fn highest_used_subaddress(&self) -> u32 {
+        self.history
+            .iter()
+            .filter_map(|h| h.subaddress)
+            .filter(|(account, _)| *account == 0)
+            .map(|(_, minor)| minor)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Every subaddress the receive pane can show: the ones handed out,
+    /// and the ones already in use on chain. Existing addresses are
+    /// reachable so one can be handed to someone again instead of a new
+    /// one being minted beside it.
+    pub fn known_subaddresses(&self) -> u32 {
+        self.issued_subaddresses().max(self.highest_used_subaddress())
+    }
+
+    /// Hand out the next subaddress on account 0 and remember it.
+    ///
+    /// The address is derived, not stored: this only moves the cursor, so
+    /// the caller can show `address_for(Some(index))` at once. Indices run
+    /// in order from 1, and the cursor is saved with the wallet — which is
+    /// what makes "next" mean something after a restart.
+    ///
+    /// A new index is normally covered by the scan already (the lookahead
+    /// is 200 deep), but past the edge the range has to grow and the chain
+    /// be read again: a payment to an address handed out a moment ago must
+    /// not be invisible. That rewind is the one costly case, and it is the
+    /// same one a used index at the edge already causes.
+    pub fn new_subaddress(&mut self) -> (u32, u32) {
+        // Never hand out an index the chain already shows — even one a CLI
+        // wallet used before this app existed. Two payers on one address is
+        // the thing a subaddress prevents.
+        let used = self.highest_used_subaddress();
+        let minor = self
+            .subaddress_cursor
+            .max(used.saturating_add(1))
+            .max(1);
+        self.subaddress_cursor = minor.saturating_add(1);
+        if minor > self.subaddress_lookahead {
+            self.subaddress_lookahead = minor.saturating_add(SUBADDRESS_LOOKAHEAD);
+            self.epoch += 1;
+            self.scanned = self.restore_height;
+            self.fast = None;
+        }
+        (0, minor)
     }
 
     pub fn balance(&self) -> u64 {
@@ -2082,6 +2154,9 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     for h in &wallet.history {
         put_u64(&mut p, h.time);
     }
+    // Then the next subaddress to hand out. Same rule again: a file that
+    // ends at the block times is simply older, and opens with none issued.
+    put_u64(&mut p, u64::from(wallet.subaddress_cursor));
 
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
@@ -2273,6 +2348,9 @@ pub fn open(
             h.time = get_u64(&pt, &mut at).unwrap_or(0);
         }
     }
+    // The subaddress cursor rides after the block times; a file written
+    // before it existed reads as zero, i.e. nothing handed out yet.
+    let subaddress_cursor = saved_u32(at).max(1);
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
     wallet.scanned = scanned;
@@ -2287,6 +2365,7 @@ pub fn open(
     wallet.start_hint = start_hint;
     wallet.start_at_tip = start_at_tip;
     wallet.fast = fast;
+    wallet.subaddress_cursor = subaddress_cursor;
     // A file written before subaddresses were registered, or before the
     // other accounts were, only has a cursor for part of the range.
     // Rewind to the height it was told to start from and re-read the
@@ -2680,6 +2759,93 @@ mod tests {
         assert_eq!(opened.subaddress_lookahead, 400);
         assert_eq!(opened.subaddress_accounts, 100);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Addresses handed out must be distinct, derivable, and still the
+    /// same after a restart: a payer told `0/2` pays an address that has
+    /// to exist forever, and the next payer must not get it again.
+    #[test]
+    fn subaddresses_are_handed_out_in_order_and_remembered() {
+        let dir = tmp_dir("issue");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("s.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        assert_eq!(w.issued_subaddresses(), 0);
+        assert_eq!(w.last_subaddress(), None, "nothing to offer yet");
+
+        let first = w.new_subaddress();
+        assert_eq!(first, (0, 1), "(0, 0) is the main address");
+        assert_eq!(w.new_subaddress(), (0, 2));
+        let third = w.new_subaddress();
+        assert_eq!(third, (0, 3));
+        let addr = w.address_for(Some(third)).expect("derivable");
+        assert_ne!(addr, w.address(), "a subaddress is not the main one");
+        assert_eq!(w.issued_subaddresses(), 3);
+        assert_eq!(w.last_subaddress(), Some(third));
+
+        save(&w).expect("save");
+        let mut opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.issued_subaddresses(), 3, "the count survives");
+        assert_eq!(opened.address_for(Some(third)).unwrap(), addr);
+        assert_eq!(opened.new_subaddress(), (0, 4), "and does not repeat");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index the chain already shows must not be handed out, even when
+    /// this app never issued it: a CLI wallet's deposit address that was
+    /// used once would otherwise be handed to a second payer.
+    #[test]
+    fn an_address_the_chain_has_used_is_never_handed_out() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.history.push(HistoryEntry {
+            kind: EntryKind::In,
+            height: 1_000_010,
+            amount: 5,
+            tx_hash: [7; 32],
+            label: "received".to_string(),
+            subaddress: Some((0, 12)),
+            time: 0,
+        });
+        // Another account's index says nothing about account 0's.
+        w.history.push(HistoryEntry {
+            kind: EntryKind::In,
+            height: 1_000_011,
+            amount: 5,
+            tx_hash: [8; 32],
+            label: "received".to_string(),
+            subaddress: Some((3, 15)),
+            time: 0,
+        });
+        // Nothing was handed out, but three of account 0's addresses
+        // exist, so the receive pane can walk to them.
+        assert_eq!(w.issued_subaddresses(), 0);
+        assert_eq!(w.known_subaddresses(), 12);
+        assert_eq!(w.new_subaddress(), (0, 13));
+        assert_eq!(w.known_subaddresses(), 13, "now it is the highest");
+        assert_eq!(w.new_subaddress(), (0, 14));
+    }
+
+    /// An index past the scanned range has to widen the range and rewind.
+    /// Handing out an address whose payments the scan never looks for
+    /// would be worse than a rescan.
+    #[test]
+    fn an_address_past_the_scanned_range_widens_and_rewinds() {
+        let mut w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            1_000,
+        );
+        w.scanned = 2_000;
+        let edge = w.subaddress_lookahead;
+        for i in 1..=edge {
+            assert_eq!(w.new_subaddress(), (0, i));
+        }
+        assert_eq!(w.scanned, 2_000, "inside the range costs no rescan");
+        w.new_subaddress();
+        assert_eq!(w.scanned, w.restore_height, "past it, the chain is re-read");
+        assert_eq!(w.subaddress_lookahead, edge + 1 + SUBADDRESS_LOOKAHEAD);
     }
 
     /// Block times survive a save/open, and a file that has none is dated

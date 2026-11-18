@@ -9,7 +9,10 @@
 //!     is no fake `▌` span anywhere
 //!   * values are clipped to their column instead of spilling over it
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
@@ -112,6 +115,90 @@ pub struct WalletView {
     /// transfer, derived once per frame: one curve multiplication per row
     /// would be wasted on a list nobody opened.
     pub selected_address: Option<String>,
+    /// The address the receive pane is offering: the subaddress the user
+    /// picked, or the newest one handed out. Empty before a wallet loads
+    /// and when nothing has been issued.
+    pub receive_address: String,
+    /// How many subaddresses this wallet has handed out, so the pane can
+    /// say which of them is on screen.
+    pub issued: u32,
+    /// The highest subaddress index that exists at all: handed out here,
+    /// or already in use on chain — a CLI wallet's addresses are walkable
+    /// too, so one of them can be reused instead of minting a new one.
+    pub known: u32,
+}
+
+/// What the activity list is ordered by. Display only: the wallet's own
+/// history is never re-ordered or re-saved, so changing this changes the
+/// screen and nothing else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum HistSort {
+    #[default]
+    Date,
+    Amount,
+    Address,
+}
+
+impl HistSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            HistSort::Date => "date",
+            HistSort::Amount => "amount",
+            HistSort::Address => "address",
+        }
+    }
+
+    /// `/sort <word>`. `newest`/`oldest` are readable answers to "order
+    /// by what?", so they are accepted as dates rather than refused.
+    pub fn from_arg(arg: &str) -> Option<Self> {
+        match arg.to_lowercase().as_str() {
+            "date" | "time" | "newest" | "oldest" | "when" => Some(HistSort::Date),
+            "amount" | "value" | "size" => Some(HistSort::Amount),
+            "address" | "addr" | "subaddress" => Some(HistSort::Address),
+            _ => None,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            HistSort::Date => HistSort::Amount,
+            HistSort::Amount => HistSort::Address,
+            HistSort::Address => HistSort::Date,
+        }
+    }
+}
+
+/// A clickable region on the last frame.
+///
+/// `draw` takes `&self` and has no way to give the event loop a widget
+/// tree back, so every surface that can be clicked records its rects
+/// while drawing. A rect that was not drawn this frame cannot be hit,
+/// which is the guarantee that matters: the pointer can never act on a
+/// row that is not on screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    /// Row of the open `/` palette: click runs that command.
+    Menu(usize),
+    /// Row of the activity table: click selects, click again opens.
+    HistoryRow(usize),
+    /// Column header of the activity table: click orders by it.
+    HistorySort(HistSort),
+    /// Row of the `/theme` picker.
+    Theme(usize),
+    /// Row of the node list.
+    Node(usize),
+}
+
+/// What a click wants done that needs the event loop: running a command,
+/// saving a theme, or dialling a node.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Click {
+    /// Run the palette command now highlighted (`App::menu_sel`).
+    Menu,
+    /// Keep the theme at this index, which is also the current preview.
+    Theme(usize),
+    /// Dial the node now highlighted (`App::node_sel`).
+    Node,
 }
 
 #[derive(Clone)]
@@ -383,7 +470,15 @@ pub struct App {
     pub prompt: String,
     pub menu_sel: usize,
     pub hist_sel: usize,
+    /// Activity ordering (display only) and whether it runs largest or
+    /// newest first.
+    pub hist_sort: HistSort,
+    pub hist_desc: bool,
     pub show_tx: bool,
+    /// Which subaddress the receive pane shows. `None` follows the newest
+    /// one handed out, so opening the app after giving an address out
+    /// offers that address again rather than the main one. 0 is main.
+    pub receive_index: Option<u32>,
     pub quote_sel: usize,
     pub node_sel: usize,
     /// Open `/themes` list, if any. Takes the arrows and Enter.
@@ -426,6 +521,8 @@ pub struct App {
     born: Instant,
     /// Scan speed / ETA, measured from successive `refresh_view` reads.
     scan_rate: ScanRate,
+    /// Click targets recorded by the last `draw`.
+    hits: RefCell<Vec<(Rect, Hit)>>,
 }
 
 impl App {
@@ -442,7 +539,10 @@ impl App {
             prompt: String::new(),
             menu_sel: 0,
             hist_sel: 0,
+            hist_sort: HistSort::Date,
+            hist_desc: true,
             show_tx: false,
+            receive_index: None,
             quote_sel: 0,
             node_sel: 0,
             theme_picker: None,
@@ -480,6 +580,7 @@ impl App {
             note: None,
             born: Instant::now(),
             scan_rate: ScanRate::default(),
+            hits: RefCell::new(Vec::new()),
         }
     }
 
@@ -845,6 +946,14 @@ impl App {
                     let n = nodes::for_network_idx(self.network_idx).len();
                     self.node_sel = clamp(self.node_sel as i32 + delta, n);
                 }
+                // Main plus every address handed out: up is older, down is
+                // newer, and there is nothing past the newest — an address
+                // nobody has been given is not worth walking to.
+                Pane::Receive => {
+                    let shown = self.receive_shown() as i32 + delta.signum();
+                    let next = clamp(shown, self.view.known as usize + 1);
+                    self.receive_index = Some(next as u32);
+                }
                 _ => {}
             },
         }
@@ -856,6 +965,206 @@ impl App {
 
     pub fn selected_tx(&self) -> Option<&HistoryRow> {
         self.view.history.get(self.hist_sel)
+    }
+
+    // -- receiving -------------------------------------------------------
+
+    /// Which address the receive pane is on: 0 is the main address, and
+    /// `None` follows the newest one that exists.
+    pub fn receive_shown(&self) -> u32 {
+        self.receive_index
+            .unwrap_or(self.view.known)
+            .min(self.view.known)
+    }
+
+    /// The address on screen — which is also what `c` copies. Before a
+    /// wallet loads there is neither, and the caller gets an empty string
+    /// rather than the main address of a wallet that isn't open.
+    pub fn shown_address(&self) -> String {
+        if self.view.receive_address.is_empty() {
+            self.view.address.clone()
+        } else {
+            self.view.receive_address.clone()
+        }
+    }
+
+    /// The same `main` / `0/3` label the activity list uses, so a payment
+    /// can be matched to the address that holds it.
+    pub fn receive_label(&self) -> String {
+        match self.receive_shown() {
+            0 => "main".to_string(),
+            n => format!("0/{n}"),
+        }
+    }
+
+    // -- ordering --------------------------------------------------------
+
+    /// Put a freshly built activity list in the chosen order.
+    ///
+    /// `refresh_view` rebuilds the list from the wallet every frame, so
+    /// the order is applied here rather than stored. The highlight is
+    /// pinned to the selected transaction's hash across the reorder: the
+    /// list should move under the cursor, not the cursor move to another
+    /// payment because the rows moved around it.
+    pub fn order_history(&mut self, rows: &mut [HistoryRow]) {
+        let keep = self.view.history.get(self.hist_sel).map(|h| h.tx_hash.clone());
+        match self.hist_sort {
+            HistSort::Date => rows.sort_by(|a, b| {
+                b.time
+                    .cmp(&a.time)
+                    .then(b.height.cmp(&a.height))
+                    .then(a.tx_hash.cmp(&b.tx_hash))
+            }),
+            HistSort::Amount => rows.sort_by(|a, b| {
+                b.amount
+                    .cmp(&a.amount)
+                    .then(b.time.cmp(&a.time))
+                    .then(a.tx_hash.cmp(&b.tx_hash))
+            }),
+            HistSort::Address => rows.sort_by(|a, b| {
+                a.sub_label()
+                    .cmp(&b.sub_label())
+                    .then(b.time.cmp(&a.time))
+                    .then(a.tx_hash.cmp(&b.tx_hash))
+            }),
+        }
+        if !self.hist_desc {
+            rows.reverse();
+        }
+        if let Some(hash) = keep {
+            if let Some(i) = rows.iter().position(|r| r.tx_hash == hash) {
+                self.hist_sel = i;
+            }
+        }
+        self.hist_sel = self.hist_sel.min(rows.len().saturating_sub(1));
+    }
+
+    /// Click on a column header: order by that column, and clicking the
+    /// column already in use flips the direction.
+    pub fn sort_by(&mut self, key: HistSort) {
+        if self.hist_sort == key {
+            self.hist_desc = !self.hist_desc;
+        } else {
+            self.hist_sort = key;
+            self.hist_desc = true;
+        }
+    }
+
+    /// `/sort` with no column steps to the next one; a named direction
+    /// changes only the direction.
+    pub fn sort_cmd(&mut self, key: Option<HistSort>, desc: Option<bool>) -> String {
+        match key {
+            Some(k) => {
+                self.hist_sort = k;
+                if desc.is_none() {
+                    self.hist_desc = true;
+                }
+            }
+            None if desc.is_none() => self.hist_sort = self.hist_sort.next(),
+            None => {}
+        }
+        if let Some(d) = desc {
+            self.hist_desc = d;
+        }
+        format!(
+            "activity order: {} {}",
+            self.hist_sort.label(),
+            if self.hist_desc { "↓" } else { "↑" }
+        )
+    }
+
+    // -- pointer ---------------------------------------------------------
+
+    /// Record a clickable rect for this frame.
+    fn hit(&self, rect: Rect, hit: Hit) {
+        self.hits.borrow_mut().push((rect, hit));
+    }
+
+    /// What the pointer is over. Later hits win: a modal is drawn after
+    /// the pane underneath it, so the topmost thing under the cursor is
+    /// the one that answers.
+    pub fn hit_at(&self, col: u16, row: u16) -> Option<Hit> {
+        let at = Position::new(col, row);
+        self.hits
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(at))
+            .map(|(_, h)| *h)
+    }
+
+    /// Resolve a left click at `(col, row)`.
+    ///
+    /// Everything that only moves the app's own state happens here;
+    /// anything that needs the event loop (running a command, dialling a
+    /// node, saving a theme) is returned as an intent. Both input paths
+    /// end in the same state changes, so a click cannot do something the
+    /// keyboard cannot.
+    pub fn click(&mut self, col: u16, row: u16) -> Option<Click> {
+        match self.hit_at(col, row)? {
+            Hit::Menu(i) => {
+                self.menu_sel = i;
+                Some(Click::Menu)
+            }
+            Hit::Theme(i) => Some(Click::Theme(i)),
+            Hit::Node(i) => {
+                self.node_sel = i;
+                Some(Click::Node)
+            }
+            Hit::HistorySort(key) => {
+                self.sort_by(key);
+                None
+            }
+            Hit::HistoryRow(i) => {
+                // First click moves the highlight; clicking the row that
+                // is already highlighted opens it, the way Enter does. A
+                // stray click then cannot hide the list.
+                let again = self.hist_sel == i && !self.show_tx && self.prompt.trim().is_empty();
+                self.hist_sel = i;
+                if again && !self.view.history.is_empty() {
+                    self.show_tx = true;
+                }
+                None
+            }
+        }
+    }
+
+    /// Wheel over the dashboard walks the activity list; over the debug
+    /// console it walks the log. Elsewhere it does nothing rather than
+    /// scrolling something that is not a list.
+    pub fn wheel(&mut self, up: bool) {
+        match self.pane {
+            Pane::Balance if self.unlocked && !self.show_tx => {
+                let n = self.view.history.len();
+                let d = if up { -1 } else { 1 };
+                self.hist_sel = clamp(self.hist_sel as i32 + d, n);
+            }
+            Pane::Debug => {
+                if up {
+                    self.log_scroll = (self.log_scroll + 1).min(self.log.len());
+                } else {
+                    self.log_scroll = self.log_scroll.saturating_sub(1);
+                }
+            }
+            // Same walk as the arrows on the receive pane, so a wheel over
+            // the address reaches the older ones too.
+            Pane::Receive => {
+                let shown = self.receive_shown() as i32 + if up { -1 } else { 1 };
+                let next = clamp(shown, self.view.known as usize + 1);
+                self.receive_index = Some(next as u32);
+            }
+            _ => {}
+        }
+    }
+
+    /// Click on a theme row: preview it, the same as walking to it.
+    pub fn theme_picker_goto(&mut self, i: usize) {
+        let Some(mut picker) = self.theme_picker.take() else {
+            return;
+        };
+        picker.sel = i.min(theme::count().saturating_sub(1));
+        theme::select(picker.sel);
+        self.theme_picker = Some(picker);
     }
 
     /// Reload the /open picker. Keeps the current name when it still
@@ -949,6 +1258,8 @@ impl App {
     // -- rendering -------------------------------------------------------
 
     pub fn draw(&self, f: &mut Frame) {
+        // Click targets describe this frame only.
+        self.hits.borrow_mut().clear();
         let area = f.area();
         f.render_widget(
             Block::default().style(Style::default().bg(theme::palette().bg)),
@@ -1182,6 +1493,7 @@ impl App {
                 ));
             }
             let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+            self.hit(row, Hit::Menu(i));
             f.render_widget(Paragraph::new(Line::from(spans)), row);
         }
     }
@@ -1238,7 +1550,7 @@ impl App {
         match self.pane {
             Pane::Balance => "type /",
             Pane::Send => "tab field  enter review  esc back",
-            Pane::Receive => "c copy  esc back",
+            Pane::Receive => "n new address  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap => "tab field  enter quote  ↑↓ pick  esc back",
             Pane::Node => "↑↓ pick  enter connect  tab custom  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
@@ -1444,6 +1756,19 @@ impl App {
         let compact = inner.width < 56;
         let amount_w: usize = if compact { 11 } else { 13 };
         let amount_col = Constraint::Length(amount_w as u16);
+        // The column in use carries an arrow, so an order that was set by
+        // clicking is visible without reading a status line.
+        let mark = |key: HistSort| -> &'static str {
+            if self.hist_sort == key {
+                if self.hist_desc {
+                    "↓"
+                } else {
+                    "↑"
+                }
+            } else {
+                ""
+            }
+        };
         let (widths, header) = if compact {
             (
                 vec![
@@ -1454,9 +1779,13 @@ impl App {
                 ],
                 Row::new(vec![
                     Cell::from(""),
-                    Cell::from(format!("{:>amount_w$}", "amount")),
-                    Cell::from("date"),
-                    Cell::from("address"),
+                    Cell::from(format!(
+                        "{:>amount_w$}",
+                        format!("amount{}", mark(HistSort::Amount)),
+                        amount_w = amount_w
+                    )),
+                    Cell::from(format!("date{}", mark(HistSort::Date))),
+                    Cell::from(format!("address{}", mark(HistSort::Address))),
                 ]),
             )
         } else {
@@ -1470,9 +1799,13 @@ impl App {
                 ],
                 Row::new(vec![
                     Cell::from(""),
-                    Cell::from(format!("{:>amount_w$}", "amount XMR")),
-                    Cell::from("date"),
-                    Cell::from("address"),
+                    Cell::from(format!(
+                        "{:>amount_w$}",
+                        format!("amount XMR{}", mark(HistSort::Amount)),
+                        amount_w = amount_w
+                    )),
+                    Cell::from(format!("date{}", mark(HistSort::Date))),
+                    Cell::from(format!("address{}", mark(HistSort::Address))),
                     Cell::from("hash"),
                 ]),
             )
@@ -1530,6 +1863,35 @@ impl App {
         let mut state = TableState::default();
         state.select(Some(self.hist_sel));
         f.render_stateful_widget(table, inner, &mut state);
+
+        // Targets come from what was actually drawn: the header sits on
+        // the first row when there is room for it, and a click on a body
+        // row maps through the offset the table settled on, so a scrolled
+        // list still answers for the row under the pointer.
+        let head = u16::from(inner.height >= 3);
+        if head == 1 {
+            let mut x = inner.x + 2 + 2; // glyph column + column spacing
+            self.hit(
+                Rect::new(x, inner.y, amount_w as u16, 1),
+                Hit::HistorySort(HistSort::Amount),
+            );
+            x += amount_w as u16 + 2;
+            self.hit(Rect::new(x, inner.y, 11, 1), Hit::HistorySort(HistSort::Date));
+            x += 11 + 2;
+            self.hit(Rect::new(x, inner.y, 8, 1), Hit::HistorySort(HistSort::Address));
+        }
+        let offset = state.offset();
+        let visible = inner.height.saturating_sub(head) as usize;
+        for r in 0..visible {
+            let i = offset + r;
+            if i >= v.history.len() {
+                break;
+            }
+            self.hit(
+                Rect::new(inner.x, inner.y + head + r as u16, inner.width, 1),
+                Hit::HistoryRow(i),
+            );
+        }
     }
 
     fn draw_debug(&self, f: &mut Frame, area: Rect) -> Option<Position> {
@@ -1996,7 +2358,14 @@ impl App {
     /// terminal — so the two share the pane side by side, and only a
     /// narrow terminal stacks them.
     fn draw_receive(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        let addr = &self.view.address;
+        // The address being handed out, which is a subaddress as soon as
+        // one exists: that is the whole point of the pane, and the main
+        // address is one ↑ away.
+        let addr = if self.view.receive_address.is_empty() {
+            &self.view.address
+        } else {
+            &self.view.receive_address
+        };
         let (text_rect, qr_rect) = if area.width >= 76 {
             let c = Layout::horizontal([
                 Constraint::Min(0),
@@ -2010,7 +2379,7 @@ impl App {
         };
         let text_area = card(f, text_rect, "receive");
         let mut form = Form::new(text_area);
-        form.kv("address", "main", theme::muted());
+        form.kv("address", &self.receive_label(), theme::muted());
         if addr.is_empty() {
             form.blank();
             form.dim("no address yet");
@@ -2045,8 +2414,34 @@ impl App {
                 form.dim(&format!("+{} more", funded.len() - HOLDINGS_MAX));
             }
         }
+        // One line on how to get another one: an address handed to a
+        // person is theirs to keep, so a second payer gets a second one.
+        // One line on how to get another one, and where you are among the
+        // ones that exist. `known` counts addresses the chain already
+        // shows as well as ones handed out here: a wallet restored from a
+        // CLI seed can reuse its old addresses instead of minting a new
+        // one next to them.
         form.hairline();
-        form.hint("c copy address  ·  esc back");
+        let (known, issued, shown) = (self.view.known, self.view.issued, self.receive_shown());
+        let which = if known == 0 {
+            "n hands out a subaddress — one per payer".to_string()
+        } else if shown == 0 {
+            if known == issued {
+                format!("{known} handed out — ↓ for the newest")
+            } else {
+                format!("{known} addresses — ↓ for the newest")
+            }
+        } else if known == issued {
+            format!("{shown} of {known} handed out")
+        } else if issued == 0 {
+            // Every one of them came from the chain, not from here.
+            format!("{shown} of {known} addresses")
+        } else {
+            // Some predate this app, so the counts differ.
+            format!("{shown} of {known} addresses · {issued} handed out")
+        };
+        form.dim(&which);
+        form.hint("n new  ·  c copy address  ·  esc back");
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), text_area);
         if let Some(qa) = qr_rect {
@@ -2304,6 +2699,25 @@ impl App {
             rows[0].height,
         );
         f.render_stateful_widget(table, table_area, &mut state);
+        // The header takes the first line, then one line per node from
+        // whichever row the table scrolled to.
+        let offset = state.offset();
+        let visible = table_area.height.saturating_sub(1) as usize;
+        for r in 0..visible {
+            let i = offset + r;
+            if i >= remotes.len() {
+                break;
+            }
+            self.hit(
+                Rect::new(
+                    table_area.x,
+                    table_area.y + 1 + r as u16,
+                    table_area.width,
+                    1,
+                ),
+                Hit::Node(i),
+            );
+        }
 
         let mut form = Form::new(rows[1]);
         form.set_focus(self.focus);
@@ -2399,6 +2813,9 @@ impl App {
                     theme::chip(),
                 ));
             }
+            // One row per name: clicking it is the same as arrowing to
+            // it, and the next frame shows that palette as the preview.
+            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Theme(i));
             form.rows(spans);
         }
         form.blank();
@@ -2445,6 +2862,9 @@ const HELP: &[(&str, &str, &str, &str)] = &[
     ("↑↓", "move selection", "pgup/pgdn", "page"),
     ("enter", "act on selection", "c", "copy address / hash"),
     ("esc", "back to balance", "⌃c", "quit"),
+    ("click", "select · again opens", "wheel", "scroll the list"),
+    ("header", "click sorts · again flips", "/sort", "same, from the prompt"),
+    ("n", "new receive address", "↑↓", "switch receive address"),
 ];
 
 const HELP_LOCK: &[(&str, &str, &str, &str)] = &[

@@ -10,13 +10,22 @@ use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 
 use xmrtui_core::wallet::AddressBalance;
 
-use crate::tui::{App, Focus, HistoryRow, Pane, WalletView};
+use crate::tui::{App, Click, Focus, HistSort, HistoryRow, Hit, Pane, WalletView};
 
 /// Draw `app` at `w`x`h` and return the frame as text.
 fn draw(app: &App, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
     term.draw(|f| app.draw(f)).expect("draw");
     buffer_text(term.backend().buffer())
+}
+
+/// A point on the last frame that hits `want`, the way a pointer would
+/// find it. Nothing here reads the hit list directly: the test clicks
+/// where the frame says the target is.
+fn find_hit(app: &App, w: u16, h: u16, want: impl Fn(Hit) -> bool) -> Option<(u16, u16)> {
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .find(|&(x, y)| app.hit_at(x, y).is_some_and(&want))
 }
 
 fn buffer_text(buf: &Buffer) -> String {
@@ -86,6 +95,10 @@ fn unlocked() -> App {
             },
         ],
         selected_address: None,
+        // Nothing handed out yet: the pane starts on the main address.
+        receive_address: String::new(),
+        issued: 0,
+        known: 0,
     };
     app.daemon.url = "http://node.sethforprivacy.com:18089".to_string();
     app.daemon.height = 2_845_102;
@@ -274,6 +287,99 @@ fn receive_pane_lists_what_each_address_holds() {
     assert!(out.contains("nothing on any address"), "empty state:\n{out}");
 }
 
+/// A subaddress exists to be handed to one payer, so the receive pane has
+/// to show that address, name which one it is, and keep the ones already
+/// given out reachable.
+#[test]
+fn receive_pane_offers_the_subaddress_being_handed_out() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    let sub = "8BqUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY";
+    app.view.issued = 2;
+    app.view.known = 2;
+    app.view.receive_address = sub.to_string();
+
+    // Newest by default: reopening the app must offer the address last
+    // handed out, or the next payer is given the wrong one.
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("0/2"), "subaddress label:\n{out}");
+    assert!(out.contains(&sub[..12]), "its address:\n{out}");
+    assert!(
+        !out.contains(&app.view.address[..12]),
+        "not the main address:\n{out}"
+    );
+    assert!(out.contains("2 of 2 handed out"), "position:\n{out}");
+
+    // Back to main, which is what `↑` a couple of times reaches.
+    app.receive_index = Some(0);
+    app.view.receive_address.clear();
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("main"), "main label:\n{out}");
+    assert!(out.contains(&app.view.address[..12]), "main address:\n{out}");
+    assert!(!out.contains(&sub[..12]), "no stale subaddress:\n{out}");
+    assert!(
+        out.contains("2 handed out — ↓ for the newest"),
+        "says where the newest is:\n{out}"
+    );
+
+    // A wallet that has handed nothing out says how to start.
+    app.view.issued = 0;
+    app.view.known = 0;
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("n hands out a subaddress"), "invite:\n{out}");
+}
+
+/// Addresses that predate this app — a CLI wallet's, or ones paid before
+/// the receive pane existed — are walkable and copyable, so an old
+/// address can be handed out again instead of a new one minted beside it.
+#[test]
+fn receive_pane_reaches_addresses_that_predate_the_app() {
+    use std::sync::{Arc, Mutex};
+    use xmrtui_core::wallet::{EntryKind, HistoryEntry, Keys, OpenWallet};
+
+    use crate::{refresh_view, Shared};
+
+    let keys = Keys::generate_mnemonic().0;
+    let mut wallet = OpenWallet::new(keys, monero_address::Network::Stagenet, 10);
+    // A receipt tagged 0/3 with nothing handed out here: the chain knows
+    // the address, this app never issued it.
+    wallet.history.push(HistoryEntry {
+        kind: EntryKind::In,
+        height: 20,
+        amount: 5,
+        tx_hash: [9; 32],
+        label: "received".to_string(),
+        subaddress: Some((0, 3)),
+        time: 0,
+    });
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    shared.lock().unwrap().wallet = Some(Arc::new(tokio::sync::Mutex::new(wallet)));
+
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    refresh_view(&shared, &mut app);
+    assert_eq!(app.view.issued, 0, "nothing was handed out here");
+    assert_eq!(app.view.known, 3, "but 0/3 exists on chain");
+    assert_eq!(app.receive_label(), "0/3", "newest first:\n{}", draw(&app, 100, 40));
+    let mut out = draw(&app, 100, 40);
+    assert!(out.contains("3 of 3 addresses"), "{out}");
+
+    // Walk down through the ones the chain knows to the main address.
+    app.nav(-1);
+    refresh_view(&shared, &mut app);
+    assert_eq!(app.receive_label(), "0/2");
+    out = draw(&app, 100, 40);
+    assert!(out.contains(&app.view.receive_address[..12]), "{out}");
+    assert!(out.contains("2 of 3 addresses"), "{out}");
+    // One step per press, so the main address is two more of them.
+    for _ in 0..2 {
+        app.nav(-1);
+        refresh_view(&shared, &mut app);
+    }
+    assert_eq!(app.receive_label(), "main");
+    assert_eq!(app.shown_address(), app.view.address);
+}
+
 /// A two-phase scan leaves a gap, so the balance may be missing an old
 /// output: the screen has to say so and hold the send path back.
 #[test]
@@ -346,6 +452,83 @@ fn no_eta_without_a_measurement_or_work_left() {
     assert!(!out.contains("eta "), "nothing left to wait for:\n{out}");
     assert!(!out.contains("blk/s"), "no speed when synced:\n{out}");
     assert!(out.contains("● synced"), "still says synced:\n{out}");
+}
+
+/// One frame's worth of ordering: `refresh_view` rebuilds the list from
+/// the wallet and hands it to `order_history`, every frame.
+fn resort(app: &mut App) {
+    let mut rows = app.view.history.clone();
+    app.order_history(&mut rows);
+    app.view.history = rows;
+}
+
+/// The list is a view of a log, so its order is a preference. Clicking a
+/// column header orders by it; clicking the column in use flips it.
+#[test]
+fn activity_headers_order_the_list_and_flip_direction() {
+    let mut app = unlocked();
+    // Default: newest first, which is what a list of payments is read for.
+    resort(&mut app);
+    assert_eq!(app.view.history[0].time, 1_700_000_000, "newest first");
+    let newest = app.view.history[0].tx_hash.clone();
+
+    let _ = draw(&app, 100, 40);
+    let (x, y) = find_hit(&app, 100, 40, |h| h == Hit::HistorySort(HistSort::Amount))
+        .expect("amount header is clickable");
+    assert_eq!(app.click(x, y), None, "ordering needs no command");
+    assert_eq!(app.hist_sort, HistSort::Amount);
+    resort(&mut app);
+    assert_eq!(app.view.history[0].amount, 2_000_000_000_000, "largest");
+
+    // The same header again is the direction, not a different column.
+    let _ = draw(&app, 100, 40);
+    app.click(x, y);
+    assert!(!app.hist_desc, "second click flips");
+    resort(&mut app);
+    assert_eq!(app.view.history[0].amount, 500_000_000_000, "smallest");
+    // Re-sorting keeps the highlight on its own transaction rather than
+    // on whatever row inherited the index.
+    assert_eq!(
+        app.view.history[app.hist_sel].tx_hash, newest,
+        "selection follows its payment"
+    );
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("amount XMR↑"), "direction is on screen:\n{out}");
+}
+
+/// One click selects, the second opens — the same two steps the keyboard
+/// takes, so a stray click cannot hide the list.
+#[test]
+fn clicking_an_activity_row_selects_then_opens_it() {
+    let mut app = unlocked();
+    let _ = draw(&app, 100, 40);
+    let (x, y) = find_hit(&app, 100, 40, |h| h == Hit::HistoryRow(1)).expect("second row");
+    assert_eq!(app.hist_sel, 0);
+    assert_eq!(app.click(x, y), None);
+    assert_eq!(app.hist_sel, 1, "click selects the row under the pointer");
+    assert!(!app.show_tx, "one click only selects");
+    let _ = draw(&app, 100, 40);
+    app.click(x, y);
+    assert!(app.show_tx, "clicking the selected row opens it");
+
+    // The wheel is the same list, one step at a time.
+    app.show_tx = false;
+    app.wheel(true);
+    assert_eq!(app.hist_sel, 0, "wheel up moves up the list");
+    app.wheel(false);
+    assert_eq!(app.hist_sel, 1);
+}
+
+/// A palette row is a button: clicking it runs that command, with no
+/// trip through the prompt's highlight.
+#[test]
+fn clicking_a_palette_row_runs_that_command() {
+    let mut app = unlocked();
+    app.prompt = "/".to_string();
+    let _ = draw(&app, 100, 40);
+    let (x, y) = find_hit(&app, 100, 40, |h| h == Hit::Menu(1)).expect("second palette row");
+    assert_eq!(app.click(x, y), Some(Click::Menu));
+    assert_eq!(app.menu_sel, 1, "the clicked row is the one that will run");
 }
 
 #[test]

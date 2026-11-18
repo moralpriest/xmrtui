@@ -33,7 +33,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "receive",
-        desc: "show address + QR",
+        desc: "address + QR — /receive [new|main|N]",
         locked_ok: false,
     },
     MenuItem {
@@ -62,8 +62,13 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "sort",
+        desc: "activity order — /sort [date|amount|address] [asc|desc]",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "copy",
-        desc: "copy main address (OSC52)",
+        desc: "copy the address on screen (OSC52)",
         locked_ok: false,
     },
     MenuItem {
@@ -93,7 +98,9 @@ pub enum Parsed {
         amount: Option<String>,
         dest: Option<String>,
     },
-    Receive,
+    Receive {
+        arg: Option<String>,
+    },
     Swap,
     Connect {
         arg: Option<String>,
@@ -107,6 +114,13 @@ pub enum Parsed {
     Set {
         key: String,
         value: String,
+    },
+    /// `/sort [column] [direction]`. Both optional: a bare `/sort` steps
+    /// through the columns, which is the keyboard path to what clicking a
+    /// header does.
+    Sort {
+        key: Option<String>,
+        dir: Option<String>,
     },
     Copy,
     Save,
@@ -157,7 +171,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
             amount: arg(0),
             dest: arg(1),
         }),
-        "receive" => Some(Parsed::Receive),
+        "receive" => Some(Parsed::Receive { arg: arg(0) }),
         "swap" => Some(Parsed::Swap),
         "connect" | "node" => Some(Parsed::Connect { arg: arg(0) }),
         "network" => Some(Parsed::Network { arg: arg(0) }),
@@ -165,6 +179,14 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "set" => match (arg(0), arg(1)) {
             (Some(k), Some(v)) => Some(Parsed::Set { key: k, value: v }),
             _ => None,
+        },
+        "sort" => match (arg(0), arg(1)) {
+            // `/sort asc` — a direction on its own keeps the column.
+            (Some(d), None) if matches!(d.as_str(), "asc" | "desc") => Some(Parsed::Sort {
+                key: None,
+                dir: Some(d),
+            }),
+            (k, d) => Some(Parsed::Sort { key: k, dir: d }),
         },
         "copy" => Some(Parsed::Copy),
         "save" => Some(Parsed::Save),
@@ -208,6 +230,44 @@ mod tests {
             parse("/rescan"),
             Some(Parsed::Rescan { height: None })
         ));
+    }
+
+    #[test]
+    fn sort_args_may_be_omitted() {
+        match parse("/sort").unwrap() {
+            Parsed::Sort { key, dir } => {
+                assert_eq!(key, None);
+                assert_eq!(dir, None);
+            }
+            _ => panic!("bare /sort"),
+        }
+        match parse("/sort amount desc").unwrap() {
+            Parsed::Sort { key, dir } => {
+                assert_eq!(key.as_deref(), Some("amount"));
+                assert_eq!(dir.as_deref(), Some("desc"));
+            }
+            _ => panic!("/sort amount desc"),
+        }
+        // A direction alone is a direction, not a column.
+        match parse("/sort asc").unwrap() {
+            Parsed::Sort { key, dir } => {
+                assert_eq!(key, None);
+                assert_eq!(dir.as_deref(), Some("asc"));
+            }
+            _ => panic!("/sort asc"),
+        }
+    }
+
+    #[test]
+    fn receive_takes_an_optional_arg() {
+        match parse("/receive").unwrap() {
+            Parsed::Receive { arg } => assert_eq!(arg, None),
+            _ => panic!("bare /receive"),
+        }
+        match parse("/receive new").unwrap() {
+            Parsed::Receive { arg } => assert_eq!(arg.as_deref(), Some("new")),
+            _ => panic!("/receive new"),
+        }
     }
 
     #[test]

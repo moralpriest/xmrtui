@@ -14,8 +14,8 @@ use xmrtui_core::{nodes, swap, wallet};
 
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+        EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEvent,
     },
     execute,
     terminal::*,
@@ -36,7 +36,7 @@ use monero_simple_request_rpc::SimpleRequestTransport;
 use monero_wallet::address::MoneroAddress;
 use ratatui_image::protocol::Protocol;
 use theme::Severity;
-use tui::{App, HistoryRow, Pane};
+use tui::{App, Click, HistoryRow, Pane};
 use wallet::{
     apply_batch, build_and_send, default_file, fetch_batch, next_batch, open_locked, parse_xmr,
     save, Daemon, FetchLanes, Keys, OpenWallet, ScanPhase, FETCH_LANES,
@@ -271,7 +271,16 @@ fn main() -> io::Result<()> {
     // Bracketed paste turns a paste into one `Event::Paste` instead of a
     // stream of keystrokes, so the newlines in a copied seed cannot be
     // read as Enter and submit a half-filled form.
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    // Mouse capture is what turns clicks and the wheel into events at
+    // all. It also disables the terminal's own text selection on click,
+    // which is the usual price of a clickable TUI — shift-drag still
+    // selects on every terminal worth using.
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -293,6 +302,7 @@ fn main() -> io::Result<()> {
                     }
                 }
                 Event::Paste(text) => app.insert_text(&text),
+                Event::Mouse(m) => handle_mouse(&ctx, &mut app, m),
                 _ => {}
             }
         }
@@ -321,7 +331,8 @@ fn main() -> io::Result<()> {
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableBracketedPaste
+        DisableBracketedPaste,
+        DisableMouseCapture
     )?;
     terminal.show_cursor()?;
     Ok(())
@@ -370,6 +381,15 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
         if let Ok(w) = w.try_lock() {
             app.view.loaded = true;
             app.view.address = w.address();
+            // The receive pane offers a subaddress as soon as one has been
+            // handed out. The address itself is derived here because the
+            // screen has no keys: only the index and the count cross over.
+            app.view.issued = w.issued_subaddresses();
+            app.view.known = w.known_subaddresses();
+            let shown = app.receive_shown();
+            app.view.receive_address = w
+                .address_for((shown > 0).then_some((0, shown)))
+                .unwrap_or_default();
             app.view.balance = w.balance();
             app.view.unlocked = w.unlocked_balance(app.view.tip);
             // Percent is of the region being scanned: the near-tip pass
@@ -400,7 +420,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                 && !app.view.partial
                 && w.scanned > app.view.tip
                 && tip_fresh;
-            app.view.history = w
+            let mut rows: Vec<HistoryRow> = w
                 .history
                 .iter()
                 .map(|h| HistoryRow {
@@ -416,6 +436,11 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     time: h.time,
                 })
                 .collect();
+            // The wallet's own history is a log; the screen is a list.
+            // Ordering lives here so every reader of `view.history`
+            // (selection, copy, detail view) agrees on the rows.
+            app.order_history(&mut rows);
+            app.view.history = rows;
             app.view.holdings = w.address_balances();
             // The table's selection must stay inside the list.
             app.hist_sel = app.hist_sel.min(app.view.history.len().saturating_sub(1));
@@ -560,6 +585,12 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             copy_key(ctx, app);
             false
         }
+        // `n` is the receive pane's one action: hand out the next
+        // subaddress, so two payers are not told the same address.
+        KeyCode::Char('n') if idle(app) && app.pane == Pane::Receive => {
+            issue_subaddress(ctx, app);
+            false
+        }
         KeyCode::Tab => {
             app.cycle_focus();
             false
@@ -615,6 +646,44 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     }
 }
 
+/// Pointer events, resolved against the regions the last frame drew.
+///
+/// A click is translated into the same state changes the keyboard makes
+/// — highlight a row, then act — rather than a second implementation of
+/// each action. That is what keeps the two input paths honest: if a
+/// click can send, so can Enter, and neither can do something the other
+/// cannot. Nothing here can quit the app: a mis-click must never be the
+/// last thing that happens.
+fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    match m.kind {
+        MouseEventKind::ScrollUp => app.wheel(true),
+        MouseEventKind::ScrollDown => app.wheel(false),
+        MouseEventKind::Down(MouseButton::Left) => match app.click(m.column, m.row) {
+            // A row in the open palette runs its command, exactly as if
+            // it had been highlighted and Enter pressed.
+            Some(Click::Menu) => {
+                action_enter(ctx, app);
+            }
+            Some(Click::Theme(i)) => {
+                app.theme_picker_goto(i);
+                keep_theme(ctx, app);
+            }
+            // Picking a node dials it — the list is only there to be
+            // chosen from, so a click that only moved the highlight
+            // would need a second click to do anything.
+            Some(Click::Node) => {
+                node_enter(ctx, app);
+            }
+            None => {}
+        },
+        // Right-click is the back key: it closes the detail view, the
+        // palette, or a pane, and never sends anything.
+        MouseEventKind::Down(MouseButton::Right) => app.close(),
+        _ => {}
+    }
+}
+
 /// Big enough to slam a selection to either end of any list.
 const PAGE_JUMP: i32 = 1_000_000;
 
@@ -631,6 +700,11 @@ fn copy_key(ctx: &Ctx, app: &App) {
         app.selected_tx().map(|h| h.tx_hash.clone())
     } else if app.pane == Pane::Swap {
         app.swap.trade.as_ref().map(|t| t.deposit_addr.clone())
+    } else if app.pane == Pane::Receive {
+        // The address on the receive pane, which is a subaddress once one
+        // has been handed out: copying the main address instead would pay
+        // the wrong place.
+        Some(app.shown_address())
     } else {
         Some(app.view.address.clone())
     };
@@ -862,7 +936,37 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                 app.focus = Some(tui::Focus::SAddr);
             }
         }
-        cmd::Parsed::Receive => app.set_pane(Pane::Receive),
+        cmd::Parsed::Receive { arg } => match arg.as_deref() {
+            // A word picks what to show; a number picks one of the
+            // addresses that already exist — handed out here, or one the
+            // chain shows from a CLI wallet, which is how an old address
+            // gets reused. An index that exists nowhere is refused rather
+            // than shown: an address on screen reads as one you can
+            // paste, and that one would be handed out later.
+            Some(a) if a.eq_ignore_ascii_case("new") || a.eq_ignore_ascii_case("next") => {
+                issue_subaddress(ctx, app);
+            }
+            Some(a) if a.eq_ignore_ascii_case("main") => {
+                app.receive_index = Some(0);
+                app.set_pane(Pane::Receive);
+            }
+            Some(a) => match a.parse::<u32>() {
+                Ok(n) if n <= app.view.known => {
+                    app.receive_index = Some(n);
+                    app.set_pane(Pane::Receive);
+                }
+                Ok(_) => toast_err(
+                    ctx,
+                    format!(
+                        "no address {} — /receive new hands out 0/{}",
+                        app.view.known + 1,
+                        app.view.known + 1
+                    ),
+                ),
+                Err(_) => toast_err(ctx, "usage: /receive [new|main|<index>]"),
+            },
+            None => app.set_pane(Pane::Receive),
+        },
         cmd::Parsed::Swap => {
             app.set_pane(Pane::Swap);
             app.focus = Some(tui::Focus::SwAmount);
@@ -899,6 +1003,31 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             "theme" => theme_cmd(ctx, app, Some(value)),
             _ => toast_err(ctx, "usage: /set key|markup|theme <value>"),
         },
+        cmd::Parsed::Sort { key, dir } => {
+            let key = match key.as_deref() {
+                Some(k) => match tui::HistSort::from_arg(k) {
+                    Some(k) => Some(k),
+                    None => {
+                        toast_err(ctx, "usage: /sort [date|amount|address] [asc|desc]");
+                        app.prompt.clear();
+                        return false;
+                    }
+                },
+                None => None,
+            };
+            let desc = match dir.as_deref().map(str::to_lowercase).as_deref() {
+                Some("asc") | Some("oldest") | Some("lowest") => Some(false),
+                Some("desc") | Some("newest") | Some("highest") => Some(true),
+                Some(_) => {
+                    toast_err(ctx, "direction is asc or desc");
+                    app.prompt.clear();
+                    return false;
+                }
+                None => None,
+            };
+            let msg = app.sort_cmd(key, desc);
+            toast(ctx, msg);
+        }
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::Rescan { height } => rescan(ctx, height),
@@ -1785,6 +1914,42 @@ fn rescan(ctx: &Ctx, arg: Option<String>) {
         ),
         Err(e) => toast_err(ctx, format!("rescan set, but save failed: {e}")),
     }
+}
+
+/// Hand out the next subaddress and show it on the receive pane.
+///
+/// Nothing is derived twice or sent anywhere: the address is a function of
+/// the wallet's keys, so naming the index is what creates it. The cursor
+/// is saved at once — a payer told `0/3` has to be told the same thing
+/// tomorrow, and the next payer must not get it.
+fn issue_subaddress(ctx: &Ctx, app: &mut App) {
+    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(mut w) = wallet.try_lock() else {
+        toast_err(ctx, "wallet busy scanning — try again");
+        return;
+    };
+    let before = w.subaddress_lookahead;
+    let (account, minor) = w.new_subaddress();
+    let widened = w.subaddress_lookahead != before;
+    let addr = w.address_for(Some((account, minor))).unwrap_or_default();
+    let msg = match save(&w) {
+        Ok(()) if widened => format!(
+            "{account}/{minor} ready — re-reading the chain for the wider range"
+        ),
+        Ok(()) => format!("{account}/{minor} ready to receive"),
+        Err(e) => format!("{account}/{minor} ready, but saving failed: {e}"),
+    };
+    app.receive_index = Some(minor);
+    app.view.issued = w.issued_subaddresses();
+    app.view.known = app.view.known.max(minor);
+    app.view.receive_address = addr;
+    drop(w);
+    app.set_pane(Pane::Receive);
+    toast(ctx, msg);
 }
 
 fn save_now(ctx: &Ctx) {
