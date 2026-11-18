@@ -53,6 +53,16 @@ const SCAN_BATCH: u64 = 250;
 /// terminal or a reboot would throw away up to an hour of scanning.
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
+/// How often the node's height is re-read on its own clock. Monero's
+/// target block time is two minutes, so half a block keeps the tip on the
+/// footer current without leaning hard on the node.
+const TIP_POLL: Duration = Duration::from_secs(30);
+
+/// One tip read gets this long. The transport has no timeout of its own,
+/// and a read that never returns freezes the height every "synced" claim
+/// is measured against.
+const TIP_WAIT: Duration = Duration::from_secs(20);
+
 pub struct Shared {
     pub wallet: Option<Arc<tokio::sync::Mutex<OpenWallet>>>,
     pub daemon: Option<Daemon>,
@@ -61,6 +71,10 @@ pub struct Shared {
     pub daemon_error: String,
     pub network: Network,
     pub tip: u64,
+    /// When `tip` was last read from a node. The height is a measurement,
+    /// not a fact: the chain head moves every two minutes, so an unread
+    /// tip is only good for as long as the poll behind it is alive.
+    pub tip_seen: Option<Instant>,
     pub notice: String,
     /// Severity for the next notice, so the footer can colour errors
     /// instead of showing them as progress.
@@ -85,6 +99,14 @@ impl Shared {
         self.gen
     }
 
+    /// Record a height and when it was read, together: a tip without its
+    /// age cannot be told apart from a fresh one, and the UI needs that
+    /// difference to decide whether it may call itself synced.
+    fn set_tip(&mut self, tip: u64) {
+        self.tip = tip;
+        self.tip_seen = Some(Instant::now());
+    }
+
     /// The single channel the worker threads talk to the UI through.
     fn say(&mut self, sev: Severity, msg: impl Into<String>) {
         self.notice_sev = sev;
@@ -102,6 +124,7 @@ impl Default for Shared {
             daemon_error: String::new(),
             network: Network::Mainnet,
             tip: 0,
+            tip_seen: None,
             notice: String::new(),
             notice_sev: Severity::Info,
             gen: 0,
@@ -321,6 +344,9 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     }
     app.shared_notice(sh.notice_sev, &sh.notice);
     app.view.tip = sh.tip;
+    app.view.tip_seen = sh.tip_seen;
+    let tip_fresh = app.tip_fresh();
+    app.daemon.tip_stale = app.view.tip > 0 && !tip_fresh;
     app.swap.rate = sh.swap_rate.clone();
     app.swap.trade = sh.swap_trade.clone();
     app.swap.message = sh.swap_msg.clone();
@@ -366,8 +392,14 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             // rate assumed from the request tuning.
             app.observe_scan(phase, scan_done, scan_total);
             // `scanned` is exclusive: having the tip block means reaching
-            // `tip + 1`, and the chrome and the ETA both read that.
-            app.daemon.synced = app.view.tip > 0 && !app.view.partial && w.scanned > app.view.tip;
+            // `tip + 1`, and the chrome and the ETA both read that. Fresh
+            // matters as much as ahead: past a tip nobody has re-read
+            // lately, `scanned > tip` is true forever, which is how a
+            // stalled sync keeps claiming the chain head.
+            app.daemon.synced = app.view.tip > 0
+                && !app.view.partial
+                && w.scanned > app.view.tip
+                && tip_fresh;
             app.view.history = w
                 .history
                 .iter()
@@ -1190,7 +1222,7 @@ fn connect_daemon(ctx: &Ctx, url: String) {
                         let gen = {
                             let mut sh = shared.lock().unwrap();
                             sh.daemon = Some(daemon.clone());
-                            sh.tip = tip as u64;
+                            sh.set_tip(tip as u64);
                             sh.daemon_status = daemon::ConnStatus::Ready;
                             sh.daemon_error.clear();
                             sh.say(Severity::Ok, format!("connected, tip {tip}"));
@@ -1198,13 +1230,8 @@ fn connect_daemon(ctx: &Ctx, url: String) {
                         };
                         resolve_restore_hint(&shared, &url, tip as u64).await;
                         let lanes = FetchLanes::connect(&url, daemon, FETCH_LANES - 1).await;
-                        tokio::spawn(scan_loop(
-                            shared.clone(),
-                            lanes,
-                            url.clone(),
-                            gen,
-                            stop.clone(),
-                        ));
+                        spawn_scan(&shared, lanes, &url, gen, &stop);
+                        tokio::spawn(tip_heartbeat(shared.clone(), gen, stop.clone()));
                     }
                     Err(e) => {
                         let mut sh = shared.lock().unwrap();
@@ -1220,6 +1247,37 @@ fn connect_daemon(ctx: &Ctx, url: String) {
                 sh.daemon_error = short_error(&e.to_string());
                 sh.say(Severity::Err, format!("connect {url}: {e}"));
             }
+        }
+    });
+}
+
+/// Start the scan task, and watch it.
+///
+/// A panicking task is completely silent: the wallet keeps its balance,
+/// the tip heartbeat keeps the height moving, and nothing ever scans
+/// again. That looks exactly like a sync that has stalled, so say which
+/// it is instead of leaving a frozen cursor to be explained.
+fn spawn_scan(
+    shared: &Arc<Mutex<Shared>>,
+    lanes: FetchLanes,
+    url: &str,
+    gen: u64,
+    stop: &Arc<Stop>,
+) {
+    let scan = tokio::spawn(scan_loop(
+        shared.clone(),
+        lanes,
+        url.to_string(),
+        gen,
+        Arc::clone(stop),
+    ));
+    let watched = shared.clone();
+    tokio::spawn(async move {
+        if scan.await.is_err() {
+            watched
+                .lock()
+                .unwrap()
+                .say(Severity::Err, "scan task stopped — /connect to restart syncing");
         }
     });
 }
@@ -1483,26 +1541,87 @@ async fn refresh_tip(
     url: &str,
 ) -> Option<u64> {
     use monero_wallet::interface::ProvidesBlockchainMeta;
-    match lanes.primary().latest_block_number().await {
-        Ok(t) => {
+    let read = tokio::time::timeout(TIP_WAIT, lanes.primary().latest_block_number()).await;
+    let why = match read {
+        Ok(Ok(t)) => {
             let t = t as u64;
             let mut sh = shared.lock().unwrap();
-            sh.tip = t;
+            sh.set_tip(t);
             if sh.daemon_status == daemon::ConnStatus::Failed {
                 sh.daemon_status = daemon::ConnStatus::Ready;
                 sh.daemon_error.clear();
             }
-            Some(t)
+            return Some(t);
         }
-        Err(e) => {
-            {
-                let mut sh = shared.lock().unwrap();
-                sh.daemon_status = daemon::ConnStatus::Failed;
-                sh.daemon_error = short_error(&e.to_string());
-                sh.say(Severity::Err, format!("tip check: {e}"));
+        Ok(Err(e)) => short_error(&e.to_string()),
+        Err(_) => "tip check timed out".to_string(),
+    };
+    {
+        let mut sh = shared.lock().unwrap();
+        sh.daemon_status = daemon::ConnStatus::Failed;
+        sh.daemon_error = why.clone();
+        sh.say(Severity::Err, format!("tip check: {why}"));
+    }
+    lanes.rebuild(url, FETCH_LANES - 1).await;
+    None
+}
+
+/// Re-read the node's height on its own clock.
+///
+/// `scan_loop` refreshes the tip when it reaches the end of a pass, which
+/// is the right moment to know whether new blocks exist — but that makes
+/// the tip a side effect of scanning. A wallet that is caught up sleeps
+/// between passes, a fetch can stall for minutes, and a scan task that
+/// stops for any reason takes the height with it. A frozen tip is not
+/// just a stale number: `scanned > tip` stays true against it, so the
+/// screen goes on claiming to be at the chain head hours after it was.
+/// This loop owns the tip instead, with its own bounded read, so the
+/// footer keeps advancing whenever a node answers.
+async fn tip_heartbeat(shared: Arc<Mutex<Shared>>, gen: u64, stop: Arc<Stop>) {
+    use monero_wallet::interface::ProvidesBlockchainMeta;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(TIP_POLL) => {}
+            _ = stop.wait() => return,
+        }
+        let daemon = {
+            let sh = shared.lock().unwrap();
+            if sh.gen != gen || stop.requested() {
+                return; // a newer connection owns the tip now
             }
-            lanes.rebuild(url, FETCH_LANES - 1).await;
-            None
+            sh.daemon.clone()
+        };
+        let Some(daemon) = daemon else { return };
+        let read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
+        let mut sh = shared.lock().unwrap();
+        if sh.gen != gen {
+            return;
+        }
+        match read {
+            Ok(Ok(t)) => {
+                sh.set_tip(t as u64);
+                if sh.daemon_status == daemon::ConnStatus::Failed {
+                    sh.daemon_status = daemon::ConnStatus::Ready;
+                    sh.daemon_error.clear();
+                }
+            }
+            // One notice per outage, not one every 30 seconds: the title
+            // bar goes red and stays red until a read succeeds.
+            Ok(Err(e)) => {
+                let why = short_error(&e.to_string());
+                if sh.daemon_status != daemon::ConnStatus::Failed {
+                    sh.say(Severity::Err, format!("tip check: {why}"));
+                }
+                sh.daemon_status = daemon::ConnStatus::Failed;
+                sh.daemon_error = why;
+            }
+            Err(_) => {
+                if sh.daemon_status != daemon::ConnStatus::Failed {
+                    sh.say(Severity::Err, "tip check timed out");
+                }
+                sh.daemon_status = daemon::ConnStatus::Failed;
+                sh.daemon_error = "tip check timed out".to_string();
+            }
         }
     }
 }
@@ -1870,7 +1989,7 @@ async fn connect_daemon_inner(shared: Arc<Mutex<Shared>>, url: String, stop: Arc
                     let gen = {
                         let mut sh = shared.lock().unwrap();
                         sh.daemon = Some(daemon.clone());
-                        sh.tip = tip as u64;
+                        sh.set_tip(tip as u64);
                         sh.daemon_status = daemon::ConnStatus::Ready;
                         sh.daemon_error.clear();
                         sh.say(Severity::Ok, format!("local node up, tip {tip}"));
@@ -1878,13 +1997,8 @@ async fn connect_daemon_inner(shared: Arc<Mutex<Shared>>, url: String, stop: Arc
                     };
                     resolve_restore_hint(&shared, &url, tip as u64).await;
                     let lanes = FetchLanes::connect(&url, daemon, FETCH_LANES - 1).await;
-                    tokio::spawn(scan_loop(
-                        shared.clone(),
-                        lanes,
-                        url.clone(),
-                        gen,
-                        stop.clone(),
-                    ));
+                    spawn_scan(&shared, lanes, &url, gen, &stop);
+                    tokio::spawn(tip_heartbeat(shared.clone(), gen, stop.clone()));
                 }
                 Err(e) => {
                     let mut sh = shared.lock().unwrap();

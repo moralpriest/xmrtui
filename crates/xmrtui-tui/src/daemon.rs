@@ -25,6 +25,9 @@ pub struct DaemonState {
     pub height: u64,
     pub scanned: u64,
     pub synced: bool,
+    /// The height was read too long ago to stand for the chain head, so
+    /// `synced` is withheld rather than asserted against a stale tip.
+    pub tip_stale: bool,
     /// A near-tip pass is done but the older history is still being
     /// filled in: `scanned` is not the whole story yet.
     pub partial: bool,

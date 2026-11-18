@@ -4,7 +4,7 @@
 //! screenshot that works headless — run with `--nocapture` to see
 //! exactly what a terminal would show.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 
@@ -46,6 +46,9 @@ fn unlocked() -> App {
         phase: xmrtui_core::wallet::ScanPhase::Plain,
         scan_pct: 99,
         tip: 2_845_102,
+        // The tip was just read from the node: the fixture is a live
+        // connection, not a frozen one.
+        tip_seen: Some(Instant::now()),
         rate: 0.0,
         eta: None,
         history: vec![
@@ -147,6 +150,38 @@ fn hero_status_tracks_the_chain_not_just_an_open_wallet() {
         .find(|l| l.contains("unlocked"))
         .expect("hero line");
     assert!(hero.contains("up to date"), "caught up hero: {hero:?}");
+}
+
+/// Being past the tip only counts as synced while that tip is recent.
+/// A height nobody has re-read goes stale within a block, and against it
+/// `scanned > tip` stays true forever — the exact shape of a sync that
+/// lies about being at the chain head.
+#[test]
+fn a_stale_tip_is_never_called_synced() {
+    let mut app = unlocked();
+    app.view.scanned = app.view.tip + 1;
+    app.view.tip_seen = Some(Instant::now() - Duration::from_secs(600));
+    app.daemon.synced = false;
+    app.daemon.tip_stale = true;
+    let out = draw(&app, 100, 40);
+    assert!(!out.contains("up to date"), "stale tip is not the head:\n{out}");
+    assert!(!out.contains("synced"), "no synced claim:\n{out}");
+    let title = out.lines().next().unwrap().to_string();
+    assert!(title.contains("tip 10m old"), "title says how old: {title:?}");
+    let hero = out
+        .lines()
+        .find(|l| l.contains("unlocked"))
+        .expect("hero line");
+    assert!(hero.contains("checking tip"), "hero is not up to date: {hero:?}");
+
+    // The same wallet, one fresh read later, is genuinely current — the
+    // claim is being gated on the reading, not removed.
+    app.view.tip_seen = Some(Instant::now());
+    app.daemon.tip_stale = false;
+    app.daemon.synced = true;
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("up to date"), "fresh tip:\n{out}");
+    assert!(!out.contains("old"), "no age on a fresh tip:\n{out}");
 }
 
 #[test]

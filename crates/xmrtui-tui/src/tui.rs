@@ -48,6 +48,11 @@ const RATE_FLOOR: f64 = 0.05;
 const HOLDINGS_MAX: usize = 6;
 /// Braille spinner frame time. The 100ms draw loop advances it free.
 const SPIN_MS: u128 = 110;
+
+/// How old a tip may be and still be treated as the chain head. Two
+/// minutes is Monero's block time: past that the head has probably moved,
+/// and any "synced" claim is about a height nobody has confirmed.
+const TIP_FRESH: Duration = Duration::from_secs(120);
 /// Rows a page-up/down moves a selection.
 const PAGE: i32 = 8;
 
@@ -91,6 +96,8 @@ pub struct WalletView {
     /// stalls while that pass runs, so either would read as stuck at 0%.
     pub scan_pct: u16,
     pub tip: u64,
+    /// When `tip` was read from the node. `None` until one answers.
+    pub tip_seen: Option<Instant>,
     /// Measured scan speed in blocks per second; 0 until two readings
     /// have shown the chain move. Smoothed, so it does not flicker.
     pub rate: f64,
@@ -513,6 +520,32 @@ impl App {
         }
         s.push_str(&format!("  ·  scanned {}", theme::num(v.scanned)));
         Some(s)
+    }
+
+    /// How long ago the node's height was read. `None` until one answers.
+    fn tip_age(&self) -> Option<Duration> {
+        self.view.tip_seen.map(|t| t.elapsed())
+    }
+
+    /// Whether the tip is recent enough to mean the chain head.
+    ///
+    /// Being past a tip is only half of "synced": against a height that
+    /// was read long ago, `scanned > tip` is true forever while the chain
+    /// has moved on. A claim about the head has to include the asking.
+    pub fn tip_fresh(&self) -> bool {
+        matches!(self.tip_age(), Some(age) if age <= TIP_FRESH)
+    }
+
+    /// Age in the chrome's own shorthand: `40s`, `4m`, `2h`.
+    fn tip_age_text(&self) -> Option<String> {
+        let secs = self.tip_age()?.as_secs();
+        Some(if secs < 60 {
+            format!("{secs}s")
+        } else if secs < 3600 {
+            format!("{}m", secs / 60)
+        } else {
+            format!("{}h", secs / 3600)
+        })
     }
 
     pub fn network_name(&self) -> &'static str {
@@ -1031,9 +1064,19 @@ impl App {
                 left.push(Span::styled("● connected", theme::ok()));
             }
             // `scanned` is one past the last scanned block, so a wallet
-            // that has the tip block is only done at `tip + 1`.
-            (_, _, tip) if tip > 0 && !v.partial && v.scanned > tip => {
+            // that has the tip block is only done at `tip + 1` — and only
+            // against a tip that was read recently.
+            (_, _, tip) if tip > 0 && !v.partial && v.scanned > tip && self.tip_fresh() => {
                 left.push(Span::styled("● synced", theme::ok()));
+            }
+            (_, _, tip) if tip > 0 && !v.partial && v.scanned > tip => {
+                // Caught up with a height nobody has re-read: the chain
+                // has probably mined since, so this is not the head.
+                let age = self.tip_age_text().unwrap_or_else(|| "a while".to_string());
+                left.push(Span::styled(
+                    format!("● tip {age} old"),
+                    theme::muted(),
+                ));
             }
             (_, _, 0) => {
                 let host = self
@@ -1074,6 +1117,11 @@ impl App {
                 }
             }
             right.push(format!("tip {}", theme::num(v.tip)));
+            if !self.tip_fresh() {
+                if let Some(age) = self.tip_age_text() {
+                    right.push(format!("{age} old"));
+                }
+            }
             right.push(format!("scanned {}", theme::num(v.scanned)));
         } else if v.tip > 0 {
             right.push(format!("tip {}", theme::num(v.tip)));
@@ -1315,8 +1363,13 @@ impl App {
             ("connecting", theme::muted())
         } else if v.partial {
             ("partial scan", theme::accent_soft())
-        } else if v.loaded && v.scanned > v.tip {
+        } else if v.loaded && v.scanned > v.tip && self.tip_fresh() {
             ("up to date", theme::ok())
+        } else if v.loaded && v.scanned > v.tip {
+            // Scanned past a tip that is no longer recent: the head may
+            // have moved, so "up to date" would be a guess and "syncing"
+            // a lie — nothing is scanning.
+            ("checking tip", theme::accent_soft())
         } else {
             ("syncing", theme::accent_soft())
         };
@@ -1500,6 +1553,8 @@ impl App {
                 theme::num(d.scanned),
                 if d.status == ConnStatus::Failed {
                     "offline"
+                } else if d.tip_stale {
+                    "tip stale — head not confirmed"
                 } else if d.synced {
                     "synced"
                 } else if d.partial {
@@ -2265,6 +2320,8 @@ impl App {
                 theme::num(d.scanned),
                 if d.status == ConnStatus::Failed {
                     "offline"
+                } else if d.tip_stale {
+                    "tip stale"
                 } else if d.synced {
                     "synced"
                 } else {
