@@ -13,7 +13,8 @@
 //!
 //! The palette is read through [`palette`] on every draw, so `/theme`
 //! recolours a running app — the tokens are data, not constants, for
-//! exactly that reason.
+//! exactly that reason. A bare `/theme` steps to the next one, which is
+//! how you browse them: the app is the preview.
 
 use ratatui::style::{Color, Modifier, Style};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,6 +44,17 @@ pub struct Palette {
     pub rule: Color,
 }
 
+/// The palettes, default first. Everything after `ember` mirrors a theme
+/// Omarchy ships (`theme/<name>/colors.toml` in basecamp/omarchy), so the
+/// wallet can match the desktop it runs on: background is the theme's
+/// background, text its foreground, accent its accent, ok/err its ANSI
+/// green and red. Card, surface and hairline are steps away from the
+/// background, since a terminal theme only names the two ends.
+///
+/// A few of them have no green or red to inherit — Lumon is all blues,
+/// Vantablack and White are greyscale. Those get ok/err re-spun at the
+/// theme's own weight rather than borrowing a stranger's hue: money in
+/// and error out have to stay tellable apart in every palette.
 pub static PALETTES: &[Palette] = &[
     Palette {
         name: "ember",
@@ -59,60 +71,270 @@ pub static PALETTES: &[Palette] = &[
         rule: Color::Rgb(0x23, 0x26, 0x2E),
     },
     Palette {
-        name: "mint",
-        accent: Color::Rgb(0x3F, 0xD0, 0x8A),
-        accent_soft: Color::Rgb(0xA7, 0xF3, 0xD0),
-        bg: Color::Rgb(0x0C, 0x13, 0x10),
-        card: Color::Rgb(0x13, 0x1C, 0x17),
-        surface: Color::Rgb(0x1B, 0x27, 0x21),
-        border: Color::Rgb(0x27, 0x36, 0x2D),
-        text: Color::Rgb(0xE8, 0xF1, 0xEA),
-        muted: Color::Rgb(0x86, 0xA0, 0x92),
-        ok: Color::Rgb(0x5B, 0xE4, 0x9B),
-        err: Color::Rgb(0xEF, 0x6A, 0x6A),
-        rule: Color::Rgb(0x1B, 0x27, 0x21),
+        name: "tokyo-night",
+        accent: Color::Rgb(0x7C, 0xA4, 0xF7),
+        accent_soft: Color::Rgb(0xB7, 0xCD, 0xFB),
+        bg: Color::Rgb(0x1A, 0x1B, 0x26),
+        card: Color::Rgb(0x27, 0x28, 0x32),
+        surface: Color::Rgb(0x31, 0x32, 0x3C),
+        border: Color::Rgb(0x41, 0x42, 0x4B),
+        text: Color::Rgb(0xC5, 0xCA, 0xE3),
+        muted: Color::Rgb(0x9C, 0xA0, 0xB6),
+        ok: Color::Rgb(0x9F, 0xCE, 0x6B),
+        err: Color::Rgb(0xF7, 0x77, 0x8F),
+        rule: Color::Rgb(0x31, 0x32, 0x3C),
     },
     Palette {
-        name: "ice",
-        accent: Color::Rgb(0x4C, 0x9A, 0xFF),
-        accent_soft: Color::Rgb(0xBB, 0xD6, 0xFF),
-        bg: Color::Rgb(0x0B, 0x10, 0x17),
-        card: Color::Rgb(0x12, 0x19, 0x23),
-        surface: Color::Rgb(0x1A, 0x24, 0x31),
-        border: Color::Rgb(0x25, 0x32, 0x44),
-        text: Color::Rgb(0xE6, 0xED, 0xF6),
-        muted: Color::Rgb(0x85, 0x95, 0xAB),
-        ok: Color::Rgb(0x45, 0xD6, 0xA5),
-        err: Color::Rgb(0xF0, 0x6A, 0x72),
-        rule: Color::Rgb(0x1A, 0x24, 0x31),
+        name: "catppuccin",
+        accent: Color::Rgb(0x8B, 0xB6, 0xFA),
+        accent_soft: Color::Rgb(0xBF, 0xD7, 0xFC),
+        bg: Color::Rgb(0x1E, 0x1E, 0x2E),
+        card: Color::Rgb(0x2A, 0x2A, 0x39),
+        surface: Color::Rgb(0x34, 0x34, 0x43),
+        border: Color::Rgb(0x44, 0x44, 0x52),
+        text: Color::Rgb(0xCE, 0xD6, 0xF4),
+        muted: Color::Rgb(0x9E, 0xA4, 0xBE),
+        ok: Color::Rgb(0xA7, 0xE3, 0xA2),
+        err: Color::Rgb(0xF3, 0x8C, 0xA9),
+        rule: Color::Rgb(0x34, 0x34, 0x43),
     },
     Palette {
-        name: "plum",
-        accent: Color::Rgb(0xB9, 0x8C, 0xFF),
-        accent_soft: Color::Rgb(0xE7, 0xD4, 0xFF),
-        bg: Color::Rgb(0x12, 0x0F, 0x17),
-        card: Color::Rgb(0x1A, 0x16, 0x22),
-        surface: Color::Rgb(0x24, 0x1E, 0x2E),
-        border: Color::Rgb(0x32, 0x2A, 0x3F),
-        text: Color::Rgb(0xED, 0xE8, 0xF4),
-        muted: Color::Rgb(0x9A, 0x90, 0xAB),
-        ok: Color::Rgb(0x5B, 0xE0, 0xA6),
-        err: Color::Rgb(0xF0, 0x73, 0x7D),
-        rule: Color::Rgb(0x24, 0x1E, 0x2E),
+        name: "lumon",
+        accent: Color::Rgb(0x8D, 0xCB, 0xEB),
+        accent_soft: Color::Rgb(0xC0, 0xE2, 0xF4),
+        bg: Color::Rgb(0x16, 0x24, 0x2D),
+        card: Color::Rgb(0x23, 0x30, 0x39),
+        surface: Color::Rgb(0x2D, 0x3A, 0x42),
+        border: Color::Rgb(0x3E, 0x49, 0x51),
+        text: Color::Rgb(0xD6, 0xE2, 0xEE),
+        muted: Color::Rgb(0x9D, 0xAA, 0xB5),
+        ok: Color::Rgb(0x54, 0xB8, 0x78),
+        err: Color::Rgb(0xCF, 0x8E, 0x90),
+        rule: Color::Rgb(0x2D, 0x3A, 0x42),
     },
     Palette {
-        name: "paper",
-        accent: Color::Rgb(0xC2, 0x41, 0x0C),
-        accent_soft: Color::Rgb(0xEA, 0x58, 0x0C),
-        bg: Color::Rgb(0xF4, 0xF1, 0xEC),
-        card: Color::Rgb(0xFB, 0xF9, 0xF6),
-        surface: Color::Rgb(0xEA, 0xE5, 0xDC),
-        border: Color::Rgb(0xD6, 0xD0, 0xC4),
-        text: Color::Rgb(0x1C, 0x1B, 0x19),
-        muted: Color::Rgb(0x6E, 0x6A, 0x62),
-        ok: Color::Rgb(0x14, 0x7D, 0x4F),
-        err: Color::Rgb(0xB4, 0x23, 0x18),
-        rule: Color::Rgb(0xDD, 0xD7, 0xCB),
+        name: "ethereal",
+        accent: Color::Rgb(0x81, 0x85, 0xDA),
+        accent_soft: Color::Rgb(0xBA, 0xBC, 0xEB),
+        bg: Color::Rgb(0x06, 0x0B, 0x1E),
+        card: Color::Rgb(0x14, 0x18, 0x2A),
+        surface: Color::Rgb(0x1F, 0x23, 0x34),
+        border: Color::Rgb(0x30, 0x34, 0x44),
+        text: Color::Rgb(0xFF, 0xCE, 0xAE),
+        muted: Color::Rgb(0xA9, 0x8B, 0x7D),
+        ok: Color::Rgb(0x56, 0xB7, 0x79),
+        err: Color::Rgb(0xED, 0x5D, 0x5C),
+        rule: Color::Rgb(0x1F, 0x23, 0x34),
+    },
+    Palette {
+        name: "everforest",
+        accent: Color::Rgb(0x8C, 0xC2, 0xBB),
+        accent_soft: Color::Rgb(0xC0, 0xDD, 0xDA),
+        bg: Color::Rgb(0x2D, 0x35, 0x3B),
+        card: Color::Rgb(0x39, 0x40, 0x46),
+        surface: Color::Rgb(0x42, 0x49, 0x4F),
+        border: Color::Rgb(0x51, 0x57, 0x5C),
+        text: Color::Rgb(0xF1, 0xED, 0xE4),
+        muted: Color::Rgb(0xBF, 0xBE, 0xB9),
+        ok: Color::Rgb(0xA8, 0xC1, 0x81),
+        err: Color::Rgb(0xEC, 0xA0, 0xA1),
+        rule: Color::Rgb(0x42, 0x49, 0x4F),
+    },
+    Palette {
+        name: "gruvbox",
+        accent: Color::Rgb(0x83, 0xB2, 0xA8),
+        accent_soft: Color::Rgb(0xBB, 0xD5, 0xCF),
+        bg: Color::Rgb(0x28, 0x28, 0x28),
+        card: Color::Rgb(0x34, 0x34, 0x34),
+        surface: Color::Rgb(0x3E, 0x3E, 0x3E),
+        border: Color::Rgb(0x4D, 0x4D, 0x4D),
+        text: Color::Rgb(0xE6, 0xDA, 0xC4),
+        muted: Color::Rgb(0xB8, 0xAF, 0x9E),
+        ok: Color::Rgb(0xAA, 0xB7, 0x67),
+        err: Color::Rgb(0xEE, 0x88, 0x83),
+        rule: Color::Rgb(0x3E, 0x3E, 0x3E),
+    },
+    Palette {
+        name: "miasma",
+        accent: Color::Rgb(0x9F, 0xA6, 0x7E),
+        accent_soft: Color::Rgb(0xCA, 0xCE, 0xB8),
+        bg: Color::Rgb(0x22, 0x22, 0x22),
+        card: Color::Rgb(0x2E, 0x2E, 0x2E),
+        surface: Color::Rgb(0x38, 0x38, 0x38),
+        border: Color::Rgb(0x48, 0x48, 0x48),
+        text: Color::Rgb(0xD4, 0xD4, 0xC7),
+        muted: Color::Rgb(0xA9, 0xA9, 0xA0),
+        ok: Color::Rgb(0x87, 0xA5, 0x87),
+        err: Color::Rgb(0xCE, 0x8C, 0x8E),
+        rule: Color::Rgb(0x38, 0x38, 0x38),
+    },
+    Palette {
+        name: "hackerman",
+        accent: Color::Rgb(0x84, 0xFB, 0x9E),
+        accent_soft: Color::Rgb(0xBB, 0xFD, 0xCA),
+        bg: Color::Rgb(0x0B, 0x0C, 0x16),
+        card: Color::Rgb(0x18, 0x19, 0x23),
+        surface: Color::Rgb(0x23, 0x24, 0x2D),
+        border: Color::Rgb(0x34, 0x35, 0x3E),
+        text: Color::Rgb(0xDD, 0xF7, 0xFF),
+        muted: Color::Rgb(0x86, 0x95, 0x9E),
+        ok: Color::Rgb(0x51, 0xE8, 0x90),
+        err: Color::Rgb(0xD4, 0x69, 0x6D),
+        rule: Color::Rgb(0x23, 0x24, 0x2D),
+    },
+    Palette {
+        name: "osaka-jade",
+        accent: Color::Rgb(0x6B, 0xA5, 0x8B),
+        accent_soft: Color::Rgb(0xAE, 0xCE, 0xBF),
+        bg: Color::Rgb(0x11, 0x1C, 0x18),
+        card: Color::Rgb(0x1E, 0x28, 0x25),
+        surface: Color::Rgb(0x29, 0x33, 0x2F),
+        border: Color::Rgb(0x39, 0x43, 0x3F),
+        text: Color::Rgb(0xC8, 0xCB, 0xA3),
+        muted: Color::Rgb(0x9D, 0xA2, 0x83),
+        ok: Color::Rgb(0x5D, 0xA3, 0x71),
+        err: Color::Rgb(0xFF, 0x5D, 0x50),
+        rule: Color::Rgb(0x29, 0x33, 0x2F),
+    },
+    Palette {
+        name: "kanagawa",
+        accent: Color::Rgb(0x82, 0x9F, 0xD9),
+        accent_soft: Color::Rgb(0xBA, 0xCA, 0xEA),
+        bg: Color::Rgb(0x1F, 0x1F, 0x28),
+        card: Color::Rgb(0x2B, 0x2B, 0x34),
+        surface: Color::Rgb(0x35, 0x35, 0x3E),
+        border: Color::Rgb(0x45, 0x45, 0x4D),
+        text: Color::Rgb(0xDC, 0xD7, 0xBB),
+        muted: Color::Rgb(0xA9, 0xA5, 0x93),
+        ok: Color::Rgb(0x88, 0xA2, 0x7D),
+        err: Color::Rgb(0xD8, 0x83, 0x85),
+        rule: Color::Rgb(0x35, 0x35, 0x3E),
+    },
+    Palette {
+        name: "nord",
+        accent: Color::Rgb(0xA3, 0xBA, 0xD1),
+        accent_soft: Color::Rgb(0xCC, 0xD9, 0xE6),
+        bg: Color::Rgb(0x2E, 0x34, 0x40),
+        card: Color::Rgb(0x39, 0x3F, 0x4B),
+        surface: Color::Rgb(0x43, 0x48, 0x53),
+        border: Color::Rgb(0x52, 0x57, 0x60),
+        text: Color::Rgb(0xEA, 0xED, 0xF3),
+        muted: Color::Rgb(0xBB, 0xBE, 0xC6),
+        ok: Color::Rgb(0xA4, 0xBF, 0x8D),
+        err: Color::Rgb(0xDB, 0xA5, 0xAA),
+        rule: Color::Rgb(0x43, 0x48, 0x53),
+    },
+    Palette {
+        name: "matte-black",
+        accent: Color::Rgb(0xE6, 0x90, 0x11),
+        accent_soft: Color::Rgb(0xF1, 0xC2, 0x7C),
+        bg: Color::Rgb(0x12, 0x12, 0x12),
+        card: Color::Rgb(0x1F, 0x1F, 0x1F),
+        surface: Color::Rgb(0x2A, 0x2A, 0x2A),
+        border: Color::Rgb(0x3A, 0x3A, 0x3A),
+        text: Color::Rgb(0xC0, 0xC0, 0xC0),
+        muted: Color::Rgb(0x97, 0x97, 0x97),
+        ok: Color::Rgb(0x43, 0xC9, 0x74),
+        err: Color::Rgb(0xD7, 0x6F, 0x6F),
+        rule: Color::Rgb(0x2A, 0x2A, 0x2A),
+    },
+    Palette {
+        name: "vantablack",
+        accent: Color::Rgb(0x8F, 0x8F, 0x8F),
+        accent_soft: Color::Rgb(0xC1, 0xC1, 0xC1),
+        bg: Color::Rgb(0x00, 0x00, 0x00),
+        card: Color::Rgb(0x0E, 0x0E, 0x0E),
+        surface: Color::Rgb(0x1A, 0x1A, 0x1A),
+        border: Color::Rgb(0x2B, 0x2B, 0x2B),
+        text: Color::Rgb(0xFF, 0xFF, 0xFF),
+        muted: Color::Rgb(0x95, 0x95, 0x95),
+        ok: Color::Rgb(0x56, 0xB7, 0x79),
+        err: Color::Rgb(0xBF, 0x69, 0x6B),
+        rule: Color::Rgb(0x1A, 0x1A, 0x1A),
+    },
+    Palette {
+        name: "ristretto",
+        accent: Color::Rgb(0xF3, 0x8F, 0x72),
+        accent_soft: Color::Rgb(0xF8, 0xC1, 0xB1),
+        bg: Color::Rgb(0x2C, 0x25, 0x25),
+        card: Color::Rgb(0x38, 0x31, 0x31),
+        surface: Color::Rgb(0x41, 0x3B, 0x3B),
+        border: Color::Rgb(0x50, 0x4A, 0x4A),
+        text: Color::Rgb(0xE6, 0xD9, 0xDB),
+        muted: Color::Rgb(0xB6, 0xAB, 0xAD),
+        ok: Color::Rgb(0xAE, 0xDA, 0x79),
+        err: Color::Rgb(0xFD, 0x79, 0x91),
+        rule: Color::Rgb(0x41, 0x3B, 0x3B),
+    },
+    Palette {
+        name: "retro-82",
+        accent: Color::Rgb(0xFA, 0xAB, 0x6B),
+        accent_soft: Color::Rgb(0xFC, 0xD1, 0xAE),
+        bg: Color::Rgb(0x05, 0x18, 0x2E),
+        card: Color::Rgb(0x13, 0x25, 0x39),
+        surface: Color::Rgb(0x1E, 0x2F, 0x43),
+        border: Color::Rgb(0x30, 0x3F, 0x52),
+        text: Color::Rgb(0xF6, 0xDC, 0xAD),
+        muted: Color::Rgb(0xA6, 0x9B, 0x83),
+        ok: Color::Rgb(0x43, 0xC9, 0x74),
+        err: Color::Rgb(0xF9, 0x63, 0x36),
+        rule: Color::Rgb(0x1E, 0x2F, 0x43),
+    },
+    Palette {
+        name: "flexoki-light",
+        accent: Color::Rgb(0x20, 0x5C, 0xA2),
+        accent_soft: Color::Rgb(0x1A, 0x4B, 0x85),
+        bg: Color::Rgb(0xFF, 0xFC, 0xF0),
+        card: Color::Rgb(0xF7, 0xF4, 0xE9),
+        surface: Color::Rgb(0xF1, 0xEE, 0xE3),
+        border: Color::Rgb(0xD6, 0xD4, 0xCA),
+        text: Color::Rgb(0x10, 0x0F, 0x0F),
+        muted: Color::Rgb(0x6B, 0x6A, 0x65),
+        ok: Color::Rgb(0x61, 0x6F, 0x29),
+        err: Color::Rgb(0xB4, 0x42, 0x38),
+        rule: Color::Rgb(0xE6, 0xE3, 0xD8),
+    },
+    Palette {
+        name: "rose-pine",
+        accent: Color::Rgb(0x40, 0x6F, 0x78),
+        accent_soft: Color::Rgb(0x34, 0x5B, 0x62),
+        bg: Color::Rgb(0xFA, 0xF4, 0xED),
+        card: Color::Rgb(0xFD, 0xFA, 0xF7),
+        surface: Color::Rgb(0xEC, 0xE7, 0xE0),
+        border: Color::Rgb(0xD2, 0xCD, 0xC7),
+        text: Color::Rgb(0x46, 0x42, 0x62),
+        muted: Color::Rgb(0x70, 0x6B, 0x82),
+        ok: Color::Rgb(0x25, 0x7B, 0x44),
+        err: Color::Rgb(0x9E, 0x57, 0x6B),
+        rule: Color::Rgb(0xE1, 0xDC, 0xD5),
+    },
+    Palette {
+        name: "catppuccin-latte",
+        accent: Color::Rgb(0x1C, 0x5E, 0xE2),
+        accent_soft: Color::Rgb(0x17, 0x4D, 0xB9),
+        bg: Color::Rgb(0xEF, 0xF1, 0xF5),
+        card: Color::Rgb(0xF8, 0xF9, 0xFA),
+        surface: Color::Rgb(0xE2, 0xE4, 0xE8),
+        border: Color::Rgb(0xC9, 0xCA, 0xCE),
+        text: Color::Rgb(0x41, 0x44, 0x5A),
+        muted: Color::Rgb(0x69, 0x6C, 0x7E),
+        ok: Color::Rgb(0x31, 0x7A, 0x21),
+        err: Color::Rgb(0xD0, 0x0F, 0x38),
+        rule: Color::Rgb(0xD7, 0xD9, 0xDC),
+    },
+    Palette {
+        name: "white",
+        accent: Color::Rgb(0x67, 0x67, 0x67),
+        accent_soft: Color::Rgb(0x54, 0x54, 0x54),
+        bg: Color::Rgb(0xFF, 0xFF, 0xFF),
+        card: Color::Rgb(0xF7, 0xF7, 0xF7),
+        surface: Color::Rgb(0xF1, 0xF1, 0xF1),
+        border: Color::Rgb(0xD6, 0xD6, 0xD6),
+        text: Color::Rgb(0x00, 0x00, 0x00),
+        muted: Color::Rgb(0x6A, 0x6A, 0x6A),
+        ok: Color::Rgb(0x32, 0x75, 0x4A),
+        err: Color::Rgb(0x75, 0x32, 0x34),
+        rule: Color::Rgb(0xE6, 0xE6, 0xE6),
     },
 ];
 
@@ -134,6 +356,19 @@ pub fn set(name: &str) -> Option<&'static str> {
     let (i, p) = PALETTES.iter().enumerate().find(|(_, p)| p.name == want)?;
     CURRENT.store(i, Ordering::Relaxed);
     Some(p.name)
+}
+
+/// Advance one place and wrap, so a repeated `/theme` walks the list the
+/// way a terminal theme picker does. Returns the name now active.
+pub fn next() -> &'static str {
+    let i = (CURRENT.load(Ordering::Relaxed) + 1) % PALETTES.len();
+    CURRENT.store(i, Ordering::Relaxed);
+    PALETTES[i].name
+}
+
+/// Position of the current palette, 1-based, for "3/20" in a toast.
+pub fn position() -> usize {
+    CURRENT.load(Ordering::Relaxed) + 1
 }
 
 /// Theme names in menu order, default first.
@@ -294,7 +529,7 @@ mod tests {
     #[test]
     fn every_style_reads_the_current_palette() {
         let was = palette().name;
-        assert_eq!(set("PAPER"), Some("paper"));
+        assert_eq!(set("Catppuccin"), Some("catppuccin"));
         let p = palette();
         assert_eq!(chip().fg, Some(p.bg));
         assert_eq!(chip().bg, Some(p.accent));
@@ -305,8 +540,24 @@ mod tests {
         // An unknown name changes nothing, rather than falling back to
         // the first palette under the user.
         assert_eq!(set("chartreuse"), None);
-        assert_eq!(palette().name, "paper");
+        assert_eq!(palette().name, "catppuccin");
         assert_eq!(set(was), Some(was));
+    }
+
+    /// A bare `/theme` is the picker: each call lands on the next palette
+    /// and the last one loops back to the default.
+    #[test]
+    fn bare_theme_walks_every_palette_and_wraps() {
+        set("ember");
+        assert_eq!(position(), 1);
+        let mut seen = vec![palette().name];
+        for _ in 1..PALETTES.len() {
+            seen.push(next());
+        }
+        assert_eq!(seen, names().collect::<Vec<_>>());
+        assert_eq!(position(), PALETTES.len());
+        assert_eq!(next(), "ember");
+        assert_eq!(position(), 1);
     }
 
     /// WCAG relative luminance, so a palette cannot ship unreadable text.
@@ -382,6 +633,10 @@ mod tests {
     fn names_are_unique_and_start_with_the_default() {
         let names: Vec<&str> = names().collect();
         assert_eq!(names[0], "ember");
+        // The Omarchy set, so `/theme tokyo-night` means what it says.
+        for want in ["tokyo-night", "gruvbox", "nord", "catppuccin-latte", "white"] {
+            assert!(names.contains(&want), "{want} is missing");
+        }
         let mut sorted = names.clone();
         sorted.sort_unstable();
         sorted.dedup();

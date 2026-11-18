@@ -53,7 +53,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "theme",
-        desc: "colour scheme — /theme [ember|mint|ice|plum|paper]",
+        desc: "colour scheme — /theme steps, /theme <name> picks, /theme all lists",
         locked_ok: true,
     },
     MenuItem {
@@ -161,7 +161,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "swap" => Some(Parsed::Swap),
         "connect" | "node" => Some(Parsed::Connect { arg: arg(0) }),
         "network" => Some(Parsed::Network { arg: arg(0) }),
-        "theme" => Some(Parsed::Theme { name: arg(0) }),
+        "theme" | "themes" => Some(Parsed::Theme { name: arg(0) }),
         "set" => match (arg(0), arg(1)) {
             (Some(k), Some(v)) => Some(Parsed::Set { key: k, value: v }),
             _ => None,
@@ -222,5 +222,16 @@ mod tests {
         assert!(parse("send").is_none());
         assert!(parse("/nope").is_none());
         assert!(parse("/set").is_none());
+        // Both spellings land on the same command; no argument means step.
+        for line in ["/theme", "/themes"] {
+            match parse(line).expect(line) {
+                Parsed::Theme { name } => assert_eq!(name, None),
+                _ => panic!("{line} is not a theme command"),
+            }
+        }
+        match parse("/theme gruvbox").unwrap() {
+            Parsed::Theme { name } => assert_eq!(name.as_deref(), Some("gruvbox")),
+            _ => panic!(),
+        }
     }
 }

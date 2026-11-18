@@ -899,24 +899,60 @@ fn load_theme() {
 
 /// `/theme` recolours the running app on the next frame: every style is
 /// built from `theme::palette()` at draw time, so nothing is cached and no
-/// restart is needed. The choice is remembered for the next launch.
+/// restart is needed. A bare `/theme` steps to the next palette — the app
+/// is the preview — and the choice is remembered for the next launch.
 fn theme_cmd(ctx: &Ctx, name: Option<String>) {
-    let list = theme::names().collect::<Vec<_>>().join(" ");
-    let Some(name) = name else {
-        toast(ctx, format!("theme: {} — {list}", theme::palette().name));
-        return;
-    };
-    match theme::set(&name) {
-        Some(chosen) => {
-            let path = theme_path();
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&path, chosen);
-            toast(ctx, format!("theme: {chosen}"));
+    let chosen = match name.as_deref().map(str::trim) {
+        None | Some("") => {
+            let chosen = theme::next();
+            toast(
+                ctx,
+                format!(
+                    "theme {}/{}: {chosen} — /theme all to list",
+                    theme::position(),
+                    theme::names().count()
+                ),
+            );
+            chosen
         }
-        None => toast_err(ctx, format!("no theme \"{name}\" — {list}")),
+        Some("all") | Some("list") => {
+            // Four per line: the log clips rather than wraps, so the list
+            // has to arrive already short enough.
+            toast(
+                ctx,
+                format!(
+                    "theme: {} ({}/{})",
+                    theme::palette().name,
+                    theme::position(),
+                    theme::names().count()
+                ),
+            );
+            let mut rest = theme::names();
+            loop {
+                let line: Vec<&str> = rest.by_ref().take(4).collect();
+                if line.is_empty() {
+                    break;
+                }
+                toast(ctx, format!("  {}", line.join(" · ")));
+            }
+            return;
+        }
+        Some(name) => match theme::set(name) {
+            Some(chosen) => {
+                toast(ctx, format!("theme: {chosen}"));
+                chosen
+            }
+            None => {
+                toast_err(ctx, format!("no theme \"{name}\" — /theme all lists them"));
+                return;
+            }
+        },
+    };
+    let path = theme_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
+    let _ = std::fs::write(&path, chosen);
 }
 
 // --- unlock -----------------------------------------------------------
