@@ -53,7 +53,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "theme",
-        desc: "colour scheme — /theme steps, /theme <name> picks, /theme all lists",
+        desc: "colour scheme — /theme opens the picker, /theme <name> sets",
         locked_ok: true,
     },
     MenuItem {

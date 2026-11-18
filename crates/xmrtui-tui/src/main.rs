@@ -496,6 +496,21 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // The theme picker is a modal: every palette it walks past is on
+    // screen, so Enter is the only key that may keep one and esc is the
+    // only way out without.
+    if app.theme_picker.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_theme_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.theme_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.theme_picker_move(1),
+            KeyCode::Home => app.theme_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.theme_picker_move(PAGE_JUMP),
+            KeyCode::Enter => keep_theme(ctx, app),
+            _ => {}
+        }
+        return false;
+    }
     match code {
         KeyCode::Esc => {
             app.close();
@@ -767,6 +782,9 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         }
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
+        // A palette is a preference, not wallet state: it works on the
+        // lock screen too, which is where a new user first sees the app.
+        cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
             #[cfg(feature = "local-node")]
             Some("local") => app.note(Severity::Err, "open a wallet first — then 5 Node → local"),
@@ -836,7 +854,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             }
         },
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
-        cmd::Parsed::Theme { name } => theme_cmd(ctx, name),
+        cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         cmd::Parsed::Set { key, value } => match key.as_str() {
             "key" => {
                 app.swap.trocador_key = value;
@@ -846,7 +864,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                 app.swap.markup = value;
                 toast(ctx, "markup set (0/1/1.65/3, empty = share)");
             }
-            "theme" => theme_cmd(ctx, Some(value)),
+            "theme" => theme_cmd(ctx, app, Some(value)),
             _ => toast_err(ctx, "usage: /set key|markup|theme <value>"),
         },
         cmd::Parsed::Copy => copy_key(ctx, app),
@@ -897,62 +915,41 @@ fn load_theme() {
     theme::set(&name);
 }
 
-/// `/theme` recolours the running app on the next frame: every style is
-/// built from `theme::palette()` at draw time, so nothing is cached and no
-/// restart is needed. A bare `/theme` steps to the next palette — the app
-/// is the preview — and the choice is remembered for the next launch.
-fn theme_cmd(ctx: &Ctx, name: Option<String>) {
-    let chosen = match name.as_deref().map(str::trim) {
-        None | Some("") => {
-            let chosen = theme::next();
-            toast(
-                ctx,
-                format!(
-                    "theme {}/{}: {chosen} — /theme all to list",
-                    theme::position(),
-                    theme::names().count()
-                ),
-            );
-            chosen
-        }
-        Some("all") | Some("list") => {
-            // Four per line: the log clips rather than wraps, so the list
-            // has to arrive already short enough.
-            toast(
-                ctx,
-                format!(
-                    "theme: {} ({}/{})",
-                    theme::palette().name,
-                    theme::position(),
-                    theme::names().count()
-                ),
-            );
-            let mut rest = theme::names();
-            loop {
-                let line: Vec<&str> = rest.by_ref().take(4).collect();
-                if line.is_empty() {
-                    break;
-                }
-                toast(ctx, format!("  {}", line.join(" · ")));
-            }
-            return;
-        }
-        Some(name) => match theme::set(name) {
-            Some(chosen) => {
-                toast(ctx, format!("theme: {chosen}"));
-                chosen
-            }
-            None => {
-                toast_err(ctx, format!("no theme \"{name}\" — /theme all lists them"));
-                return;
-            }
-        },
-    };
+/// Remember the palette for the next launch. One name, nothing else.
+fn save_theme(name: &str) {
     let path = theme_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&path, chosen);
+    let _ = std::fs::write(&path, name);
+}
+
+/// `/themes` (or `/theme` with no name) opens the picker. Every style is
+/// built from `theme::palette()` at draw time, so walking the list
+/// recolours the app on the next frame — nothing is cached and no restart
+/// is needed. A name skips the walk for people who already know.
+fn theme_cmd(ctx: &Ctx, app: &mut App, name: Option<String>) {
+    match name.as_deref().map(str::trim) {
+        None | Some("") | Some("all") | Some("list") => {
+            app.open_theme_picker();
+            toast(ctx, "themes — ↑↓ previews live, enter keeps, esc cancels");
+        }
+        Some(name) => match theme::set(name) {
+            Some(chosen) => {
+                save_theme(chosen);
+                toast(ctx, format!("theme: {chosen}"));
+            }
+            None => toast_err(ctx, format!("no theme \"{name}\" — /theme opens the list")),
+        },
+    }
+}
+
+/// Enter in the picker: the previewed palette becomes the setting.
+fn keep_theme(ctx: &Ctx, app: &mut App) {
+    if let Some(name) = app.take_theme_picker() {
+        save_theme(name);
+        toast(ctx, format!("theme: {name} ({}/{})", theme::position(), theme::count()));
+    }
 }
 
 // --- unlock -----------------------------------------------------------

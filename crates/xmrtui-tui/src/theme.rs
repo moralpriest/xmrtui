@@ -13,8 +13,9 @@
 //!
 //! The palette is read through [`palette`] on every draw, so `/theme`
 //! recolours a running app — the tokens are data, not constants, for
-//! exactly that reason. A bare `/theme` steps to the next one, which is
-//! how you browse them: the app is the preview.
+//! exactly that reason. `/theme` opens a list you walk with ↑↓ and the
+//! whole app behind it changes as you go; Enter keeps the one shown, esc
+//! puts back the one that was running.
 
 use ratatui::style::{Color, Modifier, Style};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -358,22 +359,38 @@ pub fn set(name: &str) -> Option<&'static str> {
     Some(p.name)
 }
 
-/// Advance one place and wrap, so a repeated `/theme` walks the list the
-/// way a terminal theme picker does. Returns the name now active.
-pub fn next() -> &'static str {
-    let i = (CURRENT.load(Ordering::Relaxed) + 1) % PALETTES.len();
-    CURRENT.store(i, Ordering::Relaxed);
-    PALETTES[i].name
+/// Index of the current palette, 0-based — the picker's cursor.
+pub fn current() -> usize {
+    CURRENT.load(Ordering::Relaxed)
 }
 
 /// Position of the current palette, 1-based, for "3/20" in a toast.
 pub fn position() -> usize {
-    CURRENT.load(Ordering::Relaxed) + 1
+    current() + 1
+}
+
+/// Preview the palette at `i` — the same switch as `set`, by position,
+/// so the picker does not have to round-trip names.
+pub fn select(i: usize) -> Option<&'static str> {
+    let p = PALETTES.get(i)?;
+    CURRENT.store(i, Ordering::Relaxed);
+    Some(p.name)
 }
 
 /// Theme names in menu order, default first.
 pub fn names() -> impl Iterator<Item = &'static str> {
     PALETTES.iter().map(|p| p.name)
+}
+
+/// The palette at `i`, without switching to it. The picker draws each
+/// row's own colours, so the list is a preview even before it is walked.
+pub fn at(i: usize) -> Option<&'static Palette> {
+    PALETTES.get(i)
+}
+
+/// The current palette's index in `names()`.
+pub fn count() -> usize {
+    PALETTES.len()
 }
 
 /// Left gutter for every pane, and the value column inside a form field.
@@ -544,20 +561,17 @@ mod tests {
         assert_eq!(set(was), Some(was));
     }
 
-    /// A bare `/theme` is the picker: each call lands on the next palette
-    /// and the last one loops back to the default.
+    /// The picker steps by index, so an out-of-range one must be refused
+    /// rather than wrapping onto some other theme.
     #[test]
-    fn bare_theme_walks_every_palette_and_wraps() {
-        set("ember");
+    fn select_refuses_an_index_past_the_end() {
+        let was = current();
+        assert_eq!(select(count() + 5), None);
+        assert_eq!(current(), was);
+        assert_eq!(select(0), Some("ember"));
+        assert_eq!(current(), 0);
         assert_eq!(position(), 1);
-        let mut seen = vec![palette().name];
-        for _ in 1..PALETTES.len() {
-            seen.push(next());
-        }
-        assert_eq!(seen, names().collect::<Vec<_>>());
-        assert_eq!(position(), PALETTES.len());
-        assert_eq!(next(), "ember");
-        assert_eq!(position(), 1);
+        assert_eq!(select(was), Some(palette().name));
     }
 
     /// WCAG relative luminance, so a palette cannot ship unreadable text.

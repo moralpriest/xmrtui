@@ -952,6 +952,28 @@ fn live_scan_reports_a_measured_eta() {
 /// foreground: that is light-on-dark on every dark theme and would be
 /// invisible on `paper`. Only spaces may go unstyled — they inherit the
 /// desk fill underneath.
+/// `/themes` must show the whole list at once — a picker you have to
+/// scroll before you can see the choice is not a picker — with the cursor
+/// starting on the palette that is actually applied.
+#[test]
+fn theme_picker_lists_every_theme_and_marks_the_current_one() {
+    let was = crate::theme::palette().name;
+    crate::theme::set("ember");
+    let mut app = unlocked();
+    app.open_theme_picker();
+    let text = draw(&app, 100, 30);
+    for name in crate::theme::names() {
+        assert!(text.contains(name), "{name} is missing from the picker:\n{text}");
+    }
+    let marked: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(crate::theme::SEL))
+        .collect();
+    assert_eq!(marked.len(), 1, "one cursor row:\n{text}");
+    assert!(marked[0].contains("ember"), "cursor on the live theme: {text}");
+    crate::theme::set(was);
+}
+
 #[test]
 fn every_palette_paints_every_glyph() {
     let was = crate::theme::palette().name;

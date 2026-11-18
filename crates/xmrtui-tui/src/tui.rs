@@ -322,6 +322,16 @@ pub enum Focus {
     NodeUrl,
 }
 
+/// `/themes`: a modal list where moving the highlight re-skins the whole
+/// app behind it. Only Enter keeps the palette, because a preview the
+/// user walked past should not survive as their setting.
+#[derive(Clone, Copy)]
+pub struct ThemePicker {
+    pub sel: usize,
+    /// Palette in use when the picker opened; esc puts it back.
+    origin: usize,
+}
+
 pub struct SendConfirm {
     pub dest: String,
     pub amount: u64,
@@ -369,6 +379,8 @@ pub struct App {
     pub show_tx: bool,
     pub quote_sel: usize,
     pub node_sel: usize,
+    /// Open `/themes` list, if any. Takes the arrows and Enter.
+    pub theme_picker: Option<ThemePicker>,
     /// `~/.xmrtui/wallets` listing for the /open picker.
     pub wallet_files: Vec<String>,
     pub wallet_sel: usize,
@@ -426,6 +438,7 @@ impl App {
             show_tx: false,
             quote_sel: 0,
             node_sel: 0,
+            theme_picker: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
             u_name: "main".to_string(),
@@ -750,6 +763,10 @@ impl App {
     /// `↑↓` / page. The palette owns the arrows while it is open,
     /// otherwise they move the current pane's selection.
     pub fn nav(&mut self, delta: i32) {
+        if self.theme_picker.is_some() {
+            self.theme_picker_move(delta);
+            return;
+        }
         if self.menu_open() {
             self.menu_move(delta);
             return;
@@ -856,6 +873,46 @@ impl App {
         self.menu_sel = (self.menu_sel as i32 + delta).rem_euclid(n as i32) as usize;
     }
 
+    // -- themes ----------------------------------------------------------
+
+    /// Open `/themes` on the palette in use: the first frame of the picker
+    /// is the app as it already looks, so no highlight lies about what is
+    /// applied.
+    pub fn open_theme_picker(&mut self) {
+        let i = theme::current();
+        self.theme_picker = Some(ThemePicker { sel: i, origin: i });
+        // The picker owns the keyboard now; leaving `/themes` in the
+        // prompt would make the next Enter run the command again.
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    /// Walk the list with the whole app as the preview.
+    pub fn theme_picker_move(&mut self, delta: i32) {
+        let Some(mut picker) = self.theme_picker.take() else {
+            return;
+        };
+        let n = theme::count().max(1) as i32;
+        picker.sel = (picker.sel as i32 + delta).rem_euclid(n) as usize;
+        theme::select(picker.sel);
+        self.theme_picker = Some(picker);
+    }
+
+    /// `esc`: the palettes walked past on the way are not the user's
+    /// choice, so put back the one that was running.
+    pub fn cancel_theme_picker(&mut self) {
+        if let Some(picker) = self.theme_picker.take() {
+            theme::select(picker.origin);
+        }
+    }
+
+    /// Close the picker and return the palette to keep.
+    pub fn take_theme_picker(&mut self) -> Option<&'static str> {
+        let picker = self.theme_picker.take()?;
+        theme::at(picker.sel).map(|p| p.name)
+    }
+
     // -- rendering -------------------------------------------------------
 
     pub fn draw(&self, f: &mut Frame) {
@@ -895,6 +952,8 @@ impl App {
         let mut cursor = None;
         if self.pending_backup.is_some() {
             self.draw_backup(f, body);
+        } else if self.theme_picker.is_some() {
+            self.draw_theme_picker(f, body);
         } else if self.show_help {
             self.draw_help(f, body);
         } else if !self.unlocked {
@@ -1115,6 +1174,9 @@ impl App {
         }
         if self.show_help {
             return "esc back";
+        }
+        if self.theme_picker.is_some() {
+            return "↑↓ preview  enter apply  esc cancel";
         }
         if self.lock_pane == Some(Pane::Node) {
             return "↑↓ pick  enter connect  tab custom  esc back";
@@ -2222,6 +2284,77 @@ impl App {
         cursor
     }
 
+    /// The `/themes` list. It sits centred over the pane rather than in
+    /// the log, because the point is the background: the rows are short,
+    /// the app behind them is the preview.
+    fn draw_theme_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.theme_picker else {
+            return;
+        };
+        let names: Vec<&str> = theme::names().collect();
+        let w = area.width.saturating_sub(4).clamp(24, 48);
+        // Two rows of chrome (title + hint) plus the names, capped so the
+        // card always fits the body it is drawn over.
+        let h = (names.len() as u16 + 4).min(area.height);
+        if names.is_empty() || area.height < 5 {
+            return;
+        }
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, "themes");
+        let mut form = Form::new(inner);
+        // Bottom row is the hint, so the list gets what is left.
+        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
+        let top = (picker.sel + 1).saturating_sub(list_rows).min(
+            names
+                .len()
+                .saturating_sub(list_rows.min(names.len())),
+        );
+        for (i, name) in names.iter().enumerate().skip(top).take(list_rows) {
+            let active = i == picker.sel;
+            let (row_st, swatch_gap) = if active {
+                (theme::chip(), theme::chip())
+            } else {
+                (theme::text(), theme::muted())
+            };
+            let mut spans = vec![Span::styled(
+                format!(" {} {name:<17}", if active { theme::SEL } else { " " }),
+                row_st,
+            )];
+            // Each row previews its own accent/ok/err, so the list is
+            // readable as colour before anything is applied.
+            if let Some(p) = theme::at(i) {
+                for (n, c) in [p.accent, p.ok, p.err].iter().enumerate() {
+                    if n > 0 {
+                        spans.push(Span::styled(" ", swatch_gap));
+                    }
+                    spans.push(Span::styled("██", Style::default().fg(*c)));
+                }
+            }
+            if active {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(
+                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    theme::chip(),
+                ));
+            }
+            form.rows(spans);
+        }
+        form.blank();
+        let hint = if names.len() > list_rows {
+            format!("{}/{}  ·  ↑↓ preview · enter apply · esc cancel", picker.sel + 1, names.len())
+        } else {
+            "↑↓ preview · enter apply · esc cancel".to_string()
+        };
+        form.dim(&hint);
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn draw_help(&self, f: &mut Frame, area: Rect) {
         let inner = card(f, area, "keys");
         let mut form = Form::new(inner);
@@ -2620,6 +2753,36 @@ mod tests {
         assert_eq!(eta_text(Duration::from_secs(3_600)), "1h");
         assert_eq!(eta_text(Duration::from_secs(4_320)), "1h 12m");
         assert_eq!(eta_text(Duration::from_secs(90_000)), "1d 1h");
+    }
+
+    /// The picker is a preview: walking it recolours the app, esc puts
+    /// back what was running, and only Enter keeps a palette.
+    #[test]
+    fn theme_picker_previews_live_and_only_enter_keeps() {
+        theme::set("ember");
+        let mut app = App::new();
+        app.open_theme_picker();
+        assert_eq!(app.theme_picker.unwrap().sel, theme::current());
+        // A lap of the list comes back to the palette it started on.
+        for _ in 0..theme::count() {
+            app.theme_picker_move(1);
+            assert_eq!(theme::current(), app.theme_picker.unwrap().sel);
+        }
+        assert_eq!(theme::palette().name, "ember");
+        // Up from the first row wraps to the last one.
+        app.theme_picker_move(-1);
+        assert_eq!(theme::current(), theme::count() - 1);
+        // Walking past a theme must not save it; esc is the undo.
+        app.cancel_theme_picker();
+        assert!(app.theme_picker.is_none());
+        assert_eq!(theme::palette().name, "ember");
+
+        app.open_theme_picker();
+        app.theme_picker_move(3);
+        let shown = theme::palette().name;
+        assert_eq!(app.take_theme_picker(), Some(shown));
+        assert_eq!(theme::palette().name, shown);
+        theme::set("ember");
     }
 
     #[test]
