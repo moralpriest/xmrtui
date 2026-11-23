@@ -22,7 +22,7 @@ use argon2::Argon2;
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
 use curve25519_dalek::{EdwardsPoint, Scalar as DalekScalar};
 use monero_seed::{Language, Seed};
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use tokio::task::JoinSet;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -37,9 +37,10 @@ use monero_wallet::{
     address::{MoneroAddress, SubaddressIndex},
     ed25519::{Point, Scalar},
     interface::{
-        FeePriority, ProvidesBlockchain, ProvidesUnvalidatedBlockchain, ProvidesUnvalidatedFeeRates,
-        ProvidesUnvalidatedOutputs, ProvidesUnvalidatedScannableBlocks,
-        ProvidesUnvalidatedTransactions, PublishTransaction, ScannableBlock,
+        FeePriority, FeeRate, ProvidesBlockchain, ProvidesUnvalidatedBlockchain,
+        ProvidesUnvalidatedFeeRates, ProvidesUnvalidatedOutputs,
+        ProvidesUnvalidatedScannableBlocks, ProvidesUnvalidatedTransactions, PublishTransaction,
+        ScannableBlock,
     },
     send::{Change, SignableTransaction},
     OutputWithDecoys, Scanner, ViewPair, WalletOutput,
@@ -50,6 +51,10 @@ pub type Daemon = MoneroDaemon<SimpleRequestTransport>;
 /// Monero's 10-block spend lock for new outputs.
 pub const UNLOCK_WINDOW: u64 = 10;
 pub const RING_LEN: u8 = 16;
+
+/// Longest note a transaction can carry. Prose, not a memo field: two
+/// lines of a terminal is all the detail screen ever shows.
+pub const NOTE_MAX: usize = 200;
 
 /// Subaddresses scanned per account: minor indices 1..=200 on account 0
 /// and 0..=200 on the other accounts.
@@ -104,6 +109,37 @@ fn derive_view(spend: &DalekScalar) -> DalekScalar {
     Scalar::hash(spend.to_bytes()).into()
 }
 
+/// A uniformly random scalar, for wallets created here.
+fn random_spend() -> DalekScalar {
+    let mut rng = OsRng;
+    let mut wide = Zeroizing::new([0u8; 64]);
+    rng.fill_bytes(wide.as_mut());
+    DalekScalar::from_bytes_mod_order_wide(&wide)
+}
+
+/// wallet2's seed offset: `cn_slow_hash(passphrase)` variant 0, reduced
+/// mod l. Creation adds it to the spend key before encoding the words;
+/// restore subtracts it again.
+#[cfg(feature = "seed-passphrase")]
+fn passphrase_offset(passphrase: &str) -> Result<Zeroizing<DalekScalar>, String> {
+    let hash = cryptonight::cryptonight(passphrase.as_bytes(), passphrase.len(), 0);
+    let bytes: [u8; 32] = hash
+        .try_into()
+        .map_err(|_| "passphrase hash was not 32 bytes".to_string())?;
+    Ok(Zeroizing::new(DalekScalar::from_bytes_mod_order(bytes)))
+}
+
+/// Without the feature the hash cannot be computed. Deriving a different
+/// wallet from the same words would look exactly like a lost balance, so
+/// this is a refusal rather than a best effort.
+#[cfg(not(feature = "seed-passphrase"))]
+fn passphrase_offset(_passphrase: &str) -> Result<Zeroizing<DalekScalar>, String> {
+    Err(
+        "this build cannot use a seed passphrase — rebuild with --features seed-passphrase"
+            .to_string(),
+    )
+}
+
 /// Mnemonic languages, English first: the first list that parses wins.
 const SEED_LANGUAGES: [Language; 13] = [
     Language::English,
@@ -142,11 +178,38 @@ impl Keys {
     /// Fresh wallet: random 25-word English mnemonic. Returns the keys plus
     /// the words, shown once for backup.
     pub fn generate_mnemonic() -> (Self, Zeroizing<String>) {
-        let mut rng = OsRng;
-        let seed = Seed::new(&mut rng, Language::English);
+        Self::generate_mnemonic_with_passphrase("").expect("an empty passphrase cannot fail")
+    }
+
+    /// Fresh wallet whose words only restore together with `passphrase`.
+    ///
+    /// wallet2 encodes `spend + cn_slow_hash(passphrase)` in the words and
+    /// keeps the unoffset spend key in memory, so the words on paper are
+    /// useless on their own. The empty passphrase is the plain seed.
+    pub fn generate_mnemonic_with_passphrase(
+        passphrase: &str,
+    ) -> Result<(Self, Zeroizing<String>), String> {
+        if passphrase.is_empty() {
+            let mut rng = OsRng;
+            let seed = Seed::new(&mut rng, Language::English);
+            let words = seed.to_string();
+            let keys = Self::from_seed_words(&words).expect("fresh seed parses");
+            return Ok((keys, words));
+        }
+        let spend = random_spend();
+        let encoded = Zeroizing::new(spend + *passphrase_offset(passphrase)?);
+        // The seed is only a container for 32 bytes; `from_entropy` is
+        // the only public way to name an arbitrary (canonical) scalar.
+        let seed = Seed::from_entropy(Language::English, Zeroizing::new(encoded.to_bytes()))
+            .expect("a sum of two scalars is canonical");
         let words = seed.to_string();
-        let keys = Self::from_seed_words(&words).expect("fresh seed parses");
-        (keys, words)
+        Ok((
+            Self {
+                spend: Zeroizing::new(spend),
+                view: Zeroizing::new(derive_view(&spend)),
+            },
+            words,
+        ))
     }
 
     /// Restore from 25 (or 24) mnemonic words.
@@ -156,6 +219,28 @@ impl Keys {
     /// own, and a 24-word seed only matches a list containing all of them.
     /// English is tried first because it is by far the common case.
     pub fn from_seed_words(words: &str) -> Result<Self, String> {
+        Self::from_seed_words_with_passphrase(words, "")
+    }
+
+    /// Restore a seed that was set up with a passphrase.
+    ///
+    /// The words encode the offset spend key, so the offset has to come
+    /// back off before anything is derived from it. An empty passphrase
+    /// is the plain seed, exactly as wallet2 treats it.
+    pub fn from_seed_words_with_passphrase(words: &str, passphrase: &str) -> Result<Self, String> {
+        let keys = Self::parse_seed_words(words)?;
+        if passphrase.is_empty() {
+            return Ok(keys);
+        }
+        let offset = passphrase_offset(passphrase)?;
+        let spend = *keys.spend - *offset;
+        Ok(Self {
+            spend: Zeroizing::new(spend),
+            view: Zeroizing::new(derive_view(&spend)),
+        })
+    }
+
+    fn parse_seed_words(words: &str) -> Result<Self, String> {
         let words = normalize_seed(words);
         // Count first: the parser panics (not Err) on any other length,
         // and a truncated paste must be a message, not a crash.
@@ -680,6 +765,19 @@ pub struct HistoryEntry {
     /// entry was scanned in. Zero means "not known": a file written
     /// before times were kept, so the screen must not render it as 1970.
     pub time: u64,
+    /// Fee paid by a transaction this wallet built. `None` for incoming
+    /// payments — the sender's fee is not on chain — and for sends that
+    /// were recorded before fees were kept.
+    pub fee: Option<u64>,
+    /// The signed transaction, hex, as this wallet built it. Only a
+    /// sender has this: the chain publishes no raw bytes for a payment
+    /// that arrived here, and a wallet rebuilt from seed has nothing.
+    pub hex: Option<String>,
+    /// What the person wrote about this transaction. Kept apart from
+    /// `label`, which the wallet fills in and which a rescan would
+    /// otherwise overwrite: a note is the one field the chain cannot
+    /// contradict.
+    pub note: Option<String>,
 }
 
 /// One address's share of the balance: what the `holdings` list on the
@@ -718,9 +816,7 @@ impl StoredOutput {
     /// The address this output sits on, as `(account, minor)`: `None` is
     /// the main address, which the output itself does not tag.
     pub fn subaddress_tag(&self) -> Option<(u32, u32)> {
-        self.output
-            .subaddress()
-            .map(|i| (i.account(), i.address()))
+        self.output.subaddress().map(|i| (i.account(), i.address()))
     }
 }
 
@@ -867,8 +963,12 @@ impl OpenWallet {
     pub fn address_for(&self, subaddress: Option<(u32, u32)>) -> Option<String> {
         match subaddress {
             None => Some(self.address()),
-            Some((account, minor)) => SubaddressIndex::new(account, minor)
-                .map(|index| self.keys.view_pair().subaddress(self.network, index).to_string()),
+            Some((account, minor)) => SubaddressIndex::new(account, minor).map(|index| {
+                self.keys
+                    .view_pair()
+                    .subaddress(self.network, index)
+                    .to_string()
+            }),
         }
     }
 
@@ -903,7 +1003,8 @@ impl OpenWallet {
     /// reachable so one can be handed to someone again instead of a new
     /// one being minted beside it.
     pub fn known_subaddresses(&self) -> u32 {
-        self.issued_subaddresses().max(self.highest_used_subaddress())
+        self.issued_subaddresses()
+            .max(self.highest_used_subaddress())
     }
 
     /// Hand out the next subaddress on account 0 and remember it.
@@ -923,10 +1024,7 @@ impl OpenWallet {
         // wallet used before this app existed. Two payers on one address is
         // the thing a subaddress prevents.
         let used = self.highest_used_subaddress();
-        let minor = self
-            .subaddress_cursor
-            .max(used.saturating_add(1))
-            .max(1);
+        let minor = self.subaddress_cursor.max(used.saturating_add(1)).max(1);
         self.subaddress_cursor = minor.saturating_add(1);
         if minor > self.subaddress_lookahead {
             self.subaddress_lookahead = minor.saturating_add(SUBADDRESS_LOOKAHEAD);
@@ -1124,6 +1222,9 @@ impl OpenWallet {
                 label: "received".to_string(),
                 subaddress,
                 time,
+                fee: None,
+                hex: None,
+                note: None,
             });
         }
     }
@@ -1148,11 +1249,40 @@ impl OpenWallet {
                             .subaddress()
                             .map(|i| (i.account(), i.address())),
                         time,
+                        fee: None,
+                        hex: None,
+                        note: None,
                     });
                 }
             }
         }
         newly
+    }
+
+    /// Attach a note to a transaction, by hex hash. An empty (or blank)
+    /// note clears it. Returns false when nothing carries that hash, so a
+    /// typo reports itself instead of silently writing nowhere.
+    ///
+    /// The cap is counted in characters, not bytes: a note is prose, and
+    /// splitting a multi-byte character to hit a byte budget would store
+    /// mojibake in a file that outlives this process.
+    pub fn set_note(&mut self, tx_hash_hex: &str, text: &str) -> bool {
+        let Ok(bytes) = hex::decode(tx_hash_hex.trim()) else {
+            return false;
+        };
+        let Ok(hash) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+            return false;
+        };
+        let Some(entry) = self.history.iter_mut().find(|h| h.tx_hash == hash) else {
+            return false;
+        };
+        let text = text.trim();
+        entry.note = if text.is_empty() {
+            None
+        } else {
+            Some(text.chars().take(NOTE_MAX).collect())
+        };
+        true
     }
 }
 
@@ -1908,23 +2038,213 @@ pub struct SendResult {
     pub tx_hash: [u8; 32],
     pub inputs_sum: u64,
     pub n_inputs: usize,
+    /// The fee the signed transaction actually pays, not an estimate.
+    pub fee: u64,
 }
 
-/// Build, sign and publish. Selects the 2 oldest unlocked outputs
-/// (wallet2-like), adding more only if the build won't cover amount+fee.
-pub async fn build_and_send(
-    daemon: &Daemon,
-    wallet: &mut OpenWallet,
-    dest: &MoneroAddress,
-    amount: u64,
-    tip: u64,
-) -> Result<SendResult, String> {
-    // Spending against a provisional balance is how a wallet signs an
-    // input set that misses an old output: the send fails on the daemon,
-    // or the change looks wrong afterwards. Wait for the backfill.
-    if wallet.is_partial() {
-        return Err("wallet is still backfilling history — wait for it to finish".to_string());
+/// How urgent a transaction is, in the four levels a node quotes rates
+/// for. The names are what `/fee` accepts; `Normal` is the default a
+/// wallet uses when nobody says otherwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FeeLevel {
+    Low,
+    #[default]
+    Normal,
+    Elevated,
+    Priority,
+}
+
+impl FeeLevel {
+    pub const ALL: [FeeLevel; 4] = [
+        FeeLevel::Low,
+        FeeLevel::Normal,
+        FeeLevel::Elevated,
+        FeeLevel::Priority,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FeeLevel::Low => "low",
+            FeeLevel::Normal => "normal",
+            FeeLevel::Elevated => "elevated",
+            FeeLevel::Priority => "priority",
+        }
     }
+
+    /// Accept both the Monero node's words and the wallet's: `unimportant`
+    /// is what the RPC calls `low`, and `high` is the obvious reading of
+    /// `elevated`.
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" | "unimportant" | "slow" => Some(FeeLevel::Low),
+            "normal" | "default" | "medium" => Some(FeeLevel::Normal),
+            "elevated" | "high" | "fast" => Some(FeeLevel::Elevated),
+            "priority" | "urgent" => Some(FeeLevel::Priority),
+            _ => None,
+        }
+    }
+
+    /// The next level, wrapping. `/fee` with no argument steps through
+    /// them in this order.
+    pub fn next(self) -> Self {
+        match self {
+            FeeLevel::Low => FeeLevel::Normal,
+            FeeLevel::Normal => FeeLevel::Elevated,
+            FeeLevel::Elevated => FeeLevel::Priority,
+            FeeLevel::Priority => FeeLevel::Low,
+        }
+    }
+
+    pub fn priority(self) -> FeePriority {
+        match self {
+            FeeLevel::Low => FeePriority::Unimportant,
+            FeeLevel::Normal => FeePriority::Normal,
+            FeeLevel::Elevated => FeePriority::Elevated,
+            FeeLevel::Priority => FeePriority::Priority,
+        }
+    }
+}
+
+/// A built-but-unsigned transaction, quoted so the confirm screen can
+/// show the fee it will really pay.
+#[derive(Clone, Copy, Debug)]
+pub struct FeeEstimate {
+    pub fee: u64,
+    pub change: u64,
+    pub inputs_sum: u64,
+    pub n_inputs: usize,
+    /// Everything being paid, fee excluded. One recipient or ten, this
+    /// is the number the person is actually sending.
+    pub total: u64,
+}
+
+fn payment_total(payments: &[(MoneroAddress, u64)]) -> u64 {
+    payments
+        .iter()
+        .fold(0u64, |sum, &(_, a)| sum.saturating_add(a))
+}
+
+/// The quote the review screen shows: what goes out, what comes back.
+fn fee_estimate(fee: u64, total: u64, inputs_sum: u64, n_inputs: usize) -> FeeEstimate {
+    FeeEstimate {
+        fee,
+        total,
+        inputs_sum,
+        n_inputs,
+        change: inputs_sum.saturating_sub(total).saturating_sub(fee),
+    }
+}
+
+/// What a batch has to satisfy before it is worth building. A zero
+/// amount pays nothing and a repeated address is almost always a paste
+/// mistake, so both are refused here rather than discovered by the
+/// person receiving two payments of the same size.
+fn check_payments(payments: &[(MoneroAddress, u64)]) -> Result<(), String> {
+    if payments.is_empty() {
+        return Err("no recipients".to_string());
+    }
+    if payments.iter().any(|&(_, a)| a == 0) {
+        return Err("a recipient has no amount".to_string());
+    }
+    let mut seen: Vec<String> = Vec::with_capacity(payments.len());
+    for (addr, _) in payments {
+        // The canonical encoding, not the typed text: one address has
+        // several spellings, and comparing what was typed would let the
+        // same address through twice.
+        let canon = addr.to_string();
+        if seen.contains(&canon) {
+            return Err("two rows pay the same address".to_string());
+        }
+        seen.push(canon);
+    }
+    Ok(())
+}
+
+/// Whether one output is available to a sweep: unspent, past the
+/// 10-block lock, and — when a bound is set — no larger than it.
+pub fn sweep_takes(
+    amount: u64,
+    seen_height: u64,
+    spent: bool,
+    tip: u64,
+    below: Option<u64>,
+) -> bool {
+    !spent && seen_height + UNLOCK_WINDOW <= tip && below.is_none_or(|b| amount <= b)
+}
+
+/// The outputs a sweep may draw on, oldest first. Age first because a
+/// sweep is emptying the wallet, not proving a point about which coins
+/// to spend.
+pub fn sweep_candidates(wallet: &OpenWallet, tip: u64, below: Option<u64>) -> Vec<usize> {
+    let mut idxs: Vec<usize> = wallet
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| sweep_takes(o.amount, o.seen_height, o.spent, tip, below))
+        .map(|(i, _)| i)
+        .collect();
+    idxs.sort_by_key(|&i| wallet.outputs[i].seen_height);
+    idxs
+}
+
+/// What a sweep leaves to send once the fee is taken. A sweep has no
+/// change, so the amount and the fee have to add up to the inputs to the
+/// piconero — anything left over is change nobody asked for.
+pub fn swept_total(inputs_sum: u64, fee: u64) -> Option<u64> {
+    inputs_sum.checked_sub(fee).filter(|a| *a > 0)
+}
+
+/// A sweep fee more than a tenth above its quote is a bug in the amount
+/// solving, not a fee: the difference goes to the miner.
+pub fn sweep_fee_sane(quoted: u64, exact: u64) -> bool {
+    exact <= quoted.saturating_mul(11) / 10
+}
+
+/// Build a transaction for a fixed input set. Split out from
+/// [`signable_for`] because a sweep has to rebuild the same inputs at
+/// several amounts before the fee and the amount agree.
+async fn build_with(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    idxs: &[usize],
+    payments: &[(MoneroAddress, u64)],
+    change: Change,
+    tip: u64,
+    fee_rate: FeeRate,
+) -> Result<SignableTransaction, String> {
+    let view_bytes: [u8; 32] = wallet.keys.view.to_bytes();
+    let mut rng = OsRng;
+    let mut inputs = Vec::with_capacity(idxs.len());
+    for &i in idxs {
+        let out = wallet.outputs[i].output.clone();
+        let with_decoys = OutputWithDecoys::new(&mut rng, daemon, RING_LEN, tip as usize, out)
+            .await
+            .map_err(|e| format!("decoys: {e}"))?;
+        inputs.push(with_decoys);
+    }
+    SignableTransaction::new(
+        RctType::ClsagBulletproofPlus,
+        Zeroizing::new(view_bytes),
+        inputs,
+        payments.to_vec(),
+        change,
+        vec![],
+        fee_rate,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Build the transaction without signing it. The input set is the same
+/// one [`build_and_send`] would pick under the same tip, so the fee this
+/// reports is the fee that will be paid — the size of a transaction does
+/// not depend on which decoys were drawn.
+async fn signable_for(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    payments: &[(MoneroAddress, u64)],
+    tip: u64,
+    priority: FeePriority,
+) -> Result<(SignableTransaction, Vec<usize>), String> {
     let mut candidates: Vec<usize> = wallet
         .outputs
         .iter()
@@ -1938,90 +2258,264 @@ pub async fn build_and_send(
     }
 
     let fee_rate = daemon
-        .fee_rate(FeePriority::Normal)
+        .fee_rate(priority)
         .await
         .map_err(|e| format!("fee rate: {e}"))?;
 
-    let pair = wallet.keys.view_pair();
-    let view_bytes: [u8; 32] = wallet.keys.view.to_bytes();
-    let spend_scalar = Zeroizing::new(Scalar::from(*wallet.keys.spend));
-    let mut rng = OsRng;
-
+    let change = Change::new(wallet.keys.view_pair(), None);
     let mut n = 2.min(candidates.len());
     loop {
         let idxs = &candidates[..n];
-        let mut inputs = Vec::with_capacity(idxs.len());
-        for &i in idxs {
-            let out = wallet.outputs[i].output.clone();
-            let with_decoys = OutputWithDecoys::new(&mut rng, daemon, RING_LEN, tip as usize, out)
-                .await
-                .map_err(|e| format!("decoys: {e}"))?;
-            inputs.push(with_decoys);
-        }
-        let change = Change::new(pair.clone(), None);
-        match SignableTransaction::new(
-            RctType::ClsagBulletproofPlus,
-            Zeroizing::new(view_bytes),
-            inputs,
-            vec![(*dest, amount)],
-            change,
-            vec![],
+        match build_with(
+            daemon,
+            wallet,
+            idxs,
+            payments,
+            change.clone(),
+            tip,
             fee_rate,
-        ) {
-            Ok(signable) => {
-                let tx = signable
-                    .sign(&mut rng, &spend_scalar)
-                    .map_err(|e| format!("sign: {e}"))?;
-                let hash = tx.hash();
-                daemon
-                    .publish_transaction(&tx)
-                    .await
-                    .map_err(|e| format!("publish: {e}"))?;
-                let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
-                for &i in idxs {
-                    wallet.outputs[i].spent = true;
-                }
-                // Which address the money left from, when the inputs all
-                // came from one: a spend that draws on several has no
-                // single answer, and the tag falls back to `main` rather
-                // than naming one of them as if it were the source.
-                let mut sources = idxs
-                    .iter()
-                    .map(|&i| wallet.outputs[i].subaddress_tag());
-                let common = sources.next().flatten();
-                let subaddress = if sources.all(|s| s == common) {
-                    common
-                } else {
-                    None
-                };
-                // The date is the block this was published against, not
-                // necessarily the block that mined it; the scan fills in
-                // the real height if it ever sees the tx itself.
-                wallet.history.push(HistoryEntry {
-                    kind: EntryKind::Out,
-                    height: tip,
-                    amount,
-                    tx_hash: hash,
-                    label: format!("sent to {dest}"),
-                    subaddress,
-                    time: 0,
-                });
-                return Ok(SendResult {
-                    tx_hash: hash,
-                    inputs_sum,
-                    n_inputs: idxs.len(),
-                });
-            }
+        )
+        .await
+        {
+            Ok(signable) => return Ok((signable, idxs.to_vec())),
             Err(e) => {
-                let msg = e.to_string();
                 if n < candidates.len() {
                     n += 1; // maybe just needs more inputs (fee coverage)
                     continue;
                 }
-                return Err(format!("build: {msg}"));
+                return Err(format!("build: {e}"));
             }
         }
     }
+}
+
+/// A send that has been built but not signed. Keeping it means the
+/// review and the broadcast are the same transaction: the fee shown is
+/// the fee paid, not another build's idea of it.
+pub struct SendDraft {
+    pub estimate: FeeEstimate,
+    idxs: Vec<usize>,
+    signable: SignableTransaction,
+}
+
+/// Build the transaction without signing or publishing anything. The
+/// same checks `build_and_send` makes up front are made here, so a review
+/// that quotes a fee is a review that can be broadcast.
+pub async fn draft_send(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    payments: &[(MoneroAddress, u64)],
+    tip: u64,
+    priority: FeePriority,
+) -> Result<SendDraft, String> {
+    if wallet.is_partial() {
+        return Err("wallet is still backfilling history — wait for it to finish".to_string());
+    }
+    check_payments(payments)?;
+    let (signable, idxs) = signable_for(daemon, wallet, payments, tip, priority).await?;
+    let fee = signable.necessary_fee();
+    let total = payment_total(payments);
+    let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
+    Ok(SendDraft {
+        estimate: fee_estimate(fee, total, inputs_sum, idxs.len()),
+        idxs,
+        signable,
+    })
+}
+
+/// Build the transaction that empties the wallet: everything unlocked
+/// (or everything at or below `below`) to one address.
+///
+/// The amount cannot be typed, because it is the inputs minus the fee,
+/// and the fee is the weight of the transaction spending those inputs.
+/// So the two are solved together: price the input set with a build that
+/// has change, then pay `inputs − fee` and rebuild until the build leaves
+/// nothing over. Monero requires two outputs, so the sweep carries a
+/// zero-amount change output — structurally change, worth nothing.
+pub async fn draft_sweep(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    dest: MoneroAddress,
+    tip: u64,
+    priority: FeePriority,
+    below: Option<u64>,
+) -> Result<SendDraft, String> {
+    if wallet.is_partial() {
+        // An output the backfill has not reached yet would not be in the
+        // input set, and a sweep that misses one either fails on the
+        // daemon or eats the remainder in fee.
+        return Err(
+            "wallet is still backfilling history — a sweep now could miss an old output"
+                .to_string(),
+        );
+    }
+    let idxs = sweep_candidates(wallet, tip, below);
+    if idxs.is_empty() {
+        return Err(match below {
+            Some(b) => format!("nothing unlocked at or below {}", format_xmr(b)),
+            None => "no unlocked outputs to sweep (10-block lock)".to_string(),
+        });
+    }
+    let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
+    let fee_rate = daemon
+        .fee_rate(priority)
+        .await
+        .map_err(|e| format!("fee rate: {e}"))?;
+    // A build with change prices this input set; the payment is a number
+    // the inputs plainly cover, so the quote can be read from it. The
+    // weight does not depend on how much is being paid.
+    let quoted = build_with(
+        daemon,
+        wallet,
+        &idxs,
+        &[(dest, inputs_sum / 2)],
+        Change::new(wallet.keys.view_pair(), None),
+        tip,
+        fee_rate,
+    )
+    .await
+    .map_err(|e| format!("build: {e}"))?;
+    let expected = quoted.necessary_fee();
+    let Some(mut amount) = swept_total(inputs_sum, expected) else {
+        return Err(format!(
+            "the fee {} is more than the wallet holds",
+            format_xmr(expected)
+        ));
+    };
+    let mut solved = None;
+    for _ in 0..5 {
+        let build = build_with(
+            daemon,
+            wallet,
+            &idxs,
+            &[(dest, amount)],
+            Change::new(wallet.keys.view_pair(), None),
+            tip,
+            fee_rate,
+        )
+        .await;
+        let Ok(tx) = build else { break };
+        let fee = tx.necessary_fee();
+        if amount.saturating_add(fee) == inputs_sum {
+            solved = Some((tx, fee));
+            break;
+        }
+        // The fee moved with the amount (or the build rounded it); solve
+        // again from the fee this build actually reports.
+        match swept_total(inputs_sum, fee) {
+            Some(next) if next != amount => amount = next,
+            _ => break,
+        }
+    }
+    let Some((signable, fee)) = solved else {
+        return Err("could not price a sweep that leaves no change — try again".to_string());
+    };
+    if !sweep_fee_sane(expected, fee) {
+        return Err(format!(
+            "sweep fee {} is more than a tenth above the {} quote",
+            format_xmr(fee),
+            format_xmr(expected)
+        ));
+    }
+    Ok(SendDraft {
+        estimate: fee_estimate(fee, amount, inputs_sum, idxs.len()),
+        idxs,
+        signable,
+    })
+}
+
+/// Sign a draft and publish it.
+pub async fn send_draft(
+    daemon: &Daemon,
+    wallet: &mut OpenWallet,
+    draft: SendDraft,
+    payments: &[(MoneroAddress, u64)],
+    tip: u64,
+) -> Result<SendResult, String> {
+    sign_and_publish(daemon, wallet, draft, payments, tip).await
+}
+
+/// Build, sign and publish. Selects the 2 oldest unlocked outputs
+/// (wallet2-like), adding more only if the build won't cover amount+fee.
+pub async fn build_and_send(
+    daemon: &Daemon,
+    wallet: &mut OpenWallet,
+    payments: &[(MoneroAddress, u64)],
+    tip: u64,
+    priority: FeePriority,
+) -> Result<SendResult, String> {
+    let draft = draft_send(daemon, wallet, payments, tip, priority).await?;
+    send_draft(daemon, wallet, draft, payments, tip).await
+}
+
+/// Sign a built transaction, publish it, and record it. Shared by the
+/// headless path and the review screen so both sign the same bytes.
+async fn sign_and_publish(
+    daemon: &Daemon,
+    wallet: &mut OpenWallet,
+    draft: SendDraft,
+    payments: &[(MoneroAddress, u64)],
+    tip: u64,
+) -> Result<SendResult, String> {
+    let SendDraft {
+        estimate,
+        idxs,
+        signable,
+    } = draft;
+    let fee = estimate.fee;
+    let spend_scalar = Zeroizing::new(Scalar::from(*wallet.keys.spend));
+    let mut rng = OsRng;
+
+    let tx = signable
+        .sign(&mut rng, &spend_scalar)
+        .map_err(|e| format!("sign: {e}"))?;
+    let hash = tx.hash();
+    daemon
+        .publish_transaction(&tx)
+        .await
+        .map_err(|e| format!("publish: {e}"))?;
+    let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
+    for &i in &idxs {
+        wallet.outputs[i].spent = true;
+    }
+    // Which address the money left from, when the inputs all
+    // came from one: a spend that draws on several has no
+    // single answer, and the tag falls back to `main` rather
+    // than naming one of them as if it were the source.
+    let mut sources = idxs.iter().map(|&i| wallet.outputs[i].subaddress_tag());
+    let common = sources.next().flatten();
+    let subaddress = if sources.all(|s| s == common) {
+        common
+    } else {
+        None
+    };
+    // The date is the block this was published against, not
+    // necessarily the block that mined it; the scan fills in
+    // the real height if it ever sees the tx itself.
+    // One label for the whole transaction: the rows are not separate
+    // history entries, because the chain saw one transaction.
+    let label = match payments {
+        [(addr, _)] => format!("sent to {addr}"),
+        many => format!("sent to {} recipients", many.len()),
+    };
+    wallet.history.push(HistoryEntry {
+        kind: EntryKind::Out,
+        height: tip,
+        amount: payment_total(payments),
+        tx_hash: hash,
+        label,
+        subaddress,
+        time: 0,
+        fee: Some(fee),
+        hex: Some(hex::encode(tx.serialize())),
+        note: None,
+    });
+    Ok(SendResult {
+        tx_hash: hash,
+        inputs_sum,
+        n_inputs: idxs.len(),
+        fee,
+    })
 }
 
 // --- encrypted store ----------------------------------------------------
@@ -2157,6 +2651,29 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     // Then the next subaddress to hand out. Same rule again: a file that
     // ends at the block times is simply older, and opens with none issued.
     put_u64(&mut p, u64::from(wallet.subaddress_cursor));
+    // Then what a sent transaction cost and what it was, one row per
+    // history entry in the same order. A file that ends at the cursor has
+    // neither, which is exactly what incoming payments have anyway.
+    put_u64(&mut p, wallet.history.len() as u64);
+    for h in &wallet.history {
+        put_u64(&mut p, h.fee.unwrap_or(0));
+        let raw = h.hex.as_deref().unwrap_or("");
+        put_u64(&mut p, raw.len() as u64);
+        p.extend_from_slice(raw.as_bytes());
+    }
+    // Then the notes, keyed by transaction hash rather than by position.
+    // A note belongs to the payment it describes, and a history rebuilt
+    // from the chain must not hand it to whatever now sits at that index.
+    // Only entries that have one are written, so an unannotated wallet
+    // pays nothing for the feature.
+    let notes: Vec<&HistoryEntry> = wallet.history.iter().filter(|h| h.note.is_some()).collect();
+    put_u64(&mut p, notes.len() as u64);
+    for h in notes {
+        p.extend_from_slice(&h.tx_hash);
+        let note = h.note.as_deref().unwrap_or("");
+        put_u64(&mut p, note.len() as u64);
+        p.extend_from_slice(note.as_bytes());
+    }
 
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
@@ -2302,7 +2819,10 @@ pub fn open(
             tx_hash,
             label,
             subaddress: None, // rebuilt below from the outputs
-            time: 0,           // read from the section after the history
+            time: 0,          // read from the section after the history
+            fee: None,        // read from the section after the cursor
+            hex: None,
+            note: None, // read from the section after the fees
         });
     }
     let mut start_hint = String::new();
@@ -2351,6 +2871,55 @@ pub fn open(
     // The subaddress cursor rides after the block times; a file written
     // before it existed reads as zero, i.e. nothing handed out yet.
     let subaddress_cursor = saved_u32(at).max(1);
+    // Fees and raw transactions ride after the cursor, one pair per
+    // history entry. A short or missing section leaves both unknown,
+    // which is how an incoming payment reads.
+    let mut sent_at = at + 8;
+    if sent_at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut sent_at).unwrap_or(0) as usize;
+        for h in history.iter_mut().take(n) {
+            if sent_at + 8 > pt.len() {
+                break;
+            }
+            let fee = get_u64(&pt, &mut sent_at).unwrap_or(0);
+            if fee > 0 {
+                h.fee = Some(fee);
+            }
+            let len = get_u64(&pt, &mut sent_at).unwrap_or(0) as usize;
+            if len == 0 {
+                continue;
+            }
+            if sent_at + len > pt.len() {
+                break;
+            }
+            h.hex = Some(String::from_utf8_lossy(&pt[sent_at..sent_at + len]).into_owned());
+            sent_at += len;
+        }
+    }
+    // Notes ride after the fees section, keyed by transaction hash. A file
+    // written before them ends at the fees and simply has none; the same
+    // rule every optional tail section follows.
+    let mut notes_at = sent_at;
+    if notes_at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut notes_at).unwrap_or(0) as usize;
+        for _ in 0..n {
+            if notes_at + 32 + 8 > pt.len() {
+                break;
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&pt[notes_at..notes_at + 32]);
+            notes_at += 32;
+            let len = get_u64(&pt, &mut notes_at).unwrap_or(0) as usize;
+            if notes_at + len > pt.len() {
+                break;
+            }
+            let note = String::from_utf8_lossy(&pt[notes_at..notes_at + len]).into_owned();
+            notes_at += len;
+            if let Some(h) = history.iter_mut().find(|h| h.tx_hash == hash) {
+                h.note = Some(note);
+            }
+        }
+    }
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
     wallet.scanned = scanned;
@@ -2513,6 +3082,62 @@ pub fn format_xmr_short(pico: u64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// RFC 4180 quoting: quote only a field that has to be quoted, and
+/// double the quotes inside it. `\r` is included even though a note is
+/// typed on one line — a paste can carry one, and a bare CR inside an
+/// unquoted field ends a row for half the CSV readers in the world.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// The activity list as a file an accountant can open.
+///
+/// Amounts are XMR to twelve places (the chain's own precision, so a
+/// reader never has to ask what a rounding step did), and the fee is
+/// empty when it is unknown — an incoming payment has no fee this wallet
+/// can know, and a zero would be a lie about what the sender paid. Times
+/// are RFC 3339 UTC; an entry written before times were kept has an empty
+/// field rather than 1970-01-01.
+pub fn export_csv(wallet: &OpenWallet) -> String {
+    let mut out =
+        String::from("direction,amount_xmr,fee_xmr,height,time_utc,txid,subaddress,note\n");
+    for h in &wallet.history {
+        let dir = match h.kind {
+            EntryKind::In => "in",
+            EntryKind::Out => "out",
+        };
+        let fee = h.fee.map(format_xmr).unwrap_or_default();
+        let time = if h.time == 0 {
+            String::new()
+        } else {
+            crate::time::rfc3339(h.time)
+        };
+        let sub = h
+            .subaddress
+            .map(|(a, m)| format!("{a}/{m}"))
+            .unwrap_or_else(|| "main".to_string());
+        let note = h.note.as_deref().unwrap_or("");
+        let fields = [
+            dir.to_string(),
+            format_xmr(h.amount),
+            fee,
+            h.height.to_string(),
+            time,
+            hex::encode(h.tx_hash),
+            sub,
+            note.to_string(),
+        ];
+        let line: Vec<String> = fields.iter().map(|f| csv_field(f)).collect();
+        out.push_str(&line.join(","));
+        out.push('\n');
+    }
+    out
+}
+
 // ponytail: runnable checks for the money paths (amounts, seeds).
 #[cfg(test)]
 mod tests {
@@ -2597,6 +3222,64 @@ mod tests {
         assert_eq!(hex::encode(keys.spend.to_bytes()), VECTOR_SPEND);
         assert_eq!(hex::encode(keys.view.to_bytes()), VECTOR_VIEW);
         assert_eq!(keys.main_address(Network::Mainnet), VECTOR_ADDRESS);
+    }
+
+    /// The same words with a seed offset, produced by monero-wallet-cli
+    /// 0.18.5.4 (`restore_deterministic_wallet` with `seed_offset`), so
+    /// the offset arithmetic is checked against wallet2 itself rather
+    /// than against our own idea of it.
+    const OFFSET_WORDS: &str = "hunter2";
+    #[cfg(feature = "seed-passphrase")]
+    const OFFSET_SPEND: &str = "67379a3f6347e36520ec39c364f32b333cad33708e57495f042a3099b080400f";
+    #[cfg(feature = "seed-passphrase")]
+    const OFFSET_VIEW: &str = "252ec62085981c3da5294884021bf7a499aaa20c80d7d83e466dd7ed3e596a06";
+    #[cfg(feature = "seed-passphrase")]
+    const OFFSET_ADDRESS: &str =
+        "41wEN2fCE4HLhknjL2hKi9VbpMUDEt6WuR3J5u4Q5nkfKTnomJ7yFjtBafP4Xkh1xyTN1KBGgGb5xebGgKWyDkRFFduvzGA";
+
+    #[cfg(feature = "seed-passphrase")]
+    #[test]
+    fn seed_passphrase_matches_wallet2() {
+        let keys = Keys::from_seed_words_with_passphrase(VECTOR_WORDS, OFFSET_WORDS).unwrap();
+        assert_eq!(hex::encode(keys.spend.to_bytes()), OFFSET_SPEND);
+        assert_eq!(hex::encode(keys.view.to_bytes()), OFFSET_VIEW);
+        assert_eq!(keys.main_address(Network::Mainnet), OFFSET_ADDRESS);
+        // Same words, no passphrase: a different wallet, not an error.
+        let plain = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        assert_eq!(plain.main_address(Network::Mainnet), VECTOR_ADDRESS);
+        assert_ne!(plain.spend.to_bytes(), keys.spend.to_bytes());
+    }
+
+    #[cfg(feature = "seed-passphrase")]
+    #[test]
+    fn passphrased_wallet_restores_from_the_words_it_printed() {
+        let (keys, words) = Keys::generate_mnemonic_with_passphrase("correct horse").unwrap();
+        assert_eq!(words.split_whitespace().count(), 25);
+        let restored = Keys::from_seed_words_with_passphrase(&words, "correct horse").unwrap();
+        assert_eq!(restored.spend.to_bytes(), keys.spend.to_bytes());
+        assert_eq!(
+            restored.main_address(Network::Mainnet),
+            keys.main_address(Network::Mainnet)
+        );
+        // A typo in the passphrase is a different wallet, which is why the
+        // backup screen has to say the passphrase is part of the backup.
+        let typo = Keys::from_seed_words_with_passphrase(&words, "correct hors").unwrap();
+        assert_ne!(typo.spend.to_bytes(), keys.spend.to_bytes());
+    }
+
+    #[cfg(not(feature = "seed-passphrase"))]
+    #[test]
+    fn a_seed_passphrase_is_refused_not_ignored() {
+        let e = match Keys::from_seed_words_with_passphrase(VECTOR_WORDS, OFFSET_WORDS) {
+            Ok(_) => panic!("a build without CryptoNight must not accept a passphrase"),
+            Err(e) => e,
+        };
+        assert!(e.contains("seed-passphrase"), "{e}");
+        let e = match Keys::generate_mnemonic_with_passphrase(OFFSET_WORDS) {
+            Ok(_) => panic!("a build without CryptoNight must not accept a passphrase"),
+            Err(e) => e,
+        };
+        assert!(e.contains("seed-passphrase"), "{e}");
     }
 
     #[test]
@@ -2807,6 +3490,9 @@ mod tests {
             label: "received".to_string(),
             subaddress: Some((0, 12)),
             time: 0,
+            fee: None,
+            hex: None,
+            note: None,
         });
         // Another account's index says nothing about account 0's.
         w.history.push(HistoryEntry {
@@ -2817,6 +3503,9 @@ mod tests {
             label: "received".to_string(),
             subaddress: Some((3, 15)),
             time: 0,
+            fee: None,
+            hex: None,
+            note: None,
         });
         // Nothing was handed out, but three of account 0's addresses
         // exist, so the receive pane can walk to them.
@@ -2848,6 +3537,270 @@ mod tests {
         assert_eq!(w.subaddress_lookahead, edge + 1 + SUBADDRESS_LOOKAHEAD);
     }
 
+    /// `/fee` names have to survive both directions: a level chosen by
+    /// name is the level the send is built at, and a bare `/fee` has to
+    /// land on every level before coming back.
+    #[test]
+    fn fee_levels_round_trip_and_cycle() {
+        for level in FeeLevel::ALL {
+            assert_eq!(FeeLevel::from_name(level.name()), Some(level));
+        }
+        assert_eq!(FeeLevel::from_name("HIGH"), Some(FeeLevel::Elevated));
+        assert_eq!(FeeLevel::from_name("unimportant"), Some(FeeLevel::Low));
+        assert_eq!(FeeLevel::from_name("free"), None);
+        assert_eq!(FeeLevel::default(), FeeLevel::Normal);
+        let mut level = FeeLevel::Low;
+        let mut seen = vec![level];
+        for _ in 0..3 {
+            level = level.next();
+            seen.push(level);
+        }
+        assert_eq!(seen, FeeLevel::ALL.to_vec());
+        assert_eq!(FeeLevel::Priority.next(), FeeLevel::Low, "wraps");
+        assert_eq!(FeeLevel::Priority.priority(), FeePriority::Priority);
+    }
+
+    /// A batch is only worth building once every row pays something to
+    /// someone new; the totals are what the review screen is built on.
+    #[test]
+    fn a_batch_is_checked_before_it_is_built() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let wallet = OpenWallet::new(keys, Network::Stagenet, 1);
+        let addr = |minor: u32| {
+            let s = wallet.address_for(Some((0, minor))).unwrap();
+            MoneroAddress::from_str(Network::Stagenet, &s).unwrap()
+        };
+        let (a, b, c) = (addr(1), addr(2), addr(3));
+        let three = [(a, 1_000), (b, 2_000), (c, 4_000)];
+        assert_eq!(payment_total(&three), 7_000);
+        assert!(check_payments(&three).is_ok());
+        // One payment is still just a batch of one.
+        assert!(check_payments(&[(a, 5)]).is_ok());
+        assert_eq!(payment_total(&[(a, 5)]), 5);
+        // Change is what the inputs leave after everyone is paid and the
+        // fee is taken — never the fee folded into it.
+        let est = fee_estimate(300, payment_total(&three), 10_000, 2);
+        assert_eq!(est.total, 7_000);
+        assert_eq!(est.change, 2_700);
+        assert_eq!(est.total + est.fee + est.change, est.inputs_sum);
+
+        assert!(check_payments(&[]).is_err(), "nobody to pay");
+        assert!(check_payments(&[(a, 0)]).is_err(), "zero amount");
+        let dup = [(a, 1), (b, 2), (a, 3)];
+        assert_eq!(
+            check_payments(&dup).unwrap_err(),
+            "two rows pay the same address"
+        );
+    }
+
+    /// A sweep has to pay out exactly what the inputs leave after the
+    /// fee: one piconero left over is a change output nobody asked for,
+    /// and one piconero too much is a rejected transaction. The dust
+    /// filter and the 10% fee guard are part of the same arithmetic.
+    #[test]
+    fn a_sweep_leaves_nothing_behind() {
+        // Nothing left over, every time: amount and fee close the inputs.
+        for (inputs, fee) in [(100_000u64, 300u64), (2_000_000_000, 1_400_000), (7, 6)] {
+            let amount = swept_total(inputs, fee).unwrap();
+            assert_eq!(amount + fee, inputs);
+        }
+        // A fee that eats the wallet has no amount to send.
+        assert_eq!(swept_total(300, 300), None);
+        assert_eq!(swept_total(299, 300), None);
+
+        // Ten percent over the quote is the line; a tenth itself is
+        // still a fee that was quoted.
+        assert!(sweep_fee_sane(1_000, 1_000));
+        assert!(sweep_fee_sane(1_000, 1_100));
+        assert!(!sweep_fee_sane(1_000, 1_101));
+        assert!(!sweep_fee_sane(1_000, 2_000));
+
+        // The dust bound excludes outputs above it, and the 10-block
+        // lock excludes outputs that are too young to spend — a bound of
+        // zero would sweep nothing, not everything.
+        assert!(sweep_takes(1_000, 100, false, 200, None));
+        assert!(sweep_takes(1_000, 100, false, 200, Some(1_000)));
+        assert!(!sweep_takes(1_001, 100, false, 200, Some(1_000)));
+        assert!(!sweep_takes(1_000, 195, false, 200, Some(1_000)), "young");
+        assert!(sweep_takes(1_000, 190, false, 200, None), "10 blocks old");
+        assert!(!sweep_takes(1_000, 100, true, 200, None), "already spent");
+    }
+
+    /// A sent transaction keeps the fee it paid and its own raw bytes
+    /// across a save/open; an incoming payment has neither, and must not
+    /// come back with a zero fee presented as a fact.
+    #[test]
+    fn a_sent_transaction_keeps_its_fee_and_hex() {
+        let dir = std::env::temp_dir().join(format!("xmrtui-sent-{}", std::process::id()));
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("s.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        w.history.push(HistoryEntry {
+            kind: EntryKind::In,
+            height: 1_000_002,
+            amount: 5,
+            tx_hash: [1; 32],
+            label: "received".to_string(),
+            subaddress: None,
+            time: 0,
+            fee: None,
+            hex: None,
+            note: None,
+        });
+        w.history.push(HistoryEntry {
+            kind: EntryKind::Out,
+            height: 1_000_003,
+            amount: 5,
+            tx_hash: [2; 32],
+            label: "sent".to_string(),
+            subaddress: None,
+            time: 0,
+            fee: Some(30_000_000),
+            hex: Some("deadbeef".to_string()),
+            note: None,
+        });
+        save(&w).expect("save");
+        let opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.history[0].fee, None);
+        assert_eq!(opened.history[0].hex, None);
+        assert_eq!(opened.history[1].fee, Some(30_000_000));
+        assert_eq!(opened.history[1].hex.as_deref(), Some("deadbeef"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A note is the one field the chain cannot fill in, so it has to
+    /// survive a save/open exactly as typed, and clearing it has to be a
+    /// change the file records rather than a value that lingers.
+    #[test]
+    fn a_note_survives_a_save_and_clears() {
+        let dir = std::env::temp_dir().join(format!("xmrtui-note-{}", std::process::id()));
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("n.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        w.history.push(HistoryEntry {
+            kind: EntryKind::In,
+            height: 1_000_002,
+            amount: 5,
+            tx_hash: [9; 32],
+            label: "received".to_string(),
+            subaddress: None,
+            time: 0,
+            fee: None,
+            hex: None,
+            note: None,
+        });
+        let hash = hex::encode([9u8; 32]);
+        assert!(w.set_note(&hash, "  rent, march  "), "found by hash");
+        assert_eq!(w.history[0].note.as_deref(), Some("rent, march"));
+        assert_eq!(
+            w.history[0].label, "received",
+            "a note leaves the wallet's own label alone"
+        );
+        assert!(!w.set_note("00", "nope"), "short hash is not a lookup");
+        assert!(!w.set_note(&hex::encode([8u8; 32]), "nope"), "unknown tx");
+
+        save(&w).expect("save");
+        let mut opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.history[0].note.as_deref(), Some("rent, march"));
+
+        assert!(opened.set_note(&hash, "   "), "blank clears");
+        assert_eq!(opened.history[0].note, None);
+        save(&opened).expect("save");
+        let cleared = open(&w.file, "pw", None).expect("open");
+        assert_eq!(cleared.history[0].note, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cap is characters: a note of multi-byte characters is cut
+    /// between characters, never inside one.
+    #[test]
+    fn a_note_is_capped_without_splitting_characters() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.history.push(HistoryEntry {
+            kind: EntryKind::In,
+            height: 1_000_002,
+            amount: 5,
+            tx_hash: [4; 32],
+            label: "received".to_string(),
+            subaddress: None,
+            time: 0,
+            fee: None,
+            hex: None,
+            note: None,
+        });
+        assert!(w.set_note(&hex::encode([4u8; 32]), &"é".repeat(NOTE_MAX + 50)));
+        let note = w.history[0].note.as_deref().expect("note");
+        assert_eq!(note.chars().count(), NOTE_MAX);
+        assert!(note.chars().all(|c| c == 'é'));
+    }
+
+    /// The export is for accounting: exact header, RFC 4180 quoting, an
+    /// empty fee and an empty time when the wallet does not know them,
+    /// and nothing invented to fill the holes.
+    #[test]
+    fn a_csv_export_quotes_and_leaves_unknown_fields_empty() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        assert_eq!(
+            export_csv(&w),
+            "direction,amount_xmr,fee_xmr,height,time_utc,txid,subaddress,note\n",
+            "an empty history is the header, not an empty file"
+        );
+
+        w.history.push(HistoryEntry {
+            kind: EntryKind::In,
+            height: 2_845_098,
+            amount: 2_500_000_000_000,
+            tx_hash: [1; 32],
+            label: "received".to_string(),
+            subaddress: None,
+            time: 0,
+            fee: None,
+            hex: None,
+            note: None,
+        });
+        w.history.push(HistoryEntry {
+            kind: EntryKind::Out,
+            height: 2_840_010,
+            amount: 500_000_000_000,
+            tx_hash: [2; 32],
+            label: "sent".to_string(),
+            subaddress: Some((0, 3)),
+            time: 1_700_000_000,
+            fee: Some(30_000_000),
+            hex: None,
+            note: Some("rent, \"march\"".to_string()),
+        });
+        let csv = export_csv(&w);
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next(),
+            Some("direction,amount_xmr,fee_xmr,height,time_utc,txid,subaddress,note")
+        );
+        let incoming = format!(
+            "in,2.500000000000,,2845098,,{},main,",
+            hex::encode([1u8; 32])
+        );
+        assert_eq!(
+            lines.next(),
+            Some(incoming.as_str()),
+            "unknown fee and time are empty, and main is named"
+        );
+        let outgoing = format!(
+            "out,0.500000000000,0.000030000000,2840010,2023-11-14T22:13:20Z,{},0/3,\"rent, \"\"march\"\"\"",
+            hex::encode([2u8; 32])
+        );
+        assert_eq!(
+            lines.next(),
+            Some(outgoing.as_str()),
+            "a comma and a quote force quoting, quotes doubled"
+        );
+        assert_eq!(lines.next(), None);
+    }
+
     /// Block times survive a save/open, and a file that has none is dated
     /// by the backfill rather than rendered as 1970.
     #[test]
@@ -2872,6 +3825,9 @@ mod tests {
                 label: "x".to_string(),
                 subaddress: None,
                 time,
+                fee: None,
+                hex: None,
+                note: None,
             });
         }
         save(&w).expect("save");
@@ -3548,15 +4504,17 @@ mod tests {
 
     #[test]
     fn mnemonic_bad_checksum_rejected() {
-        let (_, words) = Keys::generate_mnemonic();
-        // Swap two distinct words: checksum (bound to order) must fail.
-        // A repeated word would make this a no-op and the seed valid.
-        let mut w: Vec<&str> = words.split_whitespace().collect();
-        let i = w
-            .iter()
-            .position(|word| *word != w[0])
-            .expect("distinct words");
-        w.swap(0, i);
-        assert!(Keys::from_seed_words(&w.join(" ")).is_err());
+        // Fixed words rather than a shuffled random seed. Monero's checksum
+        // names one of the first 24 words by position, so reordering them
+        // only fails when the required word differs from the one stored at
+        // the end — with replacements in the draw, a random seed reordered
+        // this way is sometimes simply a different valid seed. "abbey" is
+        // in the English list and not in this vector, so no data word can
+        // ever be the required one.
+        let mut words: Vec<&str> = VECTOR_WORDS.split_whitespace().collect();
+        assert_eq!(words.len(), 25);
+        assert!(!words[..24].contains(&"abbey"));
+        words[24] = "abbey";
+        assert!(Keys::from_seed_words(&words.join(" ")).is_err());
     }
 }

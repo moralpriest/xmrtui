@@ -58,6 +58,17 @@ const SPIN_MS: u128 = 110;
 const TIP_FRESH: Duration = Duration::from_secs(120);
 /// Rows a page-up/down moves a selection.
 const PAGE: i32 = 8;
+/// How long the wallet may sit untouched before its keys are dropped.
+/// Five minutes is long enough to read a transaction and short enough
+/// that walking away from the terminal is not an unlocked wallet.
+pub const LOCK_AFTER: Duration = Duration::from_secs(300);
+
+/// Whether a wallet that last saw input at `last` should lock at `now`.
+/// A zero limit is off, which is why this is not a bare comparison:
+/// `0 >= 0` would lock on the frame after any input.
+pub fn lock_due(last: Instant, now: Instant, limit: Duration) -> bool {
+    !limit.is_zero() && now.saturating_duration_since(last) >= limit
+}
 
 /// Where a value starts inside a form row, shared by every field and
 /// every key/value pair so the form has one left edge.
@@ -126,6 +137,12 @@ pub struct WalletView {
     /// or already in use on chain — a CLI wallet's addresses are walkable
     /// too, so one of them can be reused instead of minting a new one.
     pub known: u32,
+    /// Rows the wallet has, before `/find` narrows the list. The card
+    /// says "3 of 40" so a filter never looks like a lost history.
+    pub history_total: usize,
+    /// `1 XMR ≈ $123.40`, already formatted. Display only: a fiat number
+    /// never sizes a send, so it is a string here rather than money.
+    pub fiat: Option<String>,
 }
 
 /// What the activity list is ordered by. Display only: the wallet's own
@@ -214,6 +231,13 @@ pub struct HistoryRow {
     pub subaddress: Option<(u32, u32)>,
     /// Block time in Unix seconds; 0 when the file predates keeping it.
     pub time: u64,
+    /// What a send this wallet built paid. None for anything that
+    /// arrived here, or was recorded before fees were kept.
+    pub fee: Option<u64>,
+    /// The signed transaction, hex, for a send this wallet built.
+    pub raw: Option<String>,
+    /// What the person wrote about this transaction.
+    pub note: Option<String>,
 }
 
 impl HistoryRow {
@@ -227,24 +251,70 @@ impl HistoryRow {
     }
 }
 
-/// Unix seconds to `(year, month, day, hour, minute)` in UTC, via the
-/// civil-from-days algorithm. No date crate: this is one screen's worth
-/// of formatting, and the wallet needs no timezone database to show the
-/// block time the chain already agreed on.
-pub(crate) fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11], March-based
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = yoe as i64 + era * 400 + i64::from(month <= 2);
-    (year, month, day, (rem / 3600) as u32, ((rem % 3600) / 60) as u32)
+/// Whether an activity row answers a `/find` query.
+///
+/// Every column the table shows is searchable, plus the note: a memo is
+/// usually the reason someone filters, and the narrow table has no room
+/// for it. Matching is a lowercase substring on purpose — a person typing
+/// `rent` should not have to think about globs.
+pub fn history_matches(row: &HistoryRow, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    row.tx_hash.to_lowercase().contains(&q)
+        || row.label.to_lowercase().contains(&q)
+        || row.sub_label().to_lowercase().contains(&q)
+        || row.height.to_string().contains(&q)
+        || format_xmr_short(row.amount).contains(&q)
+        || row
+            .note
+            .as_deref()
+            .is_some_and(|n| n.to_lowercase().contains(&q))
 }
+
+/// Block explorer for a transaction on `network_idx`'s chain.
+///
+/// Pure, so the detail screen and the `o` key cannot disagree about where
+/// a link goes. Testnet has no explorer this program will guess at: a URL
+/// that answers 404 is worse than saying there isn't one.
+pub fn explorer_url(network_idx: usize, tx_hash: &str) -> Option<String> {
+    let host = match network_idx.min(2) {
+        0 => "xmrchain.net",
+        1 => "stagenet.xmrchain.net",
+        _ => return None,
+    };
+    Some(format!("https://{host}/tx/{tx_hash}"))
+}
+
+/// First and last eight characters of an address: the one check a person
+/// can actually make. Ninety-five base58 characters are not compared by
+/// eye, and a swapped clipboard cannot keep both ends of the real one.
+///
+/// The string as shown is the input, not a hash: another tool — or the
+/// payer reading their own screen — must be able to compute the same
+/// eight characters without this program.
+pub fn address_fingerprint(addr: &str) -> Option<String> {
+    let s = addr.trim();
+    if s.chars().count() < 20 {
+        return None;
+    }
+    let head: String = s.chars().take(8).collect();
+    let tail: String = s
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    Some(format!("{head}…{tail}"))
+}
+
+/// Unix seconds to `(year, month, day, hour, minute)` in UTC. The
+/// calendar lives in core because the CSV export needs the same
+/// conversion: two copies would eventually disagree about a leap day.
+pub(crate) use xmrtui_core::time::utc_parts;
 
 /// `11-14 22:13` for the activity column: short enough to sit beside the
 /// amount, and a year is visible in the detail view.
@@ -268,7 +338,6 @@ fn history_date(time: u64) -> String {
         utc_short(time)
     }
 }
-
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnlockMode {
@@ -394,6 +463,13 @@ pub enum Pane {
 /// anything past this is a clipboard accident, not a value.
 const PASTE_MAX: usize = 8 * 1024;
 
+/// Whether this binary can mix a seed passphrase into the spend key. Off
+/// by default because it needs CryptoNight, i.e. a C compiler at build
+/// time; a build without it must not pretend the field does anything.
+fn passphrase_supported() -> bool {
+    cfg!(feature = "seed-passphrase")
+}
+
 /// Which single-line input is focused. `None` = the `/` prompt owns the
 /// keyboard.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -401,6 +477,7 @@ pub enum Focus {
     // unlock
     UName,
     UPassword,
+    UPassphrase,
     USeed,
     UHeight,
     UDaemon,
@@ -426,11 +503,36 @@ pub struct ThemePicker {
     origin: usize,
 }
 
+/// One editable line of the batch form. Kept as text until review, so a
+/// half-typed address is not mistaken for one that parses.
+#[derive(Default, Clone)]
+pub struct SendRow {
+    pub addr: String,
+    pub amount: String,
+}
+
 pub struct SendConfirm {
-    pub dest: String,
-    pub amount: u64,
+    /// The rows as typed. A form edit after the quote must invalidate
+    /// it, and comparing the parsed values would miss a change of
+    /// spelling that pays the same place.
+    pub request: Vec<(String, String)>,
+    /// The same rows parsed: canonical address text and piconero.
+    pub recipients: Vec<(String, u64)>,
+    /// Everything the recipients get, fee excluded.
+    pub total: u64,
     pub inputs_sum: u64,
     pub n_inputs: usize,
+    /// Quoted from a real build, so it is the fee that gets paid — not
+    /// `inputs − amount`, which is change and fee together.
+    pub fee: u64,
+    pub change: u64,
+    /// The level the quote was built at. Kept here so a `/fee` typed
+    /// between review and Enter cannot make the screen describe one
+    /// transaction and the broadcast pay for another.
+    pub priority: wallet::FeeLevel,
+    /// This is a sweep: the amount was solved from the inputs, there is
+    /// no change, and broadcasting it empties the wallet.
+    pub sweep: bool,
 }
 
 /// One line of the debug console. Notices used to overwrite each
@@ -474,6 +576,11 @@ pub struct App {
     /// newest first.
     pub hist_sort: HistSort,
     pub hist_desc: bool,
+    /// `/find`: the activity list is narrowed to rows whose columns (or
+    /// note) contain this. `None` is the whole list, which is why it is
+    /// not an empty string — clearing and filtering by "" are the same
+    /// gesture but only one of them should paint a filter in the title.
+    pub hist_filter: Option<String>,
     pub show_tx: bool,
     /// Which subaddress the receive pane shows. `None` follows the newest
     /// one handed out, so opening the app after giving an address out
@@ -489,6 +596,8 @@ pub struct App {
     // unlock buffers
     pub u_name: String,
     pub u_password: String,
+    /// Seed offset, not the file password. Empty = a plain seed.
+    pub u_passphrase: String,
     pub u_seed: String,
     pub u_height: String,
     pub u_daemon: String,
@@ -496,7 +605,29 @@ pub struct App {
     // send buffers
     pub s_addr: String,
     pub s_amount: String,
+    /// The batch form: one row per recipient, entered with `/send +`.
+    /// The single form above stays the default, so one payee reads the
+    /// same as it always has.
+    pub s_multi: bool,
+    pub s_rows: Vec<SendRow>,
+    /// `/sweep`: the form prices the whole wallet to one address, so
+    /// there is no amount to type.
+    pub sweeping: bool,
+    /// `/sweep … below <xmr>`: only outputs at or below this size. `None`
+    /// sweeps everything unlocked.
+    pub sweep_below: Option<u64>,
+    /// Row the cursor is on. Only the selected row takes typing, which
+    /// is what makes a batch editable line by line.
+    pub s_row: usize,
     pub send_confirm: Option<SendConfirm>,
+    /// The unsigned transaction the quote was built from. Enter signs
+    /// this, so the fee on screen is the fee paid even if the node's
+    /// rate moved in between.
+    pub send_prebuilt: Option<wallet::SendDraft>,
+    /// Priority the next quote and send are built at. `/fee` sets it; it
+    /// survives pane changes because it is a standing preference, not
+    /// part of one transaction.
+    pub fee_level: wallet::FeeLevel,
     // swap
     pub swap: SwapState,
     // node
@@ -506,11 +637,19 @@ pub struct App {
     pub logo: Option<Protocol>,
     /// Form side mark.
     pub logo_sm: Option<Protocol>,
+    /// Last keystroke, click or paste. Auto-lock measures from here, not
+    /// from the last frame: a spinning redraw is not someone watching.
+    pub last_input: Instant,
+    /// Auto-lock limit for this session; `/set lock 0` disables it.
+    pub lock_after: Duration,
     /// Live wallet snapshot for rendering.
     pub view: WalletView,
     pub swap_paid_for: Option<String>,
     /// Fresh seed shown once after creation. Enter acknowledges.
     pub pending_backup: Option<String>,
+    /// Whether that seed was created with a passphrase, which the backup
+    /// screen has to mention: the words alone restore a different wallet.
+    pub backup_passphrase: bool,
     log: Vec<LogLine>,
     /// Lines above the newest still in view. 0 = pinned to the bottom.
     log_scroll: usize,
@@ -541,6 +680,7 @@ impl App {
             hist_sel: 0,
             hist_sort: HistSort::Date,
             hist_desc: true,
+            hist_filter: None,
             show_tx: false,
             receive_index: None,
             quote_sel: 0,
@@ -550,13 +690,21 @@ impl App {
             wallet_sel: 0,
             u_name: "main".to_string(),
             u_password: String::new(),
+            u_passphrase: String::new(),
             u_seed: String::new(),
             u_height: String::new(),
             u_daemon: String::new(),
             network_idx: 0,
             s_addr: String::new(),
             s_amount: String::new(),
+            s_multi: false,
+            s_rows: vec![SendRow::default()],
+            sweeping: false,
+            sweep_below: None,
+            s_row: 0,
             send_confirm: None,
+            send_prebuilt: None,
+            fee_level: wallet::FeeLevel::default(),
             swap: SwapState {
                 from: "btc".to_string(),
                 to: "xmr".to_string(),
@@ -566,9 +714,12 @@ impl App {
             daemon: DaemonState::default(),
             logo: None,
             logo_sm: None,
+            last_input: Instant::now(),
+            lock_after: LOCK_AFTER,
             view: WalletView::default(),
             swap_paid_for: None,
             pending_backup: None,
+            backup_passphrase: false,
             log: Vec::new(),
             log_scroll: 0,
             status: Status {
@@ -744,9 +895,150 @@ impl App {
         self.focus = None;
         self.show_tx = false;
         self.send_confirm = None;
+        self.send_prebuilt = None;
+        if self.pane != Pane::Send {
+            // The batch form belongs to that pane; the next send starts
+            // as the one-recipient form unless asked otherwise.
+            self.sweeping = false;
+            self.sweep_below = None;
+            self.s_multi = false;
+            self.s_rows.clear();
+            self.s_rows.push(SendRow::default());
+            self.s_row = 0;
+        }
         self.clear_note();
         self.prompt.clear();
         self.menu_sel = 0;
+    }
+
+    /// Lock the wallet. The caller has already dropped the wallet and
+    /// its keys from `Shared`; this is the half that must not survive in
+    /// the UI: an address, a balance, a half-typed send, a swap trade
+    /// with a deposit address in it, and the log that named them. The
+    /// name is kept so the unlock form is one password away from the
+    /// same wallet.
+    pub fn lock(&mut self, name: Option<String>) {
+        self.unlocked = false;
+        self.view = WalletView::default();
+        self.send_confirm = None;
+        self.send_prebuilt = None;
+        self.s_addr.clear();
+        self.s_amount.clear();
+        self.sweeping = false;
+        self.sweep_below = None;
+        self.s_multi = false;
+        self.s_rows = vec![SendRow::default()];
+        self.s_row = 0;
+        self.receive_index = None;
+        self.hist_filter = None;
+        self.show_tx = false;
+        self.swap.rate = None;
+        self.swap.trade = None;
+        self.swap.message.clear();
+        self.swap_paid_for = None;
+        self.pane = Pane::Balance;
+        self.lock_pane = None;
+        // The form is open and already in open mode: the one thing a
+        // lock should ask for is the password, not a choice of screen.
+        self.unlock_mode = UnlockMode::Open;
+        self.form_open = true;
+        self.focus = Some(Focus::UPassword);
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.clear_note();
+        // Dropped whole rather than filtered for addresses: every line
+        // here was written by a screen that may have named one, and a
+        // filter that misses a format is a leak. The log is a session
+        // diary, not a record.
+        self.log.clear();
+        self.status.text.clear();
+        self.status.last.clear();
+        self.u_password.clear();
+        self.u_passphrase.clear();
+        self.u_seed.clear();
+        self.u_daemon = self.node_url.clone();
+        if let Some(name) = name {
+            self.u_name = name;
+        }
+    }
+
+    // -- batch send ------------------------------------------------------
+
+    /// Open the multi-row form (`/send +`). What was typed into the
+    /// single form comes with it — a second payee is the usual reason to
+    /// be here, not a reason to retype the first.
+    pub fn open_multi_send(&mut self) {
+        // A batch pays chosen amounts; it is not a sweep and cannot be
+        // one, so asking for rows leaves sweep mode.
+        self.sweeping = false;
+        self.sweep_below = None;
+        if !self.s_multi {
+            let first = SendRow {
+                addr: self.s_addr.trim().to_string(),
+                amount: self.s_amount.trim().to_string(),
+            };
+            self.s_multi = true;
+            // Whatever was typed, plus a blank row: a batch is opened
+            // because there is at least one more payee to add.
+            self.s_rows = vec![first, SendRow::default()];
+            self.s_row = self.s_rows.len() - 1;
+        }
+        self.focus = Some(Focus::SAddr);
+    }
+
+    /// `^A`. A new row goes under the last one, which is where the next
+    /// payee is expected; the cursor follows it.
+    pub fn add_send_row(&mut self) {
+        self.s_rows.push(SendRow::default());
+        self.s_row = self.s_rows.len() - 1;
+        self.focus = Some(Focus::SAddr);
+    }
+
+    /// `^D`. Never removes the last row: an empty form still needs one
+    /// line to type into, and a batch of zero recipients is not a send.
+    pub fn del_send_row(&mut self) {
+        if self.s_rows.len() <= 1 {
+            self.s_rows[0] = SendRow::default();
+            self.s_row = 0;
+            return;
+        }
+        self.s_rows.remove(self.s_row);
+        self.s_row = self.s_row.min(self.s_rows.len() - 1);
+    }
+
+    /// Rows that carry a payment. A blank row at the end is where the
+    /// next payee would be typed, so opening the batch form and filling
+    /// one row is still a one-payee send; a blank row *between* two
+    /// filled ones is not skipped.
+    fn send_rows_filled(&self) -> usize {
+        let mut n = self.s_rows.len();
+        while n > 1
+            && self.s_rows[n - 1].addr.trim().is_empty()
+            && self.s_rows[n - 1].amount.trim().is_empty()
+        {
+            n -= 1;
+        }
+        n
+    }
+
+    /// The recipients exactly as typed, in order. This is what the
+    /// review quotes, and what a later edit is compared against.
+    pub fn send_request(&self) -> Vec<(String, String)> {
+        if self.sweeping {
+            // The amount is the wallet's, so the row carries none: what
+            // the review is compared against is the destination.
+            vec![(self.s_addr.trim().to_string(), String::new())]
+        } else if self.s_multi {
+            self.s_rows[..self.send_rows_filled()]
+                .iter()
+                .map(|r| (r.addr.trim().to_string(), r.amount.trim().to_string()))
+                .collect()
+        } else {
+            vec![(
+                self.s_addr.trim().to_string(),
+                self.s_amount.trim().to_string(),
+            )]
+        }
     }
 
     /// `esc`: close help, else drop back to the balance pane. Also the
@@ -754,6 +1046,24 @@ impl App {
     pub fn close(&mut self) {
         if self.show_help {
             self.show_help = false;
+            return;
+        }
+        // Back out one layer at a time: a transaction detail returns to
+        // the list it came from, a list narrowed by `/find` shows the
+        // whole history again, and only then does esc leave the pane.
+        if self.show_tx {
+            self.show_tx = false;
+            return;
+        }
+        if self.hist_filter.is_some() {
+            self.hist_filter = None;
+            return;
+        }
+        // A batch is a form, not a pane: esc leaves the form first, so a
+        // half-typed batch is not thrown away by the same key that
+        // should only put the cursor down.
+        if self.s_multi && self.focus.is_some() {
+            self.focus = None;
             return;
         }
         self.lock_pane = None;
@@ -780,20 +1090,25 @@ impl App {
             if !self.form_open {
                 return vec![];
             }
-            return match self.unlock_mode {
-                UnlockMode::Create => vec![Focus::UName, Focus::UPassword, Focus::UDaemon],
-                UnlockMode::Restore => vec![
-                    Focus::UName,
-                    Focus::UPassword,
-                    Focus::USeed,
-                    Focus::UHeight,
-                    Focus::UDaemon,
-                ],
-                // Open has no daemon field: connecting is /connect's job.
-                // The picker still stashes its URL into u_daemon, so a
-                // /connect before /open auto-connects on unlock.
-                UnlockMode::Open => vec![Focus::UName, Focus::UPassword],
+            let mut fields = match self.unlock_mode {
+                UnlockMode::Create | UnlockMode::Open => vec![Focus::UName, Focus::UPassword],
+                UnlockMode::Restore => vec![Focus::UName, Focus::UPassword, Focus::USeed],
             };
+            // A seed offset only exists when the words are being made or
+            // read, and only builds with the feature can compute it.
+            if passphrase_supported() && self.unlock_mode != UnlockMode::Open {
+                fields.push(Focus::UPassphrase);
+            }
+            if self.unlock_mode == UnlockMode::Restore {
+                fields.push(Focus::UHeight);
+            }
+            // Open has no daemon field: connecting is /connect's job.
+            // The picker still stashes its URL into u_daemon, so a
+            // /connect before /open auto-connects on unlock.
+            if self.unlock_mode != UnlockMode::Open {
+                fields.push(Focus::UDaemon);
+            }
+            return fields;
         }
         match self.pane {
             Pane::Send => vec![Focus::SAddr, Focus::SAmount],
@@ -878,12 +1193,18 @@ impl App {
     }
 
     fn buf_mut(&mut self, f: Focus) -> Option<&mut String> {
+        // In the batch form the two send fields belong to the selected
+        // row, so typing, paste and backspace need no separate path.
+        let row = self.s_row.min(self.s_rows.len().saturating_sub(1));
         Some(match f {
             Focus::UName => &mut self.u_name,
             Focus::UPassword => &mut self.u_password,
+            Focus::UPassphrase => &mut self.u_passphrase,
             Focus::USeed => &mut self.u_seed,
             Focus::UHeight => &mut self.u_height,
             Focus::UDaemon => &mut self.u_daemon,
+            Focus::SAddr if self.s_multi => &mut self.s_rows[row].addr,
+            Focus::SAmount if self.s_multi => &mut self.s_rows[row].amount,
             Focus::SAddr => &mut self.s_addr,
             Focus::SAmount => &mut self.s_amount,
             Focus::SwFrom => &mut self.swap.from,
@@ -929,6 +1250,11 @@ impl App {
                     } else {
                         self.log_scroll = self.log_scroll.saturating_sub(delta as usize);
                     }
+                }
+                // A batch is edited row by row, so up/down walk the rows
+                // instead of leaving the pane.
+                Pane::Send if self.s_multi && self.focus.is_some() => {
+                    self.s_row = clamp(self.s_row as i32 + delta, self.s_rows.len());
                 }
                 Pane::Swap => {
                     let n = self
@@ -1007,7 +1333,11 @@ impl App {
     /// list should move under the cursor, not the cursor move to another
     /// payment because the rows moved around it.
     pub fn order_history(&mut self, rows: &mut [HistoryRow]) {
-        let keep = self.view.history.get(self.hist_sel).map(|h| h.tx_hash.clone());
+        let keep = self
+            .view
+            .history
+            .get(self.hist_sel)
+            .map(|h| h.tx_hash.clone());
         match self.hist_sort {
             HistSort::Date => rows.sort_by(|a, b| {
                 b.time
@@ -1037,6 +1367,44 @@ impl App {
             }
         }
         self.hist_sel = self.hist_sel.min(rows.len().saturating_sub(1));
+    }
+
+    /// Take the wallet's rows as the activity list, applying `/find`.
+    ///
+    /// A filter narrows the view, not the wallet, so the unfiltered count
+    /// is kept for the card's `N of M`. The selection follows the
+    /// transaction, not the row number: a filter that leaves the selected
+    /// row visible must not jump to whichever row now sits at that index.
+    /// When the row is gone the detail view has nothing left to describe,
+    /// so it closes rather than describing an invisible row.
+    pub fn set_history(&mut self, rows: Vec<HistoryRow>) {
+        self.view.history_total = rows.len();
+        let query = self.hist_filter.clone().unwrap_or_default();
+        if query.trim().is_empty() {
+            self.view.history = rows;
+            self.hist_sel = self.hist_sel.min(self.view.history.len().saturating_sub(1));
+            return;
+        }
+        let keep = rows.get(self.hist_sel).map(|h| h.tx_hash.clone());
+        let kept: Vec<HistoryRow> = rows
+            .into_iter()
+            .filter(|h| history_matches(h, &query))
+            .collect();
+        self.hist_sel = match keep {
+            Some(hash) => match kept.iter().position(|r| r.tx_hash == hash) {
+                Some(i) => i,
+                None => {
+                    self.show_tx = false;
+                    0
+                }
+            },
+            None => 0,
+        };
+        self.hist_sel = self.hist_sel.min(kept.len().saturating_sub(1));
+        if kept.is_empty() {
+            self.show_tx = false;
+        }
+        self.view.history = kept;
     }
 
     /// Click on a column header: order by that column, and clicking the
@@ -1384,10 +1752,7 @@ impl App {
                 // Caught up with a height nobody has re-read: the chain
                 // has probably mined since, so this is not the head.
                 let age = self.tip_age_text().unwrap_or_else(|| "a while".to_string());
-                left.push(Span::styled(
-                    format!("● tip {age} old"),
-                    theme::muted(),
-                ));
+                left.push(Span::styled(format!("● tip {age} old"), theme::muted()));
             }
             (_, _, 0) => {
                 let host = self
@@ -1438,6 +1803,17 @@ impl App {
             right.push(format!("tip {}", theme::num(v.tip)));
         } else {
             right.push("waiting for a daemon".to_string());
+        }
+        // Last, so a narrow terminal sacrifices the price before the
+        // chain it is no longer caught up with.
+        if let Some(fiat) = &v.fiat {
+            // Before `scanned`: a price is what a person reads the title
+            // for, and the progress counter is already in the hero.
+            let at = right
+                .iter()
+                .position(|s| s.starts_with("scanned "))
+                .unwrap_or(right.len());
+            right.insert(at, fiat.clone());
         }
         let left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
         let mut right_text = right.join(" · ");
@@ -1549,7 +1925,7 @@ impl App {
         }
         match self.pane {
             Pane::Balance => "type /",
-            Pane::Send => "tab field  enter review  esc back",
+            Pane::Send => "tab field  ^A batch  enter review  esc back",
             Pane::Receive => "n new address  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap => "tab field  enter quote  ↑↓ pick  esc back",
             Pane::Node => "↑↓ pick  enter connect  tab custom  esc back",
@@ -1728,14 +2104,27 @@ impl App {
 
     fn draw_activity_card(&self, f: &mut Frame, area: Rect) {
         let v = &self.view;
-        let inner = card(f, area, &format!("Recent activity · {}", v.history.len()));
+        let title = match &self.hist_filter {
+            // A filter hides rows, so the card says how many: a list that
+            // silently shrank is how a payment looks lost.
+            Some(q) => format!(
+                "Recent activity · {} of {} · {}",
+                v.history.len(),
+                v.history_total,
+                theme::clip(q, 18)
+            ),
+            None => format!("Recent activity · {}", v.history.len()),
+        };
+        let inner = card(f, area, &title);
         if inner.height == 0 {
             return;
         }
         if v.history.is_empty() {
             f.render_widget(
                 Paragraph::new(Line::styled(
-                    if v.loaded {
+                    if self.hist_filter.is_some() {
+                        "nothing matches — esc clears the filter"
+                    } else if v.loaded {
                         "no transactions yet"
                     } else {
                         "waiting for the wallet to open"
@@ -1831,10 +2220,7 @@ impl App {
                 };
                 let mut cells = vec![
                     Cell::from(Span::styled(glyph, gstyle)),
-                    Cell::from(format!(
-                        "{:>amount_w$}",
-                        format_xmr_short(h.amount)
-                    )),
+                    Cell::from(format!("{:>amount_w$}", format_xmr_short(h.amount))),
                     Cell::from(Span::styled(history_date(h.time), theme::muted())),
                     Cell::from(Span::styled(addr, addr_style)),
                 ];
@@ -1876,9 +2262,15 @@ impl App {
                 Hit::HistorySort(HistSort::Amount),
             );
             x += amount_w as u16 + 2;
-            self.hit(Rect::new(x, inner.y, 11, 1), Hit::HistorySort(HistSort::Date));
+            self.hit(
+                Rect::new(x, inner.y, 11, 1),
+                Hit::HistorySort(HistSort::Date),
+            );
             x += 11 + 2;
-            self.hit(Rect::new(x, inner.y, 8, 1), Hit::HistorySort(HistSort::Address));
+            self.hit(
+                Rect::new(x, inner.y, 8, 1),
+                Hit::HistorySort(HistSort::Address),
+            );
         }
         let offset = state.offset();
         let visible = inner.height.saturating_sub(head) as usize;
@@ -2038,6 +2430,9 @@ impl App {
             self.draw_wallet_picker(&mut form);
         }
         form.field("password", Focus::UPassword, &self.u_password, true);
+        if self.unlock_mode == UnlockMode::Create && passphrase_supported() {
+            form.field("passphrase", Focus::UPassphrase, &self.u_passphrase, true);
+        }
         if self.unlock_mode == UnlockMode::Restore {
             // Live word count: catches truncated pastes before unlock.
             let n = self.u_seed.split_whitespace().count();
@@ -2047,6 +2442,9 @@ impl App {
                 "seed 24 or 25 words".to_string()
             };
             form.field_wrapped(&label, Focus::USeed, &self.u_seed);
+            if passphrase_supported() {
+                form.field("passphrase", Focus::UPassphrase, &self.u_passphrase, true);
+            }
             form.field("restore height", Focus::UHeight, &self.u_height, false);
         }
         if self.unlock_mode != UnlockMode::Open {
@@ -2070,7 +2468,13 @@ impl App {
         }
         form.blank();
         form.hint(match self.unlock_mode {
+            UnlockMode::Create if passphrase_supported() => {
+                "enter creates a wallet — words plus passphrase are the backup"
+            }
             UnlockMode::Create => "enter creates a new wallet — you will be shown its 25 words",
+            UnlockMode::Restore if passphrase_supported() => {
+                "enter restores · passphrase if the seed uses one · height / date / txid"
+            }
             UnlockMode::Restore => {
                 "enter restores · ctrl+v pastes 24/25 words · height / date / txid"
             }
@@ -2138,8 +2542,16 @@ impl App {
             theme::err().add_modifier(Modifier::BOLD),
         );
         form.raw(
-            "shown once, never again — no file holds them",
-            theme::muted(),
+            if self.backup_passphrase {
+                "shown once, never again — restoring also needs your passphrase"
+            } else {
+                "shown once, never again — no file holds them"
+            },
+            if self.backup_passphrase {
+                theme::err()
+            } else {
+                theme::muted()
+            },
         );
         form.blank();
         for (r, chunk) in ws.chunks(5).enumerate() {
@@ -2214,12 +2626,39 @@ impl App {
             theme::text(),
         );
         form.kv("height", &theme::num(h.height), theme::text());
-        form.kv(
-            "confirmations",
-            &theme::num(self.view.tip.saturating_sub(h.height)),
-            theme::text(),
-        );
+        // Confirmations count the block itself: a payment in the tip block
+        // has one. No tip means no honest count — an unread height is not
+        // zero confirmations, it is an unknown.
+        let confirmations = if self.view.tip == 0 {
+            "unknown".to_string()
+        } else {
+            theme::num(self.view.tip.saturating_sub(h.height).saturating_add(1))
+        };
+        form.kv("confirmations", &confirmations, theme::text());
         form.kv("label", &theme::clip(&h.label, 60), theme::muted());
+        if let Some(note) = &h.note {
+            // The note is the row's own prose, so it gets the normal text
+            // colour: `label` is the wallet's word for what happened, the
+            // note is the person's. Wrapped by characters, because 200
+            // characters of prose are read, not clipped.
+            let w = ((inner.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 60);
+            let chars: Vec<char> = note.chars().collect();
+            for (i, part) in chars.chunks(w).enumerate() {
+                let text: String = part.iter().collect();
+                if i == 0 {
+                    form.kv("note", &text, theme::text());
+                } else {
+                    form.value(&text, theme::text());
+                }
+            }
+        }
+        if let Some(fee) = h.fee {
+            form.kv(
+                "fee",
+                &format!("{} XMR", format_xmr_short(fee)),
+                theme::text(),
+            );
+        }
         // From and to, as far as the chain goes. A received output is a
         // one-time key: Monero records no sender address, and it does not
         // record the recipient of a send either (that takes the tx key,
@@ -2251,8 +2690,26 @@ impl App {
         for chunk in h.tx_hash.as_bytes().chunks(40) {
             form.raw(&String::from_utf8_lossy(chunk), theme::text());
         }
+        let copy = if h.raw.is_some() { "raw tx" } else { "hash" };
+        if let Some(raw) = &h.raw {
+            form.blank();
+            form.heading("raw");
+            form.kv(
+                "size",
+                &format!("{} bytes · c copies the hex", raw.len() / 2),
+                theme::muted(),
+            );
+        }
         form.blank();
-        form.hint("c copy hash  ·  enter / esc back to activity");
+        // Only offered when a link exists: the hint is a promise, and a
+        // testnet hash has nowhere honest to go.
+        if explorer_url(self.network_idx, &h.tx_hash).is_some() {
+            form.hint(&format!(
+                "c copy {copy}  ·  o opens the explorer  ·  enter / esc back"
+            ));
+        } else {
+            form.hint(&format!("c copy {copy}  ·  enter / esc back to activity"));
+        }
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         None
@@ -2282,7 +2739,100 @@ impl App {
                 theme::err(),
             ))
         };
-        form.field_end("to", Focus::SAddr, &self.s_addr, false, addr_end);
+        if self.s_multi {
+            // One row per payee, edited in place: a batch is a list of
+            // destinations, and a hidden one would be a payment nobody
+            // reviewed.
+            form.heading_count("recipients", self.s_rows.len());
+            let mut total: u64 = 0;
+            for (i, row) in self.s_rows.iter().enumerate() {
+                form.set_focus(if i == self.s_row { self.focus } else { None });
+                let ra = row.addr.trim();
+                let a_end = if ra.is_empty() {
+                    None
+                } else if wallet::addr_valid(net, ra) {
+                    Some((format!("{} valid", theme::TICK), theme::ok()))
+                } else {
+                    Some((
+                        format!(
+                            "{} not a {} address",
+                            theme::CROSS,
+                            self.network_name().to_lowercase()
+                        ),
+                        theme::err(),
+                    ))
+                };
+                form.field_end(
+                    &format!("{}. to", i + 1),
+                    Focus::SAddr,
+                    &row.addr,
+                    false,
+                    a_end,
+                );
+                form.set_focus(if i == self.s_row { self.focus } else { None });
+                let amt = row.amount.trim();
+                let paid = wallet::parse_xmr(amt).ok().filter(|p| *p > 0);
+                if let Some(p) = paid {
+                    total = total.saturating_add(p);
+                }
+                let amt_end = match (amt.is_empty(), paid) {
+                    (true, _) => None,
+                    (_, Some(p)) if p > v.unlocked => Some((
+                        format!(
+                            "{} exceeds unlocked {}",
+                            theme::CROSS,
+                            format_xmr_short(v.unlocked)
+                        ),
+                        theme::err(),
+                    )),
+                    (_, Some(p)) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
+                    (_, None) if wallet::parse_xmr(amt).is_ok() => {
+                        Some((format!("{} zero", theme::CROSS), theme::err()))
+                    }
+                    (_, None) => Some((format!("{} not a number", theme::CROSS), theme::err())),
+                };
+                form.field_end(
+                    &format!("{}. amount", i + 1),
+                    Focus::SAmount,
+                    &row.amount,
+                    false,
+                    amt_end,
+                );
+            }
+            form.set_focus(None);
+            form.kv(
+                "total",
+                &format!(
+                    "{} XMR{}{}",
+                    format_xmr_short(total),
+                    if total > v.unlocked {
+                        " — exceeds unlocked"
+                    } else {
+                        ""
+                    },
+                    if self.s_rows.len() > 1 {
+                        format!(" · {} recipients", self.s_rows.len())
+                    } else {
+                        String::new()
+                    }
+                ),
+                if total > v.unlocked {
+                    theme::err()
+                } else {
+                    theme::text()
+                },
+            );
+        } else {
+            form.field_end("to", Focus::SAddr, &self.s_addr, false, addr_end);
+            // The one comparison a person can make on 95 base58 characters.
+            // Shown only once the address parses: a fingerprint of a typo
+            // would give the typo an air of verification.
+            if !addr.is_empty() && wallet::addr_valid(net, addr) {
+                if let Some(fp) = address_fingerprint(addr) {
+                    form.dim(&format!("{fp}  ·  {} chars", addr.chars().count()));
+                }
+            }
+        }
 
         let amt = self.s_amount.trim();
         let amt_end = if amt.is_empty() {
@@ -2302,46 +2852,129 @@ impl App {
                 Err(_) => Some((format!("{} not a number", theme::CROSS), theme::err())),
             }
         };
-        form.field_end("amount", Focus::SAmount, &self.s_amount, false, amt_end);
+        if self.sweeping {
+            // No amount field: a sweep pays whatever the inputs leave
+            // after the fee, and a number typed here would be a lie.
+            form.kv(
+                "sweep",
+                &match self.sweep_below {
+                    Some(b) => format!(
+                        "outputs up to {} XMR — this empties the wallet",
+                        format_xmr_short(b)
+                    ),
+                    None => "everything unlocked — this empties the wallet".to_string(),
+                },
+                theme::err(),
+            );
+        } else if !self.s_multi {
+            form.field_end("amount", Focus::SAmount, &self.s_amount, false, amt_end);
+        }
         form.hairline();
 
         if let Some(c) = &self.send_confirm {
-            form.heading("Review — [enter] broadcasts");
-            form.kv("to", &theme::clip(&c.dest, 62), theme::text());
-            form.kv(
-                "amount",
-                &format!("{} XMR", format_xmr_short(c.amount)),
-                theme::err().add_modifier(Modifier::BOLD),
-            );
+            if c.recipients.len() > 1 {
+                form.heading(&format!(
+                    "Review — {} recipients · [enter] broadcasts",
+                    c.recipients.len()
+                ));
+                for (i, (addr, amount)) in c.recipients.iter().enumerate() {
+                    form.kv_end(
+                        &format!("{}. to", i + 1),
+                        &theme::clip(addr, 46),
+                        theme::text(),
+                        Some((format!("{} XMR", format_xmr_short(*amount)), theme::text())),
+                    );
+                }
+                form.kv(
+                    "total",
+                    &format!("{} XMR", format_xmr_short(c.total)),
+                    theme::err().add_modifier(Modifier::BOLD),
+                );
+            } else {
+                form.heading(if c.sweep {
+                    "Sweep — this empties the wallet · [enter] broadcasts"
+                } else {
+                    "Review — [enter] broadcasts"
+                });
+                let dest = c.recipients.first().map(|r| r.0.as_str()).unwrap_or("");
+                form.kv("to", &theme::clip(dest, 62), theme::text());
+                if let Some(fp) = address_fingerprint(dest) {
+                    form.kv("verify", &fp, theme::muted());
+                }
+                form.kv(
+                    "amount",
+                    &format!("{} XMR", format_xmr_short(c.total)),
+                    theme::err().add_modifier(Modifier::BOLD),
+                );
+            }
             form.kv(
                 "inputs",
                 &format!("{} · {} XMR", c.n_inputs, format_xmr_short(c.inputs_sum)),
                 theme::text(),
             );
             form.kv(
-                "change + fee",
-                &format!(
-                    "{} XMR",
-                    format_xmr_short(c.inputs_sum.saturating_sub(c.amount))
-                ),
-                theme::muted(),
+                "fee",
+                &format!("{} XMR · {}", format_xmr_short(c.fee), c.priority.name()),
+                theme::text(),
             );
+            if c.sweep {
+                form.kv(
+                    "change",
+                    "nothing left — the wallet is emptied",
+                    theme::muted(),
+                );
+            } else {
+                form.kv(
+                    "change",
+                    &format!("{} XMR back to main", format_xmr_short(c.change)),
+                    theme::muted(),
+                );
+            }
         } else {
             form.kv(
                 "unlocked",
                 &format!("{} XMR", format_xmr_short(v.unlocked)),
                 theme::muted(),
             );
-            let ready = !v.partial
-                && !addr.is_empty()
-                && wallet::addr_valid(net, addr)
-                && wallet::parse_xmr(amt).is_ok_and(|p| p > 0 && p <= v.unlocked);
+            form.kv(
+                "fee",
+                &format!("{} (/fee to change)", self.fee_level.name()),
+                theme::muted(),
+            );
+            let ready = if self.s_multi {
+                let mut total: u64 = 0;
+                let mut ok = !self.s_rows.is_empty();
+                for row in &self.s_rows[..self.send_rows_filled()] {
+                    let paid = wallet::parse_xmr(row.amount.trim()).ok().unwrap_or(0);
+                    ok &= wallet::addr_valid(net, row.addr.trim()) && paid > 0;
+                    total = total.saturating_add(paid);
+                }
+                ok && total <= v.unlocked
+            } else {
+                if self.sweeping {
+                    !addr.is_empty() && wallet::addr_valid(net, addr)
+                } else {
+                    !addr.is_empty()
+                        && wallet::addr_valid(net, addr)
+                        && wallet::parse_xmr(amt).is_ok_and(|p| p > 0 && p <= v.unlocked)
+                }
+            } && !v.partial;
             if v.partial {
                 // The inputs this would pick are chosen from a balance
                 // that may be missing an old output.
                 form.hint("still backfilling — sends unlock when history is complete");
             } else if !ready {
-                form.hint("fill both fields, then [enter] to review");
+                form.hint(if self.s_multi {
+                    "fill every row, then [enter] to review"
+                } else if self.sweeping {
+                    "fill the address, then [enter] to review the sweep"
+                } else {
+                    "fill both fields, then [enter] to review"
+                });
+            } else if self.sweeping {
+                form.hint("sweeps every unlocked output · enter review");
+            } else if self.s_multi {
+                form.hint("^A add row · ^D remove row · ↑↓ select · enter review");
             }
         }
         if let Some((sev, msg)) = self.note_get() {
@@ -2780,11 +3413,9 @@ impl App {
         let mut form = Form::new(inner);
         // Bottom row is the hint, so the list gets what is left.
         let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
-        let top = (picker.sel + 1).saturating_sub(list_rows).min(
-            names
-                .len()
-                .saturating_sub(list_rows.min(names.len())),
-        );
+        let top = (picker.sel + 1)
+            .saturating_sub(list_rows)
+            .min(names.len().saturating_sub(list_rows.min(names.len())));
         for (i, name) in names.iter().enumerate().skip(top).take(list_rows) {
             let active = i == picker.sel;
             let (row_st, swatch_gap) = if active {
@@ -2820,7 +3451,11 @@ impl App {
         }
         form.blank();
         let hint = if names.len() > list_rows {
-            format!("{}/{}  ·  ↑↓ preview · enter apply · esc cancel", picker.sel + 1, names.len())
+            format!(
+                "{}/{}  ·  ↑↓ preview · enter apply · esc cancel",
+                picker.sel + 1,
+                names.len()
+            )
         } else {
             "↑↓ preview · enter apply · esc cancel".to_string()
         };
@@ -2863,8 +3498,15 @@ const HELP: &[(&str, &str, &str, &str)] = &[
     ("enter", "act on selection", "c", "copy address / hash"),
     ("esc", "back to balance", "⌃c", "quit"),
     ("click", "select · again opens", "wheel", "scroll the list"),
-    ("header", "click sorts · again flips", "/sort", "same, from the prompt"),
+    (
+        "header",
+        "click sorts · again flips",
+        "/sort",
+        "same, from the prompt",
+    ),
     ("n", "new receive address", "↑↓", "switch receive address"),
+    ("⌃L", "lock now", "/set lock", "idle limit, 0 = off"),
+    ("/sweep", "empty the wallet", "below", "only small outputs"),
 ];
 
 const HELP_LOCK: &[(&str, &str, &str, &str)] = &[
@@ -2949,9 +3591,7 @@ fn balance_spans(amount: &str) -> Vec<Span<'static>> {
         .collect();
     spans.push(Span::styled(
         " XMR",
-        Style::default()
-            .fg(to)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(to).add_modifier(Modifier::BOLD),
     ));
     spans
 }
@@ -3304,5 +3944,122 @@ mod tests {
             r.sample(t0 + Duration::from_secs(2 + s), ScanPhase::Backfill, 100);
         }
         assert!(r.per_sec < fast * 0.5, "{} vs {fast}", r.per_sec);
+    }
+
+    fn row(hash: &str, height: u64, amount: u64, label: &str, note: Option<&str>) -> HistoryRow {
+        HistoryRow {
+            kind: '+',
+            height,
+            amount,
+            tx_hash: hash.to_string(),
+            label: label.to_string(),
+            subaddress: None,
+            time: 0,
+            fee: None,
+            raw: None,
+            note: note.map(str::to_string),
+        }
+    }
+
+    /// `/find` matches what the row shows and what the person wrote, and
+    /// nothing else — a filter that matches everything is not a filter.
+    #[test]
+    fn a_filter_matches_the_columns_and_the_note() {
+        let r = row(
+            "a1b2c3d4",
+            2_845_098,
+            2_500_000_000_000,
+            "received",
+            Some("rent march"),
+        );
+        assert!(history_matches(&r, "a1b2"), "hash prefix");
+        assert!(history_matches(&r, "RECEIVED"), "case folds");
+        assert!(history_matches(&r, "rent"), "note");
+        assert!(history_matches(&r, "2845098"), "height");
+        assert!(history_matches(&r, "main"), "address column");
+        assert!(history_matches(&r, "2.5"), "amount as shown");
+        assert!(!history_matches(&r, "salary"), "not present");
+        assert!(history_matches(&r, "  "), "blank matches everything");
+    }
+
+    /// Filtering keeps the selected transaction selected while it
+    /// survives; when the filter hides it the list starts over and the
+    /// detail view closes — never a detail for an invisible row.
+    #[test]
+    fn a_filter_keeps_the_selection_on_its_own_transaction() {
+        let rows = vec![
+            row("aa11", 10, 1_000_000_000_000, "received", Some("rent")),
+            row("bb22", 11, 2_000_000_000_000, "spent", None),
+            row("cc33", 12, 3_000_000_000_000, "received", None),
+            row("dd44", 13, 4_000_000_000_000, "spent", None),
+        ];
+        let mut app = App::new();
+        app.hist_sel = 2; // cc33
+        app.set_history(rows.clone());
+        assert_eq!(
+            app.view.history_total, 4,
+            "the wallet's count, not the view's"
+        );
+        assert_eq!(app.hist_sel, 2, "no filter leaves the selection alone");
+
+        // cc33 survives "received" but moves from index 2 to 1: the
+        // selection follows the transaction, not the row number.
+        app.hist_filter = Some("received".to_string());
+        app.show_tx = true;
+        app.set_history(rows.clone());
+        assert_eq!(app.view.history.len(), 2);
+        assert_eq!(app.hist_sel, 1, "the same transaction at its new index");
+        assert!(app.show_tx, "still visible, so the detail stays");
+
+        // A selection the filter hides clears to the top and closes.
+        app.hist_filter = Some("rent".to_string());
+        app.set_history(rows.clone());
+        assert_eq!(app.view.history.len(), 1);
+        assert_eq!(app.view.history[0].tx_hash, "aa11");
+        assert_eq!(app.hist_sel, 0);
+        assert!(!app.show_tx);
+
+        // Nothing matches: an empty view, still safe to draw.
+        app.hist_filter = Some("no such payment".to_string());
+        app.set_history(rows.clone());
+        assert!(app.view.history.is_empty());
+        assert_eq!(app.hist_sel, 0);
+
+        // Clearing puts every row back.
+        app.hist_filter = None;
+        app.set_history(rows);
+        assert_eq!(app.view.history.len(), 4);
+        assert_eq!(app.view.history_total, 4);
+    }
+
+    /// Both ends of the address, and a short string has no fingerprint to
+    /// offer — a verification line for something unverified is worse than
+    /// none.
+    #[test]
+    fn a_fingerprint_is_both_ends_of_the_address() {
+        let addr = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY";
+        assert_eq!(
+            address_fingerprint(addr).expect("fingerprint"),
+            "4AdUndXh…tU6vW9xY",
+            "first and last eight characters, nothing in between"
+        );
+        assert_eq!(address_fingerprint("4AdUnd"), None, "too short to verify");
+        assert_eq!(address_fingerprint(""), None);
+    }
+
+    /// A link goes to the explorer for the chain the wallet is on, and
+    /// testnet gets none rather than a URL that cannot answer.
+    #[test]
+    fn an_explorer_link_follows_the_network() {
+        let hash = "a1b2";
+        assert_eq!(
+            explorer_url(0, hash).as_deref(),
+            Some("https://xmrchain.net/tx/a1b2")
+        );
+        assert_eq!(
+            explorer_url(1, hash).as_deref(),
+            Some("https://stagenet.xmrchain.net/tx/a1b2")
+        );
+        assert_eq!(explorer_url(2, hash), None, "no testnet guess");
     }
 }

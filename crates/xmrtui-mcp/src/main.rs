@@ -274,11 +274,7 @@ impl XmrForAgents {
         // Payout defaults to this wallet. The refund address is always
         // this wallet's, so a failed swap comes back to us rather than
         // vanishing into a third party's custody.
-        let wallet_addr = st
-            .session
-            .as_ref()
-            .map(|s| s.address())
-            .unwrap_or_default();
+        let wallet_addr = st.session.as_ref().map(|s| s.address()).unwrap_or_default();
         let payout = p
             .payout_address
             .as_deref()

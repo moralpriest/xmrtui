@@ -1,0 +1,142 @@
+//! The XMR/USD (or EUR) quote the title bar shows.
+//!
+//! This is a display figure, not money: it is never used to size a send,
+//! and a stale or missing rate changes nothing except the label. That is
+//! why the poll is silent on failure — a wallet that cannot reach a price
+//! API is a wallet that works.
+
+use std::time::Duration;
+
+/// How old a quote may be before the label says so. A rate that silently
+/// freezes is a rate that gets treated as live.
+pub const STALE_AFTER: u64 = 15 * 60;
+
+/// Seconds between polls. CoinGecko's free tier is rate-limited, and a
+/// price that moves once a minute is more than a terminal needs.
+pub const POLL_SECS: u64 = 5 * 60;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Price {
+    /// The currency the rate is quoted in, lowercase (`usd`, `eur`).
+    pub currency: String,
+    /// Fiat units per 1 XMR.
+    pub per_xmr: f64,
+    /// Unix seconds the quote was received.
+    pub at: u64,
+}
+
+impl Price {
+    /// `1 XMR ≈ $123.40`, and `(22m)` appended once the quote is older
+    /// than [`STALE_AFTER`] — an honest age beats a false sense of live.
+    pub fn label(&self, now: u64) -> String {
+        let mut s = format!("1 XMR ≈ {}{:.2}", symbol(&self.currency), self.per_xmr);
+        let age = now.saturating_sub(self.at);
+        if age >= STALE_AFTER {
+            s.push_str(&format!(" ({})", age_text(age)));
+        }
+        s
+    }
+}
+
+/// The symbol for a currency this app knows. Restricted on purpose: a
+/// price for a currency the label cannot name is not worth a request.
+pub fn symbol(currency: &str) -> &'static str {
+    match currency {
+        "usd" => "$",
+        "eur" => "€",
+        _ => "",
+    }
+}
+
+/// Canonical lowercase name, or `None` for a currency we do not quote.
+pub fn currency(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "usd" => Some("usd"),
+        "eur" => Some("eur"),
+        _ => None,
+    }
+}
+
+/// Quote one currency from CoinGecko. Ten seconds is long enough for a
+/// slow mobile connection and short enough that the poll cannot pile up.
+pub async fn rate(currency: &str) -> Result<f64, String> {
+    let url = format!(
+        "https://api.coingecko.com/api/v3/simple/price?ids=monero&vs_currencies={currency}"
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("price client: {e}"))?;
+    let body = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("price: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("price: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("price: {e}"))?;
+    parse(&body, currency)
+}
+
+/// Pull `{"monero":{"usd":123.4}}` apart. Split out so the parsing can be
+/// tested without a network or an API key.
+pub fn parse(body: &str, currency: &str) -> Result<f64, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
+    v.get("monero")
+        .and_then(|m| m.get(currency))
+        .and_then(|r| r.as_f64())
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .ok_or_else(|| format!("price: no {currency} rate in the answer"))
+}
+
+fn age_text(secs: u64) -> String {
+    match secs {
+        s if s < 3_600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3_600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quote_is_read_out_of_the_answer() {
+        let body = r#"{"monero":{"usd":123.4,"eur":110.2}}"#;
+        assert_eq!(parse(body, "usd").unwrap(), 123.4);
+        assert_eq!(parse(body, "eur").unwrap(), 110.2);
+        assert!(parse(body, "gbp").is_err(), "no invented currency");
+        assert!(parse(r#"{"monero":{"usd":0}}"#, "usd").is_err(), "zero");
+        assert!(parse("not json", "usd").is_err());
+        assert_eq!(currency("USD"), Some("usd"));
+        assert_eq!(currency("gbp"), None);
+    }
+
+    /// Fresh quotes are just the number; an old one carries its age so
+    /// nobody trades on a rate fetched an hour ago.
+    #[test]
+    fn an_old_quote_says_how_old_it_is() {
+        let p = Price {
+            currency: "usd".to_string(),
+            per_xmr: 123.4,
+            at: 1_000,
+        };
+        assert_eq!(p.label(1_000), "1 XMR ≈ $123.40");
+        assert_eq!(p.label(1_000 + STALE_AFTER - 1), "1 XMR ≈ $123.40");
+        assert_eq!(p.label(1_000 + STALE_AFTER), "1 XMR ≈ $123.40 (15m)");
+        assert_eq!(p.label(1_000 + 3_600), "1 XMR ≈ $123.40 (1h)");
+        assert_eq!(
+            Price {
+                currency: "eur".to_string(),
+                per_xmr: 110.2,
+                at: 0
+            }
+            .label(2 * 86_400),
+            "1 XMR ≈ €110.20 (2d)"
+        );
+    }
+}

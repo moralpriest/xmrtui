@@ -648,7 +648,13 @@ mod tests {
         let names: Vec<&str> = names().collect();
         assert_eq!(names[0], "ember");
         // The Omarchy set, so `/theme tokyo-night` means what it says.
-        for want in ["tokyo-night", "gruvbox", "nord", "catppuccin-latte", "white"] {
+        for want in [
+            "tokyo-night",
+            "gruvbox",
+            "nord",
+            "catppuccin-latte",
+            "white",
+        ] {
             assert!(names.contains(&want), "{want} is missing");
         }
         let mut sorted = names.clone();

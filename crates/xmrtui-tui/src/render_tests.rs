@@ -70,6 +70,9 @@ fn unlocked() -> App {
                 label: "received".to_string(),
                 subaddress: None,
                 time: 1_700_000_000,
+                fee: None,
+                raw: None,
+                note: None,
             },
             HistoryRow {
                 kind: '-',
@@ -80,6 +83,9 @@ fn unlocked() -> App {
                 label: "spent".to_string(),
                 subaddress: None,
                 time: 1_699_900_000,
+                fee: None,
+                raw: None,
+                note: None,
             },
         ],
         // 12.4831 on the main address, 2 on a subaddress the CLI handed
@@ -99,6 +105,8 @@ fn unlocked() -> App {
         receive_address: String::new(),
         issued: 0,
         known: 0,
+        history_total: 2,
+        fiat: None,
     };
     app.daemon.url = "http://node.sethforprivacy.com:18089".to_string();
     app.daemon.height = 2_845_102;
@@ -177,15 +185,24 @@ fn a_stale_tip_is_never_called_synced() {
     app.daemon.synced = false;
     app.daemon.tip_stale = true;
     let out = draw(&app, 100, 40);
-    assert!(!out.contains("up to date"), "stale tip is not the head:\n{out}");
+    assert!(
+        !out.contains("up to date"),
+        "stale tip is not the head:\n{out}"
+    );
     assert!(!out.contains("synced"), "no synced claim:\n{out}");
     let title = out.lines().next().unwrap().to_string();
-    assert!(title.contains("tip 10m old"), "title says how old: {title:?}");
+    assert!(
+        title.contains("tip 10m old"),
+        "title says how old: {title:?}"
+    );
     let hero = out
         .lines()
         .find(|l| l.contains("unlocked"))
         .expect("hero line");
-    assert!(hero.contains("checking tip"), "hero is not up to date: {hero:?}");
+    assert!(
+        hero.contains("checking tip"),
+        "hero is not up to date: {hero:?}"
+    );
 
     // The same wallet, one fresh read later, is genuinely current — the
     // claim is being gated on the reading, not removed.
@@ -243,6 +260,33 @@ fn title_names_the_connection_state() {
     assert!(title.contains("syncing 99%"), "real progress:\n{title}");
 }
 
+/// The fiat rate is public data on the right of the title, and the first
+/// thing a narrow row gives up: the chain's own numbers matter more.
+#[test]
+fn the_title_quotes_a_fiat_rate_when_one_is_known() {
+    let mut app = unlocked();
+    let out = draw(&app, 100, 24);
+    assert!(!out.contains("1 XMR ≈"), "no rate, no label:\n{out}");
+
+    app.view.fiat = Some("1 XMR ≈ $123.40".to_string());
+    let out = draw(&app, 100, 24);
+    assert!(out.contains("1 XMR ≈ $123.40"), "rate on the title:\n{out}");
+    assert!(
+        out.lines().next().unwrap().contains("tip 2,845,102"),
+        "chain facts stay:\n{out}"
+    );
+
+    let narrow = draw(&app, 80, 24);
+    assert!(
+        !narrow.contains("1 XMR ≈"),
+        "the price yields first:\n{narrow}"
+    );
+    assert!(
+        narrow.lines().next().unwrap().contains("tip 2,845,102"),
+        "the tip does not:\n{narrow}"
+    );
+}
+
 #[test]
 fn balance_pane_shows_money_address_and_activity() {
     let app = unlocked();
@@ -284,7 +328,10 @@ fn receive_pane_lists_what_each_address_holds() {
     // Nothing at all still says so instead of showing an empty box.
     app.view.holdings.clear();
     let out = draw(&app, 100, 40);
-    assert!(out.contains("nothing on any address"), "empty state:\n{out}");
+    assert!(
+        out.contains("nothing on any address"),
+        "empty state:\n{out}"
+    );
 }
 
 /// A subaddress exists to be handed to one payer, so the receive pane has
@@ -315,7 +362,10 @@ fn receive_pane_offers_the_subaddress_being_handed_out() {
     app.view.receive_address.clear();
     let out = draw(&app, 100, 40);
     assert!(out.contains("main"), "main label:\n{out}");
-    assert!(out.contains(&app.view.address[..12]), "main address:\n{out}");
+    assert!(
+        out.contains(&app.view.address[..12]),
+        "main address:\n{out}"
+    );
     assert!(!out.contains(&sub[..12]), "no stale subaddress:\n{out}");
     assert!(
         out.contains("2 handed out — ↓ for the newest"),
@@ -351,6 +401,9 @@ fn receive_pane_reaches_addresses_that_predate_the_app() {
         label: "received".to_string(),
         subaddress: Some((0, 3)),
         time: 0,
+        fee: None,
+        hex: None,
+        note: None,
     });
     let shared = Arc::new(Mutex::new(Shared::default()));
     shared.lock().unwrap().wallet = Some(Arc::new(tokio::sync::Mutex::new(wallet)));
@@ -360,7 +413,12 @@ fn receive_pane_reaches_addresses_that_predate_the_app() {
     refresh_view(&shared, &mut app);
     assert_eq!(app.view.issued, 0, "nothing was handed out here");
     assert_eq!(app.view.known, 3, "but 0/3 exists on chain");
-    assert_eq!(app.receive_label(), "0/3", "newest first:\n{}", draw(&app, 100, 40));
+    assert_eq!(
+        app.receive_label(),
+        "0/3",
+        "newest first:\n{}",
+        draw(&app, 100, 40)
+    );
     let mut out = draw(&app, 100, 40);
     assert!(out.contains("3 of 3 addresses"), "{out}");
 
@@ -493,7 +551,10 @@ fn activity_headers_order_the_list_and_flip_direction() {
         "selection follows its payment"
     );
     let out = draw(&app, 100, 40);
-    assert!(out.contains("amount XMR↑"), "direction is on screen:\n{out}");
+    assert!(
+        out.contains("amount XMR↑"),
+        "direction is on screen:\n{out}"
+    );
 }
 
 /// One click selects, the second opens — the same two steps the keyboard
@@ -578,6 +639,313 @@ fn send_pane_validates_as_you_type() {
     assert!(big.contains("✗ exceeds unlocked"), "over balance:\n{big}");
 }
 
+/// The review screen has to quote a fee, not the leftover of
+/// `inputs − amount`: that leftover is change *and* fee, and showing it
+/// as the fee is how a review lies about what the send costs. The quote
+/// is the one the build reported, and the level it was built at travels
+/// with it.
+/// A send the wallet built knows what it paid and what it was. The
+/// detail screen shows the fee only when it is known — an incoming
+/// payment must not be labelled with a zero — and offers the raw bytes
+/// to copy when they exist.
+#[test]
+fn tx_detail_shows_a_sends_fee_and_raw_bytes() {
+    let mut app = unlocked();
+    app.hist_sel = 1; // the outgoing entry
+    app.show_tx = true;
+    app.view.history[1].fee = Some(30_000_000);
+    app.view.history[1].raw = Some("deadbeef".to_string());
+    let out = draw(&app, 110, 26);
+    assert!(out.contains("0.00003 XMR"), "fee row:\n{out}");
+    assert!(out.contains("4 bytes"), "raw size:\n{out}");
+    assert!(out.contains("c copy raw tx"), "copy affordance:\n{out}");
+
+    // An incoming payment: no fee row, and `c` copies the hash.
+    app.hist_sel = 0;
+    let out = draw(&app, 110, 26);
+    assert!(!out.contains("0.00003 XMR"), "no invented fee:\n{out}");
+    assert!(out.contains("c copy hash"), "hash affordance:\n{out}");
+}
+
+/// A note is the person's prose, so it appears as written in the detail
+/// view and does not stand in for the wallet's own label.
+#[test]
+fn tx_detail_shows_the_note_beside_the_label() {
+    let mut app = unlocked();
+    app.hist_sel = 0;
+    app.show_tx = true;
+    app.view.history[0].note = Some("rent for march".to_string());
+    let out = draw(&app, 110, 26);
+    assert!(out.contains("rent for march"), "note:\n{out}");
+    assert!(out.contains("received"), "wallet label:\n{out}");
+}
+
+/// `/find` narrows the table, and the card says how many rows it is
+/// hiding: a filtered list that looks like the whole history is how a
+/// payment reads as lost.
+#[test]
+fn a_filter_narrows_the_table_and_counts_what_it_hides() {
+    let mut app = unlocked();
+    let rows = app.view.history.clone();
+    app.hist_filter = Some("spent".to_string());
+    app.set_history(rows);
+    assert_eq!(app.view.history.len(), 1, "one outgoing row in the fixture");
+    let out = draw(&app, 110, 26);
+    assert!(out.contains("1 of 2"), "hidden rows are counted:\n{out}");
+    assert!(out.contains("spent"), "the matching row:\n{out}");
+    assert!(!out.contains("2,845,098"), "the other row is gone:\n{out}");
+    // An empty result still explains itself and how to undo it.
+    app.view.history.clear();
+    let out = draw(&app, 110, 26);
+    assert!(out.contains("esc clears the filter"), "empty state:\n{out}");
+}
+
+/// Ninety-five base58 characters are not compared by eye, so the send
+/// pane shows both ends of the address once it parses — and only then.
+#[test]
+fn send_pane_shows_a_fingerprint_once_the_address_parses() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    app.focus = Some(Focus::SAddr);
+    let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
+    let addr =
+        xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0).address();
+    app.s_addr = addr.clone();
+    let out = draw(&app, 100, 24);
+    let fp = format!("{}…{}", &addr[..8], &addr[addr.len() - 8..]);
+    assert!(out.contains(&fp), "fingerprint {fp}:\n{out}");
+    assert!(out.contains("95 chars"), "length in characters:\n{out}");
+
+    // A typo has no fingerprint: a verification line would lend the typo
+    // the credibility it does not have.
+    let mut broken = addr;
+    broken.replace_range(10..11, if &broken[10..11] == "a" { "b" } else { "a" });
+    app.s_addr = broken;
+    let out = draw(&app, 100, 24);
+    assert!(
+        !out.contains("95 chars"),
+        "no fingerprint for a typo:\n{out}"
+    );
+}
+
+#[test]
+fn send_review_shows_the_quoted_fee_and_the_change_separately() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    app.s_addr = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9xY".to_string();
+    app.s_amount = "0.5".to_string();
+    app.send_confirm = Some(crate::tui::SendConfirm {
+        request: vec![(app.s_addr.clone(), "0.5".to_string())],
+        recipients: vec![(app.s_addr.clone(), 500_000_000_000)],
+        total: 500_000_000_000,
+        inputs_sum: 2_000_000_000_000,
+        n_inputs: 2,
+        fee: 30_000_000,
+        change: 1_499_970_000_000,
+        priority: xmrtui_core::wallet::FeeLevel::Elevated,
+        sweep: false,
+    });
+    let out = draw(&app, 100, 24);
+    assert!(out.contains("0.00003 XMR · elevated"), "quoted fee:\n{out}");
+    assert!(out.contains("1.49997 XMR"), "change:\n{out}");
+    assert!(
+        out.contains("4AdUndXh…tU6vW9xY"),
+        "both ends of the address, on the screen that spends it:\n{out}"
+    );
+    assert!(
+        !out.contains("change + fee"),
+        "the two must not be lumped:\n{out}"
+    );
+}
+
+/// A batch is reviewed as a list: every recipient, the total, and one
+/// fee for the transaction that pays them all.
+#[test]
+fn a_batch_review_lists_every_recipient_and_the_total() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    let addr =
+        |i: usize| format!("4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9x{i}");
+    app.s_multi = true;
+    app.s_rows = (1..=3)
+        .map(|i| crate::tui::SendRow {
+            addr: addr(i),
+            amount: format!("{}", i),
+        })
+        .collect();
+    app.s_row = 0;
+    app.focus = Some(crate::tui::Focus::SAddr);
+    let out = draw(&app, 110, 30);
+    assert!(out.contains("3. to"), "every row is on screen:\n{out}");
+    assert!(out.contains("3. amount"), "every row is on screen:\n{out}");
+    assert!(out.contains("6 XMR"), "running total:\n{out}");
+
+    app.send_confirm = Some(crate::tui::SendConfirm {
+        request: app.send_request(),
+        recipients: vec![
+            (addr(1), 100_000_000_000),
+            (addr(2), 200_000_000_000),
+            (addr(3), 400_000_000_000),
+        ],
+        total: 700_000_000_000,
+        inputs_sum: 900_000_000_000,
+        n_inputs: 2,
+        fee: 30_000_000,
+        change: 199_970_000_000,
+        priority: xmrtui_core::wallet::FeeLevel::Normal,
+        sweep: false,
+    });
+    let out = draw(&app, 110, 32);
+    assert!(out.contains("3 recipients"), "count:\n{out}");
+    assert!(out.contains("0.7 XMR"), "total:\n{out}");
+    assert!(out.contains("1. to"), "first recipient:\n{out}");
+    assert!(out.contains("3. to"), "last recipient:\n{out}");
+    assert!(out.contains("0.00003 XMR · normal"), "fee:\n{out}");
+}
+
+/// Opening the batch form leaves a blank row to type the next payee
+/// into; it is not a recipient. A blank row with filled ones after it is
+/// not skipped, because that would pay someone the form never showed.
+#[test]
+fn a_trailing_blank_row_is_not_a_recipient() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    app.s_addr = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9xY".to_string();
+    app.s_amount = "0.5".to_string();
+    app.open_multi_send();
+    assert_eq!(app.s_rows.len(), 2, "a row to type into");
+    assert_eq!(app.send_request().len(), 1, "the blank row is not a payee");
+
+    app.s_rows[1].addr = "4AGJ".to_string();
+    app.s_rows[1].amount = "1".to_string();
+    assert_eq!(app.send_request().len(), 2);
+
+    app.s_rows.push(crate::tui::SendRow::default());
+    assert_eq!(app.send_request().len(), 2, "still two");
+}
+
+/// A sweep has no amount to show and no change to come back: the screen
+/// has to say plainly that this empties the wallet, because that is the
+/// one thing the person needs to understand before pressing enter.
+#[test]
+fn a_sweep_review_says_it_empties_the_wallet() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    let dest = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9xY".to_string();
+    app.sweeping = true;
+    app.s_addr = dest.clone();
+    let out = draw(&app, 100, 24);
+    assert!(
+        out.contains("empties the wallet"),
+        "the form says it:\n{out}"
+    );
+    assert!(!out.contains("amount"), "no amount field:\n{out}");
+
+    app.send_confirm = Some(crate::tui::SendConfirm {
+        request: app.send_request(),
+        recipients: vec![(dest, 1_999_970_000_000)],
+        total: 1_999_970_000_000,
+        inputs_sum: 2_000_000_000_000,
+        n_inputs: 3,
+        fee: 30_000_000,
+        change: 0,
+        priority: xmrtui_core::wallet::FeeLevel::Normal,
+        sweep: true,
+    });
+    let out = draw(&app, 100, 26);
+    assert!(
+        out.contains("Sweep — this empties the wallet"),
+        "heading:\n{out}"
+    );
+    assert!(
+        out.contains("1.99997 XMR"),
+        "everything but the fee:\n{out}"
+    );
+    assert!(out.contains("nothing left"), "no change:\n{out}");
+    assert!(out.contains("3 · 2 XMR"), "inputs:\n{out}");
+}
+
+/// The idle clock fires at the limit and nowhere before it; zero is off
+/// rather than instant, because `/set lock 0` must mean never.
+#[test]
+fn idle_locks_at_the_limit_not_a_second_before() {
+    let start = Instant::now();
+    let limit = Duration::from_secs(300);
+    assert!(!crate::tui::lock_due(start, start, limit));
+    assert!(!crate::tui::lock_due(
+        start,
+        start + Duration::from_secs(299),
+        limit
+    ));
+    assert!(crate::tui::lock_due(
+        start,
+        start + Duration::from_secs(300),
+        limit
+    ));
+    assert!(crate::tui::lock_due(
+        start,
+        start + Duration::from_secs(9_999),
+        limit
+    ));
+    assert!(!crate::tui::lock_due(
+        start,
+        start + Duration::from_secs(9_999),
+        Duration::ZERO
+    ));
+}
+
+/// A lock must leave nothing behind for whoever sits down next: no
+/// address, no balance, no half-typed send, no quoted send, no log line
+/// that named any of them — and it must ask for the same wallet's
+/// password, not a name.
+#[test]
+fn lock_clears_secrets_and_asks_for_the_password() {
+    let mut app = unlocked();
+    app.s_addr = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9xY".into();
+    app.s_amount = "0.5".into();
+    app.open_multi_send();
+    app.pane = Pane::Send;
+    app.note(crate::theme::Severity::Info, "sent to 4AdUndXh…tU6vW9xY");
+    assert!(!app.view.history.is_empty(), "fixture has history");
+
+    app.lock(Some("zed".to_string()));
+
+    assert!(!app.unlocked);
+    assert!(app.view.history.is_empty());
+    assert!(app.view.address.is_empty());
+    assert_eq!(app.view.balance, 0);
+    assert!(app.s_addr.is_empty() && app.s_amount.is_empty());
+    assert!(!app.s_multi);
+    assert_eq!(app.s_rows.len(), 1, "one empty row to type into");
+    assert!(app.send_confirm.is_none() && app.send_prebuilt.is_none());
+    assert!(app.receive_index.is_none());
+    assert_eq!(app.u_name, "zed");
+    assert_eq!(app.unlock_mode, crate::tui::UnlockMode::Open);
+    assert_eq!(app.focus, Some(crate::tui::Focus::UPassword));
+    let out = draw(&app, 100, 30);
+    assert!(
+        out.contains("open wallet"),
+        "the form, not the welcome:\n{out}"
+    );
+    assert!(out.contains("zed"), "name prefilled:\n{out}");
+    assert!(out.contains("password"), "password asked for:\n{out}");
+    assert!(!out.contains("4AdUndXh"), "no address:\n{out}");
+    assert!(!out.contains("14.4831 XMR"), "no balance:\n{out}");
+}
+
+/// Before a review exists, the pane still says which priority the quote
+/// will use — otherwise the setting is invisible until it is too late.
+#[test]
+fn send_pane_names_the_fee_priority_in_use() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    let out = draw(&app, 100, 24);
+    assert!(out.contains("normal (/fee to change)"), "fee row:\n{out}");
+    app.fee_level = xmrtui_core::wallet::FeeLevel::Priority;
+    let out = draw(&app, 100, 24);
+    assert!(out.contains("priority (/fee to change)"), "fee row:\n{out}");
+}
+
 #[test]
 fn palette_only_opens_on_slash() {
     let app = unlocked();
@@ -597,10 +965,27 @@ fn tx_detail_replaces_the_table() {
     assert!(out.contains("Transaction"), "detail heading:\n{out}");
     assert!(out.contains("incoming"), "direction:\n{out}");
     assert!(out.contains("confirmations"), "confirmations:\n{out}");
+    // The block itself counts: 2,845,102 - 2,845,098 + 1.
+    let confirmations = out
+        .lines()
+        .find(|l| l.contains("confirmations"))
+        .unwrap_or_default();
+    assert!(confirmations.contains('5'), "counted:\n{out}");
     assert!(out.contains("2,845,098"), "grouped height:\n{out}");
     assert!(out.contains("2023-11-14 22:13 UTC"), "block time:\n{out}");
     // The full hash is the point of the detail view.
     assert!(out.contains("a1b2c3d4e5f6071829"), "full hash:\n{out}");
+    assert!(out.contains("o opens the explorer"), "link hint:\n{out}");
+
+    // No tip read: a count against a height nobody has is not zero
+    // confirmations, it is an unknown.
+    app.view.tip = 0;
+    let out = draw(&app, 100, 24);
+    let confirmations = out
+        .lines()
+        .find(|l| l.contains("confirmations"))
+        .unwrap_or_default();
+    assert!(confirmations.contains("unknown"), "no invented 0:\n{out}");
 }
 
 /// A subaddress the history fixture uses for the receive on row 0.
@@ -641,7 +1026,10 @@ fn a_narrow_card_drops_the_hash_not_the_date() {
     // the user has already selected.
     let app = unlocked();
     let out = draw(&app, 80, 24);
-    assert!(out.contains("11-14 22:13"), "date intact at 80 cols:\n{out}");
+    assert!(
+        out.contains("11-14 22:13"),
+        "date intact at 80 cols:\n{out}"
+    );
     assert!(out.contains("11-13 18:26"), "second date intact:\n{out}");
     assert!(out.contains("main"), "address still named:\n{out}");
 }
@@ -801,6 +1189,30 @@ fn shot() {
         "\n=== RESTORE (100x24, long seed) ===\n{}",
         draw(&restore, 100, 24)
     );
+}
+
+#[test]
+fn the_passphrase_field_only_appears_where_it_works() {
+    // A build without CryptoNight cannot compute the offset, so offering
+    // the field would produce a different wallet from the same words.
+    // The label, not the hint: the hint says "passphrase" either way.
+    fn has_field(out: &str) -> bool {
+        out.lines()
+            .any(|l| l.replace('│', "").trim_start().starts_with("passphrase"))
+    }
+    let want = cfg!(feature = "seed-passphrase");
+    let mut app = App::new();
+    app.form_open = true;
+    let create = draw(&app, 100, 24);
+    assert_eq!(has_field(&create), want, "create:\n{create}");
+    app.unlock_mode = crate::tui::UnlockMode::Restore;
+    let restore = draw(&app, 100, 24);
+    assert_eq!(has_field(&restore), want, "restore:\n{restore}");
+    // Open never asks for one: the file password is the only secret
+    // between a locked wallet and its keys.
+    app.unlock_mode = crate::tui::UnlockMode::Open;
+    let open = draw(&app, 100, 24);
+    assert!(!has_field(&open), "open:\n{open}");
 }
 
 /// Key routing: the same entry point the event loop uses, so a shortcut
@@ -1181,14 +1593,20 @@ fn theme_picker_lists_every_theme_and_marks_the_current_one() {
     app.open_theme_picker();
     let text = draw(&app, 100, 30);
     for name in crate::theme::names() {
-        assert!(text.contains(name), "{name} is missing from the picker:\n{text}");
+        assert!(
+            text.contains(name),
+            "{name} is missing from the picker:\n{text}"
+        );
     }
     let marked: Vec<&str> = text
         .lines()
         .filter(|l| l.contains(crate::theme::SEL))
         .collect();
     assert_eq!(marked.len(), 1, "one cursor row:\n{text}");
-    assert!(marked[0].contains("ember"), "cursor on the live theme: {text}");
+    assert!(
+        marked[0].contains("ember"),
+        "cursor on the live theme: {text}"
+    );
     crate::theme::set(was);
 }
 

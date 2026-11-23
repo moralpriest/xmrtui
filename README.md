@@ -56,6 +56,28 @@ sidecar process over RPC instead of linking it. Same functionality, the
 licence boundary stays intact. Decide that before distributing binaries,
 because it is not reversible for anyone who already has one.
 
+## Seed passphrases
+
+A Monero wallet can be created with a seed passphrase (wallet2 calls it
+the seed offset): the same 25 words then encode a different spend key,
+so the words on their own restore a different, empty wallet. xmrtui
+handles them behind a feature, because the offset is a CryptoNight v0
+hash:
+
+```bash
+cargo build --release -p xmrtui-tui --features seed-passphrase
+```
+
+With the feature the create and restore forms grow a masked `passphrase`
+field, and a wallet created with one says so on the backup screen — the
+words alone are not the backup then. Without it the field is absent, and
+core refuses a passphrase rather than silently deriving a wallet from
+words it cannot decode.
+
+The feature links Monero's own C through `cryptonight-rs`, so that build
+needs a C compiler and an x86_64 CPU with AES-NI. The default build stays
+Rust-only and portable.
+
 Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; embedded node data in
 `~/.xmrtui/cuprate/<network>`.
 
@@ -177,13 +199,95 @@ buffer needed fails as a test instead of as a mistyped address.
 
 ## Slash commands
 
-Typing `/` lists them. The two that change wallet state beyond a pane:
-`/save` writes the wallet now (the scan checkpoints on its own every
-`SAVE_EVERY` and 2,000 blocks), and `/rescan <height>` moves the scan
-cursor back to that height and reads forward again. Outputs found
+Typing `/` lists them. The commands that change wallet state beyond a
+pane: `/save` writes the wallet now (the scan checkpoints on its own every
+`SAVE_EVERY` and 2,000 blocks), `/rescan <height>` moves the scan
+cursor back to that height and reads forward again, and `/note [text]`
+writes a memo onto the selected transaction. Outputs found
 before are kept — ingest de-duplicates — so a rescan costs time, not a
 balance. A batch already fetched when the rescan lands is dropped
 instead of being applied to the new cursor.
+
+A note is stored in the wallet file keyed by transaction hash, not by
+row: a rescan or a reopened wallet finds it again, and it never stands in
+for the wallet's own label. `/note` with no text clears it; the detail
+screen shows it under the label, wrapped.
+
+`/find [text]` narrows the activity list to rows whose hash, label,
+address, height, amount or note contains the text. The card then reads
+`3 of 40` so a filter never looks like a lost history, and esc — or a
+bare `/find` — puts the whole list back. The filter is a view, not a
+change to the wallet.
+
+`/export [path]` writes that list as CSV for accounting: direction,
+amount, fee, height, RFC 3339 UTC time, txid, address and note. A bare
+`/export` writes `~/.xmrtui/exports/history-<unix>.csv`, mode 0600, and
+an existing path is refused rather than replaced. Fields are quoted only
+when RFC 4180 requires it; a fee or a time the wallet does not know is an
+empty field, never a zero.
+
+`/set fiat usd|eur|off` puts `1 XMR ≈ $123.40` in the title bar, right
+aligned. It is off until asked for, and `off` makes no request at all: a
+price API learns who is asking. A quote older than 15 minutes says how
+old it is, and an unreachable API changes nothing — the last quote stays
+with its age rather than turning into an error.
+
+An address is 95 base58 characters, which nobody compares by eye, so the
+send pane echoes its first and last eight once it parses, and the copy
+toast repeats them. Both ends as text, not a hash: the other tool — or
+the payer reading their own screen — can compute the same eight without
+this program. A typo gets no fingerprint, because one would lend it the
+verification it does not have.
+
+`/fee [low|normal|elevated|priority]` picks what the next send pays for
+speed; a bare `/fee` steps through the four, and the send pane names the
+one in force. Enter on the send form does not guess: it builds the
+transaction without signing or publishing it, and the review shows the
+fee that build reported and the change it returns, separately. The fee
+is the size of a real transaction times the node's rate for that
+priority, so the number on the review is the number that gets paid —
+Enter signs the very transaction that was quoted. The choice is
+remembered in `~/.xmrtui/fee`, beside the theme, so it outlives the
+session. A send also keeps the fee it paid and its signed bytes; the
+transaction screen shows the fee and `c` copies the raw hex for a
+transaction this wallet built, the hash for anything else. `o` on that
+screen opens the hash in the explorer for the wallet's network (mainnet
+or stagenet) through `$BROWSER`, `xdg-open` or `open`; there is none for
+testnet, so the key says so rather than guess a URL. Confirmations count
+the block itself and read `unknown` when no tip has been read — an
+unread height is not zero confirmations.
+
+`^L` (or `/lock`) puts the keys away without quitting: the wallet is
+closed, and the unlock form comes back with the same file's name in it,
+asking for the password. The password is not kept — unlocking derives the
+keys again. Nothing needs remembering either, because the wallet locks
+itself after five idle minutes, measured from the last keystroke, click or
+paste rather than from the last repaint. `/set lock <seconds>` moves that
+limit and `/set lock 0` turns it off. A lock saves what the scan applied
+(if the wallet is free at that instant), then clears the activity list,
+the send form and the log, so a screen left untouched shows no address and
+no balance.
+
+`/send +` opens the batch form: one row per recipient, `^A` adds a row,
+`^D` removes the selected one, and ↑↓ walk the rows. `/send amount
+address` stays the one-payee form. A batch is one transaction, so it has
+one fee and one change output; the review lists every recipient, the
+total they get, and the fee, and it says how many there are. Rows are
+refused rather than half-sent: nothing is built until every address parses
+and every amount is above zero, no address may appear twice, and change
+always returns to the wallet's main address.
+
+`/sweep <address>` empties the wallet: every unlocked output goes to one
+address, and the amount is solved by the wallet rather than typed, because
+it is whatever the inputs leave after the fee. The fee and the amount
+depend on each other, so the quote rebuilds until the two add up to the
+inputs to the piconero — there is no change to send back. The review says
+so in its heading, and shows the amount, the inputs and the fee; Enter
+signs the very build that was reviewed. `/sweep <address> below 0.01`
+sweeps only outputs up to that size, which is how dust gets consolidated.
+A sweep is refused while the wallet is still backfilling (an output the
+scan has not reached would be missing from the input set), and to the
+wallet's own address (the change output already does that for free).
 
 Every screen renders as text, no terminal required:
 

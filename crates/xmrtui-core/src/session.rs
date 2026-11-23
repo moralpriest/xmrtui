@@ -266,8 +266,14 @@ impl Session {
         if self.tip == 0 {
             self.refresh_tip().await?;
         }
-        let res =
-            wallet::build_and_send(&self.daemon, &mut self.wallet, &addr, amount, self.tip).await?;
+        let res = wallet::build_and_send(
+            &self.daemon,
+            &mut self.wallet,
+            &[(addr, amount)],
+            self.tip,
+            wallet::FeeLevel::Normal.priority(),
+        )
+        .await?;
         wallet::save(&self.wallet)?;
         Ok(res)
     }

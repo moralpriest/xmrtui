@@ -28,7 +28,12 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "send",
-        desc: "pay someone — /send [amount] [address]",
+        desc: "pay someone — /send [amount] [address], /send + for several",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "sweep",
+        desc: "empty the wallet to one address — /sweep <address> [below <xmr>]",
         locked_ok: false,
     },
     MenuItem {
@@ -58,12 +63,37 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "set",
-        desc: "settings — /set key|markup|theme <value>",
+        desc: "settings — /set key|markup|theme|fiat|lock <value>",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "lock",
+        desc: "drop the keys, keep the wallet file — ⌃L",
         locked_ok: false,
     },
     MenuItem {
         name: "sort",
         desc: "activity order — /sort [date|amount|address] [asc|desc]",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "fee",
+        desc: "fee priority — /fee [low|normal|elevated|priority]",
+        locked_ok: true,
+    },
+    MenuItem {
+        name: "note",
+        desc: "note on the selected transaction — /note [text]",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "find",
+        desc: "filter activity — /find [text] (bare clears)",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "export",
+        desc: "activity as CSV — /export [path]",
         locked_ok: false,
     },
     MenuItem {
@@ -97,7 +127,19 @@ pub enum Parsed {
     Send {
         amount: Option<String>,
         dest: Option<String>,
+        /// `/send +` opens the multi-recipient form instead of taking
+        /// arguments: a batch is not a command line.
+        multi: bool,
     },
+    /// `/sweep <address>` or `/sweep <address> below <xmr>`. The amount
+    /// is the wallet's, not the typist's: a sweep has none to give.
+    Sweep {
+        dest: String,
+        below: Option<String>,
+    },
+    /// A `/sweep` line of the wrong shape. Named rather than `None` so
+    /// the handler can show the usage instead of "unknown command".
+    SweepUsage,
     Receive {
         arg: Option<String>,
     },
@@ -122,7 +164,28 @@ pub enum Parsed {
         key: Option<String>,
         dir: Option<String>,
     },
+    /// `/fee [level]`. A level may be a word; a bare `/fee` steps to the
+    /// next one, which is the quickest way to see what the choices cost.
+    Fee {
+        arg: Option<String>,
+    },
+    /// `/note [text]`. The whole rest of the line is the note, spaces
+    /// included: prose is not an argument list.
+    Note {
+        text: String,
+    },
+    /// `/find [text]`. Also prose: a note is what people search for.
+    Find {
+        text: String,
+    },
+    /// `/export [path]`. A path can contain spaces, so it is prose too.
+    Export {
+        path: Option<String>,
+    },
     Copy,
+    /// `/lock`. Same as `^L`: drop the wallet and ask for the password
+    /// again.
+    Lock,
     Save,
     Rescan {
         height: Option<String>,
@@ -166,11 +229,31 @@ pub fn parse(input: &str) -> Option<Parsed> {
     let cmd = parts.next()?;
     let args: Vec<&str> = parts.collect();
     let arg = |i: usize| args.get(i).map(|s| s.to_string());
+    // Everything after the command word, spacing intact: `/note` is the
+    // only command whose argument is prose.
+    let rest = body.get(cmd.len()..).unwrap_or("").trim_start().to_string();
     match cmd {
+        "send" if args.len() == 1 && args[0] == "+" => Some(Parsed::Send {
+            amount: None,
+            dest: None,
+            multi: true,
+        }),
         "send" => Some(Parsed::Send {
             amount: arg(0),
             dest: arg(1),
+            multi: false,
         }),
+        "sweep" => match args.as_slice() {
+            [dest] => Some(Parsed::Sweep {
+                dest: dest.to_string(),
+                below: None,
+            }),
+            [dest, "below", xmr] => Some(Parsed::Sweep {
+                dest: dest.to_string(),
+                below: Some(xmr.to_string()),
+            }),
+            _ => Some(Parsed::SweepUsage),
+        },
         "receive" => Some(Parsed::Receive { arg: arg(0) }),
         "swap" => Some(Parsed::Swap),
         "connect" | "node" => Some(Parsed::Connect { arg: arg(0) }),
@@ -188,7 +271,14 @@ pub fn parse(input: &str) -> Option<Parsed> {
             }),
             (k, d) => Some(Parsed::Sort { key: k, dir: d }),
         },
+        "fee" => Some(Parsed::Fee { arg: arg(0) }),
+        "note" => Some(Parsed::Note { text: rest }),
+        "find" => Some(Parsed::Find { text: rest }),
+        "export" => Some(Parsed::Export {
+            path: if rest.is_empty() { None } else { Some(rest) },
+        }),
         "copy" => Some(Parsed::Copy),
+        "lock" => Some(Parsed::Lock),
         "save" => Some(Parsed::Save),
         "rescan" => Some(Parsed::Rescan { height: arg(0) }),
         "create" => Some(Parsed::UnlockMode(UnlockModeCmd::Create, None)),
@@ -232,6 +322,37 @@ mod tests {
         ));
     }
 
+    /// A sweep takes an address and, optionally, a dust bound — nothing
+    /// else, because the amount is the wallet's to decide.
+    #[test]
+    fn a_sweep_is_an_address_and_an_optional_bound() {
+        match parse("/sweep 4AdUnd").unwrap() {
+            Parsed::Sweep { dest, below } => {
+                assert_eq!(dest, "4AdUnd");
+                assert_eq!(below, None);
+            }
+            _ => panic!("/sweep"),
+        }
+        match parse("/sweep 4AdUnd below 0.01").unwrap() {
+            Parsed::Sweep { dest, below } => {
+                assert_eq!(dest, "4AdUnd");
+                assert_eq!(below.as_deref(), Some("0.01"));
+            }
+            _ => panic!("/sweep below"),
+        }
+        // Anything else is the usage line, not a sweep with a word
+        // silently dropped.
+        assert!(matches!(parse("/sweep"), Some(Parsed::SweepUsage)));
+        assert!(matches!(
+            parse("/sweep 4AdUnd 0.01"),
+            Some(Parsed::SweepUsage)
+        ));
+        assert!(matches!(
+            parse("/sweep 4AdUnd above 0.01"),
+            Some(Parsed::SweepUsage)
+        ));
+    }
+
     #[test]
     fn sort_args_may_be_omitted() {
         match parse("/sort").unwrap() {
@@ -259,6 +380,62 @@ mod tests {
     }
 
     #[test]
+    fn a_note_is_prose_not_an_argument_list() {
+        match parse("/note rent for march").unwrap() {
+            Parsed::Note { text } => assert_eq!(text, "rent for march"),
+            _ => panic!("/note"),
+        }
+        // A bare `/note` is the clear command, not a parse failure.
+        match parse("/note").unwrap() {
+            Parsed::Note { text } => assert!(text.is_empty()),
+            _ => panic!("bare /note"),
+        }
+        // The command word is not repeated inside the note.
+        match parse("/note  two  spaces ").unwrap() {
+            Parsed::Note { text } => assert_eq!(text, "two  spaces"),
+            _ => panic!("/note spacing"),
+        }
+    }
+
+    #[test]
+    fn find_takes_prose_and_a_bare_one_clears() {
+        match parse("/find rent march").unwrap() {
+            Parsed::Find { text } => assert_eq!(text, "rent march"),
+            _ => panic!("/find"),
+        }
+        match parse("/find").unwrap() {
+            Parsed::Find { text } => assert!(text.is_empty()),
+            _ => panic!("bare /find"),
+        }
+    }
+
+    /// A path may have spaces, so `/export` takes the rest of the line;
+    /// a bare one asks for the default name.
+    #[test]
+    fn export_takes_a_path_with_spaces() {
+        match parse("/export").unwrap() {
+            Parsed::Export { path } => assert_eq!(path, None),
+            _ => panic!("bare /export"),
+        }
+        match parse("/export ~/tax 2024.csv").unwrap() {
+            Parsed::Export { path } => assert_eq!(path.as_deref(), Some("~/tax 2024.csv")),
+            _ => panic!("/export path"),
+        }
+    }
+
+    #[test]
+    fn fee_takes_an_optional_arg() {
+        match parse("/fee").unwrap() {
+            Parsed::Fee { arg } => assert_eq!(arg, None),
+            _ => panic!("bare /fee"),
+        }
+        match parse("/fee elevated").unwrap() {
+            Parsed::Fee { arg } => assert_eq!(arg.as_deref(), Some("elevated")),
+            _ => panic!("/fee elevated"),
+        }
+    }
+
+    #[test]
     fn receive_takes_an_optional_arg() {
         match parse("/receive").unwrap() {
             Parsed::Receive { arg } => assert_eq!(arg, None),
@@ -273,11 +450,29 @@ mod tests {
     #[test]
     fn parse_args() {
         match parse("/send 0.5 4AGJ").unwrap() {
-            Parsed::Send { amount, dest } => {
+            Parsed::Send {
+                amount,
+                dest,
+                multi,
+            } => {
                 assert_eq!(amount.as_deref(), Some("0.5"));
                 assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert!(!multi, "one recipient is the plain form");
             }
             _ => panic!(),
+        }
+        // `/send +` is the only way into the batch form: a `+` cannot be
+        // an amount or an address, so it is unambiguous.
+        match parse("/send +").unwrap() {
+            Parsed::Send {
+                amount,
+                dest,
+                multi,
+            } => {
+                assert!(multi);
+                assert!(amount.is_none() && dest.is_none());
+            }
+            _ => panic!("bare +"),
         }
         assert!(parse("send").is_none());
         assert!(parse("/nope").is_none());
