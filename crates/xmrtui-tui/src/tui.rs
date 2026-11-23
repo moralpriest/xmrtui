@@ -3492,7 +3492,7 @@ impl App {
 /// Two key/description pairs per row — a help table reads faster than a
 /// single long list.
 const HELP: &[(&str, &str, &str, &str)] = &[
-    ("1-5", "switch pane", "/", "command palette"),
+    ("/", "commands and panes", "?", "same palette"),
     ("tab", "next field", "shift-tab", "previous field"),
     ("↑↓", "move selection", "pgup/pgdn", "page"),
     ("enter", "act on selection", "c", "copy address / hash"),

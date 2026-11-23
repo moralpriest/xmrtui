@@ -6,6 +6,11 @@ wallet to an AI agent.
 Two front ends over one core: `xmrtui` (TUI) and `xmrtui-mcp` (stdio MCP
 server). Neither owns any wallet logic — `xmrtui-core` does.
 
+The detailed reference — key derivation and seed passphrases, the exact
+wallet file layout, locking, scanning, sends and sweeps, activity notes
+and export, swaps, the command and key tables, the MCP tools, and the
+security model — is in [`docs/wallet.md`](docs/wallet.md).
+
 ## Layout
 
 ```
