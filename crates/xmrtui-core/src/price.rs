@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use crate::wallet::PICO;
+
 /// How old a quote may be before the label says so. A rate that silently
 /// freezes is a rate that gets treated as live.
 pub const STALE_AFTER: u64 = 15 * 60;
@@ -36,6 +38,38 @@ impl Price {
         }
         s
     }
+
+    /// What a whole balance is worth at this rate: `≈ $1,234.56`, with
+    /// the same age marker as [`Price::label`] once the quote is stale —
+    /// a balance priced with an hour-old rate is a guess, and the number
+    /// alone does not say so.
+    pub fn amount_label(&self, pico: u64, now: u64) -> String {
+        let xmr = pico as f64 / PICO as f64;
+        let mut s = format!("≈ {}{}", symbol(&self.currency), money(self.per_xmr * xmr));
+        let age = now.saturating_sub(self.at);
+        if age >= STALE_AFTER {
+            s.push_str(&format!(" ({})", age_text(age)));
+        }
+        s
+    }
+}
+
+/// Two decimals, grouped by thousands. `{:.2}` alone turns a five-figure
+/// balance into an unreadable run of digits, and a balance is read at a
+/// glance or not at all.
+fn money(v: f64) -> String {
+    let s = format!("{:.2}", v);
+    let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
+    let mut out = String::with_capacity(s.len() + int.len() / 3);
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out.push('.');
+    out.push_str(frac);
+    out
 }
 
 /// The symbol for a currency this app knows. Restricted on purpose: a
@@ -64,6 +98,10 @@ pub async fn rate(currency: &str) -> Result<f64, String> {
         "https://api.coingecko.com/api/v3/simple/price?ids=monero&vs_currencies={currency}"
     );
     let client = reqwest::Client::builder()
+        // CoinGecko answers 403 to a request that carries no User-Agent,
+        // and reqwest sends none by default. Without this the poll fails
+        // silently on every round, which looks exactly like a dead API.
+        .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| format!("price client: {e}"))?;
@@ -138,5 +176,26 @@ mod tests {
             .label(2 * 86_400),
             "1 XMR ≈ €110.20 (2d)"
         );
+    }
+
+    /// The hero balance is priced at the same rate as the title, so the
+    /// two can never disagree; and both say when the rate is old.
+    #[test]
+    fn a_balance_is_worth_what_the_rate_says() {
+        let p = Price {
+            currency: "usd".to_string(),
+            per_xmr: 100.0,
+            at: 1_000,
+        };
+        assert_eq!(p.amount_label(PICO, 1_000), "≈ $100.00");
+        assert_eq!(p.amount_label(0, 1_000), "≈ $0.00");
+        // 12.345678 XMR at $100 is $1,234.56, grouped and rounded once.
+        assert_eq!(p.amount_label(12_345_678_000_000, 1_000), "≈ $1,234.57");
+        assert_eq!(p.amount_label(PICO, 1_000 + STALE_AFTER), "≈ $100.00 (15m)");
+        assert_eq!(money(0.0), "0.00");
+        // Grouping runs after rounding, so a carry across the boundary
+        // still gets its comma.
+        assert_eq!(money(999.999), "1,000.00");
+        assert_eq!(money(1_000_000.0), "1,000,000.00");
     }
 }

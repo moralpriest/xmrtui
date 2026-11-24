@@ -107,6 +107,7 @@ fn unlocked() -> App {
         known: 0,
         history_total: 2,
         fiat: None,
+        fiat_balance: None,
     };
     app.daemon.url = "http://node.sethforprivacy.com:18089".to_string();
     app.daemon.height = 2_845_102;
@@ -301,6 +302,27 @@ fn balance_pane_shows_money_address_and_activity() {
     assert!(out.contains("▲"), "in glyph:\n{out}");
     assert!(out.contains("▼"), "out glyph:\n{out}");
     assert!(out.contains("11-14 22:13"), "dated row:\n{out}");
+}
+
+/// With a rate known, the hero says what the balance is worth, under the
+/// XMR figure rather than instead of it: the fiat number is a reading and
+/// never the amount that will be sent.
+#[test]
+fn the_hero_prices_the_balance_when_a_rate_is_known() {
+    let mut app = unlocked();
+    let out = draw(&app, 100, 40);
+    assert!(!out.contains("≈ $"), "no rate, no worth:\n{out}");
+
+    app.view.fiat_balance = Some("≈ $1,787.27".to_string());
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("14.4831 XMR"), "XMR stays:\n{out}");
+    assert!(out.contains("≈ $1,787.27"), "worth below it:\n{out}");
+    // The hero grew by a line, not the whole card: the title still ends
+    // on the chain facts.
+    assert!(
+        out.lines().next().unwrap().contains("tip 2,845,102"),
+        "chrome intact:\n{out}"
+    );
 }
 
 /// The balance is one number, but the money sits on separate addresses:

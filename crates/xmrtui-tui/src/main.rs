@@ -99,8 +99,8 @@ pub struct Shared {
     /// name: the unlock form reopens this one without making anyone
     /// remember which of their wallets they had up.
     pub pending_file: Option<PathBuf>,
-    /// The fiat currency asked for, or `None` for off. Off by default and
-    /// on purpose: a price API learns who asks, so the request is opt-in.
+    /// The fiat currency to quote, or `None` when turned off. `usd`
+    /// unless a saved choice says otherwise.
     pub fiat: Option<String>,
     /// The last quote, with the currency it is in and when it arrived.
     /// Kept through a failed poll so an outage dims to an age, not a gap.
@@ -282,7 +282,7 @@ fn main() -> io::Result<()> {
     let mut app = App::new();
     // A priority picked last session is the one this one starts at.
     app.fee_level = load_fee_level();
-    // Same for the fiat currency: none unless someone asked for one.
+    // The title bar quotes in USD unless a saved choice says otherwise.
     ctx.shared.lock().unwrap().fiat = load_fiat();
     // Terminal query must run before raw mode / alternate screen.
     let (logo, logo_sm, gfx) = init_logo();
@@ -407,7 +407,8 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     app.view.tip_seen = sh.tip_seen;
     // Formatting lives here: the title row should not need to know what a
     // currency is, and a quote's age is only meaningful at draw time.
-    app.view.fiat = sh.price.as_ref().map(|p| p.label(unix_now()));
+    let price = sh.price.clone();
+    app.view.fiat = price.as_ref().map(|p| p.label(unix_now()));
     let tip_fresh = app.tip_fresh();
     app.daemon.tip_stale = app.view.tip > 0 && !tip_fresh;
     app.swap.rate = sh.swap_rate.clone();
@@ -447,6 +448,13 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                 .unwrap_or_default();
             app.view.balance = w.balance();
             app.view.unlocked = w.unlocked_balance(app.view.tip);
+            // Priced from the same quote as the title, so the hero and the
+            // chrome cannot quote different rates. Zero stays blank: the
+            // XMR zero above is the whole truth about an empty wallet.
+            app.view.fiat_balance = price
+                .as_ref()
+                .filter(|_| app.view.balance > 0)
+                .map(|p| p.amount_label(app.view.balance, unix_now()));
             // Percent is of the region being scanned: the near-tip pass
             // is 1% of the chain, so a whole-chain percent would sit at
             // 0% for its entire run.
@@ -1061,10 +1069,46 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             }
         },
         cmd::Parsed::Fee { arg } => set_fee_level(ctx, app, arg.as_deref()),
+        // Settings are preferences, not wallet state: the welcome screen is
+        // exactly where someone decides what the app should quote.
+        cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
         cmd::Parsed::Quit => return true,
         _ => app.note(Severity::Err, "that needs an open wallet"),
     }
     false
+}
+
+/// `/set <key> <value>`. Split out of the two command handlers because
+/// none of these need keys — `/set fiat usd` on the welcome screen has to
+/// work, or the price can only be turned on after the wallet is open.
+fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
+    match key {
+        "key" => {
+            app.swap.trocador_key = value.to_string();
+            toast(ctx, "trocador key set");
+        }
+        "markup" => {
+            app.swap.markup = value.to_string();
+            toast(ctx, "markup set (0/1/1.65/3, empty = share)");
+        }
+        "theme" => theme_cmd(ctx, app, Some(value.to_string())),
+        "fiat" => fiat_cmd(ctx, value),
+        "lock" => match value.trim().parse::<u64>() {
+            Ok(0) => {
+                app.lock_after = Duration::ZERO;
+                toast(ctx, "auto-lock off — keys stay open until ⌃L");
+            }
+            Ok(secs) => {
+                app.lock_after = Duration::from_secs(secs);
+                // The clock starts now, not at the last key: the command
+                // itself is input.
+                app.last_input = Instant::now();
+                toast(ctx, format!("auto-lock after {secs}s idle"));
+            }
+            Err(_) => toast_err(ctx, "usage: /set lock <seconds, 0 = off>"),
+        },
+        _ => toast_err(ctx, "usage: /set key|markup|theme|fiat|lock <value>"),
+    }
 }
 
 /// `/fee [level]`: the priority the next quote and send are built at. It
@@ -1225,35 +1269,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         },
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
-        cmd::Parsed::Set { key, value } => match key.as_str() {
-            "key" => {
-                app.swap.trocador_key = value;
-                toast(ctx, "trocador key set");
-            }
-            "markup" => {
-                app.swap.markup = value;
-                toast(ctx, "markup set (0/1/1.65/3, empty = share)");
-            }
-            "theme" => theme_cmd(ctx, app, Some(value)),
-            "fiat" => fiat_cmd(ctx, &value),
-            "lock" => {
-                match value.trim().parse::<u64>() {
-                    Ok(0) => {
-                        app.lock_after = Duration::ZERO;
-                        toast(ctx, "auto-lock off — keys stay open until ⌃L");
-                    }
-                    Ok(secs) => {
-                        app.lock_after = Duration::from_secs(secs);
-                        // The clock starts now, not at the last key: the
-                        // command itself is input.
-                        app.last_input = Instant::now();
-                        toast(ctx, format!("auto-lock after {secs}s idle"));
-                    }
-                    Err(_) => toast_err(ctx, "usage: /set lock <seconds, 0 = off>"),
-                }
-            }
-            _ => toast_err(ctx, "usage: /set key|markup|theme|fiat|lock <value>"),
-        },
+        cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
         cmd::Parsed::Sort { key, dir } => {
             let key = match key.as_deref() {
                 Some(k) => match tui::HistSort::from_arg(k) {
@@ -1353,12 +1369,14 @@ fn fiat_path() -> std::path::PathBuf {
     std::path::PathBuf::from(home).join(".xmrtui").join("fiat")
 }
 
-/// The currency chosen last time: `off`, a missing file and an unknown
-/// word all mean no poll. The API learns who asks, so silence is the
-/// default rather than a mode someone has to turn off.
+/// The currency chosen last time. A first run quotes USD: a price in the
+/// title is the default view, and `/set fiat off` is how someone opts
+/// out of the request — `off` and an unknown word both read as no poll.
 fn load_fiat() -> Option<String> {
-    let name = std::fs::read_to_string(fiat_path()).ok()?;
-    price::currency(name.trim()).map(str::to_string)
+    match std::fs::read_to_string(fiat_path()) {
+        Ok(name) => price::currency(name.trim()).map(str::to_string),
+        Err(_) => Some("usd".to_string()),
+    }
 }
 
 fn unix_now() -> u64 {

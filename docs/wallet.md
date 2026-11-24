@@ -336,14 +336,22 @@ confirmations.
 
 ## Price display
 
-`/set fiat usd|eur|off` puts `1 XMR ≈ $123.40` in the title bar. It is
-off until asked for: a price API learns who is asking, so silence is the
-default rather than a mode to disable.
+`/set fiat usd|eur|off` puts `1 XMR ≈ $123.40` in the title bar, and
+the same rate under the hero balance (`14.4831 XMR` over `≈ $1,787.27`).
+The two are priced from one quote, so they cannot disagree. A zero
+balance gets no worth line: `0 XMR` already says it. USD is the default;
+`/set fiat off` stops the requests entirely, since a price API learns who
+is asking. The setting is a preference, so it also works on the welcome
+screen before a wallet is open, and it is remembered in `~/.xmrtui/fiat`
+(`off` included) across restarts.
 
-The quote comes from CoinGecko every five minutes. If the API cannot be
+The quote comes from CoinGecko every five minutes, and once immediately
+when the setting changes rather than at the next round. If the API cannot be
 reached nothing changes — the last quote stays, and once it is older than
-15 minutes the label says how old it is. A price is a display figure; it
-is never used to size a send, and a wrong one cannot move funds.
+15 minutes both labels say how old it is — a balance priced with an
+hour-old rate is a guess, and the number alone does not admit it. A price
+is a display figure; it is never used to size a send, and a wrong one
+cannot move funds.
 
 ## Swaps
 

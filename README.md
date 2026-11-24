@@ -232,10 +232,13 @@ when RFC 4180 requires it; a fee or a time the wallet does not know is an
 empty field, never a zero.
 
 `/set fiat usd|eur|off` puts `1 XMR ≈ $123.40` in the title bar, right
-aligned. It is off until asked for, and `off` makes no request at all: a
-price API learns who is asking. A quote older than 15 minutes says how
-old it is, and an unreachable API changes nothing — the last quote stays
-with its age rather than turning into an error.
+aligned, and prices the hero balance too: under `14.4831 XMR` the same
+rate reads `≈ $1,787.27`. It quotes USD by default; `off` makes no
+request at all, since a price API learns who is asking. The command
+works on the welcome screen too, before a wallet is open. A quote older
+than 15 minutes says how old it is, on both labels, and an unreachable
+API changes nothing — the last quote stays with its age rather than
+turning into an error. Neither number is ever used to size a send.
 
 An address is 95 base58 characters, which nobody compares by eye, so the
 send pane echoes its first and last eight once it parses, and the copy

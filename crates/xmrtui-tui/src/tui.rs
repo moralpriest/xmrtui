@@ -143,6 +143,10 @@ pub struct WalletView {
     /// `1 XMR ≈ $123.40`, already formatted. Display only: a fiat number
     /// never sizes a send, so it is a string here rather than money.
     pub fiat: Option<String>,
+    /// The same rate applied to `balance`, `≈ $1,234.56`, already
+    /// formatted. `None` when the price is off or the balance is zero,
+    /// so the hero does not stack a second meaningless `≈ $0.00`.
+    pub fiat_balance: Option<String>,
 }
 
 /// What the activity list is ordered by. Display only: the wallet's own
@@ -2031,6 +2035,9 @@ impl App {
             Line::from(Span::styled("Available balance", theme::muted())),
             Line::from(balance_spans(&format_xmr_short(v.balance))),
         ];
+        if let Some(worth) = &v.fiat_balance {
+            lines.push(Line::from(Span::styled(worth.clone(), theme::muted())));
+        }
         let mut sub = vec![
             Span::styled("unlocked ", theme::muted()),
             Span::styled(
