@@ -10,6 +10,16 @@ use serde_json::Value;
 
 pub const FEE_NOTE: &str = "Note: this app earns a referral fee on swaps.";
 
+/// The partner key compiled into this build, or empty when the build had
+/// none. Baked at compile time on purpose: a released binary must not be
+/// repointable at another account's referral earnings, and the key is
+/// read by anyone who runs `strings` on it — so it ships with the build,
+/// not with a config file. Build with `TROCADOR_API_KEY=... cargo build`.
+pub const BUILT_IN_KEY: &str = match option_env!("TROCADOR_API_KEY") {
+    Some(k) => k,
+    None => "",
+};
+
 /// Network each ticker trades on. Anything not listed rides its own
 /// mainnet, which is what the aggregator expects for the long tail.
 /// Shared by the TUI and the MCP server so the two can never disagree

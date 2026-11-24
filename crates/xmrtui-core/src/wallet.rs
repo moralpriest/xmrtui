@@ -793,13 +793,26 @@ pub struct AddressBalance {
 }
 
 impl AddressBalance {
-    /// `1/12`, or `main`. The word, not `0/0`: the main address is the
-    /// one the wallet calls main everywhere else.
+    /// `sub 3`, `1/12`, or `main` — see [`sub_label`].
     pub fn label(&self) -> String {
-        match self.subaddress {
-            Some((a, m)) => format!("{a}/{m}"),
-            None => "main".to_string(),
-        }
+        sub_label(self.subaddress)
+    }
+}
+
+/// Name an address the way the screens do: `main`, `sub 3`, or `1/12`.
+///
+/// Account 0 is the only account this app hands addresses out from, so
+/// its prefix is dropped rather than printed as `0/3`: the leading zero
+/// reads like a version number and says nothing the pane has not already
+/// said. The index itself is kept, because it is the same number
+/// `monero-wallet-cli` prints and the one a receipt can be matched
+/// against. Another account keeps the `account/index` form — there the
+/// prefix is the only thing that distinguishes it.
+pub fn sub_label(subaddress: Option<(u32, u32)>) -> String {
+    match subaddress {
+        None | Some((0, 0)) => "main".to_string(),
+        Some((0, m)) => format!("sub {m}"),
+        Some((a, m)) => format!("{a}/{m}"),
     }
 }
 
@@ -3151,6 +3164,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn address_labels_drop_account_zero_but_keep_its_index() {
+        assert_eq!(sub_label(None), "main");
+        assert_eq!(sub_label(Some((0, 0))), "main");
+        assert_eq!(sub_label(Some((0, 3))), "sub 3");
+        // Another account needs the prefix: that is the one thing that
+        // tells it apart from an account-0 address with the same index.
+        assert_eq!(sub_label(Some((1, 3))), "1/3");
+    }
 
     #[test]
     fn holdings_fold_by_address_biggest_first() {

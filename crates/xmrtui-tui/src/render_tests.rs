@@ -333,7 +333,7 @@ fn receive_pane_lists_what_each_address_holds() {
     app.set_pane(Pane::Receive);
     let out = draw(&app, 100, 40);
     assert!(out.contains("holdings"), "holdings heading:\n{out}");
-    assert!(out.contains("0/12"), "subaddress row:\n{out}");
+    assert!(out.contains("sub 12"), "subaddress row:\n{out}");
     assert!(out.contains("2 XMR"), "its balance:\n{out}");
     assert!(out.contains("main"), "main row:\n{out}");
     assert!(out.contains("12.4831 XMR"), "main balance:\n{out}");
@@ -345,7 +345,7 @@ fn receive_pane_lists_what_each_address_holds() {
     }];
     let out = draw(&app, 100, 40);
     assert!(out.contains("holdings"), "heading stays:\n{out}");
-    assert!(!out.contains("0/"), "no subaddress rows:\n{out}");
+    assert!(!out.contains("sub "), "no subaddress rows:\n{out}");
 
     // Nothing at all still says so instead of showing an empty box.
     app.view.holdings.clear();
@@ -371,7 +371,7 @@ fn receive_pane_offers_the_subaddress_being_handed_out() {
     // Newest by default: reopening the app must offer the address last
     // handed out, or the next payer is given the wrong one.
     let out = draw(&app, 100, 40);
-    assert!(out.contains("0/2"), "subaddress label:\n{out}");
+    assert!(out.contains("sub 2"), "subaddress label:\n{out}");
     assert!(out.contains(&sub[..12]), "its address:\n{out}");
     assert!(
         !out.contains(&app.view.address[..12]),
@@ -437,7 +437,7 @@ fn receive_pane_reaches_addresses_that_predate_the_app() {
     assert_eq!(app.view.known, 3, "but 0/3 exists on chain");
     assert_eq!(
         app.receive_label(),
-        "0/3",
+        "sub 3",
         "newest first:\n{}",
         draw(&app, 100, 40)
     );
@@ -447,7 +447,7 @@ fn receive_pane_reaches_addresses_that_predate_the_app() {
     // Walk down through the ones the chain knows to the main address.
     app.nav(-1);
     refresh_view(&shared, &mut app);
-    assert_eq!(app.receive_label(), "0/2");
+    assert_eq!(app.receive_label(), "sub 2");
     out = draw(&app, 100, 40);
     assert!(out.contains(&app.view.receive_address[..12]), "{out}");
     assert!(out.contains("2 of 3 addresses"), "{out}");
@@ -1022,7 +1022,7 @@ fn history_rows_carry_a_date_and_name_their_address() {
     // The subaddress receipt: tagged, and dated from the block header.
     let row = out
         .lines()
-        .find(|l| l.contains("0/12"))
+        .find(|l| l.contains("sub 12"))
         .unwrap_or_else(|| panic!("subaddress row:\n{out}"));
     assert!(row.contains("11-14 22:13"), "date on the row:\n{out}");
     // A payment that arrived on the main address says `main`. Leaving it
@@ -1071,7 +1071,7 @@ fn activity_and_detail_name_the_subaddress() {
     app.view.history[0].subaddress = Some((0, 12));
     let out = draw(&app, 110, 30);
     assert!(out.contains("address"), "address column:\n{out}");
-    assert!(out.contains("0/12"), "tagged receive:\n{out}");
+    assert!(out.contains("sub 12"), "tagged receive:\n{out}");
 
     app.view.selected_address = Some(SUB_ADDR.to_string());
     app.show_tx = true;
@@ -1081,7 +1081,7 @@ fn activity_and_detail_name_the_subaddress() {
     assert!(out.contains("to"), "to row:\n{out}");
     assert!(out.contains("from"), "from row:\n{out}");
     assert!(out.contains("not on chain"), "sender is unknowable:\n{out}");
-    assert!(out.contains("0/12"), "detail value:\n{out}");
+    assert!(out.contains("sub 12"), "detail value:\n{out}");
     // The whole address, in copyable pieces, not just the index.
     assert!(out.contains(&SUB_ADDR[..40]), "full address:\n{out}");
 
@@ -1096,7 +1096,7 @@ fn activity_and_detail_name_the_subaddress() {
     app.view.history[0].subaddress = None;
     app.show_tx = false;
     let out = draw(&app, 110, 30);
-    assert!(!out.contains("0/12"), "no tag for main rows:\n{out}");
+    assert!(!out.contains("sub 12"), "no tag for main rows:\n{out}");
 }
 
 #[test]

@@ -312,7 +312,7 @@ balance and go to the main address.
 ## Activity
 
 The list holds one row per payment in or out: direction, amount, height,
-UTC date, confirmations against the last known tip, and `0/n` for a
+UTC date, confirmations against the last known tip, and `sub n` for a
 subaddress payment. Confirmation counts include the block itself, and
 read `unknown` when no tip has been read — an unread height is not zero
 confirmations.
@@ -376,9 +376,15 @@ The app earns a referral fee on swaps, disclosed in the pane: either a
 `markup` of 0, 1, 1.65 or 3 percent (Trocador's partner commission), or
 no markup, where Trocador shares half its own commission.
 
-Swaps need a Trocador partner key: `/set key <key>` in the TUI,
-`TROCADOR_API_KEY` for MCP. Without one, quote and create both refuse
-with that reason. There is no status poll yet: the sequence is quote →
+The TUI's Trocador key is compiled in rather than configured: build with
+`TROCADOR_API_KEY=<key> cargo build --release` and the binary carries it.
+`/set key` refuses on purpose, so a running app cannot be repointed at
+another account's referral earnings. The key is readable in the binary —
+that is what makes it unchangeable — so ship builds, not source, to
+people you would not give the key to. A build made without the variable
+has no key and says so instead of quoting. The MCP server still reads
+`TROCADOR_API_KEY` from its environment, because its client config is
+where that gets set. There is no status poll yet: the sequence is quote →
 create → send, then look at the provider's page.
 
 ## Daemons and networks
@@ -452,7 +458,7 @@ session only: locking clears it, because every line may name an address.
 | `/note [text]` | note on the selected payment (bare clears) |
 | `/find [text]` | filter activity (bare clears) |
 | `/export [path]` | activity as CSV |
-| `/set key\|markup\|theme\|fiat\|lock <value>` | settings (see below) |
+| `/set markup\|theme\|fiat\|lock <value>` | settings (see below) |
 | `/lock` | drop the keys, keep the file |
 | `/save` | write the wallet now |
 | `/rescan <height>` | re-read the chain from a height |
@@ -460,9 +466,10 @@ session only: locking clears it, because every line may name an address.
 | `/debug [clear]` | session event log |
 | `/exit` | save and leave |
 
-`/set` keys: `key` (Trocador partner key), `markup` (0/1/1.65/3, empty =
-revenue share), `theme`, `fiat` (`usd`/`eur`/`off`), `lock` (seconds idle,
-0 = off).
+`/set` keys: `markup` (0/1/1.65/3, empty = revenue share), `theme`, `fiat`
+(`usd`/`eur`/`off`), `lock` (seconds idle, 0 = off). There is no `key`:
+the Trocador key is fixed at build time (see Swaps), and `/set key`
+explains that instead of accepting one.
 
 ## The agent interface (MCP)
 
@@ -477,7 +484,7 @@ sees a command line anyone typed.
 | `XMRTUI_PASSWORD` | password inline (visible in `/proc/<pid>/environ`) |
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
-| `TROCADOR_API_KEY` | aggregator partner key |
+| `TROCADOR_API_KEY` | aggregator partner key (the TUI bakes it in at build time) |
 | `TROCADOR_MARKUP` | `0` \| `1` \| `1.65` \| `3` (empty = revenue share) |
 
 A missing wallet is not fatal: the server starts and each tool explains

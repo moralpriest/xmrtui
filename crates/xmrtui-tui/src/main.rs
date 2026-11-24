@@ -1083,9 +1083,15 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
 /// work, or the price can only be turned on after the wallet is open.
 fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
     match key {
+        // Fixed at build time: a key typed here would silently change who
+        // gets paid on every swap, so the command explains instead.
         "key" => {
-            app.swap.trocador_key = value.to_string();
-            toast(ctx, "trocador key set");
+            let why = if swap::BUILT_IN_KEY.is_empty() {
+                "this build has no trocador key — rebuild with TROCADOR_API_KEY set"
+            } else {
+                "the trocador key is fixed in this build and cannot be changed"
+            };
+            toast_err(ctx, why);
         }
         "markup" => {
             app.swap.markup = value.to_string();
@@ -1107,7 +1113,7 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             }
             Err(_) => toast_err(ctx, "usage: /set lock <seconds, 0 = off>"),
         },
-        _ => toast_err(ctx, "usage: /set key|markup|theme|fiat|lock <value>"),
+        _ => toast_err(ctx, "usage: /set markup|theme|fiat|lock <value>"),
     }
 }
 
@@ -2616,12 +2622,13 @@ fn issue_subaddress(ctx: &Ctx, app: &mut App) {
     let (account, minor) = w.new_subaddress();
     let widened = w.subaddress_lookahead != before;
     let addr = w.address_for(Some((account, minor))).unwrap_or_default();
+    let label = wallet::sub_label(Some((account, minor)));
     let msg = match save(&w) {
         Ok(()) if widened => {
-            format!("{account}/{minor} ready — re-reading the chain for the wider range")
+            format!("{label} ready — re-reading the chain for the wider range")
         }
-        Ok(()) => format!("{account}/{minor} ready to receive"),
-        Err(e) => format!("{account}/{minor} ready, but saving failed: {e}"),
+        Ok(()) => format!("{label} ready to receive"),
+        Err(e) => format!("{label} ready, but saving failed: {e}"),
     };
     app.receive_index = Some(minor);
     app.view.issued = w.issued_subaddresses();

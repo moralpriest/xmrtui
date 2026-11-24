@@ -33,7 +33,7 @@ use crate::{
 };
 use xmrtui_core::{
     nodes,
-    swap::{SwapState, FEE_NOTE},
+    swap::{SwapState, BUILT_IN_KEY, FEE_NOTE},
     wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
 };
 
@@ -245,13 +245,11 @@ pub struct HistoryRow {
 }
 
 impl HistoryRow {
-    /// `1/12`, or `main`: leaving the main address blank made a row that
-    /// arrived on it indistinguishable from one whose address was never
-    /// recorded.
+    /// `sub 3`, `1/12`, or `main`: leaving the main address blank made a
+    /// row that arrived on it indistinguishable from one whose address
+    /// was never recorded.
     pub fn sub_label(&self) -> String {
-        self.subaddress
-            .map(|(a, m)| format!("{a}/{m}"))
-            .unwrap_or_else(|| "main".to_string())
+        wallet::sub_label(self.subaddress)
     }
 }
 
@@ -712,6 +710,9 @@ impl App {
             swap: SwapState {
                 from: "btc".to_string(),
                 to: "xmr".to_string(),
+                // The build's key, never an empty field someone could
+                // forget to fill in before quoting.
+                trocador_key: BUILT_IN_KEY.to_string(),
                 ..Default::default()
             },
             node_url: String::new(),
@@ -1318,13 +1319,10 @@ impl App {
         }
     }
 
-    /// The same `main` / `0/3` label the activity list uses, so a payment
-    /// can be matched to the address that holds it.
+    /// The same `main` / `sub 3` label the activity list uses, so a
+    /// payment can be matched to the address that holds it.
     pub fn receive_label(&self) -> String {
-        match self.receive_shown() {
-            0 => "main".to_string(),
-            n => format!("0/{n}"),
-        }
+        wallet::sub_label(Some((0, self.receive_shown())))
     }
 
     // -- ordering --------------------------------------------------------
