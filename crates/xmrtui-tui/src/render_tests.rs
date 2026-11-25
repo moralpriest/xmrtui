@@ -955,6 +955,30 @@ fn lock_clears_secrets_and_asks_for_the_password() {
     assert!(!out.contains("14.4831 XMR"), "no balance:\n{out}");
 }
 
+/// The `/password` card is the one place a file password is typed after
+/// unlock, so it must paint asterisks rather than the words, and esc
+/// must throw them away.
+#[test]
+fn password_card_masks_what_is_typed() {
+    let mut app = unlocked();
+    app.open_password_change();
+    {
+        let pw = app.pw_change.as_mut().expect("card open");
+        *pw.current = "old-secret".to_string();
+        *pw.new = "new-secret".to_string();
+    }
+    let out = draw(&app, 100, 30);
+    assert!(out.contains("change password"), "title:\n{out}");
+    assert!(out.contains("current") && out.contains("again"));
+    assert!(!out.contains("old-secret"), "current masked:\n{out}");
+    assert!(!out.contains("new-secret"), "new masked:\n{out}");
+    assert!(out.contains("**********"), "10 dots for 10 chars:\n{out}");
+
+    app.cancel_password_change();
+    assert!(app.pw_change.is_none(), "esc drops the buffers");
+    assert!(app.focus.is_none());
+}
+
 /// Before a review exists, the pane still says which priority the quote
 /// will use — otherwise the setting is invisible until it is too late.
 #[test]

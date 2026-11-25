@@ -67,6 +67,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "password",
+        desc: "re-encrypt the wallet file — /password",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "lock",
         desc: "drop the keys, keep the wallet file — ⌃L",
         locked_ok: false,
@@ -183,6 +188,8 @@ pub enum Parsed {
         path: Option<String>,
     },
     Copy,
+    /// `/password`: re-encrypt the wallet file under a new password.
+    Password,
     /// `/lock`. Same as `^L`: drop the wallet and ask for the password
     /// again.
     Lock,
@@ -278,6 +285,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
             path: if rest.is_empty() { None } else { Some(rest) },
         }),
         "copy" => Some(Parsed::Copy),
+        "password" => Some(Parsed::Password),
         "lock" => Some(Parsed::Lock),
         "save" => Some(Parsed::Save),
         "rescan" => Some(Parsed::Rescan { height: arg(0) }),
@@ -421,6 +429,13 @@ mod tests {
             Parsed::Export { path } => assert_eq!(path.as_deref(), Some("~/tax 2024.csv")),
             _ => panic!("/export path"),
         }
+    }
+
+    /// `/password` takes no words: the current one is asked for on the
+    /// card, not typed into the prompt where it would sit in the history.
+    #[test]
+    fn password_is_a_bare_command() {
+        assert!(matches!(parse("/password"), Some(Parsed::Password)));
     }
 
     #[test]

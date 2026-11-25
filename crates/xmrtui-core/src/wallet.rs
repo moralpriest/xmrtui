@@ -2712,11 +2712,12 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     Ok(())
 }
 
-pub fn open(
-    path: &Path,
-    password: &str,
-    address_check: Option<Network>,
-) -> Result<OpenWallet, String> {
+/// Decrypt a wallet file into its plaintext body.
+///
+/// Shared by [`open`] and [`change_password`]: both need to know whether
+/// a password opens the file, and the magic/salt/nonce handling should
+/// only be written once.
+fn decrypt_file(path: &Path, password: &str) -> Result<Vec<u8>, String> {
     let raw = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
     if raw.len() < 8 + 16 + 12 || &raw[..8] != MAGIC {
         return Err("not an xmrtui wallet file".to_string());
@@ -2729,8 +2730,42 @@ pub fn open(
     let pt = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|e| format!("cipher: {e}"))?
         .decrypt(Nonce::from_slice(&nonce), &raw[36..])
-        .map_err(|_| "wrong password or corrupt file".to_string())?;
+        .map_err(|_| "wrong password or corrupt file".to_string());
     key.zeroize();
+    pt
+}
+
+/// Re-encrypt the wallet file under a new password.
+///
+/// The current password is checked by decrypting the file, not by
+/// comparing it with the copy held in memory: the file is what is being
+/// rewritten, and a typo has to fail before the only copy of the keys is
+/// touched. A failed save puts the old password back, so the handle and
+/// the file still agree.
+pub fn change_password(wallet: &mut OpenWallet, current: &str, new: &str) -> Result<(), String> {
+    if wallet.file.as_os_str().is_empty() {
+        return Err("no wallet file set".to_string());
+    }
+    if new.is_empty() {
+        return Err("the new password cannot be empty".to_string());
+    }
+    decrypt_file(&wallet.file, current)?;
+    let old = std::mem::replace(&mut wallet.password, Zeroizing::new(new.to_string()));
+    match save(wallet) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            wallet.password = old;
+            Err(e)
+        }
+    }
+}
+
+pub fn open(
+    path: &Path,
+    password: &str,
+    address_check: Option<Network>,
+) -> Result<OpenWallet, String> {
+    let pt = decrypt_file(path, password)?;
 
     let mut pos = 0;
     let network = network_from_byte(pt[pos])?;
@@ -3411,6 +3446,37 @@ mod tests {
         assert_eq!(opened.restore_height, 1_000_000);
         assert_eq!(opened.scanned, 1_000_000);
         assert!(open(&w.file, "wrong-pw", None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Changing the password rewrites the only copy of the keys, so the
+    /// current one has to be proved before anything is written, and the
+    /// old password has to stop working afterwards.
+    #[test]
+    fn the_password_changes_and_the_old_one_stops_working() {
+        let dir = tmp_dir("pwchange");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("w.xmrw");
+        w.password = Zeroizing::new("old-pw".to_string());
+        let addr = w.address();
+        save(&w).expect("save");
+
+        // A wrong current password writes nothing at all.
+        let err = change_password(&mut w, "wrong-pw", "new-pw").expect_err("wrong current");
+        assert_eq!(err, "wrong password or corrupt file");
+        assert!(open(&w.file, "old-pw", None).is_ok(), "file untouched");
+
+        // An empty new password is refused for the same reason: the file
+        // is not written, so the old one still opens it.
+        assert!(change_password(&mut w, "old-pw", "").is_err());
+        assert!(open(&w.file, "old-pw", None).is_ok());
+
+        change_password(&mut w, "old-pw", "new-pw").expect("change");
+        assert!(open(&w.file, "old-pw", None).is_err(), "old stops working");
+        let opened = open(&w.file, "new-pw", None).expect("new works");
+        assert_eq!(opened.address(), addr, "same wallet, new password");
+        assert_eq!(opened.scanned, 1_000_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

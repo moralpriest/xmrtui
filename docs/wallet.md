@@ -166,6 +166,14 @@ history belong to a different seed.
 **Open** decrypts an existing file. The password is the only secret
 involved, and it must be typed each time — see locking.
 
+**Change password** (`/password`) asks for the current password, then the
+new one twice. The current password is checked by decrypting the file
+before anything is written, so a typo leaves the wallet openable exactly
+as it was. The file is then rewritten under the new password with the
+same save path as any other write, which re-derives the key from a fresh
+salt. The old password stops working as soon as that write lands; the
+open wallet keeps its keys, so no re-unlock is needed.
+
 Only one wallet is open per process. Locking drops it entirely.
 
 ## Locking
@@ -459,6 +467,7 @@ session only: locking clears it, because every line may name an address.
 | `/find [text]` | filter activity (bare clears) |
 | `/export [path]` | activity as CSV |
 | `/set markup\|theme\|fiat\|lock <value>` | settings (see below) |
+| `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
 | `/save` | write the wallet now |
 | `/rescan <height>` | re-read the chain from a height |
@@ -516,7 +525,8 @@ What is protected, and how:
   error strings name the problem, never the value.
 - **No secret is stored** that is not needed: the seed is shown once and
   never written; the seed passphrase is used and dropped; the file
-  password is typed at every unlock.
+  password is typed at every unlock, and a password change proves the old
+  one against the file before overwriting it.
 - **Addresses are parsed at the UI edge**, so core only ever receives a
   valid destination plus a parsed amount in piconero.
 - **Locking is real**: it drops the wallet, not just the screen, and the

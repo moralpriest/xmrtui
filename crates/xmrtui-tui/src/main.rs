@@ -39,8 +39,9 @@ use ratatui_image::protocol::Protocol;
 use theme::Severity;
 use tui::{address_fingerprint, App, Click, HistoryRow, Pane};
 use wallet::{
-    apply_batch, build_and_send, default_file, draft_send, fetch_batch, next_batch, open_locked,
-    parse_xmr, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet, ScanPhase, FETCH_LANES,
+    apply_batch, build_and_send, change_password, default_file, draft_send, fetch_batch,
+    next_batch, open_locked, parse_xmr, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet,
+    ScanPhase, FETCH_LANES,
 };
 
 /// Blocks per batch in the TUI. One batch is one `get_blocks.bin` request
@@ -643,6 +644,21 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         if code == KeyCode::Enter {
             app.pending_backup = None;
             app.backup_passphrase = false;
+        }
+        return false;
+    }
+    // The password card is a modal too, and stricter than the rest: the
+    // buffer holds the file password, so no shortcut may fire while it
+    // is open. Enter is the only key that writes.
+    if app.pw_change.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_password_change(),
+            KeyCode::Enter => submit_password_change(ctx, app),
+            KeyCode::Tab => app.cycle_focus(),
+            KeyCode::BackTab => app.cycle_focus_back(),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
         }
         return false;
     }
@@ -1306,6 +1322,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Find { text } => find_history(ctx, app, &text),
         cmd::Parsed::Export { path } => export_csv_cmd(ctx, path),
         cmd::Parsed::Copy => copy_key(ctx, app),
+        cmd::Parsed::Password => app.open_password_change(),
         cmd::Parsed::Lock => lock_wallet(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::Rescan { height } => rescan(ctx, height),
@@ -2774,6 +2791,56 @@ fn note_selected(ctx: &Ctx, app: &App, text: &str) {
     match save(&w) {
         Ok(()) => toast(ctx, msg),
         Err(e) => toast_err(ctx, format!("note set, but save failed: {e}")),
+    }
+}
+
+/// Enter in the `/password` card.
+///
+/// The current password is proved by decrypting the file inside
+/// `change_password`, so a typo leaves it exactly as it was. The rewrite
+/// is synchronous: two Argon2 passes are shorter than a blink, and the
+/// wallet lock is held only while the file is written. A scan batch can
+/// hold that lock, so a busy wallet asks for Enter again rather than
+/// queueing a password in a task nobody is watching.
+fn submit_password_change(ctx: &Ctx, app: &mut App) {
+    let Some(pw) = app.pw_change.as_ref() else {
+        return;
+    };
+    if pw.current.is_empty() {
+        app.focus = Some(tui::Focus::PwCurrent);
+        app.note(Severity::Err, "current password required");
+        return;
+    }
+    if pw.new.is_empty() {
+        app.focus = Some(tui::Focus::PwNew);
+        app.note(Severity::Err, "new password required");
+        return;
+    }
+    if pw.new.as_str() != pw.confirm.as_str() {
+        app.focus = Some(tui::Focus::PwConfirm);
+        app.note(Severity::Err, "the new passwords do not match");
+        return;
+    }
+    let (current, new) = (pw.current.to_string(), pw.new.to_string());
+    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let Some(wallet) = wallet else {
+        app.cancel_password_change();
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(mut w) = wallet.try_lock() else {
+        app.note(Severity::Err, "wallet busy scanning — try again");
+        return;
+    };
+    match change_password(&mut w, &current, &new) {
+        Ok(()) => {
+            // The successful path is the only one that drops the typed
+            // passwords; a failed attempt keeps them so a typo in the
+            // confirmation can be fixed instead of retyped.
+            app.cancel_password_change();
+            toast(ctx, "password changed — the file is re-encrypted");
+        }
+        Err(e) => app.note(Severity::Err, e),
     }
 }
 

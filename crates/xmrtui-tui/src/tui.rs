@@ -36,6 +36,7 @@ use xmrtui_core::{
     swap::{SwapState, BUILT_IN_KEY, FEE_NOTE},
     wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
 };
+use zeroize::Zeroizing;
 
 const STATUS_SECS: u64 = 6;
 const MENU_MAX: usize = 8;
@@ -493,6 +494,10 @@ pub enum Focus {
     SwPayout,
     // node pane
     NodeUrl,
+    // /password card
+    PwCurrent,
+    PwNew,
+    PwConfirm,
 }
 
 /// `/themes`: a modal list where moving the highlight re-skins the whole
@@ -503,6 +508,17 @@ pub struct ThemePicker {
     pub sel: usize,
     /// Palette in use when the picker opened; esc puts it back.
     origin: usize,
+}
+
+/// The `/password` card: the current password, the new one, and the new
+/// one again. Kept apart from the unlock buffers so a half-typed change
+/// can never be submitted by the unlock form, and dropped whole when the
+/// card closes.
+#[derive(Default)]
+pub struct PasswordChange {
+    pub current: Zeroizing<String>,
+    pub new: Zeroizing<String>,
+    pub confirm: Zeroizing<String>,
 }
 
 /// One editable line of the batch form. Kept as text until review, so a
@@ -592,6 +608,9 @@ pub struct App {
     pub node_sel: usize,
     /// Open `/themes` list, if any. Takes the arrows and Enter.
     pub theme_picker: Option<ThemePicker>,
+    /// Open `/password` card, if any. Takes the whole keyboard: a
+    /// password typed into a hidden pane would be a bug, not a shortcut.
+    pub pw_change: Option<PasswordChange>,
     /// `~/.xmrtui/wallets` listing for the /open picker.
     pub wallet_files: Vec<String>,
     pub wallet_sel: usize,
@@ -688,6 +707,7 @@ impl App {
             quote_sel: 0,
             node_sel: 0,
             theme_picker: None,
+            pw_change: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
             u_name: "main".to_string(),
@@ -924,6 +944,9 @@ impl App {
     /// same wallet.
     pub fn lock(&mut self, name: Option<String>) {
         self.unlocked = false;
+        // A half-typed password change must not outlive the keys it was
+        // about to re-encrypt.
+        self.pw_change = None;
         self.view = WalletView::default();
         self.send_confirm = None;
         self.send_prebuilt = None;
@@ -968,6 +991,23 @@ impl App {
     }
 
     // -- batch send ------------------------------------------------------
+
+    /// `/password`: ask for the current password, then the new one twice.
+    /// The card owns the keyboard until Enter or esc, because a change
+    /// that fails has to leave the file as it was and say why.
+    pub fn open_password_change(&mut self) {
+        self.pw_change = Some(PasswordChange::default());
+        self.focus = Some(Focus::PwCurrent);
+        self.prompt.clear();
+        self.clear_note();
+    }
+
+    /// Drop the card and whatever was typed into it.
+    pub fn cancel_password_change(&mut self) {
+        self.pw_change = None;
+        self.focus = None;
+        self.clear_note();
+    }
 
     /// Open the multi-row form (`/send +`). What was typed into the
     /// single form comes with it — a second payee is the usual reason to
@@ -1049,6 +1089,12 @@ impl App {
     /// `esc`: close help, else drop back to the balance pane. Also the
     /// way out of the node picker on the unlock screen.
     pub fn close(&mut self) {
+        // The password card is the outermost layer: esc drops what was
+        // typed and nothing else, exactly like the other modals.
+        if self.pw_change.is_some() {
+            self.cancel_password_change();
+            return;
+        }
         if self.show_help {
             self.show_help = false;
             return;
@@ -1085,6 +1131,9 @@ impl App {
     /// surface owns Tab: an open pane's fields win even on the unlock
     /// screen, else Tab types into a hidden form.
     fn fields(&self) -> Vec<Focus> {
+        if self.pw_change.is_some() {
+            return vec![Focus::PwCurrent, Focus::PwNew, Focus::PwConfirm];
+        }
         if let Some(p) = self.lock_pane {
             return match p {
                 Pane::Node => vec![Focus::NodeUrl],
@@ -1198,6 +1247,14 @@ impl App {
     }
 
     fn buf_mut(&mut self, f: Focus) -> Option<&mut String> {
+        // The password card only exists while it is open; a stale focus
+        // that outlived it must type nowhere rather than panic.
+        match f {
+            Focus::PwCurrent => return self.pw_change.as_mut().map(|p| &mut *p.current),
+            Focus::PwNew => return self.pw_change.as_mut().map(|p| &mut *p.new),
+            Focus::PwConfirm => return self.pw_change.as_mut().map(|p| &mut *p.confirm),
+            _ => {}
+        }
         // In the batch form the two send fields belong to the selected
         // row, so typing, paste and backspace need no separate path.
         let row = self.s_row.min(self.s_rows.len().saturating_sub(1));
@@ -1217,6 +1274,9 @@ impl App {
             Focus::SwAmount => &mut self.swap.amount,
             Focus::SwPayout => &mut self.swap.payout_addr,
             Focus::NodeUrl => &mut self.node_url,
+            // Handled by the early returns above; kept exhaustive so a
+            // new focus cannot silently type into the wrong buffer.
+            Focus::PwCurrent | Focus::PwNew | Focus::PwConfirm => return None,
         })
     }
 
@@ -1668,6 +1728,8 @@ impl App {
             self.draw_backup(f, body);
         } else if self.theme_picker.is_some() {
             self.draw_theme_picker(f, body);
+        } else if self.pw_change.is_some() {
+            cursor = self.draw_password(f, body);
         } else if self.show_help {
             self.draw_help(f, body);
         } else if !self.unlocked {
@@ -1918,6 +1980,9 @@ impl App {
         }
         if self.lock_pane == Some(Pane::Node) {
             return "↑↓ pick  enter connect  tab custom  esc back";
+        }
+        if self.pw_change.is_some() {
+            return "tab field  enter change  esc cancel";
         }
         if self.form_open {
             return "tab field  enter  esc back";
@@ -2495,6 +2560,39 @@ impl App {
                 false,
             );
         }
+        cursor
+    }
+
+    /// The `/password` card. Masked like the unlock form, because the
+    /// point of a password is that it is not on screen.
+    fn draw_password(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(pw) = &self.pw_change else {
+            return None;
+        };
+        let w = area.width.min(64);
+        let h = area.height.min(13);
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, card_area, "change password");
+        let mut form = Form::new(inner);
+        form.set_focus(self.focus);
+        form.kv("network", self.network_name(), theme::muted());
+        form.blank();
+        form.field("current", Focus::PwCurrent, &pw.current, true);
+        form.field("new", Focus::PwNew, &pw.new, true);
+        form.field("again", Focus::PwConfirm, &pw.confirm, true);
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        form.blank();
+        form.hint("enter re-encrypts the file · esc cancels");
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
         cursor
     }
 
