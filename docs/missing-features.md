@@ -1,0 +1,390 @@
+# What xmrtui is missing
+
+A gap analysis against **monero-wallet-cli 0.18.5.x** and **Cake Wallet
+(Monero.com)**, and a plan for closing the gaps that make sense in a
+terminal.
+
+Basis: the CLI command set shipped with Monero 0.18.5, and Cake Wallet's
+documented features as of November 2026 (coin control, address book,
+accounts, built-in Tor, swap integrations, encrypted backup). Where the
+two disagree, the entry says which one has it.
+
+The current feature set is in [`wallet.md`](wallet.md); this file is only
+the delta.
+
+## How to read the tables
+
+- **CLI** — `monero-wallet-cli` has it.
+- **Cake** — Cake Wallet has it.
+- **xmrtui** — what this app does today.
+- **TUI fit** — `good` (the terminal is a fine home for it), `awkward`
+  (doable, worse than a GUI), `no` (the medium makes it meaningless).
+- **Pri** — `P0` next, `P1` soon, `P2` later, `won't` deliberately out.
+
+Effort is `S` (up to half a day), `M` (one to two days), `L` (three days
+or more, usually because core changes are involved).
+
+## 1. Wallet and keys
+
+| Feature | CLI | Cake | xmrtui | TUI fit | Pri |
+| --- | --- | --- | --- | --- | --- |
+| Create / restore from seed | yes | yes | yes | good | — |
+| Restore from spend+view hex | yes | no | yes | good | — |
+| Seed passphrase (offset) | yes | yes | behind `seed-passphrase` | good | — |
+| 13 mnemonic languages on restore | yes | yes | yes | good | — |
+| Choose seed language on create | yes | yes | English only | good | P2 |
+| Show seed again after creation | yes (`seed`) | yes (with password) | **no** | good | P1 |
+| Change wallet password | yes (`password`) | yes | yes (`/password`) | good | — |
+| Multiple wallets, list/switch/delete | yes | yes | open by name only | good | P0 |
+| Encrypted backup file export/import | no | yes | the wallet file *is* it | good | P2 |
+| Watch-only (view key) wallet | yes | no | **no** | good | P2 |
+| Export spend/view key | yes | no | **no** | good | P2 |
+| Offline / cold signing (sign, submit) | yes | no | **no** | awkward | P2 |
+| Multisig | yes | no | **no** | awkward | won't (for now) |
+| Hardware wallet | yes | yes | **no** | no | won't |
+| Accounts (create, switch, label) | yes | yes | **no** (account 0 only) | good | P1 |
+| Subaddress labels/names | yes (`label`) | yes | **no** | good | P0 |
+| Auto-lock | no | yes | yes | good | — |
+
+Notes:
+
+- **Password change** is the cheapest real gap: the keys are already in
+  memory and the container is rewritten wholesale on every save, so this
+  is "re-encrypt with a new Argon2 key, save, verify by reopening". No
+  format change.
+- **Multiple wallets** needs a picker, not a format change. `/open`
+  already takes a name and `list_wallets()` exists; what is missing is a
+  list on the welcome/unlock screen, and delete/rename with a typed
+  confirmation.
+- **Watch-only** is a real core change: `Keys` assumes a spend scalar
+  exists, and the wallet file stores both scalars. The scanner only needs
+  the view key, so a `ViewOnlyWallet` variant (spend = `None`, sends
+  refused, `address`/`balance`/history intact) is the shape — but every
+  signature path has to compile without a spend key. That is why it is
+  `P2` even though the CLI has had it for a decade.
+- **Multisig** is possible in a TUI in the same way it is possible in the
+  CLI (files and hex exchanged out of band), but it is a large surface
+  with no GUI counterpart to learn from. Not before the smaller gaps.
+
+## 2. Sending and coin control
+
+| Feature | CLI | Cake | xmrtui | TUI fit | Pri |
+| --- | --- | --- | --- | --- | --- |
+| Single send with review | yes | yes | yes | good | — |
+| Batch send (one tx, many payees) | `transfer_split` | partial | yes (`/send +`) | good | — |
+| Send all / sweep | yes | yes | yes (`/sweep`) | good | — |
+| Sweep dust below a size | yes | no | yes | good | — |
+| Sweep one output by txid | yes | no | **no** | good | P2 |
+| Choose fee priority | yes | yes | yes (4 levels) | good | — |
+| Custom fee (multiplier / absolute) | partial | yes | **no** | good | P2 |
+| Freeze / thaw outputs | yes | yes | **no** | good | P1 |
+| Pick which outputs fund a send | `unspent_outputs`+manual | yes (coin control) | **no** | good | P1 |
+| Label an output | no | yes | **no** (notes are per tx) | good | P1 |
+| Send from a chosen subaddress | yes | no | **no** (aggregate only) | good | P2 |
+| Locked transfer (`unlock` height) | yes | no | **no** | awkward | P2 |
+| Payment ID / integrated address | yes | no | **no** | good | P2 |
+| OpenAlias recipient | yes | yes | **no** | good | P1 |
+| Amount typed in fiat | no | yes | **no** | good | P2 |
+| Dust-change guard (`ignore-fractional-outputs`) | yes | no | **no** | good | P2 |
+| Address book / contacts | yes | yes | **no** | good | P1 |
+| Open a tx in an explorer | no | no | yes (`o`) | good | — |
+
+Notes:
+
+- **Coin control** is the highest-value sending gap and the one that
+  separates a toy from a wallet. `StoredOutput` already knows amount,
+  height, key image and subaddress; `signable_for` picks inputs itself,
+  so the work is (a) a `freeze` flag surfaced in the build, (b) an
+  optional explicit input list on `draft_send`, (c) a pane listing
+  outputs with freeze/thaw. Persist frozen **key images**, not indices,
+  in a new append-only section of the wallet file — a rescan renumbers
+  outputs, a key image is stable.
+- **Subaddress labels** are the smallest item here: one more append-only
+  map `(account, minor) -> String`, a `/name <text>` command, and
+  `sub_label` preferring the label while keeping the index visible
+  (`sub 3 rent`). Everything that already calls `wallet::sub_label` gets
+  it for free.
+- **OpenAlias** is a DNS TXT lookup (`oa1:xmr…`) before address parsing,
+  plus a resolution spinner because DNS can hang. Add
+  `hickory-resolver`; do not reuse the daemon client.
+- **Fiat amounts** must use the *current* quote and the review must show
+  both numbers; a rate that moved between typing and signing is a
+  disagreement the user has to see.
+
+## 3. Receiving and activity
+
+| Feature | CLI | Cake | xmrtui | TUI fit | Pri |
+| --- | --- | --- | --- | --- | --- |
+| Main address + subaddresses | yes | yes | yes | good | — |
+| New subaddress per payer | yes | yes | yes (`n`) | good | — |
+| Walk/select existing addresses | yes | yes | yes | good | — |
+| QR code render | no | yes | yes | good | — |
+| QR code scan | no | yes | **no** | no | won't |
+| Receive with an amount baked in | `integrated_address` only | yes (request/invoice) | **no** | good | P1 |
+| Subaddress labels | yes | yes | **no** | good | P0 |
+| Per-address balance ("holdings") | no | yes | yes | good | — |
+| Address book / contacts | yes | yes | **no** | good | P1 |
+| Transaction notes | yes | yes | yes (`/note`) | good | — |
+| Pending (mempool) outgoing txs | yes | yes | partial (recorded at send) | good | P1 |
+| Filter/sort history | partial | yes | yes | good | — |
+| CSV export | no | no | yes | good | — |
+| Donation address / donate command | yes | yes | **no** | good | P2 |
+| Incoming-payment notification | no | yes | **no** | awkward (bell/OSC) | P2 |
+| Hide balances / privacy screen | no | yes | **no** | good | P2 |
+
+Notes:
+
+- **Receive-with-amount** is a small, high-value feature: the request
+  screen needs an amount field and the QR must encode
+  `monero:<address>?tx_amount=<xmr>`, which is what other wallets scan.
+  No wallet-format change.
+- **Pending sends**: a send is already recorded at broadcast
+  (`build_and_send` pushes the entry with `height = tip`), which is why a
+  just-broadcast transaction shows one confirmation before it is mined.
+  The entry needs a pending flag, or height zero meaning "not mined",
+  and the row should say `pending` and offer the raw hex for
+  rebroadcast until the scan finds it. A dropped transaction is invisible
+  to the balance today, and a wallet must not call it confirmed.
+- **Payment ID** is deliberately `P2`: 64-bit payment IDs still work in
+  integrated addresses, but they are a legacy identifier and a TUI that
+  already hands out a fresh subaddress per payer has the better tool.
+
+## 4. Network, privacy, nodes
+
+| Feature | CLI | Cake | xmrtui | TUI fit | Pri |
+| --- | --- | --- | --- | --- | --- |
+| Remote daemon | yes | yes | yes | good | — |
+| Curated node list | no | yes | yes (15, hardcoded) | good | — |
+| Custom node URL | yes | yes | yes | good | — |
+| Persist the chosen node | yes | yes | **no** (session only) | good | P0 |
+| Node auth (user:pass / cookie) | yes | yes | **no** | good | P2 |
+| Node latency/height before commit | no | yes | partial (`get_info` on connect) | good | P1 |
+| Automatic node failover | no | partial | **no** | good | P2 |
+| Tor / SOCKS5 proxy | yes (`set proxy`) | yes | **no** | good | P1 |
+| `.onion` nodes | no (needs Tor) | yes | **no** (documented) | good | P1 |
+| Embedded node | no | no | yes (`local-node`) | good | — |
+| Multiple networks | yes | yes | yes | good | — |
+| OpenAlias | yes | yes | **no** | good | P1 |
+
+Notes:
+
+- **Persisting the node** looks trivial and is a genuine daily annoyance.
+  One file (`~/.xmrtui/node`), written on `/connect`, loaded before the
+  first scan, per network. Do it with the password-change fix.
+- **Tor** is a transport change, not a UI one: one SOCKS5 connector for
+  the daemon, the price API and Trocador, with a "fail closed" switch so
+  a proxy outage does not silently leak the IP over clearnet — that is
+  the whole point, and Cake's docs make the same distinction. Add onion
+  entries to the curated list only after Tor works.
+- **Node health**: `/connect` already calls `get_info`; keep the latency
+  and height, show them in the Node pane, and re-test the list on `r`.
+
+## 5. Proofs, auditing, interoperability
+
+| Feature | CLI | Cake | xmrtui | TUI fit | Pri |
+| --- | --- | --- | --- | --- | --- |
+| Tx key (`get_tx_key` / `check_tx_key`) | yes | no | **no** | good | P1 |
+| Tx proof (`get_tx_proof` / `check_tx_proof`) | yes | no | **no** | good | P2 |
+| Reserve proof | yes | no | **no** | good | P2 |
+| Message sign / verify | yes | no | **no** | good | P2 |
+| Export / import key images | yes | no | **no** | good | P2 |
+| Export / import outputs | yes | no | **no** | awkward | won't |
+| `query_key` (show view key) | yes | no | **no** | good | P2 |
+| Raw signed tx hex | no | no | yes (`c`) | good | — |
+| Ring members of a tx | yes (`print_ring`) | no | **no** | awkward | P2 |
+| Local cache of ring data (`save_known_rings`) | yes | no | **no** | no | won't |
+
+Notes: tx keys are the one proof feature a normal person needs ("I paid
+you, here is the proof"). Store the tx key with the history entry at
+build time — it cannot be recovered later, so this is also a file-format
+change (append-only section 16, after labels and freezes). `check_tx_key`
+needs only the txid, the key and the address.
+
+## 6. Swaps and money movement
+
+| Feature | CLI | Cake | xmrtui | TUI fit | Pri |
+| --- | --- | --- | --- | --- | --- |
+| Non-custodial swap | no | yes | yes (Trocador) | good | — |
+| Several providers compared | no | yes | yes (aggregated quote) | good | — |
+| Swap status tracking | no | yes | **no** | good | P1 |
+| Swap history / resume an order | no | yes | **no** | good | P1 |
+| Buy with card/bank | no | yes | **no** | no (needs KYC web flow) | won't |
+| Sell to bank | no | yes | **no** | no | won't |
+| Recurring payment templates | no | yes | **no** | good | P2 |
+| Fiat price chart | no | yes | **no** | awkward (braille plot) | P2 |
+
+Notes: **swap status** is already listed as a known gap and is the most
+awkward hole — the app takes the money and then has nothing to say. A
+`/swap status` pane polling Trocador for the order the TUI created, plus
+persisting recent orders (`~/.xmrtui/swaps`), closes it. Buy/sell is
+deliberately out: it requires identity documents and a browser, and a
+TUI that pretends otherwise is a link with extra steps.
+
+## 7. Agent interface (MCP)
+
+| Feature | xmrtui today | Pri |
+| --- | --- | --- |
+| Balance (bounded sync) | `get_balance` | — |
+| Swap quote / create | `quote_swap`, `create_swap` | — |
+| Send | `send` | — |
+| Address / subaddress, new subaddress | **missing** | P1 |
+| Transaction list with notes | **missing** | P1 |
+| Swap status | **missing** | P1 |
+| Spend limits / confirmation gate | **missing** | P1 |
+| Key export / proofs | **missing** | P2 |
+
+Notes: the read-only tools are cheap and make the server useful for
+reporting, not just spending. The spend gate is the security item: a
+per-call cap and a rolling daily cap from the environment
+(`XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`) checked in core next to
+`check_payments`, so the TUI inherits the same policy if it is ever
+wanted there. "No confirmation step" is defensible only with a cap.
+
+## 8. Interface and comfort
+
+| Feature | CLI | Cake | xmrtui | TUI fit | Pri |
+| --- | --- | --- | --- | --- | --- |
+| Mouse | no | yes | yes | good | — |
+| 20 colour palettes | no | themes | yes | good | — |
+| Fiat display on balance | no | yes | yes | good | — |
+| Fiat per transaction | no | yes | **no** | good | P2 |
+| Hidden balances | no | yes | **no** | good | P2 |
+| History charts / sparkline | no | yes | **no** | awkward | P2 |
+| UI translations | no | yes | **no** | awkward (every string) | P2 |
+| Desktop notification on payment | no | yes | **no** | good (bell/OSC 777) | P2 |
+| Multiple wallets in one window | no | yes (tabs) | **no** | good | P2 |
+
+Notes: hidden balances (`/set hide on`) is ten lines and belongs with
+the auto-lock work — a locked screen already hides everything; a
+shoulder-surfing screen does not. Per-transaction fiat needs a
+historical price at the block time; CoinGecko's range endpoint is the
+cheapest source, and an absent price must render blank, never zero.
+
+## Plan
+
+Ordered so each milestone is shippable on its own and later ones do not
+have to undo earlier file-format decisions.
+
+### M0 — Paper cuts (one release, mostly `S`)
+
+1. **Persist the node** — `~/.xmrtui/node` per network, load before
+   scan, save on `/connect`. Files: `main.rs` (`connect`), `tui.rs`
+   (startup), `docs/wallet.md` file table.
+2. ~~**Change password**~~ — shipped: `/password` asks for current + new
+   twice, decrypts the file with the current one first, then re-encrypts
+   via the existing save path. The core test reopens the file with the
+   new password and fails with the old.
+3. **Subaddress labels** — append-only section 14
+   `(account, minor) -> String`; `/name <text>`; `sub_label` renders
+   `sub 3 rent`. Tests: label survives rescan and reopen, an unlabelled
+   address still renders as today.
+4. **Wallet list on the welcome screen** — reuse `list_wallets()`; `/open`
+   stays. Delete/rename only with a typed confirmation.
+5. **Pending sends visible** — a send is recorded at `tip` today, so it
+   reads as confirmed straight away. Store it as pending (a flag, or
+   height 0) and show `pending` until the scan finds the tx; keep the hex
+   reachable for a rebroadcast.
+
+### M1 — Privacy and control (`M`/`L`, one or two releases)
+
+1. **Tor / SOCKS5** — one `Socks5` connector shared by
+   `daemon.rs`, `price.rs` and `swap.rs`; `/set tor on|off|only`
+   persisted in `~/.xmrtui/tor`; `only` fails closed. Add `.onion`
+   entries to `nodes.rs` only after it works. Test with a local SOCKS
+   listener that records destinations.
+2. **Coin control** — freeze flags keyed by key image (append-only
+   section 15); `/outputs` pane listing amount, height, address, frozen;
+   `f` freezes, `s` selects; `draft_send` gains
+   `Option<&[usize]>`; frozen outputs excluded from automatic selection
+   and from sweeps. Tests: frozen output never in a build; a rescan keeps
+   the freeze.
+3. **Address book** — `~/.xmrtui/contacts` (`0600`, name + address +
+   network), `/contact add|remove|list`, and a picker in the send and
+   receive screens. Validate at add time; refuse a name that is blank or
+   duplicated.
+4. **OpenAlias** — resolve before parsing in the send form and on
+   restore; `hickory-resolver` with a short timeout; show the resolved
+   address for confirmation, never send to the name directly.
+5. **Node health** — keep latency and height from `/connect`; Node pane
+   lists the curated nodes with `r` to re-test.
+
+### M2 — Accounts and receiving (`M`/`L`)
+
+1. **Accounts** — core already addresses any `(account, minor)`
+   (`address_for`), and the scanner already covers 49 accounts, so the
+   missing pieces are: a stored account list with labels (append-only),
+   `/account new`, `/account switch <n>`, `/account label`, a per-account
+   balance fold, and deciding what a send spends from. Check how
+   `monero-wallet` exposes per-account keys before promising new
+   accounts: the CLI derives them from the same seed, but a wallet
+   restored from a hex pair may not carry them, and that has to be
+   refused rather than half-supported.
+2. **Receive-with-amount** — amount field in the receive pane; QR payload
+   `monero:<addr>?tx_amount=…`; `c` copies the full URI.
+3. **Labels everywhere** — activity, holdings, receive header and toasts
+   use the label when there is one, with the index still visible.
+4. **Fiat amount entry** — `$50` in the amount field converts at the
+   displayed quote; the review shows XMR and USD.
+
+### M3 — Proofs and auditing (`M`)
+
+1. **Tx key at build time** — append-only section 16; show it in the
+   transaction detail; `p` copies `<txid> <txkey> <address>` for a
+   recipient to check.
+2. **Check a tx key** — paste the triple, report confirmed/amount.
+3. **Tx proof / reserve proof** — only if `monero-wallet` exposes them;
+   otherwise a documented `won't` rather than a half-proof.
+4. **Key images export/import** — for watch-only style accounting from a
+   second machine.
+
+### M4 — Agent parity and safety (`M`)
+
+1. **Read tools** — `get_address`, `list_addresses`, `new_subaddress`,
+   `list_transactions`.
+2. **Spend policy** — `XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`, checked in
+   core; refusals name the cap. Tests: a cap of 0 refuses everything; a
+   daily cap counts only broadcast sends.
+3. **Swap status tool** — `swap_status` plus persisted orders.
+
+### M5 — Long tail (optional, each `M`/`L`)
+
+Watch-only wallets, offline signing, custom fees, payment IDs,
+locked transfers, per-tx fiat, hidden balances, notifications, swap
+history UI, price chart, seed language on create, second seed display
+behind a password.
+
+## What we will not build
+
+- **Hardware wallets** — USB HID plus a device protocol, in a program
+  whose whole interface is a keyboard. Cake exists for this.
+- **Multisig** — possible, but a large, dangerous surface with few TUI
+  users. Revisit only if asked.
+- **Buy/sell with fiat** — KYC web flows; a link is the honest version.
+- **Camera QR scanning** — there is no camera. Paste, OSC52, or a file.
+- **Biometrics / PIN / Cake 2FA** — a terminal has no secure enclave; the
+  file password and auto-lock are the equivalents.
+- **Background sync / push notifications** — the process ends with the
+  terminal. A daemon mode is a different product.
+- **Cloud backup** — an encrypted file the user copies is better than an
+  account that can be locked.
+- **UI translations** — every string, forever. Seed languages stay
+  supported because they are data, not UI.
+- **A wallet RPC server** — `monero-wallet-rpc` already exists and the
+  MCP server covers the agent case.
+- **Multi-coin** — this is a Monero wallet.
+
+## Sequencing at a glance
+
+| Milestone | Theme | Size | Blocked by |
+| --- | --- | --- | --- |
+| M0 | node persistence, password change, labels, wallet list | S–M | — |
+| M1 | Tor, coin control, contacts, OpenAlias, node health | M–L | — |
+| M2 | accounts, receive-with-amount, fiat entry | M–L | M0 labels |
+| M3 | tx keys, proofs, key images | M | M0 |
+| M4 | MCP read tools, spend caps, swap status | M | M0 |
+| M5 | long tail, picked by demand | — | — |
+
+Two file-format decisions are worth making early, because both are
+append-only additions that are painful to retrofit: **section 14/15 —
+labels and frozen key images**, and **section 16 — tx keys**. Everything
+else above is UI or transport.

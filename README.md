@@ -9,7 +9,9 @@ server). Neither owns any wallet logic — `xmrtui-core` does.
 The detailed reference — key derivation and seed passphrases, the exact
 wallet file layout, locking, scanning, sends and sweeps, activity notes
 and export, swaps, the command and key tables, the MCP tools, and the
-security model — is in [`docs/wallet.md`](docs/wallet.md).
+security model — is in [`docs/wallet.md`](docs/wallet.md). What is still
+missing beside `monero-wallet-cli` and Cake Wallet, and the plan for it,
+is in [`docs/missing-features.md`](docs/missing-features.md).
 
 ## Layout
 
