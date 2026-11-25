@@ -180,10 +180,10 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
   every address that exists — including ones a CLI wallet used before
   this app ever ran — and `c` copies the one on screen, so an address
   with history can be handed out again instead of a new one minted next
-  to it. What is missing is the rest of what
-  a full wallet does with them: change and spends come out of the
-  aggregate balance, not the address chosen, and an address has no label
-  beyond its index.
+  to it. Each address can carry a name (`/name rent`), kept in front of
+  its index so `sub 3 rent` still says which one it is. What is missing
+  is the rest of what a full wallet does with them: change and spends
+  come out of the aggregate balance, not the address chosen.
 - **A handed-out address past the lookahead costs a rescan.** Issuing
   index 201 on a wallet that has only scanned 200 deep widens the range
   and re-reads the chain from the restore height, because payments to

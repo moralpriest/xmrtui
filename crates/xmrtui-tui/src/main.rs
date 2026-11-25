@@ -443,6 +443,10 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             // screen has no keys: only the index and the count cross over.
             app.view.issued = w.issued_subaddresses();
             app.view.known = w.known_subaddresses();
+            // Names are copied out once per frame so the receive pane can
+            // label an address it walks to, and so a row keeps its name
+            // after the wallet handle is dropped.
+            app.view.labels = w.labels.clone();
             let shown = app.receive_shown();
             app.view.receive_address = w
                 .address_for((shown > 0).then_some((0, shown)))
@@ -495,6 +499,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     tx_hash: hex::encode(h.tx_hash),
                     label: h.label.clone(),
                     subaddress: h.subaddress,
+                    sub_name: w.label_of(h.subaddress).map(str::to_string),
                     time: h.time,
                     fee: h.fee,
                     raw: h.hex.clone(),
@@ -1319,6 +1324,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         }
         cmd::Parsed::Fee { arg } => set_fee_level(ctx, app, arg.as_deref()),
         cmd::Parsed::Note { text } => note_selected(ctx, app, &text),
+        cmd::Parsed::Name { text } => name_address(ctx, app, &text),
         cmd::Parsed::Find { text } => find_history(ctx, app, &text),
         cmd::Parsed::Export { path } => export_csv_cmd(ctx, path),
         cmd::Parsed::Copy => copy_key(ctx, app),
@@ -2791,6 +2797,51 @@ fn note_selected(ctx: &Ctx, app: &App, text: &str) {
     match save(&w) {
         Ok(()) => toast(ctx, msg),
         Err(e) => toast_err(ctx, format!("note set, but save failed: {e}")),
+    }
+}
+
+/// `/name [text]`: name the address the receive pane is showing.
+///
+/// The pane is what "this address" means — walking it with ↓ and then
+/// naming is how a person points at one. A bare `/name` clears, which is
+/// the undo. The name is saved right away because it is the only copy:
+/// the seed regenerates the addresses, never what they were called.
+fn name_address(ctx: &Ctx, app: &mut App, text: &str) {
+    let shown = app.receive_shown();
+    if shown == 0 {
+        let msg = if app.view.known == 0 {
+            "no subaddress yet — press n to hand one out"
+        } else {
+            "the main address takes no name — ↓ to a subaddress first"
+        };
+        toast_err(ctx, msg);
+        return;
+    }
+    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(mut w) = wallet.try_lock() else {
+        toast_err(ctx, "wallet busy scanning — try again");
+        return;
+    };
+    if let Err(e) = w.set_label(Some((0, shown)), text) {
+        toast_err(ctx, e);
+        return;
+    }
+    let name = w.label_of(Some((0, shown))).map(str::to_string);
+    // The frame rebuilds from the wallet, but the pane switches now: the
+    // name is only useful where the address is on screen.
+    app.view.labels = w.labels.clone();
+    app.set_pane(Pane::Receive);
+    let msg = match &name {
+        Some(n) => format!("sub {shown} named {n}"),
+        None => format!("sub {shown} name cleared"),
+    };
+    match save(&w) {
+        Ok(()) => toast(ctx, msg),
+        Err(e) => toast_err(ctx, format!("name set, but save failed: {e}")),
     }
 }
 

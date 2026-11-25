@@ -74,6 +74,12 @@ pub const SUBADDRESS_LOOKAHEAD: u32 = 200;
 /// subaddress and a wallet opened and closed without scanning should not
 /// pay for it.
 pub const SUBADDRESS_ACCOUNTS: u32 = 50;
+/// Longest subaddress name accepted, in characters.
+///
+/// A name is painted on the same row as `sub 12`, the amount and the
+/// date, so a paragraph would push the transaction hash off the screen.
+/// Forty fits the widest table this app draws with the index in front.
+pub const LABEL_MAX: usize = 40;
 /// Connections used to fetch blocks while syncing. One transport makes
 /// exactly one request at a time. A current daemon answers a whole chunk
 /// in that request (`get_blocks.bin`); an old one still costs a round
@@ -816,6 +822,21 @@ pub fn sub_label(subaddress: Option<(u32, u32)>) -> String {
     }
 }
 
+/// The same name with a person's label after it: `sub 3 rent`.
+///
+/// The index stays in front of the label instead of being replaced by
+/// it. The index is what `monero-wallet-cli` prints and what a receipt
+/// can be matched against; a label alone would hide which of the two
+/// `rent` addresses a payment went to. The main address takes no label —
+/// there is only one of it, and `main` already names it.
+pub fn sub_label_named(subaddress: Option<(u32, u32)>, name: Option<&str>) -> String {
+    let base = sub_label(subaddress);
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) if !matches!(subaddress, None | Some((0, 0))) => format!("{base} {n}"),
+        _ => base,
+    }
+}
+
 #[derive(Clone)]
 pub struct StoredOutput {
     pub output: WalletOutput,
@@ -910,6 +931,11 @@ pub struct OpenWallet {
     pub seen_keys: HashSet<[u8; 32]>,
     pub key_images: HashMap<[u8; 32], usize>,
     pub history: Vec<HistoryEntry>,
+    /// Names given to subaddresses, keyed by `(account, minor)`. Kept
+    /// apart from the addresses themselves, which are derived from the
+    /// seed: a label is a note-to-self, and losing it must never make a
+    /// payment address unspendable.
+    pub labels: HashMap<(u32, u32), String>,
     pub file: PathBuf,
     pub password: Zeroizing<String>,
     /// Exclusive lock on `<file>.lock`, held by [`open_locked`] for as
@@ -940,6 +966,7 @@ impl OpenWallet {
             seen_keys: HashSet::new(),
             key_images: HashMap::new(),
             history: vec![],
+            labels: HashMap::new(),
             file: PathBuf::new(),
             password: Zeroizing::new(String::new()),
             lock: None,
@@ -1018,6 +1045,42 @@ impl OpenWallet {
     pub fn known_subaddresses(&self) -> u32 {
         self.issued_subaddresses()
             .max(self.highest_used_subaddress())
+    }
+
+    /// The name this wallet has for an address, if any.
+    ///
+    /// Looked up rather than folded into the stored index, because every
+    /// screen builds its rows from `(account, minor)` alone and a label
+    /// is only ever decoration on top of one.
+    pub fn label_of(&self, subaddress: Option<(u32, u32)>) -> Option<&str> {
+        subaddress
+            .and_then(|i| self.labels.get(&i))
+            .map(String::as_str)
+    }
+
+    /// Name a subaddress, or clear its name with an empty string.
+    ///
+    /// Whitespace is trimmed and control characters are refused: a name
+    /// is painted into a table row, and a newline or an escape sequence
+    /// would either break the row or drive the terminal. The main address
+    /// is refused because it already has the only name it can have.
+    pub fn set_label(&mut self, subaddress: Option<(u32, u32)>, name: &str) -> Result<(), String> {
+        let Some(index) = subaddress.filter(|(a, m)| (*a, *m) != (0, 0)) else {
+            return Err("only subaddresses take a name".to_string());
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            self.labels.remove(&index);
+            return Ok(());
+        }
+        if name.chars().any(char::is_control) {
+            return Err("a name cannot contain control characters".to_string());
+        }
+        if name.chars().count() > LABEL_MAX {
+            return Err(format!("a name is at most {LABEL_MAX} characters"));
+        }
+        self.labels.insert(index, name.to_string());
+        Ok(())
     }
 
     /// Hand out the next subaddress on account 0 and remember it.
@@ -2687,6 +2750,21 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
         put_u64(&mut p, note.len() as u64);
         p.extend_from_slice(note.as_bytes());
     }
+    // Then the subaddress names, keyed by index. Sorted, because a
+    // HashMap's order changes between runs and a wallet file that
+    // rewrites itself into a different order every save is not
+    // diffable or reproducible. A file that ends at the notes is simply
+    // older and opens unlabelled.
+    let mut labels: Vec<(u32, u32, &String)> =
+        wallet.labels.iter().map(|(&(a, m), n)| (a, m, n)).collect();
+    labels.sort_by_key(|&(a, m, _)| (a, m));
+    put_u64(&mut p, labels.len() as u64);
+    for (account, minor, name) in labels {
+        put_u64(&mut p, u64::from(account));
+        put_u64(&mut p, u64::from(minor));
+        put_u64(&mut p, name.len() as u64);
+        p.extend_from_slice(name.as_bytes());
+    }
 
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
@@ -2948,10 +3026,16 @@ pub fn open(
     // written before them ends at the fees and simply has none; the same
     // rule every optional tail section follows.
     let mut notes_at = sent_at;
+    // A notes section that runs off the end leaves `notes_at` somewhere
+    // inside it, so whatever follows cannot be trusted either. Files are
+    // authenticated whole, which makes this a corrupt-file case rather
+    // than an old-file one — and old files end cleanly, right here.
+    let mut tail_ok = true;
     if notes_at + 8 <= pt.len() {
         let n = get_u64(&pt, &mut notes_at).unwrap_or(0) as usize;
         for _ in 0..n {
             if notes_at + 32 + 8 > pt.len() {
+                tail_ok = false;
                 break;
             }
             let mut hash = [0u8; 32];
@@ -2959,12 +3043,40 @@ pub fn open(
             notes_at += 32;
             let len = get_u64(&pt, &mut notes_at).unwrap_or(0) as usize;
             if notes_at + len > pt.len() {
+                tail_ok = false;
                 break;
             }
             let note = String::from_utf8_lossy(&pt[notes_at..notes_at + len]).into_owned();
             notes_at += len;
             if let Some(h) = history.iter_mut().find(|h| h.tx_hash == hash) {
                 h.note = Some(note);
+            }
+        }
+    }
+    // Names ride last, keyed by `(account, minor)`. Same rule as every
+    // other tail: a file that ends before them has no names, and a name
+    // whose index the scan never saw is kept anyway — the label belongs
+    // to the address, not to the payment that revealed it.
+    let mut labels = HashMap::new();
+    let mut labels_at = notes_at;
+    if tail_ok && labels_at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut labels_at).unwrap_or(0) as usize;
+        for _ in 0..n {
+            if labels_at + 24 > pt.len() {
+                break;
+            }
+            let account =
+                u32::try_from(get_u64(&pt, &mut labels_at).unwrap_or(0)).unwrap_or(u32::MAX);
+            let minor =
+                u32::try_from(get_u64(&pt, &mut labels_at).unwrap_or(0)).unwrap_or(u32::MAX);
+            let len = get_u64(&pt, &mut labels_at).unwrap_or(0) as usize;
+            if labels_at + len > pt.len() {
+                break;
+            }
+            let name = String::from_utf8_lossy(&pt[labels_at..labels_at + len]).into_owned();
+            labels_at += len;
+            if (account, minor) != (0, 0) && !name.trim().is_empty() {
+                labels.insert((account, minor), name);
             }
         }
     }
@@ -2979,6 +3091,7 @@ pub fn open(
     wallet.outputs = outputs;
     wallet.seen_keys = seen_keys;
     wallet.history = history;
+    wallet.labels = labels;
     wallet.start_hint = start_hint;
     wallet.start_at_tip = start_at_tip;
     wallet.fast = fast;
@@ -3208,6 +3321,64 @@ mod tests {
         // Another account needs the prefix: that is the one thing that
         // tells it apart from an account-0 address with the same index.
         assert_eq!(sub_label(Some((1, 3))), "1/3");
+    }
+
+    #[test]
+    fn a_named_address_keeps_its_index_in_front() {
+        assert_eq!(sub_label_named(Some((0, 3)), None), "sub 3");
+        assert_eq!(sub_label_named(Some((0, 3)), Some("rent")), "sub 3 rent");
+        // Whitespace is not a name, and the main address takes none.
+        assert_eq!(sub_label_named(Some((0, 3)), Some("  ")), "sub 3");
+        assert_eq!(sub_label_named(None, Some("rent")), "main");
+        assert_eq!(sub_label_named(Some((1, 3)), Some("rent")), "1/3 rent");
+    }
+
+    /// A name is written into the file and read back by index, so it
+    /// survives a reopen — and a reopen is also what a rescan does to
+    /// everything that is not in the file.
+    #[test]
+    fn a_subaddress_name_survives_a_reopen() {
+        let dir = tmp_dir("labels");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("w.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+
+        // Nothing named yet: every label still renders as it did before
+        // this feature existed.
+        assert_eq!(w.label_of(Some((0, 1))), None);
+        w.set_label(Some((0, 1)), " rent ").expect("name");
+        w.set_label(Some((0, 2)), "gifts").expect("name");
+        save(&w).expect("save");
+
+        let opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.label_of(Some((0, 1))), Some("rent"));
+        assert_eq!(opened.label_of(Some((0, 2))), Some("gifts"));
+        assert_eq!(opened.label_of(Some((0, 3))), None);
+
+        // Clearing removes the name from the file rather than writing an
+        // empty one, so an unlabelled address costs nothing.
+        let mut opened = opened;
+        opened.set_label(Some((0, 2)), "").expect("clear");
+        save(&opened).expect("save");
+        let again = open(&opened.file, "pw", None).expect("open");
+        assert_eq!(again.label_of(Some((0, 1))), Some("rent"));
+        assert_eq!(again.label_of(Some((0, 2))), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_is_trimmed_and_guarded() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1);
+        assert!(w.set_label(None, "home").is_err(), "main takes no name");
+        assert!(w.set_label(Some((0, 0)), "home").is_err());
+        assert!(w.set_label(Some((0, 1)), "two\nlines").is_err());
+        assert!(w
+            .set_label(Some((0, 1)), &"x".repeat(LABEL_MAX + 1))
+            .is_err());
+        w.set_label(Some((0, 1)), &"x".repeat(LABEL_MAX))
+            .expect("at the limit is fine");
     }
 
     #[test]

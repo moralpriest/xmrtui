@@ -43,7 +43,7 @@ or more, usually because core changes are involved).
 | Multisig | yes | no | **no** | awkward | won't (for now) |
 | Hardware wallet | yes | yes | **no** | no | won't |
 | Accounts (create, switch, label) | yes | yes | **no** (account 0 only) | good | P1 |
-| Subaddress labels/names | yes (`label`) | yes | **no** | good | P0 |
+| Subaddress labels/names | yes (`label`) | yes | yes (`/name`) | good | — |
 | Auto-lock | no | yes | yes | good | — |
 
 Notes:
@@ -99,11 +99,11 @@ Notes:
   outputs with freeze/thaw. Persist frozen **key images**, not indices,
   in a new append-only section of the wallet file — a rescan renumbers
   outputs, a key image is stable.
-- **Subaddress labels** are the smallest item here: one more append-only
-  map `(account, minor) -> String`, a `/name <text>` command, and
-  `sub_label` preferring the label while keeping the index visible
-  (`sub 3 rent`). Everything that already calls `wallet::sub_label` gets
-  it for free.
+- **Subaddress labels** (shipped) are one more append-only map
+  `(account, minor) -> String`, a `/name <text>` command, and
+  `sub_label_named` keeping the index in front of the name
+  (`sub 3 rent`). Everything that already calls `wallet::sub_label`
+  needed only the name handed to it.
 - **OpenAlias** is a DNS TXT lookup (`oa1:xmr…`) before address parsing,
   plus a resolution spinner because DNS can hang. Add
   `hickory-resolver`; do not reuse the daemon client.
@@ -121,7 +121,7 @@ Notes:
 | QR code render | no | yes | yes | good | — |
 | QR code scan | no | yes | **no** | no | won't |
 | Receive with an amount baked in | `integrated_address` only | yes (request/invoice) | **no** | good | P1 |
-| Subaddress labels | yes | yes | **no** | good | P0 |
+| Subaddress labels | yes | yes | yes (`/name`) | good | — |
 | Per-address balance ("holdings") | no | yes | yes | good | — |
 | Address book / contacts | yes | yes | **no** | good | P1 |
 | Transaction notes | yes | yes | yes (`/note`) | good | — |
@@ -274,10 +274,11 @@ have to undo earlier file-format decisions.
    twice, decrypts the file with the current one first, then re-encrypts
    via the existing save path. The core test reopens the file with the
    new password and fails with the old.
-3. **Subaddress labels** — append-only section 14
-   `(account, minor) -> String`; `/name <text>`; `sub_label` renders
-   `sub 3 rent`. Tests: label survives rescan and reopen, an unlabelled
-   address still renders as today.
+3. ~~**Subaddress labels**~~ — shipped: append-only section 14
+   `(account, minor) -> String`, `/name [text]` (bare clears), and
+   `sub_label_named` rendering `sub 3 rent` in activity, holdings and the
+   receive header. Tests: a name survives a reopen, a bare `/name`
+   removes it, and an unlabelled address still renders as `sub 3`.
 4. **Wallet list on the welcome screen** — reuse `list_wallets()`; `/open`
    stays. Delete/rename only with a typed confirmation.
 5. **Pending sends visible** — a send is recorded at `tip` today, so it
@@ -321,9 +322,7 @@ have to undo earlier file-format decisions.
    refused rather than half-supported.
 2. **Receive-with-amount** — amount field in the receive pane; QR payload
    `monero:<addr>?tx_amount=…`; `c` copies the full URI.
-3. **Labels everywhere** — activity, holdings, receive header and toasts
-   use the label when there is one, with the index still visible.
-4. **Fiat amount entry** — `$50` in the amount field converts at the
+3. **Fiat amount entry** — `$50` in the amount field converts at the
    displayed quote; the review shows XMR and USD.
 
 ### M3 — Proofs and auditing (`M`)
@@ -377,14 +376,15 @@ behind a password.
 
 | Milestone | Theme | Size | Blocked by |
 | --- | --- | --- | --- |
-| M0 | node persistence, password change, labels, wallet list | S–M | — |
+| M0 | node persistence, wallet list, pending sends | S–M | — |
 | M1 | Tor, coin control, contacts, OpenAlias, node health | M–L | — |
 | M2 | accounts, receive-with-amount, fiat entry | M–L | M0 labels |
 | M3 | tx keys, proofs, key images | M | M0 |
 | M4 | MCP read tools, spend caps, swap status | M | M0 |
 | M5 | long tail, picked by demand | — | — |
 
-Two file-format decisions are worth making early, because both are
-append-only additions that are painful to retrofit: **section 14/15 —
-labels and frozen key images**, and **section 16 — tx keys**. Everything
-else above is UI or transport.
+Section 14 is taken (subaddress names); the remaining file-format
+decisions are worth making early, because they are append-only
+additions that are painful to retrofit: **section 15 — frozen key
+images**, and **section 16 — tx keys**. Everything else above is UI or
+transport.

@@ -92,6 +92,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "name",
+        desc: "name the address on screen — /name [text] (bare clears)",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "find",
         desc: "filter activity — /find [text] (bare clears)",
         locked_ok: false,
@@ -177,6 +182,11 @@ pub enum Parsed {
     /// `/note [text]`. The whole rest of the line is the note, spaces
     /// included: prose is not an argument list.
     Note {
+        text: String,
+    },
+    /// `/name [text]`. Prose like a note: `rent`, `gifts from mum`.
+    /// Bare clears the name, which is also how a mistake is undone.
+    Name {
         text: String,
     },
     /// `/find [text]`. Also prose: a note is what people search for.
@@ -280,6 +290,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         },
         "fee" => Some(Parsed::Fee { arg: arg(0) }),
         "note" => Some(Parsed::Note { text: rest }),
+        "name" => Some(Parsed::Name { text: rest }),
         "find" => Some(Parsed::Find { text: rest }),
         "export" => Some(Parsed::Export {
             path: if rest.is_empty() { None } else { Some(rest) },
@@ -436,6 +447,19 @@ mod tests {
     #[test]
     fn password_is_a_bare_command() {
         assert!(matches!(parse("/password"), Some(Parsed::Password)));
+    }
+
+    /// A name is prose, spaces included, and a bare `/name` clears it.
+    #[test]
+    fn a_name_is_the_rest_of_the_line() {
+        match parse("/name gifts from mum").unwrap() {
+            Parsed::Name { text } => assert_eq!(text, "gifts from mum"),
+            _ => panic!("name"),
+        }
+        assert!(matches!(
+            parse("/name"),
+            Some(Parsed::Name { text }) if text.is_empty()
+        ));
     }
 
     #[test]

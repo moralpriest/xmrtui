@@ -69,6 +69,7 @@ fn unlocked() -> App {
                     .to_string(),
                 label: "received".to_string(),
                 subaddress: None,
+                sub_name: None,
                 time: 1_700_000_000,
                 fee: None,
                 raw: None,
@@ -82,6 +83,7 @@ fn unlocked() -> App {
                     .to_string(),
                 label: "spent".to_string(),
                 subaddress: None,
+                sub_name: None,
                 time: 1_699_900_000,
                 fee: None,
                 raw: None,
@@ -106,6 +108,7 @@ fn unlocked() -> App {
         issued: 0,
         known: 0,
         history_total: 2,
+        labels: Default::default(),
         fiat: None,
         fiat_balance: None,
     };
@@ -354,6 +357,26 @@ fn receive_pane_lists_what_each_address_holds() {
         out.contains("nothing on any address"),
         "empty state:\n{out}"
     );
+}
+
+/// A name decorates the index rather than replacing it: `sub 12 gifts`
+/// still says which of the gift addresses a payment went to.
+#[test]
+fn a_subaddress_name_shows_beside_its_index() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    app.view.labels.insert((0, 12), "gifts".to_string());
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("sub 12 gifts"), "named holdings row:\n{out}");
+
+    // The address on offer carries the name too, so a payer can be told
+    // which one it is without counting arrows.
+    app.view.issued = 1;
+    app.view.known = 1;
+    app.view.receive_address = "8BqUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK".to_string();
+    app.view.labels.insert((0, 1), "rent".to_string());
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("sub 1 rent"), "named receive header:\n{out}");
 }
 
 /// A subaddress exists to be handed to one payer, so the receive pane has

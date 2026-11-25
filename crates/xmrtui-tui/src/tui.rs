@@ -141,6 +141,10 @@ pub struct WalletView {
     /// Rows the wallet has, before `/find` narrows the list. The card
     /// says "3 of 40" so a filter never looks like a lost history.
     pub history_total: usize,
+    /// Subaddress names, by `(account, minor)`. The receive pane walks
+    /// addresses by index, so it needs the whole map rather than the
+    /// names that happened to reach a history row.
+    pub labels: std::collections::HashMap<(u32, u32), String>,
     /// `1 XMR ≈ $123.40`, already formatted. Display only: a fiat number
     /// never sizes a send, so it is a string here rather than money.
     pub fiat: Option<String>,
@@ -234,6 +238,10 @@ pub struct HistoryRow {
     /// main address: where an incoming payment arrived, or which
     /// subaddress an outgoing one spent from.
     pub subaddress: Option<(u32, u32)>,
+    /// The name this wallet has for that subaddress, if any. Copied into
+    /// the row so the table can paint `sub 3 rent` without holding the
+    /// wallet open while it draws.
+    pub sub_name: Option<String>,
     /// Block time in Unix seconds; 0 when the file predates keeping it.
     pub time: u64,
     /// What a send this wallet built paid. None for anything that
@@ -250,7 +258,7 @@ impl HistoryRow {
     /// row that arrived on it indistinguishable from one whose address
     /// was never recorded.
     pub fn sub_label(&self) -> String {
-        wallet::sub_label(self.subaddress)
+        wallet::sub_label_named(self.subaddress, self.sub_name.as_deref())
     }
 }
 
@@ -1382,7 +1390,13 @@ impl App {
     /// The same `main` / `sub 3` label the activity list uses, so a
     /// payment can be matched to the address that holds it.
     pub fn receive_label(&self) -> String {
-        wallet::sub_label(Some((0, self.receive_shown())))
+        let index = Some((0, self.receive_shown()));
+        wallet::sub_label_named(
+            index,
+            index
+                .and_then(|i| self.view.labels.get(&i))
+                .map(String::as_str),
+        )
     }
 
     // -- ordering --------------------------------------------------------
@@ -3141,7 +3155,12 @@ impl App {
         } else {
             for h in funded.iter().take(HOLDINGS_MAX) {
                 form.kv(
-                    &h.label(),
+                    &wallet::sub_label_named(
+                        h.subaddress,
+                        h.subaddress
+                            .and_then(|i| self.view.labels.get(&i))
+                            .map(String::as_str),
+                    ),
                     &format!("{} XMR", format_xmr_short(h.amount)),
                     theme::text(),
                 );
@@ -4057,6 +4076,7 @@ mod tests {
             tx_hash: hash.to_string(),
             label: label.to_string(),
             subaddress: None,
+            sub_name: None,
             time: 0,
             fee: None,
             raw: None,
@@ -4083,6 +4103,20 @@ mod tests {
         assert!(history_matches(&r, "2.5"), "amount as shown");
         assert!(!history_matches(&r, "salary"), "not present");
         assert!(history_matches(&r, "  "), "blank matches everything");
+    }
+
+    /// The address column shows the name and the index, and `/find` looks
+    /// through both: searching "rent" must find the payment even though
+    /// the chain knows nothing about the word.
+    #[test]
+    fn a_named_row_shows_and_searchs_by_its_name() {
+        let mut r = row("a1b2", 10, 1_000, "received", None);
+        r.subaddress = Some((0, 3));
+        assert_eq!(r.sub_label(), "sub 3", "unlabelled, as before");
+        r.sub_name = Some("rent".to_string());
+        assert_eq!(r.sub_label(), "sub 3 rent");
+        assert!(history_matches(&r, "rent"), "name searchable");
+        assert!(history_matches(&r, "sub 3"), "index still there");
     }
 
     /// Filtering keeps the selected transaction selected while it

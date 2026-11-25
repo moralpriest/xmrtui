@@ -120,6 +120,7 @@ In order:
 11. next subaddress index to hand out
 12. fee and raw signed hex per history entry
 13. notes, keyed by transaction hash
+14. subaddress names, `(account, minor)` plus the text, sorted by index
 
 Notes are keyed by txid rather than row on purpose: a rescan rebuilds the
 history, and a note must follow its payment, not whatever now sits at
@@ -304,6 +305,12 @@ and a QR code.
   subaddresses a CLI wallet created before xmrtui ever ran.
 - `c` copies the address on screen via OSC52, so it works over SSH
   without a clipboard daemon.
+- `/name [text]` names the address on screen, and a bare `/name` clears
+  it. The name rides after the index everywhere the address is shown —
+  `sub 3 rent` in the activity list, the receive header and holdings —
+  because the index is what the chain and a receipt agree on, and the
+  name is only a reminder of who was given it. Saved with the wallet at
+  once: a rescan rebuilds the addresses but never their names.
 - Payments are tagged with their `account/minor` in the activity list and
   counted per address in the holdings view.
 
@@ -465,6 +472,7 @@ session only: locking clears it, because every line may name an address.
 | `/sort [date\|amount\|address] [asc\|desc]` | activity order |
 | `/note [text]` | note on the selected payment (bare clears) |
 | `/find [text]` | filter activity (bare clears) |
+| `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
 | `/set markup\|theme\|fiat\|lock <value>` | settings (see below) |
 | `/password` | re-encrypt the wallet file under a new password |
