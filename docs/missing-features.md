@@ -156,7 +156,7 @@ Notes:
 | Remote daemon | yes | yes | yes | good | — |
 | Curated node list | no | yes | yes (15, hardcoded) | good | — |
 | Custom node URL | yes | yes | yes | good | — |
-| Persist the chosen node | yes | yes | **no** (session only) | good | P0 |
+| Persist the chosen node | yes | yes | yes (`~/.xmrtui/node`) | good | — |
 | Node auth (user:pass / cookie) | yes | yes | **no** | good | P2 |
 | Node latency/height before commit | no | yes | partial (`get_info` on connect) | good | P1 |
 | Automatic node failover | no | partial | **no** | good | P2 |
@@ -168,9 +168,10 @@ Notes:
 
 Notes:
 
-- **Persisting the node** looks trivial and is a genuine daily annoyance.
-  One file (`~/.xmrtui/node`), written on `/connect`, loaded before the
-  first scan, per network. Do it with the password-change fix.
+- ~~**Persisting the node**~~ — shipped: one `~/.xmrtui/node` file of
+  `<network> <url>` rows, written when a connect succeeds and loaded at
+  unlock before the first scan. A failing saved node is reported, not
+  replaced by a public one.
 - **Tor** is a transport change, not a UI one: one SOCKS5 connector for
   the daemon, the price API and Trocador, with a "fail closed" switch so
   a proxy outage does not silently leak the IP over clearnet — that is
@@ -267,9 +268,10 @@ have to undo earlier file-format decisions.
 
 ### M0 — Paper cuts (one release, mostly `S`)
 
-1. **Persist the node** — `~/.xmrtui/node` per network, load before
-   scan, save on `/connect`. Files: `main.rs` (`connect`), `tui.rs`
-   (startup), `docs/wallet.md` file table.
+1. ~~**Persist the node**~~ — shipped: `~/.xmrtui/node` holds one
+   `<network> <url>` row per network, written only after a connect
+   answers, and an unlock dials the row for its network before the first
+   scan. Typed URL, then this session's node, then the saved one.
 2. ~~**Change password**~~ — shipped: `/password` asks for current + new
    twice, decrypts the file with the current one first, then re-encrypts
    via the existing save path. The core test reopens the file with the
@@ -376,7 +378,7 @@ behind a password.
 
 | Milestone | Theme | Size | Blocked by |
 | --- | --- | --- | --- |
-| M0 | node persistence, wallet list, pending sends | S–M | — |
+| M0 | wallet list, pending sends | S–M | — |
 | M1 | Tor, coin control, contacts, OpenAlias, node health | M–L | — |
 | M2 | accounts, receive-with-amount, fiat entry | M–L | M0 labels |
 | M3 | tx keys, proofs, key images | M | M0 |

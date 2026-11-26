@@ -69,6 +69,10 @@ pub struct Shared {
     pub wallet: Option<Arc<tokio::sync::Mutex<OpenWallet>>>,
     pub daemon: Option<Daemon>,
     pub daemon_url: String,
+    /// The network `daemon_url` was dialled for. A stagenet host is not a
+    /// candidate for a mainnet wallet: it would look connected while
+    /// serving a different chain.
+    pub daemon_net: String,
     pub daemon_status: daemon::ConnStatus,
     pub daemon_error: String,
     pub network: Network,
@@ -137,6 +141,7 @@ impl Default for Shared {
             wallet: None,
             daemon: None,
             daemon_url: String::new(),
+            daemon_net: String::new(),
             daemon_status: daemon::ConnStatus::Idle,
             daemon_error: String::new(),
             network: Network::Mainnet,
@@ -1021,7 +1026,7 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
         app.lock_pane = None;
         app.focus = None;
     }
-    connect_daemon(ctx, url);
+    connect_daemon(ctx, app, url);
     false
 }
 
@@ -1081,7 +1086,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                 let url = nodes::resolve(app.network_idx, a);
                 app.u_daemon = url.clone();
                 app.node_url = url.clone();
-                connect_daemon(ctx, url);
+                connect_daemon(ctx, app, url);
             }
             None => {
                 app.lock_pane = Some(Pane::Node);
@@ -1287,7 +1292,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             Some(a) => {
                 let url = nodes::resolve(app.network_idx, a);
                 app.node_url = url.clone();
-                connect_daemon(ctx, url);
+                connect_daemon(ctx, app, url);
             }
             None => {
                 app.set_pane(Pane::Node);
@@ -1406,6 +1411,64 @@ fn load_fiat() -> Option<String> {
         Ok(name) => price::currency(name.trim()).map(str::to_string),
         Err(_) => Some("usd".to_string()),
     }
+}
+
+fn node_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home).join(".xmrtui").join("node")
+}
+
+/// The daemon that last answered on `network`, from a file of
+/// `<network> <url>` rows. A host is public, so this is a preference like
+/// the theme, not wallet state; a row that does not parse is skipped
+/// rather than failing startup.
+fn node_row(text: &str, network: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.split_once(' '))
+        .rfind(|(net, url)| *net == network && !url.trim().is_empty())
+        .map(|(_, url)| url.trim().to_string())
+}
+
+/// The file with `network` set to `url`, other networks' rows kept: a
+/// stagenet host is meaningless on mainnet, so each network remembers its
+/// own instead of one row being overwritten every switch.
+fn node_rows(text: &str, network: &str, url: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        match line.split_once(' ') {
+            Some((net, _)) if net == network => {}
+            Some(_) => {
+                out.push_str(line);
+                out.push('\n');
+            }
+            None => {}
+        }
+    }
+    out.push_str(network);
+    out.push(' ');
+    out.push_str(url);
+    out.push('\n');
+    out
+}
+
+fn load_node(network: &str) -> Option<String> {
+    let text = std::fs::read_to_string(node_path()).ok()?;
+    node_row(&text, network)
+}
+
+fn save_node(network: &str, url: &str) {
+    // A URL with a space or newline in it would not survive a reload.
+    // Refusing quietly is right: the connection itself still works, and
+    // nothing on screen asked for the file.
+    if url.is_empty() || url.split_whitespace().count() != 1 {
+        return;
+    }
+    let path = node_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::write(&path, node_rows(&text, network, url));
 }
 
 fn unix_now() -> u64 {
@@ -1673,13 +1736,13 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
         Ok(w) => {
             let addr = w.address();
             let opened = w.file.clone();
-            let daemon_url = {
+            let (daemon_url, daemon_net) = {
                 let mut sh = ctx.shared.lock().unwrap();
                 sh.network = network;
                 sh.wallet = Some(Arc::new(tokio::sync::Mutex::new(w)));
                 sh.pending_file = Some(opened);
                 sh.say(Severity::Ok, open_msg);
-                sh.daemon_url.clone()
+                (sh.daemon_url.clone(), sh.daemon_net.clone())
             };
             app.unlocked = true;
             app.last_input = Instant::now();
@@ -1694,14 +1757,23 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             // returns rather than spin. Reconnecting the daemon is what
             // starts a fresh one — which is also what an unlock of a
             // wallet that never had a node needs, once one is typed in.
-            let url = if app.u_daemon.trim().is_empty() {
+            // A typed URL wins, then a node dialled already this session,
+            // then the one saved for this network — so the first unlock
+            // scans without a `/connect` in between. A saved node that is
+            // down is reported by the connect that tries it; nothing is
+            // silently swapped for a public node the person did not pick.
+            let net = app.network_name().to_lowercase();
+            let typed = app.u_daemon.trim().to_string();
+            let url = if !typed.is_empty() {
+                typed
+            } else if !daemon_url.is_empty() && daemon_net == net {
                 daemon_url
             } else {
-                app.u_daemon.trim().to_string()
+                load_node(&net).unwrap_or_default()
             };
             app.node_url = url.clone();
             if !url.is_empty() {
-                connect_daemon(ctx, url);
+                connect_daemon(ctx, app, url);
             }
         }
         Err(e) => app.note(Severity::Err, e),
@@ -1833,12 +1905,16 @@ async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) 
     }
 }
 
-fn connect_daemon(ctx: &Ctx, url: String) {
+fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
     let shared = ctx.shared.clone();
     let stop = Arc::clone(&ctx.stop);
+    // Read now, not on success: a `/network` typed while the dial is in
+    // flight must not file this node under the other network.
+    let network = app.network_name().to_lowercase();
     {
         let mut sh = shared.lock().unwrap();
         sh.daemon_url = url.clone();
+        sh.daemon_net = network.clone();
         sh.daemon_status = daemon::ConnStatus::Connecting;
         sh.daemon_error.clear();
         sh.say(Severity::Info, format!("connecting {url}…"));
@@ -1858,6 +1934,10 @@ fn connect_daemon(ctx: &Ctx, url: String) {
                             sh.say(Severity::Ok, format!("connected, tip {tip}"));
                             sh.bump_gen()
                         };
+                        // Only a node that answered is worth remembering: a
+                        // typo in `/connect` should not be dialled again
+                        // on the next unlock.
+                        save_node(&network, &url);
                         resolve_restore_hint(&shared, &url, tip as u64).await;
                         let lanes = FetchLanes::connect(&url, daemon, FETCH_LANES - 1).await;
                         spawn_scan(&shared, lanes, &url, gen, &stop);
@@ -3173,4 +3253,53 @@ fn copy_osc52(text: &str) {
     let seq = format!("\x1b]52;c;{enc}\x07");
     let _ = io::stdout().write_all(seq.as_bytes());
     let _ = io::stdout().flush();
+}
+
+#[cfg(test)]
+mod node_file_tests {
+    use super::{node_row, node_rows};
+
+    const FILE: &str = "mainnet http://127.0.0.1:18081\nstagenet http://127.0.0.1:38081\n";
+
+    #[test]
+    fn a_row_is_read_for_its_own_network_only() {
+        assert_eq!(
+            node_row(FILE, "mainnet").as_deref(),
+            Some("http://127.0.0.1:18081")
+        );
+        assert_eq!(
+            node_row(FILE, "stagenet").as_deref(),
+            Some("http://127.0.0.1:38081")
+        );
+        assert_eq!(node_row(FILE, "testnet"), None);
+    }
+
+    #[test]
+    fn a_junk_line_is_skipped_not_fatal() {
+        let text = "http://no-network\n\nmainnet  http://a:1 \n";
+        assert_eq!(node_row(text, "mainnet").as_deref(), Some("http://a:1"));
+        assert_eq!(node_row(text, "testnet"), None);
+    }
+
+    #[test]
+    fn saving_one_network_keeps_the_others() {
+        let text = node_rows(FILE, "mainnet", "http://node.example:18089");
+        assert_eq!(
+            node_row(&text, "mainnet").as_deref(),
+            Some("http://node.example:18089")
+        );
+        assert_eq!(
+            node_row(&text, "stagenet").as_deref(),
+            Some("http://127.0.0.1:38081")
+        );
+        assert_eq!(text.matches("mainnet ").count(), 1);
+    }
+
+    #[test]
+    fn saving_into_an_empty_file_writes_one_row() {
+        assert_eq!(
+            node_rows("", "testnet", "http://t:1"),
+            "testnet http://t:1\n"
+        );
+    }
 }

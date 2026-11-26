@@ -136,6 +136,7 @@ text.
 | --- | --- |
 | `wallets/<name>.xmrw` | encrypted wallet |
 | `restore-index` | plain text `fingerprint -> earliest receive height`, so restoring a seed this machine has scanned starts near its funds instead of block 0 |
+| `node` | daemon that last answered, one `<network> <url>` row per network |
 | `fee` | chosen fee priority (a preference of the person, not of the wallet) |
 | `fiat` | chosen quote currency, or `off` |
 | `theme` | chosen palette |
@@ -416,7 +417,11 @@ scan and build.
   those need Tor first.
 - `/connect <label|url|local>` (alias `/node`) picks one, or takes any
   `http://host:port`. Connecting runs `get_info`, which is the latency
-  test.
+  test. A node that answers is remembered in `~/.xmrtui/node` under the
+  network it was dialled on, and the next unlock connects to it before
+  the first scan, so a local node is not re-picked every launch. A saved
+  node that is down is reported by that connect; it is never swapped for
+  a public node behind the person's back.
 - `/network mainnet|stagenet|testnet` switches; the address encoding and
   the node list follow.
 - **Embedded node**: `--features local-node` links Cuprate in-process and
