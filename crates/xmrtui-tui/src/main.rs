@@ -286,6 +286,9 @@ fn main() -> io::Result<()> {
         stop: Stop::new(),
     };
     let mut app = App::new();
+    // The wallets already on this machine are the welcome screen's list,
+    // read before the first frame so it is never briefly empty.
+    app.refresh_wallets();
     // A priority picked last session is the one this one starts at.
     app.fee_level = load_fee_level();
     // The title bar quotes in USD unless a saved choice says otherwise.
@@ -938,14 +941,19 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
         debug_line(app);
         return false;
     }
-    // Enter on the welcome screen does nothing. The form only exists
-    // after /create, /open or /restore, and that is what Enter submits.
+    // Enter on the welcome screen either submits the unlock form that is
+    // already up, or opens the wallet under the highlight. With neither,
+    // it does nothing: there is nothing to submit.
     if !app.unlocked {
         if app.lock_pane == Some(Pane::Node) {
             return node_enter(ctx, app);
         }
         if app.form_open && app.prompt.trim().is_empty() {
             do_unlock(ctx, app);
+        } else if !app.form_open && app.pick_wallet() {
+            // Enter on the welcome list asks for the password, not the
+            // name: the wallet was picked by pointing at it.
+            app.clear_note();
         }
         return false;
     }
@@ -1036,7 +1044,13 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
 fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
     app.prompt.clear();
     app.menu_sel = 0;
+    // A half-typed delete is stale the moment anything else is run.
+    if !matches!(c, cmd::Parsed::WalletDelete { .. }) {
+        app.rm_pending = None;
+    }
     match c {
+        cmd::Parsed::WalletDelete { name } => wallet_delete(app, name),
+        cmd::Parsed::WalletRename { from, to } => wallet_rename(app, from, to),
         cmd::Parsed::UnlockMode(m, name_arg) => {
             app.unlock_mode = match m {
                 cmd::UnlockModeCmd::Create => tui::UnlockMode::Create,
@@ -1338,6 +1352,11 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::Rescan { height } => rescan(ctx, height),
         cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "wallet already open"),
+        // The file being deleted or renamed may be the one the wallet is
+        // writing to; lock first, so nothing is saved over the change.
+        cmd::Parsed::WalletDelete { .. } | cmd::Parsed::WalletRename { .. } => {
+            toast_err(ctx, "lock the wallet first — /lock")
+        }
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Quit => return true,
     }
@@ -1777,6 +1796,79 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             }
         }
         Err(e) => app.note(Severity::Err, e),
+    }
+}
+
+/// A wallet name is a file name, not a path: it becomes
+/// `~/.xmrtui/wallets/<name>.xmrw`, so a separator or `..` would reach
+/// outside that directory.
+fn wallet_name_ok(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
+/// `/rm <name>`. The same line typed twice is the confirmation: a wallet
+/// file is the only copy of those keys on the machine, so pointing at a
+/// row and pressing Enter is too cheap a way to lose it.
+fn wallet_delete(app: &mut App, name: Option<String>) {
+    let Some(name) = name else {
+        app.note(
+            Severity::Err,
+            "usage: /rm <name> — the name is typed, not pointed at",
+        );
+        return;
+    };
+    if !wallet_name_ok(&name) || !app.wallet_files.contains(&name) {
+        app.note(Severity::Err, format!("no wallet named {name}"));
+        return;
+    }
+    if app.rm_pending.as_deref() != Some(name.as_str()) {
+        app.rm_pending = Some(name.clone());
+        app.note(
+            Severity::Err,
+            format!("type /rm {name} again to delete it — this cannot be undone"),
+        );
+        return;
+    }
+    app.rm_pending = None;
+    match std::fs::remove_file(wallet::default_file(&name)) {
+        Ok(()) => {
+            app.refresh_wallets();
+            app.note(Severity::Ok, format!("deleted {name}"));
+        }
+        Err(e) => app.note(Severity::Err, format!("delete failed: {e}")),
+    }
+}
+
+/// `/rename <old> <new>`. Refused while a wallet is open (see
+/// `run_command`), so the file is not the one a save is aimed at.
+fn wallet_rename(app: &mut App, from: Option<String>, to: Option<String>) {
+    let (Some(from), Some(to)) = (from, to) else {
+        app.note(Severity::Err, "usage: /rename <old> <new>");
+        return;
+    };
+    if !wallet_name_ok(&to) {
+        app.note(Severity::Err, format!("not a wallet name: {to}"));
+        return;
+    }
+    if !app.wallet_files.contains(&from) {
+        app.note(Severity::Err, format!("no wallet named {from}"));
+        return;
+    }
+    // A rename onto an existing file would replace its keys with no
+    // prompt at all: the target has to be free.
+    if app.wallet_files.contains(&to) {
+        app.note(Severity::Err, format!("{to} already exists"));
+        return;
+    }
+    match std::fs::rename(wallet::default_file(&from), wallet::default_file(&to)) {
+        Ok(()) => {
+            if app.u_name == from {
+                app.u_name = to.clone();
+            }
+            app.refresh_wallets();
+            app.note(Severity::Ok, format!("renamed {from} to {to}"));
+        }
+        Err(e) => app.note(Severity::Err, format!("rename failed: {e}")),
     }
 }
 
@@ -2613,7 +2705,7 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
         };
         let mut w = wallet.lock().await;
         let sent = match prebuilt {
-            Some(draft) => wallet::send_draft(&daemon, &mut w, draft, &payments, tip).await,
+            Some(draft) => wallet::send_draft(&daemon, &mut w, draft, &payments).await,
             None => build_and_send(&daemon, &mut w, &payments, tip, c.priority.priority()).await,
         };
         match sent {

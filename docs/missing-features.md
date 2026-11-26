@@ -35,7 +35,7 @@ or more, usually because core changes are involved).
 | Choose seed language on create | yes | yes | English only | good | P2 |
 | Show seed again after creation | yes (`seed`) | yes (with password) | **no** | good | P1 |
 | Change wallet password | yes (`password`) | yes | yes (`/password`) | good | — |
-| Multiple wallets, list/switch/delete | yes | yes | open by name only | good | P0 |
+| Multiple wallets, list/switch/delete | yes | yes | yes (list, `/rm`, `/rename`) | good | — |
 | Encrypted backup file export/import | no | yes | the wallet file *is* it | good | P2 |
 | Watch-only (view key) wallet | yes | no | **no** | good | P2 |
 | Export spend/view key | yes | no | **no** | good | P2 |
@@ -52,10 +52,10 @@ Notes:
   memory and the container is rewritten wholesale on every save, so this
   is "re-encrypt with a new Argon2 key, save, verify by reopening". No
   format change.
-- **Multiple wallets** needs a picker, not a format change. `/open`
-  already takes a name and `list_wallets()` exists; what is missing is a
-  list on the welcome/unlock screen, and delete/rename with a typed
-  confirmation.
+- ~~**Multiple wallets**~~ — shipped: the lock screen is the shelf
+  (`list_wallets()`, ↑↓ + enter unlocks the highlighted file), `/open`
+  still works, and `/rm <name>` (typed twice) and `/rename <old> <new>`
+  manage the files while no wallet is open.
 - **Watch-only** is a real core change: `Keys` assumes a spend scalar
   exists, and the wallet file stores both scalars. The scanner only needs
   the view key, so a `ViewOnlyWallet` variant (spend = `None`, sends
@@ -125,7 +125,7 @@ Notes:
 | Per-address balance ("holdings") | no | yes | yes | good | — |
 | Address book / contacts | yes | yes | **no** | good | P1 |
 | Transaction notes | yes | yes | yes (`/note`) | good | — |
-| Pending (mempool) outgoing txs | yes | yes | partial (recorded at send) | good | P1 |
+| Pending (mempool) outgoing txs | yes | yes | yes (height 0, scan confirms) | good | — |
 | Filter/sort history | partial | yes | yes | good | — |
 | CSV export | no | no | yes | good | — |
 | Donation address / donate command | yes | yes | **no** | good | P2 |
@@ -138,13 +138,12 @@ Notes:
   screen needs an amount field and the QR must encode
   `monero:<address>?tx_amount=<xmr>`, which is what other wallets scan.
   No wallet-format change.
-- **Pending sends**: a send is already recorded at broadcast
-  (`build_and_send` pushes the entry with `height = tip`), which is why a
-  just-broadcast transaction shows one confirmation before it is mined.
-  The entry needs a pending flag, or height zero meaning "not mined",
-  and the row should say `pending` and offer the raw hex for
-  rebroadcast until the scan finds it. A dropped transaction is invisible
-  to the balance today, and a wallet must not call it confirmed.
+- ~~**Pending sends**~~ — shipped: a send is recorded at height 0 when
+  it is broadcast, the activity row says `pending` instead of a date, the
+  detail view states that it is waiting for a block, and a scanned block
+  whose transaction hash matches fills in the real height and time. A
+  dropped transaction stays pending instead of ageing into a confirmation
+  it never had; the hex is still on the row for a rebroadcast.
 - **Payment ID** is deliberately `P2`: 64-bit payment IDs still work in
   integrated addresses, but they are a legacy identifier and a TUI that
   already hands out a fresh subaddress per payer has the better tool.
@@ -281,12 +280,13 @@ have to undo earlier file-format decisions.
    `sub_label_named` rendering `sub 3 rent` in activity, holdings and the
    receive header. Tests: a name survives a reopen, a bare `/name`
    removes it, and an unlabelled address still renders as `sub 3`.
-4. **Wallet list on the welcome screen** — reuse `list_wallets()`; `/open`
-   stays. Delete/rename only with a typed confirmation.
-5. **Pending sends visible** — a send is recorded at `tip` today, so it
-   reads as confirmed straight away. Store it as pending (a flag, or
-   height 0) and show `pending` until the scan finds the tx; keep the hex
-   reachable for a rebroadcast.
+4. ~~**Wallet list on the welcome screen**~~ — shipped: the lock card
+   lists the files with ↑↓ and enter opening the highlighted one, `/open`
+   stays for typing a name, and `/rm`/`/rename` work while locked. `/rm`
+   only deletes when the same name is typed a second time.
+5. ~~**Pending sends visible**~~ — shipped: a broadcast send is stored at
+   height 0, renders as `pending`, and is completed by the scan that finds
+   its hash in a block. A row that is never mined keeps saying pending.
 
 ### M1 — Privacy and control (`M`/`L`, one or two releases)
 
@@ -378,11 +378,11 @@ behind a password.
 
 | Milestone | Theme | Size | Blocked by |
 | --- | --- | --- | --- |
-| M0 | wallet list, pending sends | S–M | — |
+| M0 | paper cuts — all shipped | S–M | — |
 | M1 | Tor, coin control, contacts, OpenAlias, node health | M–L | — |
-| M2 | accounts, receive-with-amount, fiat entry | M–L | M0 labels |
-| M3 | tx keys, proofs, key images | M | M0 |
-| M4 | MCP read tools, spend caps, swap status | M | M0 |
+| M2 | accounts, receive-with-amount, fiat entry | M–L | — |
+| M3 | tx keys, proofs, key images | M | — |
+| M4 | MCP read tools, spend caps, swap status | M | — |
 | M5 | long tail, picked by demand | — | — |
 
 Section 14 is taken (subaddress names); the remaining file-format

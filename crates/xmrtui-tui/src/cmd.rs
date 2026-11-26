@@ -27,6 +27,16 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: true,
     },
     MenuItem {
+        name: "rm",
+        desc: "delete a wallet file — /rm <name> (typed twice)",
+        locked_ok: true,
+    },
+    MenuItem {
+        name: "rename",
+        desc: "rename a wallet file — /rename <old> <new>",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "send",
         desc: "pay someone — /send [amount] [address], /send + for several",
         locked_ok: false,
@@ -208,6 +218,16 @@ pub enum Parsed {
         height: Option<String>,
     },
     UnlockMode(UnlockModeCmd, Option<String>),
+    /// `/rm <name>`. The name cannot be omitted: pointing at a row is not
+    /// a confirmation.
+    WalletDelete {
+        name: Option<String>,
+    },
+    /// `/rename <old> <new>`.
+    WalletRename {
+        from: Option<String>,
+        to: Option<String>,
+    },
     Debug {
         clear: bool,
     },
@@ -303,6 +323,11 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "create" => Some(Parsed::UnlockMode(UnlockModeCmd::Create, None)),
         "restore" => Some(Parsed::UnlockMode(UnlockModeCmd::Restore, None)),
         "open" => Some(Parsed::UnlockMode(UnlockModeCmd::Open, arg(0))),
+        "rm" | "delete" => Some(Parsed::WalletDelete { name: arg(0) }),
+        "rename" => Some(Parsed::WalletRename {
+            from: arg(0),
+            to: arg(1),
+        }),
         "debug" => Some(Parsed::Debug {
             clear: arg(0).as_deref() == Some("clear"),
         }),
@@ -339,6 +364,21 @@ mod tests {
             parse("/rescan"),
             Some(Parsed::Rescan { height: None })
         ));
+        assert!(matches!(
+            parse("/rm main"),
+            Some(Parsed::WalletDelete { name: Some(_) })
+        ));
+        assert!(matches!(
+            parse("/rm"),
+            Some(Parsed::WalletDelete { name: None })
+        ));
+        match parse("/rename old new").unwrap() {
+            Parsed::WalletRename { from, to } => {
+                assert_eq!(from.as_deref(), Some("old"));
+                assert_eq!(to.as_deref(), Some("new"));
+            }
+            _ => panic!("not a rename"),
+        }
     }
 
     /// A sweep takes an address and, optionally, a dust bound — nothing

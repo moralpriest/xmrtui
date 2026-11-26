@@ -1160,6 +1160,68 @@ fn welcome_is_a_dashboard_not_a_form() {
     assert!(opened.contains("password"), "form after /create:\n{opened}");
 }
 
+/// The lock screen is the shelf: the wallets that exist, with Enter on
+/// the highlighted one asking for its password and nothing else.
+#[test]
+fn welcome_lists_wallets_and_enter_opens_one() {
+    let mut app = App::new();
+    app.wallet_files = vec!["amy".to_string(), "zed".to_string()];
+    app.wallet_sel = 1;
+    let out = draw(&app, 100, 30);
+    assert!(out.contains("wallets"), "list heading:\n{out}");
+    assert!(out.contains("amy") && out.contains("zed"), "files:\n{out}");
+    assert!(out.contains("pick"), "hint names the keys:\n{out}");
+    assert!(
+        !out.contains("password"),
+        "the list is not the form:\n{out}"
+    );
+
+    assert!(app.pick_wallet(), "enter opens the highlight");
+    assert_eq!(app.u_name, "zed");
+    assert_eq!(app.unlock_mode, crate::tui::UnlockMode::Open);
+    assert_eq!(app.focus, Some(Focus::UPassword));
+    let form = draw(&app, 100, 30);
+    assert!(form.contains("password"), "then the password:\n{form}");
+}
+
+#[test]
+fn welcome_with_no_wallets_still_points_at_slash() {
+    let app = App::new();
+    let out = draw(&app, 100, 24);
+    assert!(
+        out.contains("type / to create, restore or open"),
+        "empty state:\n{out}"
+    );
+}
+
+/// A broadcast send has no block yet, so the row says pending rather than
+/// a date, and the detail view does not invent a confirmation count.
+#[test]
+fn a_pending_send_reads_as_pending() {
+    let mut app = unlocked();
+    let mut row = app.view.history[0].clone();
+    row.kind = '-';
+    row.height = 0;
+    row.time = 0;
+    row.label = "sent to 4AdUndXh".to_string();
+    app.view.history.insert(0, row);
+    let out = draw(&app, 110, 30);
+    assert!(out.contains("pending"), "row says pending:\n{out}");
+
+    app.hist_sel = 0;
+    app.show_tx = true;
+    let detail = draw(&app, 110, 30);
+    assert!(detail.contains("status"), "detail heading:\n{detail}");
+    assert!(
+        detail.contains("waiting for a block"),
+        "no invented height:\n{detail}"
+    );
+    assert!(
+        !detail.contains("confirmations"),
+        "no confirmation count yet:\n{detail}"
+    );
+}
+
 #[test]
 fn open_picker_lists_files_and_empty_state() {
     let mut form = App::new();
@@ -1247,6 +1309,11 @@ fn shot() {
     let lock = App::new();
     println!("\n=== UNLOCK (100x24) ===\n{}", draw(&lock, 100, 24));
     println!("\n=== UNLOCK (56x20, no logo) ===\n{}", draw(&lock, 56, 20));
+    // The shelf only exists once there are files, so the shot has some.
+    let mut shelf = App::new();
+    shelf.wallet_files = vec!["cold".into(), "main".into(), "savings".into()];
+    shelf.wallet_sel = 1;
+    println!("\n=== UNLOCK with wallets ===\n{}", draw(&shelf, 100, 24));
     let mut restore = App::new();
     restore.unlock_mode = crate::tui::UnlockMode::Restore;
     restore.u_seed = "washing thirsty occur lectures tuesday fainted toxic adapt abnormal \

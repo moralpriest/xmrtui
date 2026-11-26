@@ -1148,10 +1148,12 @@ impl OpenWallet {
     /// is every entry of a file written before times were kept. Capped so
     /// one call is a handful of block fetches, not a thousand.
     pub fn heights_needing_time(&self, max: usize) -> Vec<u64> {
+        // Height 0 is a send that is still pending, not a block: asking a
+        // node for block 0 would date it with the genesis timestamp.
         let mut heights: Vec<u64> = self
             .history
             .iter()
-            .filter(|h| h.time == 0)
+            .filter(|h| h.time == 0 && h.height > 0)
             .map(|h| h.height)
             .collect();
         heights.sort_unstable();
@@ -1164,7 +1166,11 @@ impl OpenWallet {
     /// changed, so a caller knows whether the file is worth rewriting.
     pub fn apply_times(&mut self, times: &[(u64, u64)]) -> usize {
         let mut changed = 0;
-        for entry in self.history.iter_mut().filter(|e| e.time == 0) {
+        for entry in self
+            .history
+            .iter_mut()
+            .filter(|e| e.time == 0 && e.height > 0)
+        {
             if let Some(&(_, time)) = times.iter().find(|(h, _)| *h == entry.height) {
                 entry.time = time;
                 changed += 1;
@@ -1303,6 +1309,26 @@ impl OpenWallet {
                 note: None,
             });
         }
+    }
+
+    /// Complete a send this wallet broadcast but has not seen mined.
+    ///
+    /// A send is recorded at height 0 when it is published, because the
+    /// tip it was built against is not the block that mines it. This is
+    /// the event that makes it real: the hash is exact, so a transaction
+    /// that merely spends the same inputs cannot confirm it. A send that
+    /// never gets mined stays pending instead of aging into a confirmation
+    /// count it never earned.
+    fn confirm_pending(&mut self, hashes: &[[u8; 32]], height: u64, time: u64) -> usize {
+        let mut n = 0;
+        for entry in self.history.iter_mut().filter(|h| h.height == 0) {
+            if hashes.contains(&entry.tx_hash) {
+                entry.height = height;
+                entry.time = time;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Mark our outputs spent by key image (detects spends incl. restores).
@@ -2095,6 +2121,11 @@ fn scan_block(
     if !images.is_empty() {
         wallet.mark_spent_images(&images, height, time);
     }
+    // A send recorded at broadcast is pending until its block shows up.
+    // The hashes come from the block itself, which is the only place they
+    // are stated; the transactions are aligned with them by position.
+    let hashes: Vec<[u8; 32]> = block.block.transactions.to_vec();
+    wallet.confirm_pending(&hashes, height, time);
     let found: Vec<(WalletOutput, u64)> = wallet
         .scanner
         .scan(block)
@@ -2506,9 +2537,8 @@ pub async fn send_draft(
     wallet: &mut OpenWallet,
     draft: SendDraft,
     payments: &[(MoneroAddress, u64)],
-    tip: u64,
 ) -> Result<SendResult, String> {
-    sign_and_publish(daemon, wallet, draft, payments, tip).await
+    sign_and_publish(daemon, wallet, draft, payments).await
 }
 
 /// Build, sign and publish. Selects the 2 oldest unlocked outputs
@@ -2521,7 +2551,7 @@ pub async fn build_and_send(
     priority: FeePriority,
 ) -> Result<SendResult, String> {
     let draft = draft_send(daemon, wallet, payments, tip, priority).await?;
-    send_draft(daemon, wallet, draft, payments, tip).await
+    send_draft(daemon, wallet, draft, payments).await
 }
 
 /// Sign a built transaction, publish it, and record it. Shared by the
@@ -2531,7 +2561,6 @@ async fn sign_and_publish(
     wallet: &mut OpenWallet,
     draft: SendDraft,
     payments: &[(MoneroAddress, u64)],
-    tip: u64,
 ) -> Result<SendResult, String> {
     let SendDraft {
         estimate,
@@ -2565,9 +2594,10 @@ async fn sign_and_publish(
     } else {
         None
     };
-    // The date is the block this was published against, not
-    // necessarily the block that mined it; the scan fills in
-    // the real height if it ever sees the tx itself.
+    // Height 0 means pending: the tip this was built against is not the
+    // block that mines it, and writing that tip would show a payment as
+    // confirmed a block before the chain has it. The scan fills in the
+    // height and time when it finds the hash in a block.
     // One label for the whole transaction: the rows are not separate
     // history entries, because the chain saw one transaction.
     let label = match payments {
@@ -2576,7 +2606,7 @@ async fn sign_and_publish(
     };
     wallet.history.push(HistoryEntry {
         kind: EntryKind::Out,
-        height: tip,
+        height: 0,
         amount: payment_total(payments),
         tx_hash: hash,
         label,
@@ -3277,6 +3307,13 @@ pub fn export_csv(wallet: &OpenWallet) -> String {
         } else {
             crate::time::rfc3339(h.time)
         };
+        // A pending send has no block, so both columns stay blank: `0`
+        // would read as block zero in a spreadsheet.
+        let height = if h.height == 0 {
+            String::new()
+        } else {
+            h.height.to_string()
+        };
         let sub = h
             .subaddress
             .map(|(a, m)| format!("{a}/{m}"))
@@ -3286,7 +3323,7 @@ pub fn export_csv(wallet: &OpenWallet) -> String {
             dir.to_string(),
             format_xmr(h.amount),
             fee,
-            h.height.to_string(),
+            height,
             time,
             hex::encode(h.tx_hash),
             sub,
@@ -3927,6 +3964,47 @@ mod tests {
         assert_eq!(opened.history[1].fee, Some(30_000_000));
         assert_eq!(opened.history[1].hex.as_deref(), Some("deadbeef"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A send recorded at broadcast is pending (height 0) until a block
+    /// names its hash. The tip it was built against is not evidence, so
+    /// nothing else may confirm it — and a pending row has no block to
+    /// date, so the time backfill must skip it.
+    #[test]
+    fn a_pending_send_confirms_only_on_its_own_hash() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.history.push(HistoryEntry {
+            kind: EntryKind::Out,
+            height: 0,
+            amount: 5,
+            tx_hash: [7; 32],
+            label: "sent to 4AdUndXh".to_string(),
+            subaddress: None,
+            time: 0,
+            fee: Some(30_000_000),
+            hex: Some("deadbeef".to_string()),
+            note: None,
+        });
+        assert!(
+            w.heights_needing_time(8).is_empty(),
+            "a pending send has no block to ask for a time"
+        );
+        assert_eq!(
+            w.confirm_pending(&[[8; 32]], 1_000_010, 1_700_000_000),
+            0,
+            "another transaction is not this one"
+        );
+        assert_eq!(w.history[0].height, 0);
+        assert_eq!(w.confirm_pending(&[[7; 32]], 1_000_010, 1_700_000_000), 1);
+        assert_eq!(w.history[0].height, 1_000_010);
+        assert_eq!(w.history[0].time, 1_700_000_000);
+        assert_eq!(
+            w.confirm_pending(&[[7; 32]], 1_000_020, 1),
+            0,
+            "a confirmed entry is not moved a second time"
+        );
+        assert_eq!(w.history[0].height, 1_000_010);
     }
 
     /// A note is the one field the chain cannot fill in, so it has to

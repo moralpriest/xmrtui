@@ -84,6 +84,17 @@ is nothing in the file to recover it from.
 `~/.xmrtui/wallets/<name>.xmrw`, one file per wallet. Name it at the
 unlock screen or with `/open <name>`.
 
+The lock screen is the shelf: it lists the files it finds, `↑↓` moves the
+highlight, and enter asks for that wallet's password — the name field is
+already filled in, so unlocking is one typed secret and no filename.
+`/open <name>` stays for a name that is not on the list.
+
+Files are managed while no wallet is open, so nothing can be saved over
+the change: `/rm <name>` deletes one only when the same name is typed a
+second time, and `/rename <old> <new>` refuses a name that already
+exists. A name is a file name, not a path — a separator or `..` is
+rejected rather than resolved.
+
 ### Container
 
 ```
@@ -333,6 +344,15 @@ subaddress payment. Confirmation counts include the block itself, and
 read `unknown` when no tip has been read — an unread height is not zero
 confirmations.
 
+A send is written at height 0 when it is broadcast and reads `pending`
+in place of a date: the tip it was built against is not the block that
+mines it, so claiming a confirmation there would be a guess. The scan
+completes the row — real height and block time — when it finds the
+hash in a block, and the detail view says `pending — broadcast, waiting
+for a block` until then. A transaction that is dropped and never mined
+keeps saying pending rather than ageing into confirmations; its hex
+stays on the row for a rebroadcast.
+
 - **Sorting**: click a header to sort, click again to flip; `/sort
   [date|amount|address] [asc|desc]` does the same from the prompt, and a
   bare `/sort` steps through the columns.
@@ -347,8 +367,9 @@ confirmations.
   amount_xmr, fee_xmr, height, RFC 3339 UTC time, txid, subaddress, note.
   A bare `/export` writes `~/.xmrtui/exports/history-<unix>.csv` with
   mode `0600`. An existing path is refused, never replaced. Fields are
-  quoted only when RFC 4180 requires it, and an unknown fee or time is an
-  empty field, not a zero.
+  quoted only when RFC 4180 requires it, and an unknown fee, time or
+  height is an empty field, not a zero — a pending send has none of the
+  three.
 
 ## Price display
 
@@ -466,6 +487,8 @@ session only: locking clears it, because every line may name an address.
 | Command | Effect |
 | --- | --- |
 | `/create`, `/restore`, `/open [name]` | get into a wallet |
+| `/rm <name>` | delete a wallet file (the name typed twice) |
+| `/rename <old> <new>` | rename a wallet file |
 | `/send [amount] [address]` | one payment; `/send +` for several |
 | `/sweep <address> [below <xmr>]` | empty the wallet, or its small outputs |
 | `/receive [new\|main\|N]` | show or mint an address |

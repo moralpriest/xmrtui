@@ -254,6 +254,12 @@ pub struct HistoryRow {
 }
 
 impl HistoryRow {
+    /// Broadcast but not yet in a block. Height 0 is the wallet's own
+    /// marker for that; no payment can arrive in block 0.
+    pub fn pending(&self) -> bool {
+        self.height == 0
+    }
+
     /// `sub 3`, `1/12`, or `main`: leaving the main address blank made a
     /// row that arrived on it indistinguishable from one whose address
     /// was never recorded.
@@ -622,6 +628,9 @@ pub struct App {
     /// `~/.xmrtui/wallets` listing for the /open picker.
     pub wallet_files: Vec<String>,
     pub wallet_sel: usize,
+    /// A `/rm` waiting for the same name a second time. Kept here because
+    /// the confirmation outlives the command line that started it.
+    pub rm_pending: Option<String>,
     // unlock buffers
     pub u_name: String,
     pub u_password: String,
@@ -718,6 +727,7 @@ impl App {
             pw_change: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
+            rm_pending: None,
             u_name: "main".to_string(),
             u_password: String::new(),
             u_passphrase: String::new(),
@@ -993,7 +1003,15 @@ impl App {
         self.u_passphrase.clear();
         self.u_seed.clear();
         self.u_daemon = self.node_url.clone();
+        // The shelf behind the form is what a fresh start would show, so
+        // a wallet created or renamed in this session is already on it.
+        self.refresh_wallets();
         if let Some(name) = name {
+            // The wallet that was open wins over the shelf's first row:
+            // locking asks for that wallet's password, not for a choice.
+            if let Some(i) = self.wallet_files.iter().position(|n| *n == name) {
+                self.wallet_sel = i;
+            }
             self.u_name = name;
         }
     }
@@ -1305,9 +1323,15 @@ impl App {
                 self.node_sel = clamp(self.node_sel as i32 + delta, n);
             }
             _ if !self.unlocked => {
-                // The /open picker owns the arrows while its form is up.
-                if self.form_open && self.unlock_mode == UnlockMode::Open {
-                    self.select_wallet(delta);
+                // The /open picker owns the arrows while its form is up;
+                // with no form, the welcome list is what they walk.
+                if self.form_open {
+                    if self.unlock_mode == UnlockMode::Open {
+                        self.select_wallet(delta);
+                    }
+                } else {
+                    self.wallet_sel =
+                        clamp(self.wallet_sel as i32 + delta, self.wallet_files.len());
                 }
             }
             _ => match self.pane {
@@ -1414,10 +1438,14 @@ impl App {
             .history
             .get(self.hist_sel)
             .map(|h| h.tx_hash.clone());
+        // A pending send is the newest thing that happened, even though
+        // it has no time yet: putting it at the bottom of a newest-first
+        // list is how a payment someone just made looks missing.
+        let at = |r: &HistoryRow| if r.pending() { u64::MAX } else { r.time };
         match self.hist_sort {
             HistSort::Date => rows.sort_by(|a, b| {
-                b.time
-                    .cmp(&a.time)
+                at(b)
+                    .cmp(&at(a))
                     .then(b.height.cmp(&a.height))
                     .then(a.tx_hash.cmp(&b.tx_hash))
             }),
@@ -1622,6 +1650,29 @@ impl App {
             .position(|n| *n == self.u_name)
             .unwrap_or(0);
         self.sync_wallet_name();
+    }
+
+    /// Enter on the welcome list: unlock the highlighted wallet. The name
+    /// field is filled rather than skipped, because the password form is
+    /// the one place an unlock starts — and the only thing left to type is
+    /// the password. Returns false when there is nothing to open.
+    pub fn pick_wallet(&mut self) -> bool {
+        let Some(name) = self
+            .wallet_files
+            .get(
+                self.wallet_sel
+                    .min(self.wallet_files.len().saturating_sub(1)),
+            )
+            .cloned()
+        else {
+            return false;
+        };
+        self.u_name = name;
+        self.u_password.clear();
+        self.unlock_mode = UnlockMode::Open;
+        self.form_open = true;
+        self.focus = Some(Focus::UPassword);
+        true
     }
 
     /// Move the /open highlight and keep the name field on it, so what
@@ -2001,6 +2052,9 @@ impl App {
         if self.form_open {
             return "tab field  enter  esc back";
         }
+        if !self.unlocked && !self.wallet_files.is_empty() {
+            return "↑↓ pick  enter unlock  ·  / commands";
+        }
         if self.focus.is_some() {
             return "tab next field  enter  esc back";
         }
@@ -2069,38 +2123,98 @@ impl App {
             h,
         );
         let inner = card(f, card_area, "xmrtui");
-        let show_logo = inner.height >= LOGO_SM_H + 3 && inner.width >= LOGO_SM_W;
-        // Mark and tagline are one block, centered as a unit.
-        let group_h = if show_logo { LOGO_SM_H + 2 } else { 2 };
-        let pad = inner.height.saturating_sub(group_h) / 2;
+        // The logo only stays when the list below it fits too: a mark
+        // that pushes the one thing the screen is for off the card is
+        // decoration, not identity.
+        let show_logo = inner.height >= LOGO_SM_H + 6 && inner.width >= LOGO_SM_W;
+        let logo_h = if show_logo { LOGO_SM_H } else { 0 };
+        // The block — mark, tagline, shelf — is centered as one, the way
+        // the tagline alone was: a card with everything pushed to the top
+        // reads as content that failed to load.
+        let mut rows = self.wallet_files.len() as u16;
+        if rows > 0 {
+            // Heading plus names, and the mark must still fit.
+            rows = rows.min(inner.height.saturating_sub(logo_h + 3));
+        }
+        let content = logo_h + 2 + if rows > 0 { 1 + rows } else { 0 };
+        let pad = inner.height.saturating_sub(content) / 2;
+        let mut y = inner.y + pad;
         if show_logo {
             let mark_w = LOGO_SM_W.min(inner.width);
             self.draw_mark(
                 f,
                 Rect::new(
                     inner.x + inner.width.saturating_sub(mark_w) / 2,
-                    inner.y + pad,
+                    y,
                     mark_w,
                     LOGO_SM_H,
                 ),
                 false,
             );
+            y += LOGO_SM_H;
         }
-        let y = inner.y + pad + if show_logo { LOGO_SM_H } else { 0 };
-        let body = Rect::new(
-            inner.x,
-            y,
-            inner.width,
-            inner.height.saturating_sub(y - inner.y),
+        if y < inner.bottom() {
+            let lines = vec![
+                Line::from(Span::styled("your keys, your coins", theme::accent_bold())),
+                Line::from(Span::styled(
+                    if self.wallet_files.is_empty() {
+                        "type / to create, restore or open a wallet"
+                    } else {
+                        "pick a wallet, or type / for everything else"
+                    },
+                    theme::muted(),
+                )),
+            ];
+            f.render_widget(
+                Paragraph::new(lines).alignment(Alignment::Center),
+                Rect::new(inner.x, y, inner.width, 2.min(inner.bottom() - y)),
+            );
+            y += 2;
+        }
+        self.draw_welcome_wallets(f, inner, y, rows as usize);
+    }
+
+    /// The wallet shelf on the lock screen: the files that exist, with
+    /// the highlight Enter opens. It is the same list `/open` fills, so
+    /// picking either way shows the same password form.
+    fn draw_welcome_wallets(&self, f: &mut Frame, inner: Rect, y: u16, shown: usize) {
+        if shown == 0 || y >= inner.bottom() {
+            return;
+        }
+        let room = (inner.bottom() - y).min(1 + shown as u16);
+        let n = self.wallet_files.len();
+        let sel = self.wallet_sel.min(n - 1);
+        let start = sel.saturating_sub(shown - 1).min(n.saturating_sub(shown));
+        let mut lines = vec![Line::from(vec![
+            Span::styled("wallets", theme::muted()),
+            Span::styled(format!("  {n}"), theme::muted()),
+        ])];
+        for (i, name) in self.wallet_files.iter().skip(start).take(shown).enumerate() {
+            let active = start + i == sel;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if active {
+                        theme::SEL.to_string()
+                    } else {
+                        " ".to_string()
+                    },
+                    theme::accent_bold(),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    theme::clip(name, inner.width.saturating_sub(3) as usize),
+                    if active {
+                        theme::accent_bold()
+                    } else {
+                        theme::text()
+                    },
+                ),
+            ]));
+        }
+        f.render_widget(
+            Paragraph::new(lines),
+            Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), room),
         );
-        let lines = vec![
-            Line::from(Span::styled("your keys, your coins", theme::accent_bold())),
-            Line::from(Span::styled(
-                "type / to create, restore or open a wallet",
-                theme::muted(),
-            )),
-        ];
-        f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), body);
     }
 
     /// The one number the screen exists for: centered, gradient-lit, with
@@ -2305,7 +2419,11 @@ impl App {
                 let mut cells = vec![
                     Cell::from(Span::styled(glyph, gstyle)),
                     Cell::from(format!("{:>amount_w$}", format_xmr_short(h.amount))),
-                    Cell::from(Span::styled(history_date(h.time), theme::muted())),
+                    Cell::from(if h.pending() {
+                        Span::styled("pending", theme::accent_soft())
+                    } else {
+                        Span::styled(history_date(h.time), theme::muted())
+                    }),
                     Cell::from(Span::styled(addr, addr_style)),
                 ];
                 if !compact {
@@ -2733,25 +2851,35 @@ impl App {
             ),
             theme::text(),
         );
-        form.kv(
-            "date",
-            &if h.time == 0 {
+        if h.pending() {
+            // Broadcast, not mined. A height and a confirmation count
+            // would both be invented: there is no block to count from.
+            form.kv(
+                "status",
+                "pending — broadcast, waiting for a block",
+                theme::accent_soft(),
+            );
+        } else {
+            form.kv(
+                "date",
+                &if h.time == 0 {
+                    "unknown".to_string()
+                } else {
+                    utc_long(h.time)
+                },
+                theme::text(),
+            );
+            form.kv("height", &theme::num(h.height), theme::text());
+            // Confirmations count the block itself: a payment in the tip
+            // block has one. No tip means no honest count — an unread
+            // height is not zero confirmations, it is an unknown.
+            let confirmations = if self.view.tip == 0 {
                 "unknown".to_string()
             } else {
-                utc_long(h.time)
-            },
-            theme::text(),
-        );
-        form.kv("height", &theme::num(h.height), theme::text());
-        // Confirmations count the block itself: a payment in the tip block
-        // has one. No tip means no honest count — an unread height is not
-        // zero confirmations, it is an unknown.
-        let confirmations = if self.view.tip == 0 {
-            "unknown".to_string()
-        } else {
-            theme::num(self.view.tip.saturating_sub(h.height).saturating_add(1))
-        };
-        form.kv("confirmations", &confirmations, theme::text());
+                theme::num(self.view.tip.saturating_sub(h.height).saturating_add(1))
+            };
+            form.kv("confirmations", &confirmations, theme::text());
+        }
         form.kv("label", &theme::clip(&h.label, 60), theme::muted());
         if let Some(note) = &h.note {
             // The note is the row's own prose, so it gets the normal text
