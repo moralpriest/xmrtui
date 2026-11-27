@@ -388,8 +388,10 @@ keeps saying pending rather than ageing into confirmations; its hex
 stays on the row for a rebroadcast.
 
 - **Sorting**: click a header to sort, click again to flip; `/sort
-  [date|amount|address] [asc|desc]` does the same from the prompt, and a
-  bare `/sort` steps through the columns.
+  [date|amount|fiat|address] [asc|desc]` does the same from the prompt, and
+  a bare `/sort` steps through the columns. `fiat` orders by worth, which
+  is the same list as `amount` — every row is priced at one rate — but the
+  arrow lands on the column that was clicked.
 - **Notes**: `/note [text]` writes up to 200 characters on the selected
   transaction, stored in the wallet file keyed by txid. `/note` with no
   text clears it. Rescans and reopenings find it again.
@@ -417,8 +419,17 @@ and a currency with no sign of its own prints its code (`CHF 123.40`),
 because a Canadian rate under a bare `$` is a wrong number with a
 confident sign in front of it. Bare `/fiat` reports what is quoted
 without changing it.
-The two are priced from one quote, so they cannot disagree. A zero
-balance gets no worth line: `0 XMR` already says it. USD is the default;
+Every activity row is priced from that same quote too, in a `fiat`
+column: `CA$144.32` beside the amount, with no `≈` and no age, since the
+card head and the title bar already describe the quote. The column takes
+the place of the clipped hash where the card is wide enough to hold it —
+a truncated hash only confirms a row already picked, while the worth of a
+payment is what the list is scanned for, and the full hash stays in the
+detail view and behind `c`. Narrow cards keep amount, date and address
+and drop the column rather than print a number cut to `CA$1,2…`.
+
+Title, hero and rows are priced from one quote, so they cannot disagree.
+A zero balance gets no worth line: `0 XMR` already says it. USD is the default;
 `/fiat off` stops the requests entirely, since a price API learns who
 is asking. The setting is a preference, so it also works on the welcome
 screen before a wallet is open, and it is remembered in `~/.xmrtui/fiat`
@@ -431,6 +442,28 @@ reached nothing changes — the last quote stays, and once it is older than
 hour-old rate is a guess, and the number alone does not admit it. A price
 is a display figure; it is never used to size a send, and a wrong one
 cannot move funds.
+
+`f` turns the quote off and on with one key, without touching the file:
+the request stops for this session, and pressing it again returns to the
+same currency. `/fiat off` is the version that sticks.
+
+## Stealth mode
+
+`s` (or `/stealth on`) hides every amount, balance and address on screen.
+The hero reads `•••• XMR` with no worth line, the address card and the
+activity list's addresses become `••••`, row amounts are masked, the fiat
+column disappears, and the receive pane hides both the address and its QR
+(a camera defeats a mask aimed at a person). Copying still copies the
+real address and nothing about the wallet changes: it is the picture that
+is private, for a screen share, a photograph or a queue at a counter.
+
+The mask is bullets rather than a same-width scramble, so it cannot leak
+how many digits a balance has, and the quote in the title bar stays — a
+rate is public, a holding is not. It is session state and never saved: a
+wallet that looked empty after a restart would be a support ticket, not a
+feature. `/stealth` with no argument reports the state instead of
+flipping it, and the send form keeps its amounts, because a payment you
+cannot read is one you cannot check.
 
 ## Swaps
 
@@ -514,6 +547,8 @@ screen, not part of that cycle.
 | `^L` | lock now |
 | `^A` / `^D` | add / remove a row in the batch send form |
 | `n` | new receive address |
+| `f` | fiat quote on / off |
+| `s` | stealth: hide amounts, balances and addresses |
 | `^C` | quit (saves first) |
 | `?` | help |
 | mouse | click to select, again to open, wheel to scroll |
@@ -539,12 +574,13 @@ session only: locking clears it, because every line may name an address.
 | `/network [mainnet\|stagenet\|testnet]` | show or switch network |
 | `/theme [name]` | pick or set the palette |
 | `/fee [low\|normal\|elevated\|priority]` | next send's priority |
-| `/sort [date\|amount\|address] [asc\|desc]` | activity order |
+| `/sort [date\|amount\|fiat\|address] [asc\|desc]` | activity order |
 | `/note [text]` | note on the selected payment (bare clears) |
 | `/find [text]` | filter activity (bare clears) |
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
 | `/fiat [code\|off]` | quote currency (bare reports the current one) |
+| `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
 | `/set markup\|theme\|fiat\|lock\|sound <value>` | settings (see below) |
 | `/sound` | play the receive cue now |
 | `/password` | re-encrypt the wallet file under a new password |

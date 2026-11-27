@@ -112,6 +112,10 @@ pub struct Shared {
     /// The fiat currency to quote, or `None` when turned off. `usd`
     /// unless a saved choice says otherwise.
     pub fiat: Option<String>,
+    /// The currency to come back to when the quote is turned on again
+    /// for this session, kept while `fiat` is `None`: `f` hides the quote
+    /// without forgetting which one it was.
+    pub fiat_last: Option<String>,
     /// The last quote, with the currency it is in and when it arrived.
     /// Kept through a failed poll so an outage dims to an age, not a gap.
     pub price: Option<price::Price>,
@@ -165,6 +169,7 @@ impl Default for Shared {
             send_draft: None,
             pending_file: None,
             fiat: None,
+            fiat_last: None,
             price: None,
             #[cfg(feature = "local-node")]
             local: None,
@@ -298,7 +303,11 @@ fn main() -> io::Result<()> {
     // A priority picked last session is the one this one starts at.
     app.fee_level = load_fee_level();
     // The title bar quotes in USD unless a saved choice says otherwise.
-    ctx.shared.lock().unwrap().fiat = load_fiat();
+    {
+        let mut sh = ctx.shared.lock().unwrap();
+        sh.fiat = load_fiat();
+        sh.fiat_last = sh.fiat.clone();
+    }
     // Terminal query must run before raw mode / alternate screen.
     let (logo, logo_sm, gfx) = init_logo();
     app.logo = logo;
@@ -519,6 +528,9 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     },
                     height: h.height,
                     amount: h.amount,
+                    // Priced at the quote the title and hero already show,
+                    // so a row can never carry a rate of its own.
+                    fiat: price.as_ref().map(|p| p.value(h.amount)),
                     tx_hash: hex::encode(h.tx_hash),
                     label: h.label.clone(),
                     subaddress: h.subaddress,
@@ -839,6 +851,19 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         // subaddress, so two payers are not told the same address.
         KeyCode::Char('n') if idle(app) && app.pane == Pane::Receive => {
             issue_subaddress(ctx, app);
+            false
+        }
+        // The two display toggles get a key each. They change what the
+        // screen shows and nothing about the wallet, so they work from any
+        // pane and while locked — a price in the title is as revealing as
+        // a balance when the screen is being shared.
+        KeyCode::Char('f') if idle(app) => {
+            toggle_fiat(ctx);
+            false
+        }
+        KeyCode::Char('s') if idle(app) => {
+            let msg = app.toggle_stealth();
+            toast(ctx, msg);
             false
         }
         // A taken name does not advance: leaving the field is where the
@@ -1224,6 +1249,8 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         // Nor is a currency a wallet thing: the welcome screen quotes a
         // price too, so this belongs here beside the theme.
         cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, arg.as_deref()),
+        // A display toggle, so it works before a wallet is open as well.
+        cmd::Parsed::Stealth { arg } => stealth_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
             #[cfg(feature = "local-node")]
             Some("local") => app.note(Severity::Err, "open a wallet first — then 5 Node → local"),
@@ -1464,13 +1491,14 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         cmd::Parsed::Sound => sound_cmd(ctx, app),
         cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, arg.as_deref()),
+        cmd::Parsed::Stealth { arg } => stealth_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
         cmd::Parsed::Sort { key, dir } => {
             let key = match key.as_deref() {
                 Some(k) => match tui::HistSort::from_arg(k) {
                     Some(k) => Some(k),
                     None => {
-                        toast_err(ctx, "usage: /sort [date|amount|address] [asc|desc]");
+                        toast_err(ctx, "usage: /sort [date|amount|fiat|address] [asc|desc]");
                         app.prompt.clear();
                         return false;
                     }
@@ -1727,12 +1755,85 @@ fn fiat_cmd(ctx: &Ctx, value: Option<&str>) {
         let mut sh = ctx.shared.lock().unwrap();
         sh.price = None;
         sh.fiat = Some(currency.to_string());
+        // Remembered even when this session later turns the quote off, so
+        // the `f` key has something to come back to.
+        sh.fiat_last = Some(currency.to_string());
     }
     let _ = std::fs::write(&path, currency);
     toast(ctx, quoting(currency));
     // Fetch now instead of waiting for the next five-minute round.
     ctx.rt
         .spawn(refresh_price(ctx.shared.clone(), currency.to_string()));
+}
+
+/// `/stealth [on|off]`, and the command behind the `s` key.
+///
+/// A bare `/stealth` answers instead of flipping: `s` is the toggle, and a
+/// command that silently reverses itself is how a screen ends up hidden
+/// at the moment somebody is trying to show it.
+fn stealth_cmd(ctx: &Ctx, app: &mut App, arg: Option<&str>) {
+    let want = match arg.map(|a| a.trim().to_lowercase()).as_deref() {
+        None | Some("") => {
+            toast(
+                ctx,
+                if app.stealth {
+                    "stealth on — amounts, balances and addresses hidden"
+                } else {
+                    "stealth off — s hides amounts, balances and addresses"
+                },
+            );
+            return;
+        }
+        Some("on") | Some("hide") => true,
+        Some("off") | Some("show") => false,
+        Some(_) => {
+            toast_err(ctx, "usage: /stealth [on|off]");
+            return;
+        }
+    };
+    if app.stealth == want {
+        toast(
+            ctx,
+            if want {
+                "stealth is already on"
+            } else {
+                "stealth is already off"
+            },
+        );
+        return;
+    }
+    let msg = app.toggle_stealth();
+    toast(ctx, msg);
+}
+
+/// `f`: the quote on or off, one key.
+///
+/// Off is this session only — the file keeps the currency, so pressing it
+/// again quotes the same one and a keystroke never rewrites a preference.
+/// `/fiat off` is the way to make it stick. Nothing is fetched while it is
+/// off, which is the point: the request is what a price API learns.
+fn toggle_fiat(ctx: &Ctx) {
+    let now = ctx.shared.lock().unwrap().fiat.clone();
+    match now {
+        Some(_) => {
+            {
+                let mut sh = ctx.shared.lock().unwrap();
+                sh.fiat = None;
+                sh.price = None;
+            }
+            toast(ctx, "fiat off — f brings it back, /fiat off keeps it off");
+        }
+        None => {
+            let code = ctx
+                .shared
+                .lock()
+                .unwrap()
+                .fiat_last
+                .clone()
+                .unwrap_or_else(|| "usd".to_string());
+            fiat_cmd(ctx, Some(&code));
+        }
+    }
 }
 
 /// `fiat CAD — quoting XMR/CAD (Canadian dollar)`. The code is what the

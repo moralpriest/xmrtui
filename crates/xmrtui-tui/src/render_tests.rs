@@ -65,6 +65,7 @@ fn unlocked() -> App {
                 kind: '+',
                 height: 2_845_098,
                 amount: 2_000_000_000_000,
+                fiat: None,
                 tx_hash: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
                     .to_string(),
                 label: "received".to_string(),
@@ -79,6 +80,7 @@ fn unlocked() -> App {
                 kind: '-',
                 height: 2_840_010,
                 amount: 500_000_000_000,
+                fiat: None,
                 tx_hash: "0f9e8d7c6b5a493827160f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0"
                     .to_string(),
                 label: "spent".to_string(),
@@ -307,6 +309,61 @@ fn balance_pane_shows_money_address_and_activity() {
     assert!(out.contains("11-14 22:13"), "dated row:\n{out}");
 }
 
+/// Each row says what that payment was worth, at the same quote as the
+/// title and the hero. The column takes the hash's place rather than
+/// squeezing it: a clipped hash only confirms a row already picked, and
+/// the full one is in the detail view.
+#[test]
+fn activity_rows_quote_what_each_payment_was_worth() {
+    let mut app = unlocked();
+    app.view.fiat = Some("1 XMR ≈ CA$100.00".to_string());
+    app.view.history[0].fiat = Some("CA$2,000.00".to_string());
+    app.view.history[1].fiat = Some("CA$500.00".to_string());
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("CA$2,000.00"), "received worth:\n{out}");
+    assert!(out.contains("CA$500.00"), "spent worth:\n{out}");
+    assert!(out.contains("fiat"), "fiat column head:\n{out}");
+    assert!(!out.contains("hash"), "the hash column gave way:\n{out}");
+
+    // A narrow card has no room for a fifth column, so it shows the four
+    // that always fit rather than a half-cut number.
+    let narrow = draw(&app, 50, 40);
+    assert!(
+        narrow.contains("Recent activity · 2"),
+        "list stays:\n{narrow}"
+    );
+    assert!(
+        !narrow.contains("CA$2,000.00"),
+        "no clipped worth:\n{narrow}"
+    );
+}
+
+/// Stealth is a screen, not a wallet: the money and the addresses stop
+/// being printed, the rate in the title stays (it is public), and turning
+/// it off puts everything back.
+#[test]
+fn stealth_hides_money_and_addresses() {
+    let mut app = unlocked();
+    app.view.fiat = Some("1 XMR ≈ $100.00".to_string());
+    app.view.fiat_balance = Some("≈ $1,787.27".to_string());
+    app.view.history[0].fiat = Some("$2,000.00".to_string());
+
+    assert!(app.toggle_stealth().starts_with("stealth on"));
+    let out = draw(&app, 100, 40);
+    assert!(!out.contains("14.4831"), "balance hidden:\n{out}");
+    assert!(out.contains("••••"), "something is masked:\n{out}");
+    assert!(!out.contains("4AdUndXh"), "address hidden:\n{out}");
+    assert!(!out.contains("≈ $1,787.27"), "balance worth hidden:\n{out}");
+    assert!(!out.contains("$2,000.00"), "row worth hidden:\n{out}");
+    // The quote is a rate, not a holding, so the title still says it.
+    assert!(out.contains("1 XMR ≈ $100.00"), "rate stays:\n{out}");
+
+    assert!(app.toggle_stealth().starts_with("stealth off"));
+    let off = draw(&app, 100, 40);
+    assert!(off.contains("14.4831"), "balance back:\n{off}");
+    assert!(off.contains("4AdUndXh"), "address back:\n{off}");
+}
+
 /// With a rate known, the hero says what the balance is worth, under the
 /// XMR figure rather than instead of it: the fiat number is a reading and
 /// never the amount that will be sent.
@@ -377,6 +434,24 @@ fn a_subaddress_name_shows_beside_its_index() {
     app.view.labels.insert((0, 1), "rent".to_string());
     let out = draw(&app, 100, 40);
     assert!(out.contains("sub 1 rent"), "named receive header:\n{out}");
+}
+
+/// The receive pane is where a hidden address matters most: the text and
+/// the QR are both the address, and a camera pointed at the screen reads
+/// the one that a person could not.
+#[test]
+fn stealth_hides_the_receive_address_and_qr() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    app.view.receive_address = app.view.address.clone();
+    app.stealth = true;
+    let out = draw(&app, 100, 40);
+    assert!(!out.contains("4AdUndXh"), "address hidden:\n{out}");
+    assert!(out.contains("hidden"), "the QR says so:\n{out}");
+    assert!(!out.contains("12.4831 XMR"), "holdings hidden:\n{out}");
+    // The labels stay: which address holds what is not the secret, how
+    // much it holds is.
+    assert!(out.contains("sub 12"), "labels stay:\n{out}");
 }
 
 /// A subaddress exists to be handed to one payer, so the receive pane has
@@ -599,6 +674,37 @@ fn activity_headers_order_the_list_and_flip_direction() {
     assert!(
         out.contains("amount XMR↑"),
         "direction is on screen:\n{out}"
+    );
+}
+
+/// The fiat column is a column like the others: clicking its header
+/// orders the list, and the arrow lands on `fiat` rather than on
+/// `amount`. The order is the same list — every row shares one rate —
+/// but the person clicked that header, so that header is what answers.
+#[test]
+fn the_fiat_column_orders_the_list() {
+    let mut app = unlocked();
+    app.view.fiat = Some("1 XMR ≈ CA$100.00".to_string());
+    app.view.history[0].fiat = Some("CA$2,000.00".to_string());
+    app.view.history[1].fiat = Some("CA$500.00".to_string());
+    let _ = draw(&app, 100, 40);
+    let (x, y) = find_hit(&app, 100, 40, |h| h == Hit::HistorySort(HistSort::Fiat))
+        .expect("fiat header is clickable");
+    assert_eq!(app.click(x, y), None, "ordering needs no command");
+    assert_eq!(app.hist_sort, HistSort::Fiat);
+    resort(&mut app);
+    assert_eq!(
+        app.view.history[0].amount, 2_000_000_000_000,
+        "largest worth"
+    );
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("fiat↓"), "arrow on the column clicked:\n{out}");
+    assert!(!out.contains("amount XMR↓"), "not on amount:\n{out}");
+
+    // `/sort fiat` is the same key from the prompt.
+    assert_eq!(
+        app.sort_cmd(Some(HistSort::from_arg("fiat").unwrap()), None),
+        "activity order: fiat ↓"
     );
 }
 

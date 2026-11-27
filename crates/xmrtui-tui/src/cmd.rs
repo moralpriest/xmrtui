@@ -87,6 +87,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: true,
     },
     MenuItem {
+        name: "stealth",
+        desc: "hide amounts, balances and addresses — s",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "password",
         desc: "re-encrypt the wallet file — /password",
         locked_ok: false,
@@ -98,7 +103,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "sort",
-        desc: "activity order — /sort [date|amount|address] [asc|desc]",
+        desc: "activity order — /sort [date|amount|fiat|address] [asc|desc]",
         locked_ok: false,
     },
     MenuItem {
@@ -187,6 +192,12 @@ pub enum Parsed {
     /// `/fiat [code|name|off]`. Bare reports what is quoted now, which is
     /// the question behind typing it.
     Fiat {
+        arg: Option<String>,
+    },
+    /// `/stealth [on|off]`. Bare reports the state rather than flipping
+    /// it: `s` is the toggle, and a command that silently flips is how a
+    /// screen ends up hidden at the wrong moment.
+    Stealth {
         arg: Option<String>,
     },
     Set {
@@ -318,6 +329,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "fiat" => Some(Parsed::Fiat {
             arg: if rest.is_empty() { None } else { Some(rest) },
         }),
+        "stealth" => Some(Parsed::Stealth { arg: arg(0) }),
         "set" => match (arg(0), arg(1)) {
             (Some(k), Some(v)) => Some(Parsed::Set { key: k, value: v }),
             _ => None,
@@ -593,6 +605,15 @@ mod tests {
                 assert_eq!(arg.as_deref(), Some("canadian dollar"));
             }
             _ => panic!("fiat"),
+        }
+        // Stealth takes one word, and bare asks instead of flipping.
+        assert!(matches!(
+            parse("/stealth").unwrap(),
+            Parsed::Stealth { arg: None }
+        ));
+        match parse("/stealth off").unwrap() {
+            Parsed::Stealth { arg } => assert_eq!(arg.as_deref(), Some("off")),
+            _ => panic!("stealth"),
         }
         // Both spellings land on the same command; no argument means step.
         for line in ["/theme", "/themes"] {

@@ -82,6 +82,12 @@ pub fn lock_due(last: Instant, now: Instant, limit: Duration) -> bool {
 /// every key/value pair so the form has one left edge.
 const VALUE_X: u16 = theme::GUTTER + 2 + theme::LABEL_W + 1;
 
+/// What stealth mode prints in place of a number or an address. Bullets
+/// on purpose: a mask that kept the digits' width — or worse, their
+/// digits — would leak how much is there, which is the one thing being
+/// hidden.
+pub const HIDDEN: &str = "••••";
+
 /// Official circled-M, block-art fallback when no graphics protocol
 /// (ssh, tmux without passthrough, tiny terminals).
 const ASCII_LOGO: &[&str] = &[
@@ -169,6 +175,11 @@ pub enum HistSort {
     #[default]
     Date,
     Amount,
+    /// Worth in fiat. Every row is priced from the one quote on screen, so
+    /// this is the same order as `Amount`; the key exists so the `fiat`
+    /// column's arrow and `/sort fiat` mean what they say rather than
+    /// silently pointing at another column.
+    Fiat,
     Address,
 }
 
@@ -177,6 +188,7 @@ impl HistSort {
         match self {
             HistSort::Date => "date",
             HistSort::Amount => "amount",
+            HistSort::Fiat => "fiat",
             HistSort::Address => "address",
         }
     }
@@ -187,6 +199,7 @@ impl HistSort {
         match arg.to_lowercase().as_str() {
             "date" | "time" | "newest" | "oldest" | "when" => Some(HistSort::Date),
             "amount" | "value" | "size" => Some(HistSort::Amount),
+            "fiat" | "worth" | "fiat value" => Some(HistSort::Fiat),
             "address" | "addr" | "subaddress" => Some(HistSort::Address),
             _ => None,
         }
@@ -195,7 +208,8 @@ impl HistSort {
     fn next(self) -> Self {
         match self {
             HistSort::Date => HistSort::Amount,
-            HistSort::Amount => HistSort::Address,
+            HistSort::Amount => HistSort::Fiat,
+            HistSort::Fiat => HistSort::Address,
             HistSort::Address => HistSort::Date,
         }
     }
@@ -239,6 +253,10 @@ pub struct HistoryRow {
     pub kind: char, // '+' in, '-' out
     pub height: u64,
     pub amount: u64,
+    /// This transaction's worth at the quote on screen, already formatted
+    /// (`CA$144.32`). `None` when the price is off, so a row says nothing
+    /// rather than guessing at a rate nobody asked for.
+    pub fiat: Option<String>,
     pub tx_hash: String,
     pub label: String,
     /// `(account, minor)` of the subaddress involved, or None for the
@@ -621,6 +639,11 @@ pub struct App {
     /// gesture but only one of them should paint a filter in the title.
     pub hist_filter: Option<String>,
     pub show_tx: bool,
+    /// Hide every amount, balance and address on screen. Display only and
+    /// not persisted: it is for the screen someone else can see — a
+    /// screen share, a photo, a shop counter — so it starts off each run
+    /// rather than leaving a wallet that looks empty by default.
+    pub stealth: bool,
     /// Which subaddress the receive pane shows. `None` follows the newest
     /// one handed out, so opening the app after giving an address out
     /// offers that address again rather than the main one. 0 is main.
@@ -740,6 +763,7 @@ impl App {
             hist_desc: true,
             hist_filter: None,
             show_tx: false,
+            stealth: false,
             receive_index: None,
             quote_sel: 0,
             node_sel: 0,
@@ -1490,6 +1514,38 @@ impl App {
         )
     }
 
+    /// `/stealth`, `s`: the screen stops naming money. Copying still copies
+    /// the real address and sending still sends the real amount — this
+    /// changes the picture, never the wallet.
+    pub fn toggle_stealth(&mut self) -> String {
+        self.stealth = !self.stealth;
+        if self.stealth {
+            "stealth on — amounts, balances and addresses hidden".to_string()
+        } else {
+            "stealth off — the wallet is on screen again".to_string()
+        }
+    }
+
+    /// One amount, as the screen may show it.
+    fn xmr(&self, pico: u64) -> String {
+        if self.stealth {
+            HIDDEN.to_string()
+        } else {
+            format_xmr_short(pico)
+        }
+    }
+
+    /// One address, as the screen may show it. The send form keeps its
+    /// buffer: a mask over a field being edited would hide the address
+    /// the person is about to pay.
+    fn addr(&self, addr: &str) -> String {
+        if self.stealth {
+            HIDDEN.to_string()
+        } else {
+            addr.to_string()
+        }
+    }
+
     // -- ordering --------------------------------------------------------
 
     /// Put a freshly built activity list in the chosen order.
@@ -1516,7 +1572,10 @@ impl App {
                     .then(b.height.cmp(&a.height))
                     .then(a.tx_hash.cmp(&b.tx_hash))
             }),
-            HistSort::Amount => rows.sort_by(|a, b| {
+            // Worth is amount times a rate every row shares, so the two
+            // orders are the same list; only the label and the arrow in
+            // the header differ.
+            HistSort::Amount | HistSort::Fiat => rows.sort_by(|a, b| {
                 b.amount
                     .cmp(&a.amount)
                     .then(b.time.cmp(&a.time))
@@ -2140,8 +2199,12 @@ impl App {
         if self.focus.is_some() {
             return "tab next field  enter  esc back";
         }
+        // Stealth and the fiat quote are one key each, named here because
+        // a toggle nobody can find is a toggle nobody turns off.
         match self.pane {
-            Pane::Balance => "type /",
+            Pane::Balance if self.stealth => "type /  ·  s stealth off",
+            Pane::Balance if self.view.fiat.is_none() => "type /  ·  f fiat on  ·  s stealth",
+            Pane::Balance => "type /  ·  f fiat off  ·  s stealth",
             Pane::Send => "tab field  ^A batch  enter review  esc back",
             Pane::Receive => "n new address  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap => "tab field  enter quote  ↑↓ pick  esc back",
@@ -2334,17 +2397,17 @@ impl App {
         let inner = card_border(f, area, "wallet", border);
         let mut lines = vec![
             Line::from(Span::styled("Available balance", theme::muted())),
-            Line::from(balance_spans(&format_xmr_short(v.balance))),
+            Line::from(balance_spans(&self.xmr(v.balance))),
         ];
-        if let Some(worth) = &v.fiat_balance {
+        // The worth line goes entirely under stealth rather than turning
+        // into `≈ ••••`: a masked fiat figure is still a claim about how
+        // much is there, and the XMR line above already says "hidden".
+        if let Some(worth) = v.fiat_balance.as_ref().filter(|_| !self.stealth) {
             lines.push(Line::from(Span::styled(worth.clone(), theme::muted())));
         }
         let mut sub = vec![
             Span::styled("unlocked ", theme::muted()),
-            Span::styled(
-                format!("{} XMR", format_xmr_short(v.unlocked)),
-                theme::text(),
-            ),
+            Span::styled(format!("{} XMR", self.xmr(v.unlocked)), theme::text()),
             Span::styled("  ·  ", theme::rule()),
             Span::styled(self.network_name(), theme::accent_soft()),
         ];
@@ -2377,7 +2440,7 @@ impl App {
             // colour changes: a line that came and went at 6Hz would be
             // unreadable, and it would re-flow the block around it.
             lines.push(Line::from(Span::styled(
-                format!("+{} XMR received", format_xmr_short(amount)),
+                format!("+{} XMR received", self.xmr(amount)),
                 if bright { theme::ok() } else { theme::muted() },
             )));
         }
@@ -2397,14 +2460,14 @@ impl App {
 
     fn draw_address_card(&self, f: &mut Frame, area: Rect) {
         let inner = card(f, area, "address");
-        let addr = &self.view.address;
-        if addr.is_empty() {
+        if self.view.address.is_empty() {
             f.render_widget(
                 Paragraph::new(Line::styled("no address yet", theme::muted())),
                 inner,
             );
             return;
         }
+        let addr = self.addr(&self.view.address);
         let w = inner.width.max(8) as usize;
         let chars: Vec<char> = addr.chars().collect();
         let mut lines: Vec<Line> = chars
@@ -2460,6 +2523,14 @@ impl App {
         // to `11-14 22`, which reads like a time without one. The hash
         // goes first instead — it confirms a row already picked.
         let compact = inner.width < 56;
+        // A quote is only shown where there is width for it: in the narrow
+        // card the hash already goes, and a clipped `CA$1,2…` would be a
+        // number that cannot be read. The column comes from the same quote
+        // as the title and the hero, so every figure on screen agrees.
+        // Stealth drops the fiat column rather than masking it: a bullet
+        // where a dollar figure was still tells a passer-by which rows are
+        // big, and the hash it replaces is public chain data anyway.
+        let fiat = !compact && !self.stealth && v.history.iter().any(|h| h.fiat.is_some());
         let amount_w: usize = if compact { 11 } else { 13 };
         let amount_col = Constraint::Length(amount_w as u16);
         // The column in use carries an arrow, so an order that was set by
@@ -2512,7 +2583,15 @@ impl App {
                     )),
                     Cell::from(format!("date{}", mark(HistSort::Date))),
                     Cell::from(format!("address{}", mark(HistSort::Address))),
-                    Cell::from("hash"),
+                    // The hash gives way to the fiat figure: a clipped hash
+                    // confirms a row already picked, while the worth of a
+                    // payment is what a list is scanned for. The full hash
+                    // is in the detail view and behind `c`.
+                    Cell::from(if fiat {
+                        format!("fiat{}", mark(HistSort::Fiat))
+                    } else {
+                        "hash".to_string()
+                    }),
                 ]),
             )
         };
@@ -2544,7 +2623,9 @@ impl App {
                 // A payment that landed on a subaddress the CLI handed
                 // out is the one worth spotting, so it is the one that
                 // gets colour; `main` stays quiet but always says so.
-                let (addr, addr_style) = if h.subaddress.is_some() {
+                let (addr, addr_style) = if self.stealth {
+                    (HIDDEN.to_string(), theme::muted())
+                } else if h.subaddress.is_some() {
                     (h.sub_label(), theme::accent())
                 } else {
                     (h.sub_label(), theme::muted())
@@ -2552,7 +2633,7 @@ impl App {
                 let mut cells = vec![
                     Cell::from(Span::styled(glyph, gstyle)),
                     Cell::from(Span::styled(
-                        format!("{:>amount_w$}", format_xmr_short(h.amount)),
+                        format!("{:>amount_w$}", self.xmr(h.amount)),
                         mark_style,
                     )),
                     Cell::from(if h.pending() {
@@ -2565,7 +2646,12 @@ impl App {
                     Cell::from(Span::styled(addr, addr_style)),
                 ];
                 if !compact {
-                    cells.push(Cell::from(theme::clip(&h.tx_hash, 18)));
+                    match &h.fiat {
+                        Some(v) if fiat => {
+                            cells.push(Cell::from(Span::styled(v.clone(), mark_style)))
+                        }
+                        _ => cells.push(Cell::from(theme::clip(&h.tx_hash, 18))),
+                    }
                 }
                 Row::new(cells).style(theme::text())
             })
@@ -2611,6 +2697,15 @@ impl App {
                 Rect::new(x, inner.y, 8, 1),
                 Hit::HistorySort(HistSort::Address),
             );
+            if fiat {
+                // The last column is whatever width is left, so its click
+                // target runs to the edge of the card.
+                x += 8 + 2;
+                self.hit(
+                    Rect::new(x, inner.y, inner.width.saturating_sub(x - inner.x), 1),
+                    Hit::HistorySort(HistSort::Fiat),
+                );
+            }
         }
         let offset = state.offset();
         let visible = inner.height.saturating_sub(head) as usize;
@@ -2985,7 +3080,7 @@ impl App {
             &format!(
                 "{}{} XMR",
                 if incoming { "+" } else { "-" },
-                format_xmr_short(h.amount)
+                self.xmr(h.amount)
             ),
             theme::text(),
         );
@@ -3036,11 +3131,7 @@ impl App {
             }
         }
         if let Some(fee) = h.fee {
-            form.kv(
-                "fee",
-                &format!("{} XMR", format_xmr_short(fee)),
-                theme::text(),
-            );
+            form.kv("fee", &format!("{} XMR", self.xmr(fee)), theme::text());
         }
         // From and to, as far as the chain goes. A received output is a
         // one-time key: Monero records no sender address, and it does not
@@ -3059,7 +3150,8 @@ impl App {
             "main".to_string()
         };
         form.kv(own, &own_label, theme::muted());
-        if let Some(addr) = &self.view.selected_address {
+        if let Some(addr) = self.view.selected_address.as_deref().map(|a| self.addr(a)) {
+            let addr = &addr;
             // Same fixed chunks as the receive pane: an address is copied
             // in pieces, and the pieces should line up.
             let w = ((inner.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
@@ -3396,6 +3488,10 @@ impl App {
         let text_area = card(f, text_rect, "receive");
         let mut form = Form::new(text_area);
         form.kv("address", &self.receive_label(), theme::muted());
+        // The QR is off under stealth: it is the address, just harder to
+        // read, and a camera pointed at the screen defeats the mask.
+        let addr = self.addr(addr);
+        let addr = addr.as_str();
         if addr.is_empty() {
             form.blank();
             form.dim("no address yet");
@@ -3427,7 +3523,7 @@ impl App {
                             .and_then(|i| self.view.labels.get(&i))
                             .map(String::as_str),
                     ),
-                    &format!("{} XMR", format_xmr_short(h.amount)),
+                    &format!("{} XMR", self.xmr(h.amount)),
                     theme::text(),
                 );
             }
@@ -3467,7 +3563,11 @@ impl App {
         f.render_widget(Paragraph::new(lines), text_area);
         if let Some(qa) = qr_rect {
             let qa = card_pad(f, qa, "scan", 0);
-            self.draw_qr(f, addr, qa);
+            if self.stealth {
+                f.render_widget(Paragraph::new(Line::styled("hidden", theme::muted())), qa);
+            } else {
+                self.draw_qr(f, addr, qa);
+            }
         }
         None
     }
@@ -3641,7 +3741,8 @@ impl App {
                 &format!("{} {}", t.amount_from, t.ticker_from),
                 theme::text(),
             );
-            for chunk in t.deposit_addr.as_bytes().chunks(40) {
+            let deposit = self.addr(&t.deposit_addr);
+            for chunk in deposit.as_bytes().chunks(40) {
                 tail.raw(&String::from_utf8_lossy(chunk), theme::text());
             }
             if !t.deposit_memo.is_empty() {
@@ -4371,6 +4472,7 @@ mod tests {
             fee: None,
             raw: None,
             note: note.map(str::to_string),
+            fiat: None,
         }
     }
 

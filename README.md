@@ -235,14 +235,26 @@ empty field, never a zero.
 
 `/fiat cad` puts `1 XMR ≈ CA$123.40` in the title bar, right aligned,
 and prices the hero balance too: under `14.4831 XMR` the same rate reads
-`≈ CA$1,787.27`. Any currency CoinGecko quotes works, by code or by name
+`≈ CA$1,787.27`, and one `CA$144.32` beside every amount in the activity
+list. Any currency CoinGecko quotes works, by code or by name
 (`/fiat canadian dollar`), and dollar currencies keep their own prefix so
 CAD never looks like USD. It quotes USD by default; `/fiat off` makes no
 request at all, since a price API learns who is asking. The command
 works on the welcome screen too, before a wallet is open. A quote older
 than 15 minutes says how old it is, on both labels, and an unreachable
 API changes nothing — the last quote stays with its age rather than
-turning into an error. Neither number is ever used to size a send.
+turning into an error. Neither number is ever used to size a send. `f`
+turns the quote off and back on with one key, for this session only;
+`/fiat off` is the setting that outlives it.
+
+`s` (or `/stealth on`) is for a screen somebody else can see: the balance
+becomes `•••• XMR`, the address card, the activity amounts and the
+receive address and QR are masked, and the fiat column goes with them.
+Copies still copy the real address and sending is untouched — only the
+picture changes. Bullets rather than a same-width scramble, so the mask
+cannot give away how many digits a balance has; the rate in the title bar
+stays, because a rate is public and a holding is not. It is never saved:
+each run starts with the wallet visible.
 
 An address is 95 base58 characters, which nobody compares by eye, so the
 send pane echoes its first and last eight once it parses, and the copy

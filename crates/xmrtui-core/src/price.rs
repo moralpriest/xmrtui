@@ -52,6 +52,15 @@ impl Price {
         }
         s
     }
+
+    /// What one transaction is worth at this rate, bare: `CA$144.32`.
+    /// The activity list prints one of these per row, so the `≈` and the
+    /// quote's age stay in the card head and the title bar instead of
+    /// trailing every line.
+    pub fn value(&self, pico: u64) -> String {
+        let xmr = pico as f64 / PICO as f64;
+        format!("{}{}", symbol(&self.currency), money(self.per_xmr * xmr))
+    }
 }
 
 /// Two decimals, grouped by thousands. `{:.2}` alone turns a five-figure
@@ -287,6 +296,19 @@ mod tests {
         // 12.345678 XMR at $100 is $1,234.56, grouped and rounded once.
         assert_eq!(p.amount_label(12_345_678_000_000, 1_000), "≈ $1,234.57");
         assert_eq!(p.amount_label(PICO, 1_000 + STALE_AFTER), "≈ $100.00 (15m)");
+        // A row figure carries no `≈` and no age: the card head is where
+        // the quote is described, and a suffix on every row is noise.
+        assert_eq!(p.value(PICO), "$100.00");
+        assert_eq!(p.value(500_000_000_000), "$50.00");
+        assert_eq!(
+            Price {
+                currency: "cad".to_string(),
+                per_xmr: 100.0,
+                at: 0
+            }
+            .value(1_500_000_000_000),
+            "CA$150.00"
+        );
         assert_eq!(money(0.0), "0.00");
         // Grouping runs after rounding, so a carry across the boundary
         // still gets its comma.
