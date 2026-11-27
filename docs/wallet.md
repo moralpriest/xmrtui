@@ -367,7 +367,8 @@ player the machine already has (`paplay`, `pw-play`, `aplay`, `ffplay`,
 `afplay`); with none installed, or on a machine with no audio device,
 the terminal bell stands in. A TUI has no audio backend of its own, and
 a decoder plus mixer for one second of sound would cost more than it is
-worth.
+worth. The sample is the royalty-free "Cha-Ching Sound Effect" from
+Royalty Free Sounds, trimmed to the hit and normalised.
 
 ## Activity
 

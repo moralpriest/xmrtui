@@ -548,6 +548,10 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
 
 /// The sample played when a payment lands. Embedded so the binary stays
 /// self-contained, and the same bytes every time so the cue is recognisable.
+///
+/// "Cha-Ching Sound Effect" by Royalty Free Sounds (youtube.com/watch?v=OaoXw8W1dkQ),
+/// cut down to the hit itself and normalised — a synthesised imitation read
+/// as a doorbell, and a cue that sounds wrong is worse than no cue.
 const KA_CHING: &[u8] = include_bytes!("../assets/ka-ching.wav");
 
 /// `/sound`: play the receive cue on demand.
@@ -578,7 +582,9 @@ fn sound_cmd(ctx: &Ctx, app: &mut App) {
 /// than either.
 fn coin_sound() {
     let path = std::env::temp_dir().join("xmrtui-ka-ching.wav");
-    let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() as usize == KA_CHING.len());
+    // Compare the bytes, not the length: a rebuilt binary that carries a
+    // reworked sample must not keep playing the old one left in /tmp.
+    let fresh = std::fs::read(&path).is_ok_and(|on_disk| on_disk == KA_CHING);
     if !fresh && std::fs::write(&path, KA_CHING).is_err() {
         bell();
         return;
