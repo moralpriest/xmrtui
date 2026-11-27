@@ -89,10 +89,22 @@ highlight, and enter asks for that wallet's password — the name field is
 already filled in, so unlocking is one typed secret and no filename.
 `/open <name>` stays for a name that is not on the list.
 
+On that screen the shelf has one key per action, acting on the highlighted
+file: `c` opens the create form, `r` starts a rename at the prompt with the
+old name already in it, and `d` deletes — pressed twice, because the file
+is the only copy of those keys. `/create`, `/rename` and `/rm` remain the
+same actions spelled out.
+
+A create or restore form with a name that already exists says so as the
+name field is left, not when the form is submitted: the password, the
+seed and the daemon are not worth typing into a form that cannot go
+through. No wallet is ever replaced by creating over it — `/open` is how
+an existing file is used.
+
 Files are managed while no wallet is open, so nothing can be saved over
-the change: `/rm <name>` deletes one only when the same name is typed a
-second time, and `/rename <old> <new>` refuses a name that already
-exists. A name is a file name, not a path — a separator or `..` is
+the change: `/rm <name>` deletes one only when the same name is given a
+second time (`d` twice on the shelf is the same confirmation), and
+`/rename <old> <new>` refuses a name that already exists. A name is a file name, not a path — a separator or `..` is
 rejected rather than resolved.
 
 ### Container

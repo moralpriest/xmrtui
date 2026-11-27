@@ -1185,6 +1185,59 @@ fn welcome_lists_wallets_and_enter_opens_one() {
 }
 
 #[test]
+fn a_create_form_notices_a_taken_name_before_the_password() {
+    let mut app = App::new();
+    app.wallet_files = vec!["main".to_string(), "savings".to_string()];
+    app.unlock_mode = crate::tui::UnlockMode::Create;
+    app.form_open = true;
+    app.focus = Some(Focus::UName);
+    app.u_name = "savings".to_string();
+    assert!(
+        app.unlock_name_taken(),
+        "the name belongs to a file that exists"
+    );
+
+    // A new name is fine, and the same name in open mode is the point.
+    app.u_name = "holiday".to_string();
+    assert!(!app.unlock_name_taken());
+    app.u_name = "savings".to_string();
+    app.unlock_mode = crate::tui::UnlockMode::Open;
+    assert!(!app.unlock_name_taken());
+
+    // Trailing space in the field is not a second wallet.
+    app.unlock_mode = crate::tui::UnlockMode::Restore;
+    app.u_name = " savings ".to_string();
+    assert!(app.unlock_name_taken());
+}
+
+#[test]
+fn the_shelf_is_a_centered_block_not_a_left_edge_list() {
+    let mut app = App::new();
+    app.wallet_files = vec!["main".to_string()];
+    let out = draw(&app, 100, 30);
+    let line = out
+        .lines()
+        .find(|l| l.contains("wallets"))
+        .expect("the shelf is drawn");
+    // Columns, not byte offsets: `►` is three bytes wide.
+    let col = |l: &str, pat: &str| l[..l.find(pat).unwrap_or(0)].chars().count();
+    let indent = col(line, "wallets");
+    assert!(
+        indent > 12,
+        "the block sits under the centered mark, not at the card edge:\n{out}"
+    );
+    // Its names share the block's left edge, so the arrow column lines up.
+    let name = out
+        .lines()
+        .find(|l| l.contains("main"))
+        .expect("the file is listed");
+    assert!(
+        col(name, "main") == indent + 2,
+        "names align with the heading's column:\n{out}"
+    );
+}
+
+#[test]
 fn welcome_with_no_wallets_still_points_at_slash() {
     let app = App::new();
     let out = draw(&app, 100, 24);
@@ -1421,6 +1474,41 @@ mod keys {
         type_str(&ctx, &mut app, "/open ghost");
         press(&ctx, &mut app, KeyCode::Enter);
         assert_eq!(app.u_name, "ghost");
+    }
+
+    #[test]
+    fn the_shelf_has_a_key_for_create_rename_and_delete() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.wallet_files = vec!["main".to_string(), "old".to_string()];
+        app.wallet_sel = 1;
+
+        press(&ctx, &mut app, KeyCode::Char('c'));
+        assert!(app.form_open, "c opens the create form");
+        assert_eq!(app.unlock_mode, UnlockMode::Create);
+        assert_eq!(app.focus, Some(Focus::UName));
+        press(&ctx, &mut app, KeyCode::Esc);
+
+        // The help card covers the shelf, so its letters wait until it is
+        // closed rather than opening a form behind it.
+        app.show_help = true;
+        press(&ctx, &mut app, KeyCode::Char('c'));
+        assert!(!app.form_open, "help owns the keys");
+        app.show_help = false;
+
+        // The highlight is the argument, so only the new name is typed.
+        press(&ctx, &mut app, KeyCode::Char('r'));
+        assert_eq!(app.prompt, "/rename old ");
+        type_str(&ctx, &mut app, "savings");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.prompt.is_empty(), "the command ran");
+
+        // Delete points at the file and asks once; nothing is removed
+        // until the key (or `/rm`) is used a second time.
+        press(&ctx, &mut app, KeyCode::Char('d'));
+        assert_eq!(app.rm_pending.as_deref(), Some("old"));
+        let (_, note) = app.note_get().expect("a note asks for the second press");
+        assert!(note.contains("again"), "{note}");
     }
 
     #[test]

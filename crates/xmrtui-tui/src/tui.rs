@@ -1652,6 +1652,16 @@ impl App {
         self.sync_wallet_name();
     }
 
+    /// The name in a create or restore form already belongs to a file.
+    /// Asked as the name field is left, not at submit: a wallet file holds
+    /// someone's keys, so the name is settled before a password and a seed
+    /// are typed into a form that cannot go through.
+    pub fn unlock_name_taken(&self) -> bool {
+        matches!(self.unlock_mode, UnlockMode::Create | UnlockMode::Restore)
+            && self.form_open
+            && self.wallet_files.iter().any(|n| *n == self.u_name.trim())
+    }
+
     /// Enter on the welcome list: unlock the highlighted wallet. The name
     /// field is filled rather than skipped, because the password form is
     /// the one place an unlock starts — and the only thing left to type is
@@ -2052,8 +2062,13 @@ impl App {
         if self.form_open {
             return "tab field  enter  esc back";
         }
+        // The shelf is the whole screen here, so its one-key actions are
+        // named where they are used rather than only in the help card.
         if !self.unlocked && !self.wallet_files.is_empty() {
-            return "↑↓ pick  enter unlock  ·  / commands";
+            return "↑↓ pick  enter unlock  ·  c create  r rename  d delete";
+        }
+        if !self.unlocked {
+            return "c create  ·  / commands";
         }
         if self.focus.is_some() {
             return "tab next field  enter  esc back";
@@ -2185,6 +2200,21 @@ impl App {
         let n = self.wallet_files.len();
         let sel = self.wallet_sel.min(n - 1);
         let start = sel.saturating_sub(shown - 1).min(n.saturating_sub(shown));
+        // The shelf is a block, not a list pinned to the left edge: under a
+        // centered mark and tagline, a left-aligned list reads as a
+        // rendering bug. Its `►` column and names share one centered width.
+        let room_for_name = inner.width.saturating_sub(3) as usize;
+        let name_w = self
+            .wallet_files
+            .iter()
+            .skip(start)
+            .take(shown)
+            .map(|name| name.chars().count().min(room_for_name))
+            .max()
+            .unwrap_or(0);
+        let head = format!("wallets  {n}");
+        let block_w = (2 + name_w).max(head.chars().count()) as u16;
+        let block_w = block_w.min(inner.width);
         let mut lines = vec![Line::from(vec![
             Span::styled("wallets", theme::muted()),
             Span::styled(format!("  {n}"), theme::muted()),
@@ -2213,7 +2243,12 @@ impl App {
         }
         f.render_widget(
             Paragraph::new(lines),
-            Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), room),
+            Rect::new(
+                inner.x + inner.width.saturating_sub(block_w) / 2,
+                y,
+                block_w,
+                room,
+            ),
         );
     }
 
@@ -3760,9 +3795,11 @@ const HELP: &[(&str, &str, &str, &str)] = &[
 ];
 
 const HELP_LOCK: &[(&str, &str, &str, &str)] = &[
-    ("1/2/3", "create · restore · open", "/node", "pick a daemon"),
-    ("tab", "next field", "enter", "unlock"),
-    ("esc", "clear", "?", "help"),
+    ("c", "create a wallet", "r", "rename the highlight"),
+    ("d", "delete — asks twice", "/open", "a name not listed"),
+    ("/restore", "recover from seed", "/node", "pick a daemon"),
+    ("↑↓", "pick a wallet", "enter", "unlock it"),
+    ("tab", "next field", "esc", "back"),
 ];
 
 fn clock() -> String {
@@ -4110,6 +4147,18 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The card pads keys to 10 columns and first descriptions to 26; a
+    /// longer string pushes the next column sideways instead of wrapping,
+    /// which is how `/create · /restore` once ate its own row.
+    #[test]
+    fn help_rows_fit_their_columns() {
+        for (k1, d1, k2, _) in HELP.iter().chain(HELP_LOCK) {
+            assert!(k1.chars().count() <= 10, "key too wide: {k1}");
+            assert!(d1.chars().count() <= 26, "description too wide: {d1}");
+            assert!(k2.chars().count() <= 10, "key too wide: {k2}");
+        }
+    }
 
     #[test]
     fn eta_text_switches_units() {

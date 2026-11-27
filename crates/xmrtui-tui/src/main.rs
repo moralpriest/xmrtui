@@ -603,6 +603,18 @@ fn idle(app: &App) -> bool {
     app.focus.is_none() && app.prompt.is_empty() && !app.menu_open()
 }
 
+/// The welcome card with nothing over it: the shelf owns the keyboard, so
+/// its single letters act on the highlighted file instead of being typed
+/// into a prompt. A form or the palette takes the keys back.
+fn welcome_idle(app: &App) -> bool {
+    !app.unlocked
+        && !app.form_open
+        && !app.show_help
+        && app.lock_pane.is_none()
+        && app.pane == Pane::Balance
+        && idle(app)
+}
+
 /// Prompt owns the keyboard unless a field is focused.
 /// Returns true when the app should exit.
 fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
@@ -707,6 +719,21 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             open_explorer(ctx, app);
             false
         }
+        // One key each for the three things the shelf is for. The
+        // highlighted file is already the subject, so none of them asks
+        // for a name to be typed first.
+        KeyCode::Char('c') if welcome_idle(app) => {
+            open_unlock_form(app, tui::UnlockMode::Create);
+            false
+        }
+        KeyCode::Char('r') if welcome_idle(app) => {
+            rename_shelf_wallet(app);
+            false
+        }
+        KeyCode::Char('d') if welcome_idle(app) => {
+            delete_shelf_wallet(app);
+            false
+        }
         // On the debug console `c` starts `clear`, so the copy shortcut
         // stays off that screen.
         KeyCode::Char('c') if idle(app) && app.pane != Pane::Debug => {
@@ -719,12 +746,22 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             issue_subaddress(ctx, app);
             false
         }
+        // A taken name does not advance: leaving the field is where the
+        // form learns the rest of it cannot be submitted.
         KeyCode::Tab => {
-            app.cycle_focus();
+            if app.unlock_name_taken() {
+                say_name_taken(app);
+            } else {
+                app.cycle_focus();
+            }
             false
         }
         KeyCode::BackTab => {
-            app.cycle_focus_back();
+            if app.unlock_name_taken() {
+                say_name_taken(app);
+            } else {
+                app.cycle_focus_back();
+            }
             false
         }
         KeyCode::Backspace => {
@@ -1052,15 +1089,14 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::WalletDelete { name } => wallet_delete(app, name),
         cmd::Parsed::WalletRename { from, to } => wallet_rename(app, from, to),
         cmd::Parsed::UnlockMode(m, name_arg) => {
-            app.unlock_mode = match m {
-                cmd::UnlockModeCmd::Create => tui::UnlockMode::Create,
-                cmd::UnlockModeCmd::Restore => tui::UnlockMode::Restore,
-                cmd::UnlockModeCmd::Open => tui::UnlockMode::Open,
-            };
-            app.form_open = true;
-            app.lock_pane = None;
-            app.pane = Pane::Balance;
-            app.clear_note();
+            open_unlock_form(
+                app,
+                match m {
+                    cmd::UnlockModeCmd::Create => tui::UnlockMode::Create,
+                    cmd::UnlockModeCmd::Restore => tui::UnlockMode::Restore,
+                    cmd::UnlockModeCmd::Open => tui::UnlockMode::Open,
+                },
+            );
             app.focus = Some(match app.unlock_mode {
                 tui::UnlockMode::Restore => tui::Focus::USeed,
                 tui::UnlockMode::Open => {
@@ -1623,10 +1659,72 @@ fn keep_theme(ctx: &Ctx, app: &mut App) {
 
 // --- unlock -----------------------------------------------------------
 
+/// Put the unlock card on screen in `mode`, with the caret on the first
+/// field that mode needs.
+fn open_unlock_form(app: &mut App, mode: tui::UnlockMode) {
+    app.unlock_mode = mode;
+    app.form_open = true;
+    app.lock_pane = None;
+    app.pane = Pane::Balance;
+    app.clear_note();
+    app.focus = Some(match mode {
+        tui::UnlockMode::Restore => tui::Focus::USeed,
+        _ => tui::Focus::UName,
+    });
+}
+
+/// `r` on the shelf: the old name is the argument already, so only the new
+/// one is typed. The command line is the editor for it — the same
+/// `/rename` handler applies the rules, and no second form has to exist.
+fn rename_shelf_wallet(app: &mut App) {
+    let Some(name) = app.wallet_files.get(app.wallet_sel).cloned() else {
+        app.note(Severity::Err, "no wallet to rename — c creates one");
+        return;
+    };
+    app.note(Severity::Info, format!("rename {name} to…"));
+    app.prompt = format!("/rename {name} ");
+    app.menu_sel = 0;
+}
+
+/// `d` on the shelf: the highlight is the pointer, and the second press is
+/// the confirmation — the same `rm_pending` a typed `/rm` uses, so either
+/// way the file is named twice before it goes.
+fn delete_shelf_wallet(app: &mut App) {
+    let Some(name) = app.wallet_files.get(app.wallet_sel).cloned() else {
+        app.note(Severity::Err, "no wallet to delete — c creates one");
+        return;
+    };
+    wallet_delete(app, Some(name));
+}
+
+/// Why the name on the form is not available, said once so Tab and submit
+/// do not word the same conflict differently.
+fn say_name_taken(app: &mut App) {
+    let name = app.u_name.trim().to_string();
+    app.focus = Some(tui::Focus::UName);
+    app.note(
+        Severity::Err,
+        format!("{name} already exists — /open it, or pick another name"),
+    );
+}
+
 fn do_unlock(ctx: &Ctx, app: &mut App) {
     let network = nodes::network_of(app.network_idx);
     let name = app.u_name.trim().to_string();
     let pass = app.u_password.clone();
+    // Asked before the password because the answer does not depend on it:
+    // create and restore both write a new file, and an existing one holds
+    // keys that are not this form's to replace. The branches below still
+    // check, since a file can appear between this line and the write.
+    if matches!(
+        app.unlock_mode,
+        tui::UnlockMode::Create | tui::UnlockMode::Restore
+    ) && !name.is_empty()
+        && default_file(&name).exists()
+    {
+        say_name_taken(app);
+        return;
+    }
     if name.is_empty() || pass.is_empty() {
         // Land where the missing piece goes instead of just saying so.
         app.focus = Some(if name.is_empty() {
@@ -1813,7 +1911,7 @@ fn wallet_delete(app: &mut App, name: Option<String>) {
     let Some(name) = name else {
         app.note(
             Severity::Err,
-            "usage: /rm <name> — the name is typed, not pointed at",
+            "usage: /rm <name> — or press d on the shelf to point at one",
         );
         return;
     };
@@ -1825,7 +1923,7 @@ fn wallet_delete(app: &mut App, name: Option<String>) {
         app.rm_pending = Some(name.clone());
         app.note(
             Severity::Err,
-            format!("type /rm {name} again to delete it — this cannot be undone"),
+            format!("press d or type /rm {name} again to delete it — cannot be undone"),
         );
         return;
     }
