@@ -358,7 +358,9 @@ its row in the activity list, states the amount in the footer, and plays
 a short cash-register ka-ching. Outputs found during the initial scan or
 a rescan do not — that is history being read, not money arriving, and a
 restore that made a noise for every old payment would be unusable.
-`/set sound off` keeps the flash and the row and mutes the sound.
+`/set sound off` keeps the flash and the row and mutes the sound;
+`/sound` plays the cue on demand, which is the only way to hear it before
+a payment decides to arrive.
 
 The ka-ching is a WAV compiled into the binary, handed to whichever
 player the machine already has (`paplay`, `pw-play`, `aplay`, `ffplay`,
@@ -534,6 +536,7 @@ session only: locking clears it, because every line may name an address.
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
 | `/set markup\|theme\|fiat\|lock\|sound <value>` | settings (see below) |
+| `/sound` | play the receive cue now |
 | `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
 | `/save` | write the wallet now |

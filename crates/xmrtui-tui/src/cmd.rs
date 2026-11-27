@@ -77,6 +77,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "sound",
+        desc: "play the receive cue — /sound",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "password",
         desc: "re-encrypt the wallet file — /password",
         locked_ok: false,
@@ -173,6 +178,7 @@ pub enum Parsed {
     Theme {
         name: Option<String>,
     },
+    Sound,
     Set {
         key: String,
         value: String,
@@ -296,6 +302,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "connect" | "node" => Some(Parsed::Connect { arg: arg(0) }),
         "network" => Some(Parsed::Network { arg: arg(0) }),
         "theme" | "themes" => Some(Parsed::Theme { name: arg(0) }),
+        "sound" => Some(Parsed::Sound),
         "set" => match (arg(0), arg(1)) {
             (Some(k), Some(v)) => Some(Parsed::Set { key: k, value: v }),
             _ => None,
@@ -344,6 +351,8 @@ mod tests {
         assert!(filter_menu("se", true).iter().any(|m| m.name == "send"));
         assert!(filter_menu("se", true).iter().any(|m| m.name == "set"));
         assert!(!filter_menu("se", false).iter().any(|m| m.name == "send"));
+        assert!(filter_menu("soun", false).iter().any(|m| m.name == "sound"));
+        assert!(filter_menu("soun", true).iter().any(|m| m.name == "sound"));
         assert!(filter_menu("", false).iter().any(|m| m.name == "exit"));
         assert!(filter_menu("", false).iter().any(|m| m.name == "debug"));
         assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
@@ -556,6 +565,8 @@ mod tests {
         assert!(parse("send").is_none());
         assert!(parse("/nope").is_none());
         assert!(parse("/set").is_none());
+        // No argument: the cue is played, not configured.
+        assert!(matches!(parse("/sound").unwrap(), Parsed::Sound));
         // Both spellings land on the same command; no argument means step.
         for line in ["/theme", "/themes"] {
             match parse(line).expect(line) {

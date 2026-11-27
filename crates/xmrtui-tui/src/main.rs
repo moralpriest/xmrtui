@@ -550,6 +550,23 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
 /// self-contained, and the same bytes every time so the cue is recognisable.
 const KA_CHING: &[u8] = include_bytes!("../assets/ka-ching.wav");
 
+/// `/sound`: play the receive cue on demand.
+///
+/// The cue only ever fires behind a block, so waiting for a payment is not
+/// how someone decides whether to keep it. Playing it is also the moment to
+/// say where the off switch is.
+fn sound_cmd(ctx: &Ctx, app: &mut App) {
+    coin_sound();
+    toast(
+        ctx,
+        if app.sound {
+            "ka-ching — /set sound off mutes payments"
+        } else {
+            "ka-ching — payments stay muted"
+        },
+    );
+}
+
 /// A cash register for an incoming payment.
 ///
 /// A TUI has no audio backend of its own, and pulling one in (plus a
@@ -1196,6 +1213,8 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         // A palette is a preference, not wallet state: it works on the
         // lock screen too, which is where a new user first sees the app.
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
+        // A cue nobody can hear on demand is a cue nobody knows about.
+        cmd::Parsed::Sound => sound_cmd(ctx, app),
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
             #[cfg(feature = "local-node")]
             Some("local") => app.note(Severity::Err, "open a wallet first — then 5 Node → local"),
@@ -1434,6 +1453,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         },
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
+        cmd::Parsed::Sound => sound_cmd(ctx, app),
         cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
         cmd::Parsed::Sort { key, dir } => {
             let key = match key.as_deref() {
