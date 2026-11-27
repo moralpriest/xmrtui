@@ -1221,6 +1221,9 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         // A cue nobody can hear on demand is a cue nobody knows about.
         cmd::Parsed::Sound => sound_cmd(ctx, app),
+        // Nor is a currency a wallet thing: the welcome screen quotes a
+        // price too, so this belongs here beside the theme.
+        cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, arg.as_deref()),
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
             #[cfg(feature = "local-node")]
             Some("local") => app.note(Severity::Err, "open a wallet first — then 5 Node → local"),
@@ -1271,7 +1274,7 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             toast(ctx, "markup set (0/1/1.65/3, empty = share)");
         }
         "theme" => theme_cmd(ctx, app, Some(value.to_string())),
-        "fiat" => fiat_cmd(ctx, value),
+        "fiat" => fiat_cmd(ctx, Some(value)),
         "sound" => match value.trim() {
             "on" => {
                 app.sound = true;
@@ -1460,6 +1463,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         cmd::Parsed::Sound => sound_cmd(ctx, app),
+        cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, arg.as_deref()),
         cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
         cmd::Parsed::Sort { key, dir } => {
             let key = match key.as_deref() {
@@ -1682,10 +1686,20 @@ fn spawn_price_poll(ctx: &Ctx) {
     });
 }
 
-/// `/set fiat <usd|eur|off>`: what the title bar quotes. The moment it
-/// changes, the old quote is dropped — a rate in another currency is
-/// worse than a blank, and it would sit there labelled as the new one.
-fn fiat_cmd(ctx: &Ctx, value: &str) {
+/// `/fiat [code|name|off]` and `/set fiat <value>`: what the title bar
+/// quotes. The moment it changes, the old quote is dropped — a rate in
+/// another currency is worse than a blank, and it would sit there
+/// labelled as the new one. No argument reports instead of changing, so
+/// the file is not rewritten by a question.
+fn fiat_cmd(ctx: &Ctx, value: Option<&str>) {
+    let Some(value) = value else {
+        let now = ctx.shared.lock().unwrap().fiat.clone();
+        match now {
+            Some(c) => toast(ctx, quoting(&c)),
+            None => toast(ctx, "fiat off — /fiat <code> turns it on"),
+        }
+        return;
+    };
     let path = fiat_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -1700,8 +1714,13 @@ fn fiat_cmd(ctx: &Ctx, value: &str) {
         toast(ctx, "fiat off — no price requests");
         return;
     }
+    // The price API only answers for the currencies in the table, and it
+    // is what says so here: a code it does not quote would poll forever.
     let Some(currency) = price::currency(value) else {
-        toast_err(ctx, "usage: /set fiat usd|eur|off");
+        toast_err(
+            ctx,
+            "usage: /fiat <code|off> — usd, eur, gbp, jpy, chf, cad, aud, cny, …",
+        );
         return;
     };
     {
@@ -1710,13 +1729,21 @@ fn fiat_cmd(ctx: &Ctx, value: &str) {
         sh.fiat = Some(currency.to_string());
     }
     let _ = std::fs::write(&path, currency);
-    toast(
-        ctx,
-        format!("fiat {currency} — quoting XMR/{}", currency.to_uppercase()),
-    );
+    toast(ctx, quoting(currency));
     // Fetch now instead of waiting for the next five-minute round.
     ctx.rt
         .spawn(refresh_price(ctx.shared.clone(), currency.to_string()));
+}
+
+/// `fiat CAD — quoting XMR/CAD (Canadian dollar)`. The code is what the
+/// title prints, so it is the one thing spelled in full; the name is how
+/// someone confirms they typed the currency they meant.
+fn quoting(currency: &str) -> String {
+    let code = currency.to_uppercase();
+    format!(
+        "fiat {code} — quoting XMR/{code} ({})",
+        price::name(currency)
+    )
 }
 
 fn load_theme() {

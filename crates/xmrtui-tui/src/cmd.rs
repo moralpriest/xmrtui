@@ -77,6 +77,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "fiat",
+        desc: "quote currency — /fiat [code|off]",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "sound",
         desc: "play the receive cue — /sound",
         locked_ok: true,
@@ -179,6 +184,11 @@ pub enum Parsed {
         name: Option<String>,
     },
     Sound,
+    /// `/fiat [code|name|off]`. Bare reports what is quoted now, which is
+    /// the question behind typing it.
+    Fiat {
+        arg: Option<String>,
+    },
     Set {
         key: String,
         value: String,
@@ -303,6 +313,11 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "network" => Some(Parsed::Network { arg: arg(0) }),
         "theme" | "themes" => Some(Parsed::Theme { name: arg(0) }),
         "sound" => Some(Parsed::Sound),
+        // The whole rest of the line: a currency may be named in words
+        // (`/fiat canadian dollar`), which is not an argument list.
+        "fiat" => Some(Parsed::Fiat {
+            arg: if rest.is_empty() { None } else { Some(rest) },
+        }),
         "set" => match (arg(0), arg(1)) {
             (Some(k), Some(v)) => Some(Parsed::Set { key: k, value: v }),
             _ => None,
@@ -567,6 +582,18 @@ mod tests {
         assert!(parse("/set").is_none());
         // No argument: the cue is played, not configured.
         assert!(matches!(parse("/sound").unwrap(), Parsed::Sound));
+        // Bare asks what is quoted; a currency may be named in words, so
+        // the whole rest of the line is the argument.
+        assert!(matches!(
+            parse("/fiat").unwrap(),
+            Parsed::Fiat { arg: None }
+        ));
+        match parse("/fiat  canadian dollar ").unwrap() {
+            Parsed::Fiat { arg } => {
+                assert_eq!(arg.as_deref(), Some("canadian dollar"));
+            }
+            _ => panic!("fiat"),
+        }
         // Both spellings land on the same command; no argument means step.
         for line in ["/theme", "/themes"] {
             match parse(line).expect(line) {

@@ -1,4 +1,4 @@
-//! The XMR/USD (or EUR) quote the title bar shows.
+//! The XMR/fiat quote the title bar shows.
 //!
 //! This is a display figure, not money: it is never used to size a send,
 //! and a stale or missing rate changes nothing except the label. That is
@@ -72,23 +72,92 @@ fn money(v: f64) -> String {
     out
 }
 
-/// The symbol for a currency this app knows. Restricted on purpose: a
-/// price for a currency the label cannot name is not worth a request.
-pub fn symbol(currency: &str) -> &'static str {
-    match currency {
-        "usd" => "$",
-        "eur" => "€",
-        _ => "",
-    }
+/// `(code, prefix printed before the number, name)`.
+///
+/// Restricted to currencies CoinGecko actually quotes: a code it does not
+/// answer for would fail the poll forever, and a silent frozen label is
+/// worse than refusing the word. A prefix that is a code rather than a
+/// sign carries its own trailing space, so `CHF 1,234.56` does not read
+/// as a symbol glued to the digits.
+const CURRENCIES: &[(&str, &str, &str)] = &[
+    ("usd", "$", "US dollar"),
+    ("eur", "€", "euro"),
+    ("gbp", "£", "pound sterling"),
+    ("jpy", "¥", "Japanese yen"),
+    ("cny", "CN¥", "Chinese yuan"),
+    ("chf", "CHF ", "Swiss franc"),
+    ("cad", "CA$", "Canadian dollar"),
+    ("aud", "A$", "Australian dollar"),
+    ("nzd", "NZ$", "New Zealand dollar"),
+    ("hkd", "HK$", "Hong Kong dollar"),
+    ("sgd", "S$", "Singapore dollar"),
+    ("twd", "NT$", "Taiwan dollar"),
+    ("krw", "₩", "South Korean won"),
+    ("inr", "₹", "Indian rupee"),
+    ("pkr", "PKR ", "Pakistani rupee"),
+    ("bdt", "BDT ", "Bangladeshi taka"),
+    ("lkr", "LKR ", "Sri Lankan rupee"),
+    ("idr", "Rp", "Indonesian rupiah"),
+    ("myr", "RM", "Malaysian ringgit"),
+    ("php", "₱", "Philippine peso"),
+    ("thb", "฿", "Thai baht"),
+    ("vnd", "₫", "Vietnamese dong"),
+    ("ils", "₪", "Israeli shekel"),
+    ("aed", "AED ", "UAE dirham"),
+    ("sar", "SAR ", "Saudi riyal"),
+    ("kwd", "KWD ", "Kuwaiti dinar"),
+    ("egp", "EGP ", "Egyptian pound"),
+    ("zar", "ZAR ", "South African rand"),
+    ("ngn", "₦", "Nigerian naira"),
+    ("kes", "KES ", "Kenyan shilling"),
+    ("ghs", "GHS ", "Ghanaian cedi"),
+    ("brl", "R$", "Brazilian real"),
+    ("mxn", "MX$", "Mexican peso"),
+    ("ars", "ARS ", "Argentine peso"),
+    ("clp", "CLP ", "Chilean peso"),
+    ("cop", "COP ", "Colombian peso"),
+    ("pen", "PEN ", "Peruvian sol"),
+    ("uyu", "UYU ", "Uruguayan peso"),
+    ("sek", "SEK ", "Swedish krona"),
+    ("nok", "NOK ", "Norwegian krone"),
+    ("dkk", "DKK ", "Danish krone"),
+    ("isk", "ISK ", "Icelandic króna"),
+    ("pln", "PLN ", "Polish złoty"),
+    ("czk", "CZK ", "Czech koruna"),
+    ("huf", "HUF ", "Hungarian forint"),
+    ("ron", "RON ", "Romanian leu"),
+    ("bgn", "BGN ", "Bulgarian lev"),
+    ("try", "₺", "Turkish lira"),
+    ("rub", "₽", "Russian ruble"),
+    ("uah", "UAH ", "Ukrainian hryvnia"),
+];
+
+fn row(currency: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
+    CURRENCIES.iter().find(|(code, _, _)| *code == currency)
 }
 
-/// Canonical lowercase name, or `None` for a currency we do not quote.
-pub fn currency(name: &str) -> Option<&'static str> {
-    match name.to_ascii_lowercase().as_str() {
-        "usd" => Some("usd"),
-        "eur" => Some("eur"),
-        _ => None,
-    }
+/// What the label prints before the number. Empty for a currency the app
+/// does not quote, which `currency()` has already refused by then.
+pub fn symbol(currency: &str) -> &'static str {
+    row(currency).map_or("", |r| r.1)
+}
+
+/// What people call it, for a toast: `Canadian dollar`, not `cad`.
+pub fn name(currency: &str) -> &'static str {
+    row(currency).map_or("", |r| r.2)
+}
+
+/// Canonical lowercase code, from a code or the currency's own name —
+/// `/fiat cad` and `/fiat canadian dollar` both pick CAD. `None` for one
+/// we do not quote.
+pub fn currency(wanted: &str) -> Option<&'static str> {
+    let wanted = wanted.trim();
+    CURRENCIES
+        .iter()
+        .find(|(code, _, name)| {
+            code.eq_ignore_ascii_case(wanted) || name.eq_ignore_ascii_case(wanted)
+        })
+        .map(|(code, _, _)| *code)
 }
 
 /// Quote one currency from CoinGecko. Ten seconds is long enough for a
@@ -151,7 +220,33 @@ mod tests {
         assert!(parse(r#"{"monero":{"usd":0}}"#, "usd").is_err(), "zero");
         assert!(parse("not json", "usd").is_err());
         assert_eq!(currency("USD"), Some("usd"));
-        assert_eq!(currency("gbp"), None);
+        assert_eq!(currency("Cad"), Some("cad"), "a code in any case");
+        assert_eq!(currency("canadian dollar"), Some("cad"), "or by name");
+        assert_eq!(currency("dogecoin"), None);
+    }
+
+    /// Every row is reachable and correctly spelled, and the dollar family
+    /// does not all print `$`: a CAD rate labelled `$` is a wrong number
+    /// with a confident sign in front of it.
+    #[test]
+    fn each_currency_prints_its_own_prefix() {
+        let p = |c: &str| Price {
+            currency: c.to_string(),
+            per_xmr: 123.4,
+            at: 0,
+        };
+        assert_eq!(p("usd").label(0), "1 XMR ≈ $123.40");
+        assert_eq!(p("cad").label(0), "1 XMR ≈ CA$123.40");
+        // A code prefix keeps a space: `CHF123.40` reads as one word.
+        assert_eq!(p("chf").label(0), "1 XMR ≈ CHF 123.40");
+        assert_eq!(name("cad"), "Canadian dollar");
+        let mut seen = std::collections::HashSet::new();
+        for (code, sym, named) in CURRENCIES {
+            assert_eq!(currency(code), Some(*code), "{code} is not accepted");
+            assert!(!sym.is_empty(), "{code} has no prefix");
+            assert!(!named.is_empty(), "{code} has no name");
+            assert!(seen.insert(*code), "{code} is listed twice");
+        }
     }
 
     /// Fresh quotes are just the number; an old one carries its age so

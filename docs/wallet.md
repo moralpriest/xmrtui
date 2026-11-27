@@ -407,11 +407,19 @@ stays on the row for a rebroadcast.
 
 ## Price display
 
-`/set fiat usd|eur|off` puts `1 XMR ≈ $123.40` in the title bar, and
-the same rate under the hero balance (`14.4831 XMR` over `≈ $1,787.27`).
+`/fiat <code>` (or `/set fiat <code>`) puts `1 XMR ≈ $123.40` in the
+title bar, and the same rate under the hero balance (`14.4831 XMR` over
+`≈ $1,787.27`). Any of the currencies CoinGecko quotes is accepted, by
+code in any case or by name — `/fiat CAD`, `/fiat cad` and
+`/fiat Canadian dollar` all pick the Canadian dollar, and the toast says
+which one. The dollar family is not all `$`: CAD prints `CA$`, AUD `A$`,
+and a currency with no sign of its own prints its code (`CHF 123.40`),
+because a Canadian rate under a bare `$` is a wrong number with a
+confident sign in front of it. Bare `/fiat` reports what is quoted
+without changing it.
 The two are priced from one quote, so they cannot disagree. A zero
 balance gets no worth line: `0 XMR` already says it. USD is the default;
-`/set fiat off` stops the requests entirely, since a price API learns who
+`/fiat off` stops the requests entirely, since a price API learns who
 is asking. The setting is a preference, so it also works on the welcome
 screen before a wallet is open, and it is remembered in `~/.xmrtui/fiat`
 (`off` included) across restarts.
@@ -536,6 +544,7 @@ session only: locking clears it, because every line may name an address.
 | `/find [text]` | filter activity (bare clears) |
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
+| `/fiat [code\|off]` | quote currency (bare reports the current one) |
 | `/set markup\|theme\|fiat\|lock\|sound <value>` | settings (see below) |
 | `/sound` | play the receive cue now |
 | `/password` | re-encrypt the wallet file under a new password |
@@ -547,8 +556,8 @@ session only: locking clears it, because every line may name an address.
 | `/exit` | save and leave |
 
 `/set` keys: `markup` (0/1/1.65/3, empty = revenue share), `theme`, `fiat`
-(`usd`/`eur`/`off`), `lock` (seconds idle, 0 = off), `sound` (`on`/`off`,
-the bell that rings when a payment lands). There is no `key`:
+(any quoted code, or `off`), `lock` (seconds idle, 0 = off), `sound`
+(`on`/`off`, the bell that rings when a payment lands). There is no `key`:
 the Trocador key is fixed at build time (see Swaps), and `/set key`
 explains that instead of accepting one.
 

@@ -233,9 +233,11 @@ an existing path is refused rather than replaced. Fields are quoted only
 when RFC 4180 requires it; a fee or a time the wallet does not know is an
 empty field, never a zero.
 
-`/set fiat usd|eur|off` puts `1 XMR ≈ $123.40` in the title bar, right
-aligned, and prices the hero balance too: under `14.4831 XMR` the same
-rate reads `≈ $1,787.27`. It quotes USD by default; `off` makes no
+`/fiat cad` puts `1 XMR ≈ CA$123.40` in the title bar, right aligned,
+and prices the hero balance too: under `14.4831 XMR` the same rate reads
+`≈ CA$1,787.27`. Any currency CoinGecko quotes works, by code or by name
+(`/fiat canadian dollar`), and dollar currencies keep their own prefix so
+CAD never looks like USD. It quotes USD by default; `/fiat off` makes no
 request at all, since a price API learns who is asking. The command
 works on the welcome screen too, before a wallet is open. A quote older
 than 15 minutes says how old it is, on both labels, and an unreachable
