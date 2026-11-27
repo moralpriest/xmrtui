@@ -213,8 +213,11 @@ applies every output it can recognise as belonging to the wallet,
 including outputs to subaddresses.
 
 - **Fetches**: 250 blocks per `get_blocks.bin` request, over 16
-  connections. A node that only offers per-block JSON is still served by
-  the same call, just slower.
+  connections, each with a 90-second request budget. A chunk that has not
+  arrived in 60 seconds is abandoned and the scan continues with
+  per-block JSON, so a node without the binary interface loses the
+  download, not the sync. A node that offers only per-block JSON is still
+  served by the same call, just slower.
 - **Two phases**: the last 5,000 blocks are scanned first, so a fresh
   restore produces a recent balance in minutes; everything below is
   backfilled behind that window. Until the two regions meet, the wallet

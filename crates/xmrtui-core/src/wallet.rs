@@ -1453,15 +1453,33 @@ pub struct FetchLanes {
     bulk: Arc<AtomicBool>,
 }
 
+/// One lane's request budget.
+///
+/// Above [`BULK_WAIT`] on purpose: a chunk that is served slowly must run
+/// out of *our* patience, not the socket's, or the transport aborts a
+/// download that was only a few seconds from finishing — which the node
+/// records as a client that closed the channel mid-response. Per-block
+/// requests are small and still fail in seconds when the node is gone.
+const LANE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+async fn open_lane(url: &str) -> Result<Daemon, String> {
+    SimpleRequestTransport::with_custom_timeout(url.to_string(), LANE_TIMEOUT)
+        .await
+        .map_err(|e| format!("lane: {e}"))
+}
+
 impl FetchLanes {
-    /// Reuse `daemon` as the first lane and open `extra` more connections
-    /// to `url`. A lane that fails to open is skipped — fewer lanes is
-    /// slower, not broken.
+    /// Open `extra + 1` fetch connections to `url`, and keep `daemon` only
+    /// if none open — the handle passed in carries the calling code's
+    /// timeout, which is shorter than a bulk chunk is allowed to take.
+    /// A lane that fails to open is skipped: fewer lanes is slower, not
+    /// broken.
     pub async fn connect(url: &str, daemon: Daemon, extra: usize) -> Self {
-        let mut lanes = vec![daemon];
-        for _ in 0..extra {
-            match SimpleRequestTransport::new(url.to_string()).await {
+        let mut lanes = Vec::with_capacity(extra + 1);
+        for _ in 0..=extra {
+            match open_lane(url).await {
                 Ok(lane) => lanes.push(lane),
+                Err(_) if lanes.is_empty() => lanes.push(daemon.clone()),
                 Err(_) => break,
             }
         }
@@ -1495,11 +1513,8 @@ impl FetchLanes {
 
     pub async fn rebuild(&mut self, url: &str, extra: usize) {
         let keep_bulk = self.uses_bulk();
-        let primary = match SimpleRequestTransport::new(url.to_string()).await {
-            Ok(daemon) => daemon,
-            Err(_) => self.lanes[0].clone(),
-        };
-        *self = Self::connect(url, primary, extra).await;
+        let fallback = self.lanes[0].clone();
+        *self = Self::connect(url, fallback, extra).await;
         if !keep_bulk {
             self.abandon_bulk();
         }
@@ -1814,12 +1829,15 @@ pub async fn sync_once(
 /// daemon. Those failures mean "this download shape is refused", not
 /// "the chain is unreachable". A hash mismatch is the opposite: the node
 /// answered, and the answer did not match the block.
-/// How long a bulk download may sit with no answer before the scan
-/// gives up on that shape and uses per-block JSON. A working node
-/// returns a 250-block chunk well inside this; a hung one used to
-/// hold the only lane until the transport's 30s timeout, then retry
-/// the same request.
-const BULK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a bulk download may sit with no answer before the scan gives
+/// up on that shape and uses per-block JSON.
+///
+/// 60s is the floor on what the bulk path has to beat: 250 blocks slower
+/// than that is under 4 blocks/s, worse than the per-block fallback, so
+/// waiting longer only delays the switch. The earlier 20s aborted a local
+/// node that was merely busy — every chunk ended in a closed connection,
+/// visible in the node's log as `Interface error (Hyper(ChannelClosed))`.
+const BULK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// True when `err` means the node will not serve `get_blocks.bin`, so
 /// the scan should switch paths instead of waiting and retrying it.
