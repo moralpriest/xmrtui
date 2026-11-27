@@ -4841,6 +4841,22 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_closes_the_bulk_channel_is_not_a_dead_node() {
+        // Cuprated logs `Interface error (Hyper(hyper::Error(ChannelClosed)))`
+        // when the client drops a `get_blocks.bin` response it gave up on.
+        // That is the bulk path being slow, not the node being gone: the
+        // scan has to fall back to per-block JSON instead of backing off.
+        assert!(bulk_gave_up(
+            "Interface error (Hyper(hyper::Error(ChannelClosed, \"channel closed\")))"
+        ));
+        assert!(bulk_gave_up("bulk download timed out"));
+        assert!(bulk_gave_up("blocks 1-250: connection reset by peer"));
+        // A refusal that says what is wrong is not a reason to abandon it.
+        assert!(!bulk_gave_up("wallet is not open"));
+        assert!(!bulk_gave_up("blocks 1-250: hash mismatch at 17"));
+    }
+
+    #[test]
     fn mnemonic_bad_checksum_rejected() {
         // Fixed words rather than a shuffled random seed. Monero's checksum
         // names one of the first 24 words by position, so reordering them
