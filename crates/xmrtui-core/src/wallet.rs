@@ -1277,13 +1277,19 @@ impl OpenWallet {
     }
 
     /// Ingest freshly scanned outputs (burning-bug duplicates skipped).
-    pub fn ingest(&mut self, found: Vec<(WalletOutput, u64)>, time: u64) {
+    ///
+    /// Returns the total they are worth. The count is not enough to tell
+    /// someone they were paid: a batch of one output can be a dust attack
+    /// or a month of mining, and the amount is what the screen says.
+    pub fn ingest(&mut self, found: Vec<(WalletOutput, u64)>, time: u64) -> u64 {
+        let mut received = 0u64;
         for (output, height) in found {
             let key = output.key().compress().to_bytes();
             if !self.seen_keys.insert(key) {
                 continue; // burning-bug duplicate: unspendable, skip
             }
             let amount = output.commitment().amount;
+            received += amount;
             let tx_hash = output.transaction();
             let subaddress = output.subaddress().map(|i| (i.account(), i.address()));
             let ki = key_image(&self.keys, &output);
@@ -1309,6 +1315,7 @@ impl OpenWallet {
                 note: None,
             });
         }
+        received
     }
 
     /// Complete a send this wallet broadcast but has not seen mined.
@@ -1632,6 +1639,7 @@ pub fn apply_batch(
             from: plan.from,
             to: plan.from,
             new_outputs: 0,
+            new_amount: 0,
             complete: false,
             widened: false,
             stale: true,
@@ -1647,8 +1655,11 @@ pub fn apply_batch(
         wallet.prepare_scan();
     }
     let mut new_outputs = 0usize;
+    let mut new_amount = 0u64;
     for (i, block) in blocks.into_iter().enumerate() {
-        new_outputs += scan_block(wallet, block, plan.from + i as u64)?;
+        let (count, amount) = scan_block(wallet, block, plan.from + i as u64)?;
+        new_outputs += count;
+        new_amount += amount;
     }
 
     // A payment on the edge of the scanned range means this wallet is
@@ -1682,6 +1693,7 @@ pub fn apply_batch(
         from: plan.from,
         to,
         new_outputs,
+        new_amount,
         complete: !widened && !wallet.is_partial() && wallet.scanned > tip,
         widened,
         stale: false,
@@ -1802,6 +1814,9 @@ pub struct SyncStep {
     pub from: u64,
     pub to: u64,
     pub new_outputs: usize,
+    /// What those outputs are worth. A UI with a screen in front of
+    /// someone uses it to say "you were paid X", which a count cannot.
+    pub new_amount: u64,
     pub complete: bool,
     /// The subaddress range was widened, so the scan restarted from
     /// `restore_height`. The batch's own progress did not count.
@@ -2122,7 +2137,7 @@ fn scan_block(
     wallet: &mut OpenWallet,
     block: ScannableBlock,
     height: u64,
-) -> Result<usize, String> {
+) -> Result<(usize, u64), String> {
     // Collect key images to detect our spends (miner tx only creates
     // coins, so only non-miner transactions can spend).
     let mut images = vec![];
@@ -2153,8 +2168,8 @@ fn scan_block(
         .map(|o| (o, height))
         .collect();
     let count = found.len();
-    wallet.ingest(found, time);
-    Ok(count)
+    let received = wallet.ingest(found, time);
+    Ok((count, received))
 }
 
 // --- sending ------------------------------------------------------------

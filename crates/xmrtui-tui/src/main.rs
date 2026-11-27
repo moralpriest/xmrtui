@@ -90,6 +90,11 @@ pub struct Shared {
     /// is what separates a slow node from slow scanning. Empty until a
     /// batch has run.
     pub scan_stats: String,
+    /// An incoming payment found while the wallet was already caught up,
+    /// with what it is worth and when it landed. Taken by the UI on the
+    /// next frame, which is where the flash and the bell belong: the
+    /// scan task has no screen and must not know about one.
+    pub paid: Option<(u64, Instant)>,
     pub swap_rate: Option<swap::Rate>,
     pub swap_trade: Option<swap::Trade>,
     pub swap_msg: String,
@@ -151,6 +156,7 @@ impl Default for Shared {
             notice_sev: Severity::Info,
             gen: 0,
             scan_stats: String::new(),
+            paid: None,
             swap_rate: None,
             swap_trade: None,
             swap_msg: String::new(),
@@ -328,6 +334,10 @@ fn main() -> io::Result<()> {
             lock_wallet(&ctx, &mut app);
         }
         terminal.draw(|f| app.draw(f))?;
+        if app.chime {
+            app.chime = false;
+            coin_sound();
+        }
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
                 Event::Key(key) => {
@@ -412,6 +422,11 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
         }
     }
     app.shared_notice(sh.notice_sev, &sh.notice);
+    // Taken, not read: the flash and the bell are events, and a frame
+    // that saw the payment must be the only one that reacts to it.
+    if let Some((amount, at)) = sh.paid.take() {
+        app.on_paid(amount, at);
+    }
     app.view.tip = sh.tip;
     app.view.tip_seen = sh.tip_seen;
     // Formatting lives here: the title row should not need to know what a
@@ -519,6 +534,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             // (selection, copy, detail view) agrees on the rows, and
             // `/find` narrows that ordered list rather than reordering it.
             app.order_history(&mut rows);
+            app.note_paid_row(&rows);
             app.set_history(rows);
             app.view.holdings = w.address_balances();
             app.view.selected_address = app
@@ -528,6 +544,62 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                 .and_then(|h| w.address_for(h.subaddress));
         }
     }
+}
+
+/// The sample played when a payment lands. Embedded so the binary stays
+/// self-contained, and the same bytes every time so the cue is recognisable.
+const KA_CHING: &[u8] = include_bytes!("../assets/ka-ching.wav");
+
+/// A cash register for an incoming payment.
+///
+/// A TUI has no audio backend of its own, and pulling one in (plus a
+/// decoder) for a one-second sound would outweigh the feature: the sample
+/// is handed to whichever player the machine already has — PulseAudio,
+/// PipeWire, ALSA, ffmpeg or macOS `afplay`. If none of them exists, or the
+/// machine is headless, the terminal bell stands in: a beep is poorer than
+/// a ka-ching but still a sound, and silence on a payment would be worse
+/// than either.
+fn coin_sound() {
+    let path = std::env::temp_dir().join("xmrtui-ka-ching.wav");
+    let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() as usize == KA_CHING.len());
+    if !fresh && std::fs::write(&path, KA_CHING).is_err() {
+        bell();
+        return;
+    }
+    const PLAYERS: &[(&str, &[&str])] = &[
+        ("paplay", &[]),
+        ("pw-play", &[]),
+        ("aplay", &["-q"]),
+        ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+        ("afplay", &[]),
+    ];
+    for (player, args) in PLAYERS {
+        let Ok(mut child) = std::process::Command::new(player)
+            .args(*args)
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        // Reaped on its own thread: a player left as a zombie for every
+        // payment would be a slower leak than any sound is worth.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return;
+    }
+    bell();
+}
+
+/// The fallback when no player can play the sample. Terminals differ on
+/// what BEL does (beep, flash, nothing); `/set sound off` is the way out.
+fn bell() {
+    let mut out = io::stdout();
+    let _ = out.write_all(b"\x07");
+    let _ = out.flush();
 }
 
 fn toast(ctx: &Ctx, msg: impl Into<String>) {
@@ -1175,6 +1247,17 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
         }
         "theme" => theme_cmd(ctx, app, Some(value.to_string())),
         "fiat" => fiat_cmd(ctx, value),
+        "sound" => match value.trim() {
+            "on" => {
+                app.sound = true;
+                toast(ctx, "receive bell on");
+            }
+            "off" => {
+                app.sound = false;
+                toast(ctx, "receive bell off — the flash stays");
+            }
+            _ => toast_err(ctx, "usage: /set sound on|off"),
+        },
         "lock" => match value.trim().parse::<u64>() {
             Ok(0) => {
                 app.lock_after = Duration::ZERO;
@@ -1189,7 +1272,7 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             }
             Err(_) => toast_err(ctx, "usage: /set lock <seconds, 0 = off>"),
         },
-        _ => toast_err(ctx, "usage: /set markup|theme|fiat|lock <value>"),
+        _ => toast_err(ctx, "usage: /set markup|theme|fiat|lock|sound <value>"),
     }
 }
 
@@ -2363,6 +2446,12 @@ async fn scan_loop(
         {
             let mut sh = shared.lock().unwrap();
             sh.scan_stats = stats;
+            // A payment found after the backfill is news; the same output
+            // during it is history, and announcing a restore as "you were
+            // paid" would be a lie every restart.
+            if step.new_outputs > 0 && !was_partial && !partial {
+                sh.paid = Some((step.new_amount, Instant::now()));
+            }
             if step.widened {
                 // The batch found a payment on the edge of the scanned
                 // range, so the range grew and the cursor went back: say

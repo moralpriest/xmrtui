@@ -1250,6 +1250,70 @@ fn welcome_with_no_wallets_still_points_at_slash() {
 /// A broadcast send has no block yet, so the row says pending rather than
 /// a date, and the detail view does not invent a confirmation count.
 #[test]
+fn a_payment_flashes_then_clears_and_rings_once() {
+    let mut app = unlocked();
+    app.on_paid(250_000_000_000, Instant::now());
+
+    let (amount, _) = app.paid_flash().expect("the alert is running");
+    assert_eq!(amount, 250_000_000_000);
+    assert!(app.chime, "a payment plays a sound");
+    let out = draw(&app, 110, 30);
+    // Once in the hero, once in the footer: two places, because either
+    // one alone is easy to miss.
+    assert_eq!(
+        out.matches("received").count(),
+        2,
+        "hero and footer:\n{out}"
+    );
+    assert!(out.contains("+0.25 XMR received"), "the amount:\n{out}");
+
+    // A wallet left open must go back to its normal face.
+    app.paid = Some((250_000_000_000, Instant::now() - Duration::from_secs(7)));
+    assert!(app.paid_flash().is_none(), "the flash has a lifetime");
+    // Only the transient footer keeps saying it; the hero is back to the
+    // balance it always shows.
+    let quiet = draw(&app, 110, 30);
+    assert_eq!(
+        quiet.matches("received").count(),
+        1,
+        "hero cleared:\n{quiet}"
+    );
+}
+
+#[test]
+fn a_muted_sound_leaves_the_flash_alone() {
+    let mut app = unlocked();
+    app.sound = false;
+    app.on_paid(1, Instant::now());
+    assert!(!app.chime, "/set sound off means no sound");
+    assert!(app.paid_flash().is_some(), "the flash is not the sound");
+}
+
+#[test]
+fn the_alert_points_at_the_newest_receive_and_lets_go() {
+    let mut app = unlocked();
+    let mut older = app.view.history[0].clone();
+    older.kind = '+';
+    older.tx_hash = "older".into();
+    let mut newest = older.clone();
+    newest.tx_hash = "newest".into();
+    let rows = vec![older.clone(), newest.clone()];
+
+    app.paid = Some((1, Instant::now()));
+    app.note_paid_row(&rows);
+    assert_eq!(app.paid_row.as_deref(), Some("newest"));
+
+    // Longest-lived pointer: a re-sorted list must not repoint it.
+    app.note_paid_row(&[older.clone()]);
+    assert_eq!(app.paid_row.as_deref(), Some("newest"));
+
+    // Once the flash is over the row goes back to being ordinary.
+    app.paid = Some((1, Instant::now() - Duration::from_secs(7)));
+    app.note_paid_row(&rows);
+    assert!(app.paid_row.is_none());
+}
+
+#[test]
 fn a_pending_send_reads_as_pending() {
     let mut app = unlocked();
     let mut row = app.view.history[0].clone();
@@ -1337,6 +1401,12 @@ fn debug_console_is_a_command_screen() {
 fn shot() {
     let mut app = unlocked();
     println!("\n=== BALANCE (100x24) ===\n{}", draw(&app, 100, 24));
+    app.on_paid(250_000_000_000, Instant::now());
+    let rows = app.view.history.clone();
+    app.note_paid_row(&rows);
+    println!("\n=== PAID ===\n{}", draw(&app, 110, 34));
+    app.paid = None;
+    app.paid_row = None;
     app.show_tx = true;
     println!("\n=== TX DETAIL ===\n{}", draw(&app, 100, 24));
     app.show_tx = false;

@@ -351,6 +351,22 @@ to that address may already be on chain.
 Subaddresses receive only. Spends and change come out of the aggregate
 balance and go to the main address.
 
+A payment that arrives while the wallet is already at the tip announces
+itself: the balance card flickers green for a second and a half, holds
+`+0.250000 XMR received` under the balance for a few seconds, flashes
+its row in the activity list, states the amount in the footer, and plays
+a short cash-register ka-ching. Outputs found during the initial scan or
+a rescan do not — that is history being read, not money arriving, and a
+restore that made a noise for every old payment would be unusable.
+`/set sound off` keeps the flash and the row and mutes the sound.
+
+The ka-ching is a WAV compiled into the binary, handed to whichever
+player the machine already has (`paplay`, `pw-play`, `aplay`, `ffplay`,
+`afplay`); with none installed, or on a machine with no audio device,
+the terminal bell stands in. A TUI has no audio backend of its own, and
+a decoder plus mixer for one second of sound would cost more than it is
+worth.
+
 ## Activity
 
 The list holds one row per payment in or out: direction, amount, height,
@@ -517,7 +533,7 @@ session only: locking clears it, because every line may name an address.
 | `/find [text]` | filter activity (bare clears) |
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
-| `/set markup\|theme\|fiat\|lock <value>` | settings (see below) |
+| `/set markup\|theme\|fiat\|lock\|sound <value>` | settings (see below) |
 | `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
 | `/save` | write the wallet now |
@@ -527,7 +543,8 @@ session only: locking clears it, because every line may name an address.
 | `/exit` | save and leave |
 
 `/set` keys: `markup` (0/1/1.65/3, empty = revenue share), `theme`, `fiat`
-(`usd`/`eur`/`off`), `lock` (seconds idle, 0 = off). There is no `key`:
+(`usd`/`eur`/`off`), `lock` (seconds idle, 0 = off), `sound` (`on`/`off`,
+the bell that rings when a payment lands). There is no `key`:
 the Trocador key is fixed at build time (see Swaps), and `/set key`
 explains that instead of accepting one.
 

@@ -73,7 +73,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "set",
-        desc: "settings — /set markup|theme|fiat|lock <value>",
+        desc: "settings — /set markup|theme|fiat|lock|sound <value>",
         locked_ok: false,
     },
     MenuItem {

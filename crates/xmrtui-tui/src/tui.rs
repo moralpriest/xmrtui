@@ -39,6 +39,13 @@ use xmrtui_core::{
 use zeroize::Zeroizing;
 
 const STATUS_SECS: u64 = 6;
+
+/// How an incoming payment announces itself: 1.6s of blinking, then a
+/// steady line, gone after six. Long enough to catch from another window,
+/// short enough that a wallet left open is not a light show.
+const PAID_BLINK: Duration = Duration::from_millis(160);
+const PAID_BLINK_UNTIL: Duration = Duration::from_millis(1600);
+const PAID_SHOW: Duration = Duration::from_millis(6000);
 const MENU_MAX: usize = 8;
 /// Seconds of averaging for the scan-speed estimate: long enough to ride
 /// out one slow batch, short enough that a real slowdown shows up.
@@ -680,6 +687,19 @@ pub struct App {
     pub last_input: Instant,
     /// Auto-lock limit for this session; `/set lock 0` disables it.
     pub lock_after: Duration,
+    /// The last incoming payment and when it landed. Drives the hero
+    /// flash for a few seconds; kept until it has run its course rather
+    /// than cleared on the next frame, because it is an animation.
+    pub paid: Option<(u64, Instant)>,
+    /// Ring the cash-register cue once per incoming payment. `/set sound
+    /// off` mutes it.
+    pub sound: bool,
+    /// A sound is due. Played by the event loop, not by a draw: a render
+    /// function that played it would play it once per frame.
+    pub chime: bool,
+    /// The activity row the payment alert is about, held by transaction
+    /// hash so it still points at the right row after a re-sort.
+    pub paid_row: Option<String>,
     /// Live wallet snapshot for rendering.
     pub view: WalletView,
     pub swap_paid_for: Option<String>,
@@ -759,6 +779,10 @@ impl App {
             logo_sm: None,
             last_input: Instant::now(),
             lock_after: LOCK_AFTER,
+            paid: None,
+            sound: true,
+            chime: false,
+            paid_row: None,
             view: WalletView::default(),
             swap_paid_for: None,
             pending_backup: None,
@@ -850,6 +874,49 @@ impl App {
     // -- messages --------------------------------------------------------
 
     /// Immediate status, always shown (command feedback, startup gfx).
+    /// An incoming payment reached the screen. The footer states the
+    /// amount, the hero flashes it, and the bell rings once unless it is
+    /// off — three signals because any one of them is easy to miss.
+    pub fn on_paid(&mut self, amount: u64, at: Instant) {
+        if amount == 0 {
+            return;
+        }
+        self.paid = Some((amount, at));
+        self.flash(
+            Severity::Ok,
+            &format!("+{} XMR received", format_xmr_short(amount)),
+        );
+        self.chime |= self.sound;
+    }
+
+    /// Point the alert at the row it is about: the newest receive as the
+    /// scan appended it. Cleared with the flash, so no row is left lit.
+    pub fn note_paid_row(&mut self, rows: &[HistoryRow]) {
+        if self.paid_flash().is_none() {
+            self.paid_row = None;
+        } else if self.paid_row.is_none() {
+            self.paid_row = rows
+                .iter()
+                .rev()
+                .find(|r| r.kind == '+')
+                .map(|r| r.tx_hash.clone());
+        }
+    }
+
+    /// The payment alert as it stands right now: the amount and whether
+    /// this blink is the bright half. `None` once it has faded, which is
+    /// also what tells the hero to use its ordinary border.
+    pub fn paid_flash(&self) -> Option<(u64, bool)> {
+        let (amount, at) = self.paid?;
+        let age = at.elapsed();
+        if age >= PAID_SHOW {
+            return None;
+        }
+        let bright =
+            age < PAID_BLINK_UNTIL && (age.as_millis() / PAID_BLINK.as_millis()).is_multiple_of(2);
+        Some((amount, bright))
+    }
+
     pub fn flash(&mut self, sev: Severity, msg: &str) {
         self.status.text = msg.to_string();
         self.status.sev = sev;
@@ -2256,7 +2323,15 @@ impl App {
     /// the unlocked/environment line underneath.
     fn draw_hero(&self, f: &mut Frame, area: Rect) {
         let v = &self.view;
-        let inner = card(f, area, "wallet");
+        let alert = self.paid_flash();
+        // The border joins the blink, so a payment is visible from the
+        // corner of the eye even when the amount itself is not where
+        // someone is looking.
+        let border = match alert {
+            Some((_, true)) => theme::ok(),
+            _ => theme::border(),
+        };
+        let inner = card_border(f, area, "wallet", border);
         let mut lines = vec![
             Line::from(Span::styled("Available balance", theme::muted())),
             Line::from(balance_spans(&format_xmr_short(v.balance))),
@@ -2297,6 +2372,15 @@ impl App {
         sub.push(Span::styled("  ·  ", theme::rule()));
         sub.push(Span::styled(status, style));
         lines.push(Line::from(sub));
+        if let Some((amount, bright)) = alert {
+            // The line keeps its place for the whole flash and only its
+            // colour changes: a line that came and went at 6Hz would be
+            // unreadable, and it would re-flow the block around it.
+            lines.push(Line::from(Span::styled(
+                format!("+{} XMR received", format_xmr_short(amount)),
+                if bright { theme::ok() } else { theme::muted() },
+            )));
+        }
         if v.partial {
             lines.push(Line::from(Span::styled(
                 "balance provisional — backfilling older history",
@@ -2438,6 +2522,20 @@ impl App {
             .iter()
             .map(|h| {
                 let incoming = h.kind == '+';
+                // The row the payment alert is about blinks with the hero,
+                // so the amount can be found where the payment is instead
+                // of only in the card at the top.
+                let blink = match self.paid_flash() {
+                    Some((_, bright)) if self.paid_row.as_deref() == Some(h.tx_hash.as_str()) => {
+                        Some(bright)
+                    }
+                    _ => None,
+                };
+                let mark_style = match blink {
+                    Some(true) => theme::ok(),
+                    Some(false) => theme::accent_soft(),
+                    None => theme::text(),
+                };
                 let (glyph, gstyle) = if incoming {
                     (theme::IN, theme::ok())
                 } else {
@@ -2453,9 +2551,14 @@ impl App {
                 };
                 let mut cells = vec![
                     Cell::from(Span::styled(glyph, gstyle)),
-                    Cell::from(format!("{:>amount_w$}", format_xmr_short(h.amount))),
+                    Cell::from(Span::styled(
+                        format!("{:>amount_w$}", format_xmr_short(h.amount)),
+                        mark_style,
+                    )),
                     Cell::from(if h.pending() {
                         Span::styled("pending", theme::accent_soft())
+                    } else if blink.is_some() {
+                        Span::styled(history_date(h.time), mark_style)
                     } else {
                         Span::styled(history_date(h.time), theme::muted())
                     }),
@@ -3829,13 +3932,23 @@ fn card(f: &mut Frame, area: Rect, title: &str) -> Rect {
     card_pad(f, area, title, 2)
 }
 
+/// The same card with a border that is not the resting colour — the hero
+/// uses it while a payment is flashing.
+fn card_border(f: &mut Frame, area: Rect, title: &str, border: Style) -> Rect {
+    card_pad_border(f, area, title, 2, border)
+}
+
 /// `pad` columns of breathing room on each side. The QR card uses none:
 /// one column of padding is enough to push a code out of its own box.
 fn card_pad(f: &mut Frame, area: Rect, title: &str, pad: u16) -> Rect {
+    card_pad_border(f, area, title, pad, theme::border())
+}
+
+fn card_pad_border(f: &mut Frame, area: Rect, title: &str, pad: u16, border: Style) -> Rect {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(theme::border())
+        .border_style(border)
         .style(theme::card())
         .title(Line::from(vec![
             Span::raw(" "),
