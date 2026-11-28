@@ -145,6 +145,15 @@ fn row(currency: &str) -> Option<&'static (&'static str, &'static str, &'static 
     CURRENCIES.iter().find(|(code, _, _)| *code == currency)
 }
 
+/// Every currency on offer, in the order the picker lists them.
+///
+/// The list is the table itself rather than a copy: a currency the app
+/// can quote and a currency in the picker must not be two different
+/// sets, or the one someone picks is the one that fails the poll.
+pub fn all() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    CURRENCIES.iter().copied()
+}
+
 /// What the label prints before the number. Empty for a currency the app
 /// does not quote, which `currency()` has already refused by then.
 pub fn symbol(currency: &str) -> &'static str {

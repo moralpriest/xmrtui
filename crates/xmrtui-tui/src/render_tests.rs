@@ -436,6 +436,84 @@ fn a_subaddress_name_shows_beside_its_index() {
     assert!(out.contains("sub 1 rent"), "named receive header:\n{out}");
 }
 
+/// A bare `/fiat` is a question with fifty answers now, so the list opens
+/// at the top, on the dollar — the row most visits are for, and the one
+/// Enter's default should mean — while the currency actually in use is
+/// marked with a dot instead of scrolled to. Each row shows the prefix
+/// that will be printed: a code does not tell you which dollar sign.
+#[test]
+fn the_fiat_list_opens_on_the_dollar_and_marks_the_one_in_use() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("chf"));
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("fiat"), "card title:\n{out}");
+    assert!(out.contains("CHF 1,234.56"), "the prefix it prints:\n{out}");
+    assert!(out.contains("Canadian dollar"), "its neighbours:\n{out}");
+    let first = out.lines().find(|l| l.contains("usd")).unwrap_or_default();
+    assert!(
+        first.contains("US dollar") && first.contains(crate::theme::SEL),
+        "the dollar is the highlighted top row:\n{out}"
+    );
+
+    // Walking the list quotes nothing, so the row in use keeps saying so
+    // after the arrow has left it.
+    app.fiat_picker_move(1);
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("• chf"), "still the currency quoted:\n{out}");
+    app.fiat_picker_move(-1);
+    assert_eq!(app.take_fiat_picker(), Some("usd"), "enter quotes the row");
+}
+
+/// Fifty rows do not fit a card, so the list scrolls with the highlight.
+#[test]
+fn the_fiat_list_scrolls_with_the_highlight() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("chf"));
+    app.fiat_picker_goto(usize::MAX);
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("Ukrainian hryvnia"), "last row:\n{out}");
+    assert!(!out.contains("US dollar"), "scrolled past the top:\n{out}");
+    assert!(out.contains("50/50"), "position in the list:\n{out}");
+}
+
+/// `p` is the point of the ordering: the currency someone keeps quoting
+/// belongs under the dollar, marked, and stays there next session.
+#[test]
+fn a_pinned_currency_moves_under_the_dollar() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    app.fiat_picker_goto(usize::MAX);
+    assert_eq!(
+        app.toggle_fiat_favorite(),
+        Some(("uah", true)),
+        "the highlighted row is pinned"
+    );
+    let out = draw(&app, 100, 40);
+    let usd = out.find("US dollar").expect("the dollar stays on top");
+    let uah = out.find("Ukrainian hryvnia").expect("the pin is on top");
+    assert!(uah > usd, "pinned after the dollar:\n{out}");
+    assert!(
+        out.lines()
+            .find(|l| l.contains("uah"))
+            .is_some_and(|l| l.contains('★') && l.contains(crate::theme::SEL)),
+        "marked and still highlighted, not left behind:\n{out}"
+    );
+    // And the row followed: Enter would quote the currency just pinned.
+    assert_eq!(app.take_fiat_picker(), Some("uah"));
+
+    // Unpinning puts it back where the table has it, still selected.
+    app.open_fiat_picker(Some("uah"));
+    app.fiat_picker_goto(1);
+    assert_eq!(app.toggle_fiat_favorite(), Some(("uah", false)));
+    assert!(app.fiat_favorites.is_empty());
+    let out = draw(&app, 100, 40);
+    assert!(!out.contains('★'), "no mark left behind:\n{out}");
+    assert!(
+        out.contains("Ukrainian hryvnia") && out.contains("50/50"),
+        "still selected at the end of the table:\n{out}"
+    );
+}
+
 /// The receive pane is where a hidden address matters most: the text and
 /// the QR are both the address, and a camera pointed at the screen reads
 /// the one that a person could not.

@@ -302,6 +302,8 @@ fn main() -> io::Result<()> {
     app.refresh_wallets();
     // A priority picked last session is the one this one starts at.
     app.fee_level = load_fee_level();
+    // Currencies pinned to the top of `/fiat` last session.
+    app.fiat_favorites = load_fiat_favorites();
     // The title bar quotes in USD unless a saved choice says otherwise.
     {
         let mut sh = ctx.shared.lock().unwrap();
@@ -794,6 +796,24 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // The fiat list is a modal too, and quieter than the theme picker:
+    // moving the highlight only moves the highlight, because a poll per
+    // row would be fifty requests to a rate-limited API.
+    if app.fiat_picker.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_fiat_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.fiat_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.fiat_picker_move(1),
+            KeyCode::PageUp => app.fiat_picker_move(-FIAT_PAGE),
+            KeyCode::PageDown => app.fiat_picker_move(FIAT_PAGE),
+            KeyCode::Home => app.fiat_picker_goto(0),
+            KeyCode::End => app.fiat_picker_goto(usize::MAX),
+            KeyCode::Enter => fiat_enter(ctx, app),
+            KeyCode::Char('p') => pin_fiat(ctx, app),
+            _ => {}
+        }
+        return false;
+    }
     // The theme picker is a modal: every palette it walks past is on
     // screen, so Enter is the only key that may keep one and esc is the
     // only way out without.
@@ -858,7 +878,7 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         // pane and while locked — a price in the title is as revealing as
         // a balance when the screen is being shared.
         KeyCode::Char('f') if idle(app) => {
-            toggle_fiat(ctx);
+            toggle_fiat(ctx, app);
             false
         }
         KeyCode::Char('s') if idle(app) => {
@@ -954,6 +974,10 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
                 app.theme_picker_goto(i);
                 keep_theme(ctx, app);
             }
+            // A currency row is the whole action: there is nothing to
+            // preview, so a click that only moved the highlight would
+            // need a second click to do anything.
+            Some(Click::Fiat(_)) => fiat_enter(ctx, app),
             // Picking a node dials it — the list is only there to be
             // chosen from, so a click that only moved the highlight
             // would need a second click to do anything.
@@ -971,6 +995,9 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
 
 /// Big enough to slam a selection to either end of any list.
 const PAGE_JUMP: i32 = 1_000_000;
+/// A screenful of the fiat list. The picker scrolls by where the highlight
+/// goes, so a page only has to be about what fits in a terminal card.
+const FIAT_PAGE: i32 = 10;
 
 /// `o` in the transaction detail: hand the transaction to the system
 /// browser. `$BROWSER` first because it is the user's stated preference,
@@ -1248,7 +1275,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Sound => sound_cmd(ctx, app),
         // Nor is a currency a wallet thing: the welcome screen quotes a
         // price too, so this belongs here beside the theme.
-        cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, arg.as_deref()),
+        cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, app, arg.as_deref()),
         // A display toggle, so it works before a wallet is open as well.
         cmd::Parsed::Stealth { arg } => stealth_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
@@ -1301,7 +1328,7 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             toast(ctx, "markup set (0/1/1.65/3, empty = share)");
         }
         "theme" => theme_cmd(ctx, app, Some(value.to_string())),
-        "fiat" => fiat_cmd(ctx, Some(value)),
+        "fiat" => fiat_cmd(ctx, app, Some(value)),
         "sound" => match value.trim() {
             "on" => {
                 app.sound = true;
@@ -1490,7 +1517,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         cmd::Parsed::Sound => sound_cmd(ctx, app),
-        cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, arg.as_deref()),
+        cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Stealth { arg } => stealth_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
         cmd::Parsed::Sort { key, dir } => {
@@ -1597,6 +1624,41 @@ fn save_fee_level(level: FeeLevel) {
 fn fiat_path() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     std::path::PathBuf::from(home).join(".xmrtui").join("fiat")
+}
+
+fn fiat_favorites_path() -> std::path::PathBuf {
+    fiat_path().with_file_name("fiat-favorites")
+}
+
+/// The currencies pinned to the top of `/fiat`, one code per line. A
+/// currency this build no longer quotes is dropped rather than kept as a
+/// row that cannot be selected, and anything unparsable is skipped: a
+/// stray line is not a reason to start without a list.
+fn load_fiat_favorites() -> Vec<&'static str> {
+    let Ok(text) = std::fs::read_to_string(fiat_favorites_path()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<&'static str> = Vec::new();
+    for line in text.lines() {
+        if let Some(code) = price::currency(line.trim()) {
+            if !out.contains(&code) {
+                out.push(code);
+            }
+        }
+    }
+    out
+}
+
+fn save_fiat_favorites(codes: &[&'static str]) {
+    let path = fiat_favorites_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut text = codes.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    let _ = std::fs::write(&path, text);
 }
 
 /// The currency chosen last time. A first run quotes USD: a price in the
@@ -1717,15 +1779,17 @@ fn spawn_price_poll(ctx: &Ctx) {
 /// `/fiat [code|name|off]` and `/set fiat <value>`: what the title bar
 /// quotes. The moment it changes, the old quote is dropped — a rate in
 /// another currency is worse than a blank, and it would sit there
-/// labelled as the new one. No argument reports instead of changing, so
-/// the file is not rewritten by a question.
-fn fiat_cmd(ctx: &Ctx, value: Option<&str>) {
+/// labelled as the new one. No argument opens the list of currencies, so
+/// nobody has to know a code to pick one, and nothing is chosen until
+/// Enter — the file is never rewritten by a question.
+fn fiat_cmd(ctx: &Ctx, app: &mut App, value: Option<&str>) {
     let Some(value) = value else {
-        let now = ctx.shared.lock().unwrap().fiat.clone();
-        match now {
-            Some(c) => toast(ctx, quoting(&c)),
-            None => toast(ctx, "fiat off — /fiat <code> turns it on"),
-        }
+        let sh = ctx.shared.lock().unwrap();
+        // An off quote opens on the currency `f` would bring back, so the
+        // list starts where a choice left off rather than at the top.
+        let at = sh.fiat.clone().or_else(|| sh.fiat_last.clone());
+        drop(sh);
+        app.open_fiat_picker(at.as_deref());
         return;
     };
     let path = fiat_path();
@@ -1812,7 +1876,7 @@ fn stealth_cmd(ctx: &Ctx, app: &mut App, arg: Option<&str>) {
 /// again quotes the same one and a keystroke never rewrites a preference.
 /// `/fiat off` is the way to make it stick. Nothing is fetched while it is
 /// off, which is the point: the request is what a price API learns.
-fn toggle_fiat(ctx: &Ctx) {
+fn toggle_fiat(ctx: &Ctx, app: &mut App) {
     let now = ctx.shared.lock().unwrap().fiat.clone();
     match now {
         Some(_) => {
@@ -1831,7 +1895,7 @@ fn toggle_fiat(ctx: &Ctx) {
                 .fiat_last
                 .clone()
                 .unwrap_or_else(|| "usd".to_string());
-            fiat_cmd(ctx, Some(&code));
+            fiat_cmd(ctx, app, Some(&code));
         }
     }
 }
@@ -1880,6 +1944,30 @@ fn theme_cmd(ctx: &Ctx, app: &mut App, name: Option<String>) {
             }
             None => toast_err(ctx, format!("no theme \"{name}\" — /theme opens the list")),
         },
+    }
+}
+
+/// `p` in the fiat list: keep the highlighted currency near the top, or
+/// stop keeping it there. Written out immediately: a pin that only lives
+/// until the app closes is a pin nobody uses twice.
+fn pin_fiat(ctx: &Ctx, app: &mut App) {
+    let Some((code, pinned)) = app.toggle_fiat_favorite() else {
+        return;
+    };
+    save_fiat_favorites(&app.fiat_favorites);
+    if pinned {
+        toast(ctx, format!("{code} pinned above the rest"));
+    } else {
+        toast(ctx, format!("{code} unpinned"));
+    }
+}
+
+/// Enter in the fiat list: the highlighted currency becomes the quote.
+/// The list closes first, so a failed poll cannot leave a modal open over
+/// the message that explains it.
+fn fiat_enter(ctx: &Ctx, app: &mut App) {
+    if let Some(code) = app.take_fiat_picker() {
+        fiat_cmd(ctx, app, Some(code));
     }
 }
 

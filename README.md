@@ -238,7 +238,9 @@ and prices the hero balance too: under `14.4831 XMR` the same rate reads
 `≈ CA$1,787.27`, and one `CA$144.32` beside every amount in the activity
 list. Any currency CoinGecko quotes works, by code or by name
 (`/fiat canadian dollar`), and dollar currencies keep their own prefix so
-CAD never looks like USD. It quotes USD by default; `/fiat off` makes no
+CAD never looks like USD. A bare `/fiat` opens the whole list, each row
+showing the prefix it would print, with USD on top and `p` pinning a
+currency you use often just under it. It quotes USD by default; `/fiat off` makes no
 request at all, since a price API learns who is asking. The command
 works on the welcome screen too, before a wallet is open. A quote older
 than 15 minutes says how old it is, on both labels, and an unreachable

@@ -32,7 +32,7 @@ use crate::{
     theme::{self, Severity},
 };
 use xmrtui_core::{
-    nodes,
+    nodes, price,
     swap::{SwapState, BUILT_IN_KEY, FEE_NOTE},
     wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
 };
@@ -232,6 +232,8 @@ pub enum Hit {
     HistorySort(HistSort),
     /// Row of the `/theme` picker.
     Theme(usize),
+    /// Row of the `/fiat` picker.
+    Fiat(usize),
     /// Row of the node list.
     Node(usize),
 }
@@ -244,6 +246,8 @@ pub enum Click {
     Menu,
     /// Keep the theme at this index, which is also the current preview.
     Theme(usize),
+    /// Quote the currency at this index.
+    Fiat(usize),
     /// Dial the node now highlighted (`App::node_sel`).
     Node,
 }
@@ -549,6 +553,21 @@ pub struct ThemePicker {
     origin: usize,
 }
 
+/// `/fiat` with no currency: the list to choose one from.
+///
+/// Unlike the theme picker, moving the highlight changes nothing. Every
+/// row here would be a poll, and a rate-limited API does not answer fifty
+/// requests because someone pressed the down arrow. Enter is the only key
+/// that quotes anything.
+#[derive(Clone, Copy)]
+pub struct FiatPicker {
+    pub sel: usize,
+    /// The currency being quoted when the list opened, marked in the rows
+    /// so the question a bare `/fiat` used to answer is still answered
+    /// once the highlight has moved away from it.
+    current: Option<&'static str>,
+}
+
 /// The `/password` card: the current password, the new one, and the new
 /// one again. Kept apart from the unlock buffers so a half-typed change
 /// can never be submitted by the unlock form, and dropped whole when the
@@ -652,6 +671,12 @@ pub struct App {
     pub node_sel: usize,
     /// Open `/themes` list, if any. Takes the arrows and Enter.
     pub theme_picker: Option<ThemePicker>,
+    /// Open `/fiat` list, if any. Takes the arrows and Enter.
+    pub fiat_picker: Option<FiatPicker>,
+    /// Currencies pinned to the top of that list, in the order they were
+    /// pinned. A preference, not wallet state: it is read from disk at
+    /// startup and written back by `p`, like the theme.
+    pub fiat_favorites: Vec<&'static str>,
     /// Open `/password` card, if any. Takes the whole keyboard: a
     /// password typed into a hidden pane would be a bug, not a shortcut.
     pub pw_change: Option<PasswordChange>,
@@ -768,6 +793,8 @@ impl App {
             quote_sel: 0,
             node_sel: 0,
             theme_picker: None,
+            fiat_picker: None,
+            fiat_favorites: Vec::new(),
             pw_change: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
@@ -1705,6 +1732,10 @@ impl App {
                 Some(Click::Menu)
             }
             Hit::Theme(i) => Some(Click::Theme(i)),
+            Hit::Fiat(i) => {
+                self.fiat_picker_goto(i);
+                Some(Click::Fiat(i))
+            }
             Hit::Node(i) => {
                 self.node_sel = i;
                 Some(Click::Node)
@@ -1886,6 +1917,106 @@ impl App {
         theme::at(picker.sel).map(|p| p.name)
     }
 
+    // -- fiat ------------------------------------------------------------
+
+    /// The picker's rows in the order it shows them: the dollar first,
+    /// because it is what the quote defaults to and Enter must be able to
+    /// mean "the usual one"; then whatever was pinned with `p`, in the
+    /// order it was pinned; then the rest of the table. One set of
+    /// currencies, one ordering — the highlight, the click targets and
+    /// the rows all read this, so they cannot disagree.
+    pub fn fiat_rows(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        let mut rows: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
+        let mut add = |wanted: &str| {
+            if let Some(row) = price::all().find(|(code, _, _)| *code == wanted) {
+                if !rows.iter().any(|(code, _, _)| code == &row.0) {
+                    rows.push(row);
+                }
+            }
+        };
+        add("usd");
+        for code in &self.fiat_favorites {
+            add(code);
+        }
+        for (code, _, _) in price::all() {
+            add(code);
+        }
+        rows
+    }
+
+    /// `/fiat` on its own: the list, opened on the top row — the dollar —
+    /// with the currency already in use marked by a dot instead of
+    /// scrolled to. The popular rows are what most visits are for, and a
+    /// list that opens halfway down hides them.
+    pub fn open_fiat_picker(&mut self, current: Option<&str>) {
+        let current = current.and_then(price::currency);
+        self.fiat_picker = Some(FiatPicker { sel: 0, current });
+        // The list owns the keyboard now; leaving `/fiat` in the prompt
+        // would make the next Enter run the command again.
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    /// Walk the list. Nothing is fetched here: a poll per keystroke is how
+    /// a rate-limited API starts refusing every request.
+    pub fn fiat_picker_move(&mut self, delta: i32) {
+        let Some(mut picker) = self.fiat_picker.take() else {
+            return;
+        };
+        let n = self.fiat_rows().len().max(1) as i32;
+        picker.sel = (picker.sel as i32 + delta).rem_euclid(n) as usize;
+        self.fiat_picker = Some(picker);
+    }
+
+    pub fn fiat_picker_goto(&mut self, i: usize) {
+        let Some(mut picker) = self.fiat_picker.take() else {
+            return;
+        };
+        picker.sel = i.min(self.fiat_rows().len().saturating_sub(1));
+        self.fiat_picker = Some(picker);
+    }
+
+    /// `p`: pin the highlighted currency under the dollar, or drop it from
+    /// there again. Returns the code and whether it is pinned now, so the
+    /// caller can say which happened — and the row moves, so the highlight
+    /// follows it rather than staying on whatever took its place.
+    pub fn toggle_fiat_favorite(&mut self) -> Option<(&'static str, bool)> {
+        let picker = self.fiat_picker?;
+        let code = self.fiat_rows().get(picker.sel)?.0;
+        let pinned = match self.fiat_favorites.iter().position(|c| *c == code) {
+            Some(i) => {
+                self.fiat_favorites.remove(i);
+                false
+            }
+            None => {
+                self.fiat_favorites.push(code);
+                true
+            }
+        };
+        let at = self
+            .fiat_rows()
+            .iter()
+            .position(|(c, _, _)| *c == code)
+            .unwrap_or(0);
+        if let Some(picker) = self.fiat_picker.as_mut() {
+            picker.sel = at;
+        }
+        Some((code, pinned))
+    }
+
+    /// `esc`: nothing was chosen, so nothing changes. The quote in use
+    /// keeps running.
+    pub fn cancel_fiat_picker(&mut self) {
+        self.fiat_picker = None;
+    }
+
+    /// Close the list and return the code to quote.
+    pub fn take_fiat_picker(&mut self) -> Option<&'static str> {
+        let picker = self.fiat_picker.take()?;
+        self.fiat_rows().get(picker.sel).map(|(code, _, _)| *code)
+    }
+
     // -- rendering -------------------------------------------------------
 
     pub fn draw(&self, f: &mut Frame) {
@@ -1929,6 +2060,8 @@ impl App {
             self.draw_backup(f, body);
         } else if self.theme_picker.is_some() {
             self.draw_theme_picker(f, body);
+        } else if self.fiat_picker.is_some() {
+            self.draw_fiat_picker(f, body);
         } else if self.pw_change.is_some() {
             cursor = self.draw_password(f, body);
         } else if self.show_help {
@@ -3949,6 +4082,85 @@ impl App {
             "↑↓ preview · enter apply · esc cancel".to_string()
         };
         form.dim(&hint);
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// The `/fiat` list: every currency the quote can be in, each shown
+    /// with the symbol it will actually print. A code alone says nothing
+    /// to most people about which dollar sign they will get, and `CA$`
+    /// beside `A$` is the only place that difference is free to see.
+    fn draw_fiat_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.fiat_picker else {
+            return;
+        };
+        let rows = self.fiat_rows();
+        if rows.is_empty() || area.height < 5 || area.width < 30 {
+            return;
+        }
+        let w = area.width.saturating_sub(4).clamp(28, 54);
+        let h = (rows.len() as u16 + 4).min(area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, "fiat");
+        let mut form = Form::new(inner);
+        // Bottom row is the hint, so the list gets what is left. Fifty
+        // currencies do not fit a terminal, so the rows scroll with the
+        // highlight rather than shrinking to an unreadable height.
+        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
+        let top = picker
+            .sel
+            .saturating_sub(list_rows.saturating_sub(1))
+            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
+        for (i, (code, prefix, name)) in rows.iter().enumerate().skip(top).take(list_rows) {
+            let active = i == picker.sel;
+            // A pinned row is the only thing about the order a reader
+            // cannot see for themselves, so it says so in the margin.
+            let pinned = self.fiat_favorites.contains(code);
+            let row_st = if active { theme::chip() } else { theme::text() };
+            // The prefix against a sample amount: what the label prints,
+            // rather than a symbol that has to be imagined.
+            // Right-aligned, because a prefix is one to four characters
+            // wide: flush left, `$` and `CHF ` would put the digits and
+            // every name after them in a different column per row.
+            let sample = format!("{prefix}1,234.56");
+            let mut spans = vec![Span::styled(
+                format!(
+                    " {} {}{} {code:<3}  {sample:>12}  {name}",
+                    if active { theme::SEL } else { " " },
+                    if pinned { "★" } else { " " },
+                    // The arrow already says which row Enter would take;
+                    // the dot keeps saying which one is in use once the
+                    // highlight has moved on.
+                    if !active && picker.current == Some(*code) {
+                        "•"
+                    } else {
+                        " "
+                    },
+                ),
+                row_st,
+            )];
+            if active {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(
+                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    theme::chip(),
+                ));
+            }
+            // One row per currency: clicking it is Enter on that row.
+            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Fiat(i));
+            form.rows(spans);
+        }
+        form.blank();
+        form.dim(&format!(
+            "{}/{}  ·  enter quote · p pin · esc cancel · f off",
+            picker.sel + 1,
+            rows.len()
+        ));
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
     }

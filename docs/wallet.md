@@ -417,8 +417,21 @@ code in any case or by name — `/fiat CAD`, `/fiat cad` and
 which one. The dollar family is not all `$`: CAD prints `CA$`, AUD `A$`,
 and a currency with no sign of its own prints its code (`CHF 123.40`),
 because a Canadian rate under a bare `$` is a wrong number with a
-confident sign in front of it. Bare `/fiat` reports what is quoted
-without changing it.
+confident sign in front of it. Bare `/fiat` opens the list of currencies
+instead: every one the app can quote, each with the prefix it will
+actually print (`CA$1,234.56`) so the choice is visible before it is
+made. The list opens at the top, on USD — the row most visits are for,
+and what Enter means by default — and marks the currency in use with a
+`•` while the highlight moves. `↑↓`, `pgup`/`pgdn` and `home`/`end` walk
+it, Enter quotes the highlighted one and `esc` closes without changing
+anything. Nothing is fetched while walking: Enter is the only key that
+polls.
+
+`p` pins the highlighted currency under the dollar, `★` marks it, and `p`
+again unpins it. Pins are listed in the order they were made and are
+remembered in `~/.xmrtui/fiat-favorites`, one code per line, so the two or
+three currencies someone actually quotes are at the top of the list from
+the first frame instead of fifty rows down.
 Every activity row is priced from that same quote too, in a `fiat`
 column: `CA$144.32` beside the amount, with no `≈` and no age, since the
 card head and the title bar already describe the quote. The column takes
@@ -579,7 +592,7 @@ session only: locking clears it, because every line may name an address.
 | `/find [text]` | filter activity (bare clears) |
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
-| `/fiat [code\|off]` | quote currency (bare reports the current one) |
+| `/fiat [code\|off]` | quote currency (bare opens the list; `p` pins a row to the top) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
 | `/set markup\|theme\|fiat\|lock\|sound <value>` | settings (see below) |
 | `/sound` | play the receive cue now |

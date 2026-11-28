@@ -78,7 +78,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "fiat",
-        desc: "quote currency — /fiat [code|off]",
+        desc: "quote currency — /fiat opens the list, /fiat <code|off> sets",
         locked_ok: true,
     },
     MenuItem {
@@ -189,8 +189,8 @@ pub enum Parsed {
         name: Option<String>,
     },
     Sound,
-    /// `/fiat [code|name|off]`. Bare reports what is quoted now, which is
-    /// the question behind typing it.
+    /// `/fiat [code|name|off]`. Bare opens the list of currencies, which
+    /// is the question behind typing it: what can I quote?
     Fiat {
         arg: Option<String>,
     },
@@ -594,8 +594,8 @@ mod tests {
         assert!(parse("/set").is_none());
         // No argument: the cue is played, not configured.
         assert!(matches!(parse("/sound").unwrap(), Parsed::Sound));
-        // Bare asks what is quoted; a currency may be named in words, so
-        // the whole rest of the line is the argument.
+        // Bare opens the list; a currency may be named in words, so the
+        // whole rest of the line is the argument.
         assert!(matches!(
             parse("/fiat").unwrap(),
             Parsed::Fiat { arg: None }
