@@ -497,8 +497,12 @@ cannot read is one you cannot check.
 
 ## Swaps
 
-`/swap` is a non-custodial instant exchange through the Trocador
-aggregator, which quotes several providers and shows their KYC status.
+`/swap` is a non-custodial instant exchange through the CypherGoat
+aggregator, which quotes several exchanges and shows each one's
+identity-verification level: 0 says the provider does not routinely ask
+for ID, 1 that it asks infrequently, 2 that it may ask. That is a risk
+rating, not a promise — any provider can still ask where its policy or
+the law requires.
 The flow is:
 
 1. **Quote** — pick sell/buy tickers and an amount; the pane lists
@@ -510,24 +514,30 @@ The flow is:
    still leaves through a normal send review; for any other ticker the
    address is paid from wherever that coin lives.
 
-Ticker networks: `eth`, `usdt`, `usdc` ride ERC20, `trx` rides TRC20,
-and everything else its own mainnet. The mapping lives in core so the TUI
-and MCP cannot disagree.
+Ticker networks are the chain ids CypherGoat uses: `btc`, `xmr`, `eth`,
+`trx` and the rest of the long tail ride their own ticker, while the two
+coins with many networks pick the one people mean — `usdt` on `tron`,
+`usdc` on `eth`. The mapping lives in core so the TUI and MCP cannot
+disagree.
 
-The app earns a referral fee on swaps, disclosed in the pane: either a
-`markup` of 0, 1, 1.65 or 3 percent (Trocador's partner commission), or
-no markup, where Trocador shares half its own commission.
+CypherGoat adds no fee of its own, holds no funds and pays no referral:
+the exchange named in the quote is the one that gets the deposit, so the
+pane says exactly that and nothing is marked up on the way through. There
+is no partner setting to configure, which is why `/set markup` is gone.
 
-The TUI's Trocador key is compiled in rather than configured: build with
-`TROCADOR_API_KEY=<key> cargo build --release` and the binary carries it.
-`/set key` refuses on purpose, so a running app cannot be repointed at
-another account's referral earnings. The key is readable in the binary —
-that is what makes it unchangeable — so ship builds, not source, to
-people you would not give the key to. A build made without the variable
-has no key and says so instead of quoting. The MCP server still reads
-`TROCADOR_API_KEY` from its environment, because its client config is
-where that gets set. There is no status poll yet: the sequence is quote →
-create → send, then look at the provider's page.
+The API key is a credential, so it is read at run time instead of being
+compiled in: set `CYPHERGOAT_API_KEY`, or leave it in the `.env` at the
+directory the binary is launched from — `cargo run` picks that up
+without an export line, and only that one variable is read from the file.
+When both exist the file wins, so a placeholder sitting in the
+environment cannot shadow the key a checkout is configured with.
+`/set key` refuses on purpose and says where the key belongs. Without
+one, the pane says so instead of quoting. The MCP server reads the same
+variable, so both surfaces are configured once.
+
+After a swap is created the pane tracks it: `enter` refetches the status
+from CypherGoat and the trade line follows it until the exchange is
+done.
 
 ## Daemons and networks
 
@@ -609,9 +619,9 @@ session only: locking clears it, because every line may name an address.
 | `/find [text]` | filter activity (bare clears) |
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
-| `/fiat [code\|off]` | quote currency (bare opens the list; `p` pins a row to the top) |
+| `/fiat [code\|off]` | quote currency (bare opens the list; type to filter, `^s` sorts, `^p` pins) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
-| `/set markup\|theme\|fiat\|lock\|sound <value>` | settings (see below) |
+| `/set theme\|fiat\|lock\|sound <value>` | settings (see below) |
 | `/sound` | play the receive cue now |
 | `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
@@ -621,11 +631,11 @@ session only: locking clears it, because every line may name an address.
 | `/debug [clear]` | session event log |
 | `/exit` | save and leave |
 
-`/set` keys: `markup` (0/1/1.65/3, empty = revenue share), `theme`, `fiat`
-(any quoted code, or `off`), `lock` (seconds idle, 0 = off), `sound`
-(`on`/`off`, the bell that rings when a payment lands). There is no `key`:
-the Trocador key is fixed at build time (see Swaps), and `/set key`
-explains that instead of accepting one.
+`/set` keys: `theme`, `fiat` (any quoted code, or `off`), `lock` (seconds
+idle, 0 = off), `sound` (`on`/`off`, the bell that rings when a payment
+lands). There is no `key`: the CypherGoat key comes from
+`CYPHERGOAT_API_KEY` or the `.env` (see Swaps), and `/set key` explains
+that instead of accepting one.
 
 ## The agent interface (MCP)
 
@@ -640,8 +650,7 @@ sees a command line anyone typed.
 | `XMRTUI_PASSWORD` | password inline (visible in `/proc/<pid>/environ`) |
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
-| `TROCADOR_API_KEY` | aggregator partner key (the TUI bakes it in at build time) |
-| `TROCADOR_MARKUP` | `0` \| `1` \| `1.65` \| `3` (empty = revenue share) |
+| `CYPHERGOAT_API_KEY` | CypherGoat key; a `.env` in the launch directory wins |
 
 A missing wallet is not fatal: the server starts and each tool explains
 why it cannot work.
@@ -649,7 +658,7 @@ why it cannot work.
 | Tool | Input | Output |
 | --- | --- | --- |
 | `get_balance` | — | address, network, balance/unlocked XMR, scanned and chain height, `synced`, `partial`, new outputs, daemon, wallet file, `sync_error` if any |
-| `quote_swap` | `from`, `to` (default `xmr`), `amount` | best rate plus the provider list with KYC status |
+| `quote_swap` | `from`, `to` (default `xmr`), `amount` | best rate plus the provider list with each provider's KYC level and risk note |
 | `create_swap` | `from`, `to`, `amount`, `payout_address` (default: this wallet), `provider` | deposit address and exact amount to send |
 | `send` | `address`, `amount` | tx hash, inputs count and total, change plus fee |
 
@@ -687,8 +696,9 @@ What it does not protect against:
 - Wallet files are written with the process umask, not forced to `0600`.
   The contents are encrypted, but the filename and timing are visible.
 - Metadata leaks where it is inherent: the daemon sees your IP and which
-  blocks you fetch, CoinGecko sees that you asked for a rate, Trocador
-  sees the trade. Use Tor or a local node if that matters.
+  blocks you fetch, CoinGecko sees that you asked for a rate, CypherGoat
+  and the exchange it routes to see the trade. Use Tor or a local node
+  if that matters.
 - A `seed-passphrase` build links Monero's C crypto through an
   unmaintained 2018 wrapper. The hash is the right one (checked against
   wallet2), but the build is x86_64-only and not something to ship

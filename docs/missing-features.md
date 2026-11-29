@@ -172,7 +172,7 @@ Notes:
   unlock before the first scan. A failing saved node is reported, not
   replaced by a public one.
 - **Tor** is a transport change, not a UI one: one SOCKS5 connector for
-  the daemon, the price API and Trocador, with a "fail closed" switch so
+  the daemon, the price API and CypherGoat, with a "fail closed" switch so
   a proxy outage does not silently leak the IP over clearnet — that is
   the whole point, and Cake's docs make the same distinction. Add onion
   entries to the curated list only after Tor works.
@@ -204,21 +204,22 @@ needs only the txid, the key and the address.
 
 | Feature | CLI | Cake | xmrtui | TUI fit | Pri |
 | --- | --- | --- | --- | --- | --- |
-| Non-custodial swap | no | yes | yes (Trocador) | good | — |
+| Non-custodial swap | no | yes | yes (CypherGoat) | good | — |
 | Several providers compared | no | yes | yes (aggregated quote) | good | — |
-| Swap status tracking | no | yes | **no** | good | P1 |
+| Swap status tracking | no | yes | yes (in-session) | good | — |
 | Swap history / resume an order | no | yes | **no** | good | P1 |
 | Buy with card/bank | no | yes | **no** | no (needs KYC web flow) | won't |
 | Sell to bank | no | yes | **no** | no | won't |
 | Recurring payment templates | no | yes | **no** | good | P2 |
 | Fiat price chart | no | yes | **no** | awkward (braille plot) | P2 |
 
-Notes: **swap status** is already listed as a known gap and is the most
-awkward hole — the app takes the money and then has nothing to say. A
-`/swap status` pane polling Trocador for the order the TUI created, plus
-persisting recent orders (`~/.xmrtui/swaps`), closes it. Buy/sell is
-deliberately out: it requires identity documents and a browser, and a
-TUI that pretends otherwise is a link with extra steps.
+Notes: **swap status** is half-closed — the pane polls CypherGoat for the
+order it created, so a trade can be watched to completion in the session
+that made it. What is still missing is the part that survives a restart:
+the order id is not saved, so persisting recent orders
+(`~/.xmrtui/swaps`) and adding a status tool for agents is what remains.
+Buy/sell is deliberately out: it requires identity documents and a
+browser, and a TUI that pretends otherwise is a link with extra steps.
 
 ## 7. Agent interface (MCP)
 

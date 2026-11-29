@@ -17,7 +17,7 @@ is in [`docs/missing-features.md`](docs/missing-features.md).
 
 ```
 crates/xmrtui-core   keys, encrypted store, scanning, sends, daemon
-                     transport, curated nodes, Trocador swaps, headless
+                     transport, curated nodes, CypherGoat swaps, headless
                      Session. No UI dependencies at all.
 crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
 crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, four tools
@@ -100,8 +100,7 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; embedded node data in
 | `XMRTUI_PASSWORD` | password inline (visible in `/proc/<pid>/environ`) |
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
-| `TROCADOR_API_KEY` | aggregator partner key; swaps earn on this |
-| `TROCADOR_MARKUP` | `0` \| `1` \| `1.65` \| `3` (empty = revenue share) |
+| `CYPHERGOAT_API_KEY` | CypherGoat swap key; a `.env` in the launch directory wins |
 
 A missing wallet is not fatal. The server still starts and every tool
 says why it cannot work, which an agent can read and act on — better
@@ -118,8 +117,7 @@ Example client entry:
         "XMRTUI_WALLET": "main",
         "XMRTUI_PASSWORD_FILE": "/home/you/.xmrtui/pass",
         "XMRTUI_DAEMON": "http://node.sethforprivacy.com:18089",
-        "TROCADOR_API_KEY": "…",
-        "TROCADOR_MARKUP": "1.65"
+        "CYPHERGOAT_API_KEY": "…"
       }
     }
   }
@@ -131,7 +129,7 @@ Example client entry:
 | Tool | Effect |
 | --- | --- |
 | `get_balance` | read-only. Syncs toward the tip first, bounded. |
-| `quote_swap` | read-only. Best rate plus the provider list and KYC status. |
+| `quote_swap` | read-only. Best rate plus the provider list with each provider's identity-verification level. |
 | `create_swap` | **creates an order** and returns the deposit address. Nothing moves until funds are sent there. |
 | `send` | **moves real XMR.** Syncs first so the 10-block lock uses the current tip. Irreversible. |
 

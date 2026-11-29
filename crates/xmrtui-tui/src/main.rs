@@ -98,8 +98,6 @@ pub struct Shared {
     pub swap_rate: Option<swap::Rate>,
     pub swap_trade: Option<swap::Trade>,
     pub swap_msg: String,
-    pub swap_key: String,
-    pub swap_markup: String,
     /// A send whose fee has been quoted by the worker, with the built
     /// transaction that produced the quote. The UI takes both on the next
     /// refresh and turns them into the confirm screen, which is the only
@@ -164,8 +162,6 @@ impl Default for Shared {
             swap_rate: None,
             swap_trade: None,
             swap_msg: String::new(),
-            swap_key: String::new(),
-            swap_markup: String::new(),
             send_draft: None,
             pending_file: None,
             fiat: None,
@@ -290,6 +286,10 @@ fn main() -> io::Result<()> {
     }));
     // Before the first frame, so a chosen palette never flickers.
     load_theme();
+    // The CypherGoat key from this directory's `.env`: swaps are dead
+    // without one, and `cargo run` should not need an export line. The
+    // file wins, so a placeholder in the environment cannot shadow it.
+    swap::load_key_from_dotenv();
     let rt = Runtime::new().expect("tokio runtime");
     let ctx = Ctx {
         rt,
@@ -465,8 +465,6 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             );
         }
     }
-    sh.swap_key = app.swap.trocador_key.clone();
-    sh.swap_markup = app.swap.markup.clone();
     if let Some(w) = sh.wallet.clone() {
         drop(sh);
         if let Ok(w) = w.try_lock() {
@@ -1347,19 +1345,16 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
 /// work, or the price can only be turned on after the wallet is open.
 fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
     match key {
-        // Fixed at build time: a key typed here would silently change who
-        // gets paid on every swap, so the command explains instead.
+        // The key is a credential in the environment, not a setting: a
+        // value typed here would sit in the clear in a settings file, and
+        // a swap routed by a typo is worse than a restart.
         "key" => {
-            let why = if swap::BUILT_IN_KEY.is_empty() {
-                "this build has no trocador key — rebuild with TROCADOR_API_KEY set"
+            let why = if swap::api_key().is_empty() {
+                "no cyphergoat key — set CYPHERGOAT_API_KEY (or .env), then restart"
             } else {
-                "the trocador key is fixed in this build and cannot be changed"
+                "the cyphergoat key comes from CYPHERGOAT_API_KEY, not from here"
             };
             toast_err(ctx, why);
-        }
-        "markup" => {
-            app.swap.markup = value.to_string();
-            toast(ctx, "markup set (0/1/1.65/3, empty = share)");
         }
         "theme" => theme_cmd(ctx, app, Some(value.to_string())),
         "fiat" => fiat_cmd(ctx, app, Some(value)),
@@ -1388,7 +1383,7 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             }
             Err(_) => toast_err(ctx, "usage: /set lock <seconds, 0 = off>"),
         },
-        _ => toast_err(ctx, "usage: /set markup|theme|fiat|lock|sound <value>"),
+        _ => toast_err(ctx, "usage: /set theme|fiat|lock|sound <value>"),
     }
 }
 
@@ -3562,12 +3557,16 @@ fn save_now(ctx: &Ctx) {
 
 // --- swap ---------------------------------------------------------------
 
-fn trocador_client(app: &App) -> swap::Trocador {
-    swap::Trocador::new(app.swap.trocador_key.clone(), app.swap.markup.clone())
+fn cyphergoat_client() -> swap::CypherGoat {
+    swap::CypherGoat::new(swap::api_key())
 }
 
 fn swap_quote(ctx: &Ctx, app: &mut App) {
-    let t = trocador_client(app);
+    let t = cyphergoat_client();
+    if t.api_key.is_empty() {
+        app.swap.message = swap::NO_KEY.to_string();
+        return;
+    }
     let from = app.swap.from.to_lowercase();
     let to = app.swap.to.to_lowercase();
     let amount: f64 = app.swap.amount.trim().parse().unwrap_or(0.0);
@@ -3589,8 +3588,8 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
             .quote(
                 &from,
                 &to,
-                swap::ticker_net(&from),
-                swap::ticker_net(&to),
+                &swap::ticker_net(&from),
+                &swap::ticker_net(&to),
                 amount,
             )
             .await
@@ -3622,7 +3621,11 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         .get(sel)
         .map(|q| q.provider.clone())
         .unwrap_or_else(|| rate.provider.clone());
-    let t = trocador_client(app);
+    let t = cyphergoat_client();
+    if t.api_key.is_empty() {
+        app.swap.message = swap::NO_KEY.to_string();
+        return;
+    }
     let (from, to) = (app.swap.from.to_lowercase(), app.swap.to.to_lowercase());
     let payout = if app.swap.payout_addr.trim().is_empty() {
         app.view.address.clone()
@@ -3633,7 +3636,6 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         app.swap.message = "payout address needed".to_string();
         return;
     }
-    let refund = app.view.address.clone();
     let shared = ctx.shared.clone();
     shared.lock().unwrap().swap_msg = "creating swap…".to_string();
     ctx.rt.spawn(async move {
@@ -3642,13 +3644,11 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
                 &rate.trade_id,
                 &from,
                 &to,
-                swap::ticker_net(&from),
-                swap::ticker_net(&to),
+                &swap::ticker_net(&from),
+                &swap::ticker_net(&to),
                 rate.amount_from,
                 &payout,
-                &refund,
                 &provider,
-                false,
             )
             .await
         {
@@ -3676,10 +3676,7 @@ fn swap_refresh(ctx: &Ctx) {
         if id.is_empty() {
             return;
         }
-        (
-            swap::Trocador::new(sh.swap_key.clone(), sh.swap_markup.clone()),
-            id,
-        )
+        (swap::CypherGoat::new(swap::api_key()), id)
     };
     ctx.rt.spawn(async move {
         match t.status(&id).await {

@@ -13,8 +13,7 @@
 //!   XMRTUI_PASSWORD       password inline
 //!   XMRTUI_NETWORK        mainnet | stagenet | testnet
 //!   XMRTUI_DAEMON         daemon URL (default http://127.0.0.1:18081)
-//!   TROCADOR_API_KEY      aggregator partner key — swaps earn on this
-//!   TROCADOR_MARKUP       0 | 1 | 1.65 | 3 (empty = revenue share)
+//!   CYPHERGOAT_API_KEY    CypherGoat aggregator key (or `.env`)
 //!
 //! A missing wallet is *not* fatal: the server starts and every tool says
 //! why it cannot work, which an agent can read and act on.
@@ -32,7 +31,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use xmrtui_core::{
     session::{self, Session},
-    swap::{self, Trocador},
+    swap::{self, CypherGoat},
     wallet,
 };
 
@@ -46,7 +45,7 @@ struct State {
     /// Deferred on purpose: a bad environment must surface in the tool
     /// result, not as a server that dies during handshake.
     session: Result<Session, String>,
-    trocador: Trocador,
+    cyphergoat: CypherGoat,
 }
 
 #[derive(Clone)]
@@ -124,19 +123,14 @@ impl XmrForAgents {
     async fn new() -> Self {
         // The swap client works with no wallet at all, so build it first
         // and let a wallet failure stay contained.
-        let trocador = Trocador::new(
-            std::env::var("TROCADOR_API_KEY")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-            std::env::var("TROCADOR_MARKUP")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-        );
+        swap::load_key_from_dotenv();
+        let cyphergoat = CypherGoat::new(swap::api_key());
         let session = Session::from_env().await;
         Self {
-            state: Arc::new(Mutex::new(State { session, trocador })),
+            state: Arc::new(Mutex::new(State {
+                session,
+                cyphergoat,
+            })),
         }
     }
 
@@ -188,15 +182,15 @@ impl XmrForAgents {
     }
 
     #[tool(
-        description = "Quote a non-custodial swap into or out of XMR and list the providers behind the best rate, so the caller can see KYC status before committing. Read-only: creates nothing."
+        description = "Quote a non-custodial swap into or out of XMR and list the providers behind the best rate with each one's identity-verification level, so the caller can weigh KYC risk before committing. A level is a rating, not a promise. Read-only: creates nothing."
     )]
     async fn quote_swap(
         &self,
         Parameters(p): Parameters<QuoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().await;
-        if st.trocador.api_key.is_empty() {
-            return failed("TROCADOR_API_KEY is not set — swaps need an aggregator key");
+        if st.cyphergoat.api_key.is_empty() {
+            return failed(swap::NO_KEY);
         }
         let from = p.from.trim().to_lowercase();
         let to = to_ticker(&p.to);
@@ -210,12 +204,12 @@ impl XmrForAgents {
         }
 
         let rate = match st
-            .trocador
+            .cyphergoat
             .quote(
                 &from,
                 &to,
-                swap::ticker_net(&from),
-                swap::ticker_net(&to),
+                &swap::ticker_net(&from),
+                &swap::ticker_net(&to),
                 p.amount,
             )
             .await
@@ -231,7 +225,8 @@ impl XmrForAgents {
                 serde_json::json!({
                     "provider": q.provider,
                     "amount_to": q.amount_to,
-                    "requires_kyc": q.kyc,
+                    "kyc_level": q.kyc_level,
+                    "kyc_risk": q.kyc_note(),
                 })
             })
             .collect();
@@ -245,7 +240,7 @@ impl XmrForAgents {
             "amount_to_best": rate.amount_to,
             "best_provider": rate.provider,
             "quotes": quotes,
-            "note": swap::FEE_NOTE,
+            "note": swap::NOTE,
         }))
     }
 
@@ -257,8 +252,8 @@ impl XmrForAgents {
         Parameters(p): Parameters<CreateSwapParams>,
     ) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().await;
-        if st.trocador.api_key.is_empty() {
-            return failed("TROCADOR_API_KEY is not set — swaps need an aggregator key");
+        if st.cyphergoat.api_key.is_empty() {
+            return failed(swap::NO_KEY);
         }
         let from = p.from.trim().to_lowercase();
         let to = to_ticker(&p.to);
@@ -287,12 +282,12 @@ impl XmrForAgents {
         }
 
         let rate = match st
-            .trocador
+            .cyphergoat
             .quote(
                 &from,
                 &to,
-                swap::ticker_net(&from),
-                swap::ticker_net(&to),
+                &swap::ticker_net(&from),
+                &swap::ticker_net(&to),
                 p.amount,
             )
             .await
@@ -309,18 +304,16 @@ impl XmrForAgents {
             .unwrap_or_else(|| rate.provider.clone());
 
         let trade = match st
-            .trocador
+            .cyphergoat
             .create(
                 &rate.trade_id,
                 &from,
                 &to,
-                swap::ticker_net(&from),
-                swap::ticker_net(&to),
+                &swap::ticker_net(&from),
+                &swap::ticker_net(&to),
                 rate.amount_from,
                 &payout,
-                &wallet_addr,
                 &provider,
-                false,
             )
             .await
         {
@@ -337,7 +330,7 @@ impl XmrForAgents {
             "payout_address": trade.payout_addr,
             "you_receive": format!("{} {}", trade.amount_to, trade.ticker_to),
             "provider": trade.provider,
-            "note": swap::FEE_NOTE,
+            "note": swap::NOTE,
         }))
     }
 

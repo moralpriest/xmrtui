@@ -33,7 +33,7 @@ use crate::{
 };
 use xmrtui_core::{
     nodes, price,
-    swap::{SwapState, BUILT_IN_KEY, FEE_NOTE},
+    swap::SwapState,
     wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
 };
 use zeroize::Zeroizing;
@@ -835,9 +835,6 @@ impl App {
             swap: SwapState {
                 from: "btc".to_string(),
                 to: "xmr".to_string(),
-                // The build's key, never an empty field someone could
-                // forget to fill in before quoting.
-                trocador_key: BUILT_IN_KEY.to_string(),
                 ..Default::default()
             },
             node_url: String::new(),
@@ -3910,12 +3907,12 @@ impl App {
     fn draw_swap(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let s = &self.swap;
         let n_quotes = s.rate.as_ref().map(|r| r.quotes.len().min(6)).unwrap_or(0);
-        // form (heading + 4 fields) · quotes · trade
+        // form (pair + amount + address) · quotes · trade
         let table_rows = if n_quotes > 0 { 1 + n_quotes } else { 0 };
         let mid = 1 + 1 + table_rows + 1;
         let inner = card(f, area, "swap");
         let rows = Layout::vertical([
-            Constraint::Length(4),
+            Constraint::Length(3),
             Constraint::Length(mid as u16),
             Constraint::Min(0),
         ])
@@ -3923,10 +3920,13 @@ impl App {
 
         let mut form = Form::new(rows[0]);
         form.set_focus(self.focus);
-        form.field("from", Focus::SwFrom, &s.from, false);
-        form.field("to", Focus::SwTo, &s.to, false);
-        form.field("amount from", Focus::SwAmount, &s.amount, false);
-        form.field("payout", Focus::SwPayout, &s.payout_addr, false);
+        form.field_pair(
+            ("sell", Focus::SwFrom, &s.from),
+            "→  ",
+            ("buy", Focus::SwTo, &s.to),
+        );
+        form.field("sell amount", Focus::SwAmount, &s.amount, false);
+        form.field("receive to", Focus::SwPayout, &s.payout_addr, false);
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), rows[0]);
 
@@ -3943,9 +3943,7 @@ impl App {
         match &s.rate {
             Some(r) => best.raw(
                 &format!(
-                    "best {} {} → {} {} via {}",
-                    r.amount_from,
-                    theme::clip(&s.from, 6),
+                    "best · you get {} {} via {}",
                     r.amount_to,
                     theme::clip(&s.to, 6),
                     r.provider
@@ -3974,7 +3972,7 @@ impl App {
             let header = Row::new(vec![
                 Cell::from("provider"),
                 Cell::from(format!("{:>12}", "you get")),
-                Cell::from("kyc"),
+                Cell::from("kyc level"),
             ])
             .style(theme::muted());
             let items: Vec<Row> = s
@@ -3985,16 +3983,21 @@ impl App {
                         .iter()
                         .take(6)
                         .map(|q| {
-                            let kyc = q.kyc.to_lowercase();
-                            let kyc_st = if kyc.starts_with('y') {
-                                theme::err()
-                            } else {
-                                theme::muted()
+                            let kyc_st = match q.kyc_level {
+                                0 => theme::muted(),
+                                1 => theme::text(),
+                                _ => theme::err(),
                             };
                             Row::new(vec![
                                 Cell::from(theme::clip(&q.provider, 15)),
-                                Cell::from(format!("{:>12}", format!("{:.4} XMR", q.amount_to))),
-                                Cell::from(Span::styled(theme::clip(&q.kyc, 5), kyc_st)),
+                                Cell::from(format!(
+                                    "{:>12}",
+                                    format!("{:.4} {}", q.amount_to, s.to.to_uppercase())
+                                )),
+                                Cell::from(Span::styled(
+                                    format!("{} · {}", q.kyc_level, q.kyc_label()),
+                                    kyc_st,
+                                )),
                             ])
                             .style(theme::text())
                         })
@@ -4059,7 +4062,14 @@ impl App {
             tail.note(Severity::Err, &s.message);
         } else {
             tail.blank();
-            tail.dim(FEE_NOTE);
+            // The level is a risk rating, not a KYC yes/no: say what it
+            // means next to the table that uses it.
+            if n_quotes > 0 {
+                tail.dim("kyc level · 0 none  1 rare  2 may ask");
+            }
+            // CypherGoat takes no cut and holds no funds: the partner
+            // named in the quote is the one that gets the deposit.
+            tail.dim("rates by CypherGoat — no fee of its own, no custody");
         }
         let (tail_lines, _) = tail.finish();
         f.render_widget(Paragraph::new(tail_lines), rows[2]);
@@ -4759,6 +4769,66 @@ impl Form {
 
     fn field(&mut self, label: &str, f: Focus, value: &str, secret: bool) {
         self.field_end(label, f, value, secret, None);
+    }
+
+    /// Two editable fields on one row — `sell btc → buy xmr` — so a pair
+    /// is a single ticket line instead of two stacked ones. Both cells are
+    /// short (a ticker), so neither needs the full value column.
+    fn field_pair(&mut self, a: (&str, Focus, &str), arrow: &str, b: (&str, Focus, &str)) {
+        let (l1, f1, v1) = a;
+        let (l2, f2, v2) = b;
+        const CELL: usize = 6;
+        let mut spans = vec![
+            Span::raw(" ".repeat(theme::GUTTER as usize)),
+            Span::styled(
+                if self.focus == Some(f1) || self.focus == Some(f2) {
+                    theme::BAR
+                } else {
+                    " "
+                }
+                .to_string(),
+                theme::accent(),
+            ),
+            Span::raw(" "),
+        ];
+        let mut used = theme::GUTTER as usize + 2;
+        let mut cursor = None;
+        for (i, (label, f, v)) in [(l1, f1, v1), (l2, f2, v2)].into_iter().enumerate() {
+            if i == 1 {
+                spans.push(Span::styled(arrow.to_string(), theme::rule()));
+                used += arrow.chars().count();
+            }
+            let lab = format!("{label:<5} ");
+            spans.push(Span::styled(lab.clone(), theme::muted()));
+            used += lab.chars().count();
+            let (shown, skip) = Self::tail(v, CELL);
+            let n = shown.chars().count();
+            let on = self.focus == Some(f);
+            let st = if on {
+                theme::text().bg(theme::palette().surface)
+            } else {
+                theme::text()
+            };
+            spans.push(Span::styled(shown, st));
+            if on {
+                let at = (skip + n).min(CELL);
+                cursor = Some(Position::new(self.x + (used + at) as u16, self.y));
+            }
+            used += n;
+            if n < CELL {
+                let pad = CELL - n;
+                spans.push(Span::styled(
+                    " ".repeat(pad),
+                    if on { theme::field() } else { theme::text() },
+                ));
+                used += pad;
+            }
+        }
+        if used < self.w as usize {
+            spans.push(Span::raw(" ".repeat(self.w as usize - used)));
+        }
+        self.cursor = self.cursor.or(cursor);
+        self.rows(spans);
     }
 
     /// A value that spills over several rows (a pasted 25-word seed).

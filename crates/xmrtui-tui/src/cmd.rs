@@ -53,7 +53,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "swap",
-        desc: "instant exchange via trocador",
+        desc: "instant exchange via cyphergoat",
         locked_ok: false,
     },
     MenuItem {
@@ -73,7 +73,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "set",
-        desc: "settings — /set markup|theme|fiat|lock|sound <value>",
+        desc: "settings — /set theme|fiat|lock|sound <value>",
         locked_ok: false,
     },
     MenuItem {
