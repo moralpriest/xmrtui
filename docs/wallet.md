@@ -427,9 +427,26 @@ it, Enter quotes the highlighted one and `esc` closes without changing
 anything. Nothing is fetched while walking: Enter is the only key that
 polls.
 
-`p` pins the highlighted currency under the dollar, `★` marks it, and `p`
-again unpins it. Pins are listed in the order they were made and are
-remembered in `~/.xmrtui/fiat-favorites`, one code per line, so the two or
+Typing narrows the list instead of acting on it: `cad`, `canadian` and
+even `CA$` all leave the Canadian dollar, and the first `esc` clears what
+was typed rather than closing the card. `^s` reorders the same rows from
+the ordered list to code A–Z, keeping the highlight on the currency it was
+on — a sort is not a re-selection — and says which order is showing in the
+hint. Both `pin` and `sort` in that hint are clickable, so the mouse can
+do what the keys do. The `☆` beside a row is a pin button too: clicking it
+pins or unpins that currency without quoting it or closing the list, so a
+currency found by typing is one click from pinned.
+
+`^p` pins the highlighted currency under the dollar, `★` marks it, and
+`^p` again unpins it. Plain `p` works too once the search cannot use it —
+typing `canadian` then `p` pins CAD instead of searching for `canadianp`,
+while `php` and `pkr` still take the `p` they need. `s` sorts the same
+way: the chords always work, and the hint names the plain key at the
+moment it would act. The bottom bar is the list's while it is open —
+`type filter`, `enter quote`, and `p`/`s` once they act — rather than the
+dashboard's keys, which the card has taken over. Pins are listed in
+the order they were made and are remembered in
+`~/.xmrtui/fiat-favorites`, one code per line, so the two or
 three currencies someone actually quotes are at the top of the list from
 the first frame instead of fifty rows down.
 Every activity row is priced from that same quote too, in a `fiat`

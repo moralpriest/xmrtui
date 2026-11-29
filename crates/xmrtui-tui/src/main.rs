@@ -760,6 +760,22 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             lock_wallet(ctx, app);
             return false;
         }
+        // The fiat list's two chords belong to the list, not the app: the
+        // generic control handler below would return before the picker
+        // ever saw them, leaving the hint's `^s`/`^p` dead.
+        if app.fiat_picker.is_some() {
+            match code {
+                KeyCode::Char('p' | 'P') => {
+                    pin_fiat(ctx, app);
+                    return false;
+                }
+                KeyCode::Char('s' | 'S') => {
+                    sort_fiat(ctx, app);
+                    return false;
+                }
+                _ => {}
+            }
+        }
         // Ctrl+V reads the clipboard in-process. A terminal's own paste
         // key goes through the multiplexer first (herdr, tmux, screen),
         // and when that layer drops the bracketed-paste markers the seed
@@ -801,15 +817,31 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     // row would be fifty requests to a rate-limited API.
     if app.fiat_picker.is_some() {
         match code {
-            KeyCode::Esc => app.cancel_fiat_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.fiat_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.fiat_picker_move(1),
+            KeyCode::Esc => {
+                // The first press clears the filter, the second closes.
+                if !app.fiat_picker_escape() {
+                    app.cancel_fiat_picker();
+                }
+            }
+            KeyCode::Up => app.fiat_picker_move(-1),
+            KeyCode::Down => app.fiat_picker_move(1),
             KeyCode::PageUp => app.fiat_picker_move(-FIAT_PAGE),
             KeyCode::PageDown => app.fiat_picker_move(FIAT_PAGE),
             KeyCode::Home => app.fiat_picker_goto(0),
             KeyCode::End => app.fiat_picker_goto(usize::MAX),
             KeyCode::Enter => fiat_enter(ctx, app),
-            KeyCode::Char('p') => pin_fiat(ctx, app),
+            KeyCode::Backspace => app.fiat_picker_backspace(),
+            // `p` and `s` act as soon as they cannot be another letter
+            // of the search: `canadian` then `p` pins CAD and `swiss`
+            // then `s` sorts, while `php` and `pkr` still take the `p`
+            // they need.
+            KeyCode::Char('p' | 'P') if app.fiat_command_letter('p') => pin_fiat(ctx, app),
+            KeyCode::Char('s' | 'S') if app.fiat_command_letter('s') => sort_fiat(ctx, app),
+            // Everything else printable narrows the list, so `cad` is a
+            // search rather than a sequence of actions.
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.fiat_picker_type(c)
+            }
             _ => {}
         }
         return false;
@@ -978,6 +1010,8 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
             // preview, so a click that only moved the highlight would
             // need a second click to do anything.
             Some(Click::Fiat(_)) => fiat_enter(ctx, app),
+            Some(Click::FiatPin) => pin_fiat(ctx, app),
+            Some(Click::FiatSort) => sort_fiat(ctx, app),
             // Picking a node dials it — the list is only there to be
             // chosen from, so a click that only moved the highlight
             // would need a second click to do anything.
@@ -1959,6 +1993,21 @@ fn pin_fiat(ctx: &Ctx, app: &mut App) {
         toast(ctx, format!("{code} pinned above the rest"));
     } else {
         toast(ctx, format!("{code} unpinned"));
+    }
+}
+
+/// `s` / the hint button: the same list in a different order. Nothing is
+/// fetched, because a sort is not a quote.
+fn sort_fiat(ctx: &Ctx, app: &mut App) {
+    if let Some(alpha) = app.toggle_fiat_sort() {
+        toast(
+            ctx,
+            if alpha {
+                "fiat list: code A–Z"
+            } else {
+                "fiat list: dollar and pins first"
+            },
+        );
     }
 }
 

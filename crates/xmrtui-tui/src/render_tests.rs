@@ -514,6 +514,238 @@ fn a_pinned_currency_moves_under_the_dollar() {
     );
 }
 
+/// Fifty rows is a scroll; three letters is a row. Typing narrows the
+/// list by code, name or prefix, and Enter quotes the match without the
+/// arrows ever being touched.
+#[test]
+fn typing_narrows_the_fiat_list_to_the_match() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    for c in "canadian".chars() {
+        app.fiat_picker_type(c);
+    }
+    let rows = app.fiat_rows();
+    assert_eq!(rows.len(), 1, "one match: {rows:?}");
+    assert_eq!(rows[0].0, "cad");
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("filter"), "the field is on screen:\n{out}");
+    assert!(out.contains("canadian"), "what was typed:\n{out}");
+    assert!(!out.contains("US dollar"), "the rest is gone:\n{out}");
+
+    // The first esc widens the list again rather than closing it.
+    assert!(app.fiat_picker_escape(), "esc clears the filter");
+    assert_eq!(app.fiat_rows().len(), 50);
+    assert!(app.fiat_picker.is_some(), "still open");
+    assert!(!app.fiat_picker_escape(), "a second esc closes it");
+    app.cancel_fiat_picker();
+
+    // Backspace erases one letter at a time, and the still-matching row
+    // survives the widening.
+    app.open_fiat_picker(Some("usd"));
+    for c in "cad".chars() {
+        app.fiat_picker_type(c);
+    }
+    app.fiat_picker_backspace();
+    assert_eq!(app.fiat_query(), "ca");
+    assert_eq!(app.fiat_rows()[0].0, "cad", "one letter is still a match");
+    app.fiat_picker_type('d');
+    assert_eq!(
+        app.take_fiat_picker(),
+        Some("cad"),
+        "enter quotes the match"
+    );
+}
+
+/// `s` reorders the same rows by code and keeps the highlight on the
+/// currency it was on, so a sort is not a re-selection.
+#[test]
+fn the_fiat_list_sorts_by_code_and_keeps_the_highlight() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    assert_eq!(
+        app.fiat_rows()[0].0,
+        "usd",
+        "dollar first in the default order"
+    );
+    assert_eq!(app.toggle_fiat_sort(), Some(true));
+    assert_eq!(app.fiat_rows()[0].0, "aed", "code A–Z");
+    assert_eq!(app.take_fiat_picker(), Some("usd"), "still on the dollar");
+    app.open_fiat_picker(Some("usd"));
+    app.toggle_fiat_sort();
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("sort a–z"), "the hint names the mode:\n{out}");
+    let usd = out
+        .lines()
+        .find(|l| l.contains("US dollar"))
+        .unwrap_or_default();
+    assert!(
+        usd.contains(crate::theme::SEL),
+        "highlight followed the row:\n{out}"
+    );
+    assert_eq!(app.toggle_fiat_sort(), Some(false));
+    assert_eq!(app.fiat_rows()[0].0, "usd", "back to the ordered list");
+}
+
+/// The sort and pin words in the hint are real buttons: a click lands on
+/// the same action the key does.
+#[test]
+fn the_fiat_hint_buttons_are_clickable() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    draw(&app, 100, 40);
+    let (x, y) = find_hit(&app, 100, 40, |h| matches!(h, Hit::FiatSort)).expect("sort button");
+    assert_eq!(app.click(x, y), Some(Click::FiatSort));
+    assert!(app.fiat_alpha(), "the click sorted the list");
+    draw(&app, 100, 40);
+    let (x, y) = find_hit(&app, 100, 40, |h| matches!(h, Hit::FiatPin)).expect("pin button");
+    assert_eq!(app.click(x, y), Some(Click::FiatPin));
+}
+
+/// `p` and `s` stay search letters only while the search can still use
+/// them. Once the name is complete they act again, which is how the list
+/// worked before it had a filter.
+#[test]
+fn fiat_keys_act_once_they_cannot_extend_the_search() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    // `php` needs its last letter as much as its first.
+    for c in "ph".chars() {
+        app.fiat_picker_type(c);
+    }
+    assert!(!app.fiat_command_letter('p'), "php still matches");
+    app.fiat_picker_type('p');
+    assert_eq!(app.fiat_query(), "php");
+
+    // A finished search hands `p` back to the pin.
+    app.open_fiat_picker(Some("usd"));
+    for c in "canadian".chars() {
+        app.fiat_picker_type(c);
+    }
+    assert!(
+        app.fiat_command_letter('p'),
+        "no currency matches canadianp"
+    );
+    app.toggle_fiat_favorite();
+    assert_eq!(
+        app.fiat_query(),
+        "canadian",
+        "the p did not join the filter"
+    );
+    assert_eq!(app.fiat_favorites, vec!["cad"]);
+
+    // The same for `s`, and the hint names the plain key once it works.
+    app.open_fiat_picker(Some("usd"));
+    for c in "swiss".chars() {
+        app.fiat_picker_type(c);
+    }
+    assert!(app.fiat_command_letter('s'), "no currency matches swisss");
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("p pin"), "plain p in the hint:\n{out}");
+    assert!(out.contains("s sort"), "plain s in the hint:\n{out}");
+    assert_eq!(app.toggle_fiat_sort(), Some(true));
+    assert_eq!(app.fiat_query(), "swiss", "the s did not join the filter");
+}
+
+/// While the search can still grow, the hint names the chords: a hint
+/// that said `p` would be telling people to type a letter.
+#[test]
+fn the_fiat_hint_names_the_chords_while_typing() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("^p pin"),
+        "chord before anything is typed:\n{out}"
+    );
+    assert!(
+        out.contains("^s sort"),
+        "chord before anything is typed:\n{out}"
+    );
+    assert!(
+        out.contains("esc close"),
+        "the whole hint fits the card:\n{out}"
+    );
+}
+
+/// The bottom bar belongs to the list while it is open: the dashboard's
+/// keys are not live there, so the bar names the picker's own.
+#[test]
+fn the_footer_names_the_fiat_keys_while_the_list_is_open() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    let out = draw(&app, 100, 40);
+    let footer = out.lines().last().unwrap_or_default();
+    assert!(
+        footer.contains("enter quote") && footer.contains("type filter"),
+        "the filter is the first thing to name:\n{footer}"
+    );
+    assert!(
+        !footer.contains("stealth") && !footer.contains("type /"),
+        "no dashboard key is live under the card:\n{footer}"
+    );
+
+    // Once the search cannot take them, the plain letters show up here
+    // too, the same way they do in the card's own hint.
+    for c in "canadian".chars() {
+        app.fiat_picker_type(c);
+    }
+    let out = draw(&app, 100, 40);
+    let footer = out.lines().last().unwrap_or_default();
+    assert!(
+        footer.contains("p pin") && footer.contains("s sort"),
+        "the keys that act are named:\n{footer}"
+    );
+}
+
+/// A currency found by typing is pinned from its own row: the star in
+/// front of it is a pin button, so the click does not quote the currency
+/// or close the list the way clicking the row itself does.
+#[test]
+fn a_searched_currency_is_pinned_from_its_star() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    for c in "canadian".chars() {
+        app.fiat_picker_type(c);
+    }
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains(&format!("{} ☆  cad", crate::theme::SEL)),
+        "the star is on the searched row:\n{out}"
+    );
+    let (x, y) = find_hit(&app, 100, 40, |h| matches!(h, Hit::FiatStar(0))).expect("pin star");
+    assert_eq!(app.click(x, y), Some(Click::FiatPin));
+    // The click only names the action; the caller toggles and saves.
+    assert_eq!(app.toggle_fiat_favorite(), Some(("cad", true)));
+    assert!(app.fiat_picker.is_some(), "the list stays open");
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains(&format!("{} ★  cad", crate::theme::SEL)),
+        "and now says pinned:\n{out}"
+    );
+}
+
+/// A filter that matches nothing leaves the card up with the field still
+/// editable, rather than dropping the modal and swallowing the keys.
+#[test]
+fn a_fiat_filter_with_no_match_keeps_the_list_open() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    for c in "zzz".chars() {
+        app.fiat_picker_type(c);
+    }
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("fiat"), "card still there:\n{out}");
+    assert!(
+        out.contains("no currency matches"),
+        "says why it is empty:\n{out}"
+    );
+    assert!(app.fiat_picker.is_some());
+    app.fiat_picker_backspace();
+    app.fiat_picker_backspace();
+    app.fiat_picker_backspace();
+    assert_eq!(app.fiat_rows().len(), 50, "erasing brings them back");
+}
+
 /// The receive pane is where a hidden address matters most: the text and
 /// the QR are both the address, and a camera pointed at the screen reads
 /// the one that a person could not.

@@ -234,6 +234,12 @@ pub enum Hit {
     Theme(usize),
     /// Row of the `/fiat` picker.
     Fiat(usize),
+    /// The picker's sort toggle and pin action, in its hint row.
+    FiatSort,
+    FiatPin,
+    /// The ★/☆ in front of a fiat row: pin or unpin that row
+    /// without quoting it.
+    FiatStar(usize),
     /// Row of the node list.
     Node(usize),
 }
@@ -248,6 +254,10 @@ pub enum Click {
     Theme(usize),
     /// Quote the currency at this index.
     Fiat(usize),
+    /// Toggle the fiat list between its ordered and A–Z views.
+    FiatSort,
+    /// Pin or unpin the highlighted fiat row.
+    FiatPin,
     /// Dial the node now highlighted (`App::node_sel`).
     Node,
 }
@@ -559,13 +569,19 @@ pub struct ThemePicker {
 /// row here would be a poll, and a rate-limited API does not answer fifty
 /// requests because someone pressed the down arrow. Enter is the only key
 /// that quotes anything.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct FiatPicker {
     pub sel: usize,
     /// The currency being quoted when the list opened, marked in the rows
     /// so the question a bare `/fiat` used to answer is still answered
     /// once the highlight has moved away from it.
     current: Option<&'static str>,
+    /// What has been typed to narrow the list. Fifty rows is a scroll and
+    /// a guess; three letters is a row and Enter.
+    query: String,
+    /// `s`: the same rows in a different order. False is the ordered list
+    /// the section describes (dollar, pins, table); true is code A–Z.
+    alpha: bool,
 }
 
 /// The `/password` card: the current password, the new one, and the new
@@ -1736,6 +1752,17 @@ impl App {
                 self.fiat_picker_goto(i);
                 Some(Click::Fiat(i))
             }
+            Hit::FiatSort => {
+                self.toggle_fiat_sort();
+                Some(Click::FiatSort)
+            }
+            Hit::FiatPin => Some(Click::FiatPin),
+            Hit::FiatStar(i) => {
+                // The star pins the row under the pointer, not whichever
+                // row was highlighted before the click.
+                self.fiat_picker_goto(i);
+                Some(Click::FiatPin)
+            }
             Hit::Node(i) => {
                 self.node_sel = i;
                 Some(Click::Node)
@@ -1922,9 +1949,11 @@ impl App {
     /// The picker's rows in the order it shows them: the dollar first,
     /// because it is what the quote defaults to and Enter must be able to
     /// mean "the usual one"; then whatever was pinned with `p`, in the
-    /// order it was pinned; then the rest of the table. One set of
-    /// currencies, one ordering — the highlight, the click targets and
-    /// the rows all read this, so they cannot disagree.
+    /// order it was pinned; then the rest of the table. `s` swaps that for
+    /// code A–Z, which is the order someone hunting for a code already has
+    /// in their head. Whatever has been typed narrows either order. One
+    /// set of rows — the highlight, the click targets and the drawing all
+    /// read this, so they cannot disagree.
     pub fn fiat_rows(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         let mut rows: Vec<(&'static str, &'static str, &'static str)> = Vec::new();
         let mut add = |wanted: &str| {
@@ -1941,7 +1970,51 @@ impl App {
         for (code, _, _) in price::all() {
             add(code);
         }
+        let Some(picker) = &self.fiat_picker else {
+            return rows;
+        };
+        if picker.alpha {
+            rows.sort_by_key(|(code, _, _)| *code);
+        }
+        let query = picker.query.trim().to_lowercase();
+        if !query.is_empty() {
+            rows.retain(|(code, prefix, name)| Self::fiat_row_matches(code, prefix, name, &query));
+        }
         rows
+    }
+
+    /// Code, name and prefix, case-insensitively: `cad` and `canadian`
+    /// should both land on the same row, and someone who remembers the
+    /// sign but not the code can type `CA$`.
+    fn fiat_row_matches(code: &str, prefix: &str, name: &str, query: &str) -> bool {
+        code.contains(query)
+            || name.to_lowercase().contains(query)
+            || prefix.to_lowercase().contains(query)
+    }
+
+    fn fiat_query_matches(query: &str) -> bool {
+        price::all().any(|(code, prefix, name)| Self::fiat_row_matches(code, prefix, name, query))
+    }
+
+    /// True when `c` cannot be another letter of the search but there is
+    /// a row to act on. Typing `canadian` and pressing `p` should pin
+    /// CAD, not make `canadianp`, which matches nothing; `swiss` and `s`
+    /// sort for the same reason. A key the search can still grow with
+    /// stays a letter, so `php`, `pkr` and `gbp` are typeable exactly as
+    /// before.
+    pub fn fiat_command_letter(&self, c: char) -> bool {
+        let Some(picker) = &self.fiat_picker else {
+            return false;
+        };
+        let query = picker.query.trim().to_lowercase();
+        // With nothing typed there is no search to protect, and with no
+        // match there is no row to pin: both stay a plain keystroke.
+        if query.is_empty() || !Self::fiat_query_matches(&query) {
+            return false;
+        }
+        let mut widened = query;
+        widened.push(c.to_ascii_lowercase());
+        !Self::fiat_query_matches(&widened)
     }
 
     /// `/fiat` on its own: the list, opened on the top row — the dollar —
@@ -1950,7 +2023,12 @@ impl App {
     /// list that opens halfway down hides them.
     pub fn open_fiat_picker(&mut self, current: Option<&str>) {
         let current = current.and_then(price::currency);
-        self.fiat_picker = Some(FiatPicker { sel: 0, current });
+        self.fiat_picker = Some(FiatPicker {
+            sel: 0,
+            current,
+            query: String::new(),
+            alpha: false,
+        });
         // The list owns the keyboard now; leaving `/fiat` in the prompt
         // would make the next Enter run the command again.
         self.prompt.clear();
@@ -1977,12 +2055,87 @@ impl App {
         self.fiat_picker = Some(picker);
     }
 
+    /// A printable key narrows the list. The highlight goes back to the
+    /// top because the old index pointed into a list that no longer
+    /// exists — the first match is what typing is aiming at.
+    pub fn fiat_picker_type(&mut self, c: char) {
+        let Some(picker) = self.fiat_picker.as_mut() else {
+            return;
+        };
+        picker.query.push(c);
+        picker.sel = 0;
+    }
+
+    /// Backspace erases one character of the filter, and keeps the
+    /// highlight on the first row the wider list offers.
+    pub fn fiat_picker_backspace(&mut self) {
+        let Some(picker) = self.fiat_picker.as_mut() else {
+            return;
+        };
+        picker.query.pop();
+        picker.sel = 0;
+    }
+
+    /// `esc`: the first press clears what was typed, the second closes the
+    /// list. True when a filter was cleared, so the caller can leave the
+    /// list open.
+    pub fn fiat_picker_escape(&mut self) -> bool {
+        let Some(picker) = self.fiat_picker.as_mut() else {
+            return false;
+        };
+        if picker.query.is_empty() {
+            return false;
+        }
+        picker.query.clear();
+        picker.sel = 0;
+        true
+    }
+
+    /// `s`: the ordered list (dollar, pins, table) or code A–Z. The
+    /// highlight stays on the currency it was on, because a sort is not a
+    /// selection. Returns the new mode: true for A–Z.
+    pub fn toggle_fiat_sort(&mut self) -> Option<bool> {
+        let code = {
+            let picker = self.fiat_picker.as_ref()?;
+            self.fiat_rows().get(picker.sel).map(|(code, _, _)| *code)
+        };
+        let alpha = {
+            let picker = self.fiat_picker.as_mut()?;
+            picker.alpha = !picker.alpha;
+            picker.alpha
+        };
+        if let Some(code) = code {
+            let at = self
+                .fiat_rows()
+                .iter()
+                .position(|(c, _, _)| *c == code)
+                .unwrap_or(0);
+            if let Some(picker) = self.fiat_picker.as_mut() {
+                picker.sel = at;
+            }
+        }
+        Some(alpha)
+    }
+
+    /// Whether the list is sorted A–Z, for the hint row to say.
+    pub fn fiat_alpha(&self) -> bool {
+        self.fiat_picker.as_ref().is_some_and(|p| p.alpha)
+    }
+
+    /// What has been typed so far, for the filter row to show.
+    pub fn fiat_query(&self) -> &str {
+        self.fiat_picker
+            .as_ref()
+            .map(|p| p.query.as_str())
+            .unwrap_or("")
+    }
+
     /// `p`: pin the highlighted currency under the dollar, or drop it from
     /// there again. Returns the code and whether it is pinned now, so the
     /// caller can say which happened — and the row moves, so the highlight
     /// follows it rather than staying on whatever took its place.
     pub fn toggle_fiat_favorite(&mut self) -> Option<(&'static str, bool)> {
-        let picker = self.fiat_picker?;
+        let picker = self.fiat_picker.as_ref()?;
         let code = self.fiat_rows().get(picker.sel)?.0;
         let pinned = match self.fiat_favorites.iter().position(|c| *c == code) {
             Some(i) => {
@@ -2011,10 +2164,14 @@ impl App {
         self.fiat_picker = None;
     }
 
-    /// Close the list and return the code to quote.
+    /// Close the list and return the code to quote. The rows are read
+    /// before the picker is dropped: they are filtered by what was typed,
+    /// and an empty picker would hand back the unfiltered list.
     pub fn take_fiat_picker(&mut self) -> Option<&'static str> {
-        let picker = self.fiat_picker.take()?;
-        self.fiat_rows().get(picker.sel).map(|(code, _, _)| *code)
+        let picker = self.fiat_picker.as_ref()?;
+        let code = self.fiat_rows().get(picker.sel).map(|(code, _, _)| *code);
+        self.fiat_picker = None;
+        code
     }
 
     // -- rendering -------------------------------------------------------
@@ -2308,6 +2465,16 @@ impl App {
         }
         if self.show_help {
             return "esc back";
+        }
+        // The list is a mode of its own: the dashboard keys below it are
+        // not live, so naming them would be a lie. The plain letters are
+        // named only once they act, matching the hint inside the card.
+        if self.fiat_picker.is_some() {
+            return if self.fiat_command_letter('p') {
+                "↑↓ pick  enter quote  ·  p pin  s sort  ·  esc"
+            } else {
+                "type filter  ↑↓ pick  enter quote  ·  esc"
+            };
         }
         if self.theme_picker.is_some() {
             return "↑↓ preview  enter apply  esc cancel";
@@ -4091,15 +4258,15 @@ impl App {
     /// to most people about which dollar sign they will get, and `CA$`
     /// beside `A$` is the only place that difference is free to see.
     fn draw_fiat_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.fiat_picker else {
+        let Some(picker) = self.fiat_picker.clone() else {
             return;
         };
         let rows = self.fiat_rows();
-        if rows.is_empty() || area.height < 5 || area.width < 30 {
+        if area.height < 5 || area.width < 30 {
             return;
         }
         let w = area.width.saturating_sub(4).clamp(28, 54);
-        let h = (rows.len() as u16 + 4).min(area.height);
+        let h = (rows.len() as u16 + 6).min(area.height);
         let rect = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
             area.y + area.height.saturating_sub(h) / 2,
@@ -4108,10 +4275,27 @@ impl App {
         );
         let inner = card(f, rect, "fiat");
         let mut form = Form::new(inner);
-        // Bottom row is the hint, so the list gets what is left. Fifty
+        // A row to type into, then the list, then the hint. Fifty
         // currencies do not fit a terminal, so the rows scroll with the
         // highlight rather than shrinking to an unreadable height.
-        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
+        let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
+        let query = self.fiat_query();
+        let mut filter = vec![
+            Span::styled(" filter  ", theme::muted()),
+            Span::styled("› ", theme::muted()),
+        ];
+        if query.is_empty() {
+            filter.push(Span::styled("type a code or name", theme::muted()));
+        } else {
+            filter.push(Span::styled(query.to_string(), theme::text()));
+        }
+        form.rows(filter);
+        if rows.is_empty() {
+            form.rows(vec![Span::styled(
+                "          no currency matches",
+                theme::muted(),
+            )]);
+        }
         let top = picker
             .sel
             .saturating_sub(list_rows.saturating_sub(1))
@@ -4132,7 +4316,7 @@ impl App {
                 format!(
                     " {} {}{} {code:<3}  {sample:>12}  {name}",
                     if active { theme::SEL } else { " " },
-                    if pinned { "★" } else { " " },
+                    if pinned { "★" } else { "☆" },
                     // The arrow already says which row Enter would take;
                     // the dot keeps saying which one is in use once the
                     // highlight has moved on.
@@ -4153,14 +4337,57 @@ impl App {
             }
             // One row per currency: clicking it is Enter on that row.
             self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Fiat(i));
+            // The star is a second target on the same row, registered
+            // after the row so it wins where they overlap: clicking it
+            // pins without quoting, which is what a searched-for row is
+            // usually wanted for.
+            self.hit(Rect::new(inner.x + 2, form.y, 3, 1), Hit::FiatStar(i));
             form.rows(spans);
         }
         form.blank();
-        form.dim(&format!(
-            "{}/{}  ·  enter quote · p pin · esc cancel · f off",
-            picker.sel + 1,
-            rows.len()
-        ));
+        // The sort and pin actions are also words on the hint row, so a
+        // mouse can do everything the keyboard can.
+        let esc = if query.is_empty() {
+            "esc close"
+        } else {
+            "esc clear"
+        };
+        let head = format!("{}/{} · enter · ", picker.sel + 1, rows.len());
+        // Name the key that works right now: the chord while typing, the
+        // plain letter once the search can no longer take it. A hint that
+        // says `p` while `p` is a search letter would be a lie.
+        let pin = if self.fiat_command_letter('p') {
+            "p pin"
+        } else {
+            "^p pin"
+        };
+        let sort = format!(
+            "{} sort {}",
+            if self.fiat_command_letter('s') {
+                "s"
+            } else {
+                "^s"
+            },
+            if self.fiat_alpha() { "a–z" } else { "pins" }
+        );
+        let pin_x = inner.x + head.chars().count() as u16;
+        let sort_x = pin_x + pin.chars().count() as u16 + 3;
+        let hint_y = form.y;
+        self.hit(
+            Rect::new(pin_x, hint_y, pin.chars().count() as u16, 1),
+            Hit::FiatPin,
+        );
+        self.hit(
+            Rect::new(sort_x, hint_y, sort.chars().count() as u16, 1),
+            Hit::FiatSort,
+        );
+        form.rows(vec![
+            Span::styled(head, theme::muted()),
+            Span::styled(pin, theme::muted()),
+            Span::styled(" · ", theme::muted()),
+            Span::styled(sort, theme::muted()),
+            Span::styled(format!(" · {esc}"), theme::muted()),
+        ]);
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -4208,6 +4435,12 @@ const HELP: &[(&str, &str, &str, &str)] = &[
     ("n", "new receive address", "↑↓", "switch receive address"),
     ("⌃L", "lock now", "/set lock", "idle limit, 0 = off"),
     ("/sweep", "empty the wallet", "below", "only small outputs"),
+    (
+        "type",
+        "find a fiat currency",
+        "p / s",
+        "pin / sort the match",
+    ),
 ];
 
 const HELP_LOCK: &[(&str, &str, &str, &str)] = &[

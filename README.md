@@ -239,8 +239,15 @@ and prices the hero balance too: under `14.4831 XMR` the same rate reads
 list. Any currency CoinGecko quotes works, by code or by name
 (`/fiat canadian dollar`), and dollar currencies keep their own prefix so
 CAD never looks like USD. A bare `/fiat` opens the whole list, each row
-showing the prefix it would print, with USD on top and `p` pinning a
-currency you use often just under it. It quotes USD by default; `/fiat off` makes no
+showing the prefix it would print, with USD on top: typing `cad` or
+`canadian` narrows it to the match, `^s` reorders it by code, and `^p`
+pins a currency you use often just under the dollar (plain `p` and `s`
+do both too, once the search can no longer use them). Both `pin` and
+`sort` in the hint are clickable, and so is the `☆` beside a row: click it
+to pin a currency found by typing without leaving the list. The bottom bar
+shows those keys while the list is open, since the dashboard's are not live
+under it. It quotes USD
+by default; `/fiat off` makes no
 request at all, since a price API learns who is asking. The command
 works on the welcome screen too, before a wallet is open. A quote older
 than 15 minutes says how old it is, on both labels, and an unreachable
