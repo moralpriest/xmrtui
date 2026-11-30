@@ -5,8 +5,10 @@
 //! user the way a live crawl (monero.fail) can — and monero.fail itself
 //! warns chain-analysis nodes may sit in its dump.
 //!
-//! No onion/i2p: those need Tor first. No latency probe in v1:
-//! connecting *is* the check (`get_info` runs on connect).
+//! Mainnet also has four `.onion` operators, each checked against a real
+//! Tor before being listed; they need `/set tor on` (or `only`). No i2p.
+//! No latency probe in v1: connecting *is* the check (`get_info` runs on
+//! connect).
 
 use monero_address::Network;
 
@@ -25,6 +27,11 @@ pub fn network_of(idx: usize) -> Network {
 impl Remote {
     pub fn url(&self) -> String {
         format!("http://{}", self.host)
+    }
+
+    /// Reachable only through Tor.
+    pub fn onion(&self) -> bool {
+        self.host.to_lowercase().ends_with(".onion") || self.host.to_lowercase().contains(".onion:")
     }
 }
 
@@ -64,6 +71,24 @@ const MAINNET: &[Remote] = &[
     Remote {
         label: "ravfx",
         host: "ravfx.its-a-node.org:18081",
+    },
+    // Verified through Tor on 2026-11-30. No clearnet twin for unredacted
+    // or monero.one; stormycloud's is listed above.
+    Remote {
+        label: "stormycloud-tor",
+        host: "a6orjo6aiotog3njppja5jwnd3rexzfjiejxnojvw74p3kma45fundid.onion:18089",
+    },
+    Remote {
+        label: "unredacted-tor",
+        host: "fz2lbxvjob6ifeonngaep2xvf2ypxjjn23i3ncblcxjreovev56ubyyd.onion:18089",
+    },
+    Remote {
+        label: "monero.one-us",
+        host: "5tvl5acn3sm7id4gzc4mj6n7lrwlyrhssr2r57zkxk6eugxwix4ze4qd.onion:18089",
+    },
+    Remote {
+        label: "monero.one-eu",
+        host: "zu3oyzi45x3ul24sncs4245nlpz76jzizm36tvrkfvq2r33azzjv5syd.onion:18089",
     },
 ];
 
@@ -129,6 +154,15 @@ mod tests {
         assert!(for_network_idx(1).iter().any(|r| r.label == "seth"));
         assert!(!for_network_idx(9).is_empty()); // unknown idx → mainnet
         assert!(for_network_idx(0)[0].label == "localhost");
+    }
+
+    #[test]
+    fn onion_rows_marked_and_mainnet_only() {
+        let onion: Vec<&Remote> = for_network_idx(0).iter().filter(|r| r.onion()).collect();
+        assert_eq!(onion.len(), 4, "mainnet onion rows");
+        assert!(onion.iter().all(|r| r.url().starts_with("http://")));
+        assert!(onion.iter().all(|r| r.url().ends_with(".onion:18089")));
+        assert!(!for_network_idx(0)[0].onion(), "localhost is clearnet");
     }
 
     #[test]

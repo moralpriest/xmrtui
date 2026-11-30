@@ -32,8 +32,9 @@ use crate::{
     theme::{self, Severity},
 };
 use xmrtui_core::{
-    nodes, price,
+    contacts, nodes, price,
     swap::SwapState,
+    tor,
     wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
 };
 use zeroize::Zeroizing;
@@ -181,6 +182,9 @@ pub enum HistSort {
     /// silently pointing at another column.
     Fiat,
     Address,
+    /// Grouped by incoming/outgoing, with the date as the tie-break
+    /// inside each group: `+` is the front rank ascending.
+    Direction,
 }
 
 impl HistSort {
@@ -190,6 +194,7 @@ impl HistSort {
             HistSort::Amount => "amount",
             HistSort::Fiat => "fiat",
             HistSort::Address => "address",
+            HistSort::Direction => "direction",
         }
     }
 
@@ -201,6 +206,7 @@ impl HistSort {
             "amount" | "value" | "size" => Some(HistSort::Amount),
             "fiat" | "worth" | "fiat value" => Some(HistSort::Fiat),
             "address" | "addr" | "subaddress" => Some(HistSort::Address),
+            "direction" | "dir" | "in/out" | "inout" | "kind" => Some(HistSort::Direction),
             _ => None,
         }
     }
@@ -210,7 +216,8 @@ impl HistSort {
             HistSort::Date => HistSort::Amount,
             HistSort::Amount => HistSort::Fiat,
             HistSort::Fiat => HistSort::Address,
-            HistSort::Address => HistSort::Date,
+            HistSort::Address => HistSort::Direction,
+            HistSort::Direction => HistSort::Date,
         }
     }
 }
@@ -367,23 +374,23 @@ pub fn address_fingerprint(addr: &str) -> Option<String> {
     Some(format!("{head}…{tail}"))
 }
 
-/// Unix seconds to `(year, month, day, hour, minute)` in UTC. The
-/// calendar lives in core because the CSV export needs the same
-/// conversion: two copies would eventually disagree about a leap day.
-pub(crate) use xmrtui_core::time::utc_parts;
+/// The calendar in the computer's timezone, which is what screens read:
+/// the chain stores UTC seconds, but the person reading a row keeps
+/// their own clock.
+pub(crate) use xmrtui_core::time::local_parts;
 
 /// `11-14 22:13` for the activity column: short enough to sit beside the
 /// amount, and a year is visible in the detail view.
-fn utc_short(secs: u64) -> String {
-    let (_, month, day, hour, minute) = utc_parts(secs);
+fn local_short(secs: u64) -> String {
+    let (_, month, day, hour, minute) = local_parts(secs);
     format!("{month:02}-{day:02} {hour:02}:{minute:02}")
 }
 
-/// `2023-11-14 22:13 UTC`. Always UTC: block times are, and a local-time
-/// guess would disagree with every block explorer.
-fn utc_long(secs: u64) -> String {
-    let (year, month, day, hour, minute) = utc_parts(secs);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+/// `2023-11-14 22:13 local`. Block times are UTC on chain; the screen
+/// shows them on the same clock as the rest of the terminal.
+fn local_long(secs: u64) -> String {
+    let (year, month, day, hour, minute) = local_parts(secs);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} local")
 }
 
 /// A date for a row that has none: an old file, not January 1970.
@@ -391,7 +398,7 @@ fn history_date(time: u64) -> String {
     if time == 0 {
         "unknown".to_string()
     } else {
-        utc_short(time)
+        local_short(time)
     }
 }
 
@@ -584,6 +591,15 @@ pub struct FiatPicker {
     alpha: bool,
 }
 
+/// `/contact`: the address book. A modal list with no search: a name is
+/// what the list is for, and a wallet usually holds a handful. It is
+/// opened by the command and by `^O` from the send and receive panes,
+/// where an address is what the screen wants next.
+#[derive(Clone, Copy, Default)]
+pub struct ContactPicker {
+    pub sel: usize,
+}
+
 /// The `/password` card: the current password, the new one, and the new
 /// one again. Kept apart from the unlock buffers so a half-typed change
 /// can never be submitted by the unlock form, and dropped whole when the
@@ -689,6 +705,12 @@ pub struct App {
     pub theme_picker: Option<ThemePicker>,
     /// Open `/fiat` list, if any. Takes the arrows and Enter.
     pub fiat_picker: Option<FiatPicker>,
+    /// The address book for this network, as last read from disk. It is
+    /// reloaded when the picker opens and after every add/remove, so a
+    /// second terminal editing the file is not fought over.
+    pub contacts: Vec<contacts::Contact>,
+    /// Open `/contact` list, if any. Takes the arrows and Enter.
+    pub contact_picker: Option<ContactPicker>,
     /// Currencies pinned to the top of that list, in the order they were
     /// pinned. A preference, not wallet state: it is read from disk at
     /// startup and written back by `p`, like the theme.
@@ -742,6 +764,10 @@ pub struct App {
     // node
     pub node_url: String,
     pub daemon: DaemonState,
+    /// How daemons are reached (`/set tor`). Read once at start and kept
+    /// in step by the command, so the chrome does not stat a file every
+    /// frame.
+    pub tor: tor::Mode,
     /// Dashboard mark. None = ASCII block art.
     pub logo: Option<Protocol>,
     /// Form side mark.
@@ -810,6 +836,8 @@ impl App {
             node_sel: 0,
             theme_picker: None,
             fiat_picker: None,
+            contacts: Vec::new(),
+            contact_picker: None,
             fiat_favorites: Vec::new(),
             pw_change: None,
             wallet_files: Vec::new(),
@@ -839,6 +867,7 @@ impl App {
             },
             node_url: String::new(),
             daemon: DaemonState::default(),
+            tor: tor::mode(),
             logo: None,
             logo_sm: None,
             last_input: Instant::now(),
@@ -1484,6 +1513,23 @@ impl App {
                 Pane::Send if self.s_multi && self.focus.is_some() => {
                     self.s_row = clamp(self.s_row as i32 + delta, self.s_rows.len());
                 }
+                // With the payout field focused, the arrows walk the
+                // wallet's own addresses instead of the quote list: main,
+                // then every subaddress that exists. It is the receive
+                // pane's selection, so the two surfaces cannot disagree
+                // about which address "receive to" means.
+                Pane::Swap
+                    if self.focus == Some(Focus::SwPayout)
+                        && self.swap.to.eq_ignore_ascii_case("xmr") =>
+                {
+                    let shown = self.receive_shown() as i32 + delta;
+                    let next = clamp(shown, self.view.known as usize + 1);
+                    self.receive_index = Some(next as u32);
+                    // An address typed here is a different choice; walking
+                    // back to one of ours replaces it rather than editing
+                    // it a character at a time.
+                    self.swap.payout_addr.clear();
+                }
                 Pane::Swap => {
                     let n = self
                         .swap
@@ -1552,6 +1598,23 @@ impl App {
                 .and_then(|i| self.view.labels.get(&i))
                 .map(String::as_str),
         )
+    }
+
+    /// `^A` on the swap pane: the `receive to` field shows either the
+    /// name this wallet keeps for the address or the address itself. A
+    /// name is easier to check against what was intended; the address is
+    /// what a receipt has to match. Display only — the payout submitted
+    /// is the same address either way.
+    pub fn toggle_payout_addr(&mut self) -> String {
+        self.swap.show_payout_addr = !self.swap.show_payout_addr;
+        if self.swap.show_payout_addr {
+            "receive to shows the address — ^a for the label".to_string()
+        } else {
+            format!(
+                "receive to shows {} — ^a for the address",
+                self.receive_label()
+            )
+        }
     }
 
     /// `/stealth`, `s`: the screen stops naming money. Copying still copies
@@ -1624,6 +1687,12 @@ impl App {
             HistSort::Address => rows.sort_by(|a, b| {
                 a.sub_label()
                     .cmp(&b.sub_label())
+                    .then(b.time.cmp(&a.time))
+                    .then(a.tx_hash.cmp(&b.tx_hash))
+            }),
+            HistSort::Direction => rows.sort_by(|a, b| {
+                b.kind
+                    .cmp(&a.kind)
                     .then(b.time.cmp(&a.time))
                     .then(a.tx_hash.cmp(&b.tx_hash))
             }),
@@ -2171,6 +2240,48 @@ impl App {
         code
     }
 
+    /// Open the address book, re-reading the file first. The list is per
+    /// network: an address that pays on mainnet is not an address to
+    /// paste into a stagenet form.
+    pub fn open_contact_picker(&mut self) {
+        self.reload_contacts();
+        self.contact_picker = Some(ContactPicker { sel: 0 });
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    /// Re-read this network's contacts from disk.
+    pub fn reload_contacts(&mut self) {
+        self.contacts = contacts::load(nodes::network_of(self.network_idx));
+        if let Some(picker) = self.contact_picker.as_mut() {
+            picker.sel = picker.sel.min(self.contacts.len().saturating_sub(1));
+        }
+    }
+
+    pub fn contact_picker_move(&mut self, delta: i32) {
+        let Some(mut picker) = self.contact_picker.take() else {
+            return;
+        };
+        let n = self.contacts.len().max(1) as i32;
+        picker.sel = (picker.sel as i32 + delta).rem_euclid(n) as usize;
+        self.contact_picker = Some(picker);
+    }
+
+    pub fn cancel_contact_picker(&mut self) {
+        self.contact_picker = None;
+    }
+
+    /// Close the list and return the highlighted contact. `None` on an
+    /// empty list, so Enter there does nothing instead of copying a
+    /// stale row that is no longer on screen.
+    pub fn take_contact_picker(&mut self) -> Option<contacts::Contact> {
+        let picker = self.contact_picker.as_ref()?;
+        let contact = self.contacts.get(picker.sel).cloned();
+        self.contact_picker = None;
+        contact
+    }
+
     // -- rendering -------------------------------------------------------
 
     pub fn draw(&self, f: &mut Frame) {
@@ -2216,6 +2327,8 @@ impl App {
             self.draw_theme_picker(f, body);
         } else if self.fiat_picker.is_some() {
             self.draw_fiat_picker(f, body);
+        } else if self.contact_picker.is_some() {
+            self.draw_contact_picker(f, body);
         } else if self.pw_change.is_some() {
             cursor = self.draw_password(f, body);
         } else if self.show_help {
@@ -2494,6 +2607,12 @@ impl App {
             return "c create  ·  / commands";
         }
         if self.focus.is_some() {
+            // The swap's three address actions are chords, so they work
+            // while the payout field owns the keys — which is where they
+            // are wanted.
+            if self.pane == Pane::Swap {
+                return "tab next field  enter quote  ^n new  ^r name  ^a label/address";
+            }
             return "tab next field  enter  esc back";
         }
         // Stealth and the fiat quote are one key each, named here because
@@ -2502,9 +2621,9 @@ impl App {
             Pane::Balance if self.stealth => "type /  ·  s stealth off",
             Pane::Balance if self.view.fiat.is_none() => "type /  ·  f fiat on  ·  s stealth",
             Pane::Balance => "type /  ·  f fiat off  ·  s stealth",
-            Pane::Send => "tab field  ^A batch  enter review  esc back",
-            Pane::Receive => "n new address  ↑↓ switch  ·  c copy  ·  esc back",
-            Pane::Swap => "tab field  enter quote  ↑↓ pick  esc back",
+            Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
+            Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
+            Pane::Swap => "tab field  enter quote  ↑↓ pick  ^n new  ^r name  ^a label/address",
             Pane::Node => "↑↓ pick  enter connect  tab custom  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
@@ -2731,6 +2850,19 @@ impl App {
         };
         sub.push(Span::styled("  ·  ", theme::rule()));
         sub.push(Span::styled(status, style));
+        // Where the daemon traffic goes. An onion URL is the one case the
+        // route is not obvious from the URL alone.
+        if self.tor != tor::Mode::Off {
+            sub.push(Span::styled("  ·  ", theme::rule()));
+            let (text, style) = if tor::is_onion(&self.daemon.url) {
+                ("via tor", theme::ok())
+            } else if self.tor == tor::Mode::Only {
+                ("tor only", theme::accent_soft())
+            } else {
+                ("tor on", theme::muted())
+            };
+            sub.push(Span::styled(text, style));
+        }
         lines.push(Line::from(sub));
         if let Some((amount, bright)) = alert {
             // The line keeps its place for the whole flash and only its
@@ -2830,18 +2962,20 @@ impl App {
         let fiat = !compact && !self.stealth && v.history.iter().any(|h| h.fiat.is_some());
         let amount_w: usize = if compact { 11 } else { 13 };
         let amount_col = Constraint::Length(amount_w as u16);
-        // The column in use carries an arrow, so an order that was set by
-        // clicking is visible without reading a status line.
-        let mark = |key: HistSort| -> &'static str {
+        // Every sortable header carries an arrow, so the row reads as a
+        // set of buttons before anything is clicked; the column in use
+        // carries a single arrow in the accent colour instead of the
+        // double one, and its direction is visible without a status line.
+        let mark = |key: HistSort| -> (&'static str, Style) {
             if self.hist_sort == key {
-                if self.hist_desc {
-                    "↓"
-                } else {
-                    "↑"
-                }
+                (if self.hist_desc { "↓" } else { "↑" }, theme::accent_bold())
             } else {
-                ""
+                ("↕", theme::muted())
             }
+        };
+        let head = |label: &str, key: HistSort| -> Cell<'static> {
+            let (arrow, style) = mark(key);
+            Cell::from(Span::styled(format!("{label}{arrow}"), style))
         };
         let (widths, header) = if compact {
             (
@@ -2852,14 +2986,17 @@ impl App {
                     Constraint::Length(8),
                 ],
                 Row::new(vec![
-                    Cell::from(""),
+                    // `±` is plus/minus: the glyph column already says in
+                    // or out, so its header is the direction sort.
+                    head("±", HistSort::Direction),
                     Cell::from(format!(
                         "{:>amount_w$}",
-                        format!("amount{}", mark(HistSort::Amount)),
+                        format!("amount{}", mark(HistSort::Amount).0),
                         amount_w = amount_w
-                    )),
-                    Cell::from(format!("date{}", mark(HistSort::Date))),
-                    Cell::from(format!("address{}", mark(HistSort::Address))),
+                    ))
+                    .style(mark(HistSort::Amount).1),
+                    head("date", HistSort::Date),
+                    head("address", HistSort::Address),
                 ]),
             )
         } else {
@@ -2872,23 +3009,24 @@ impl App {
                     Constraint::Min(8),
                 ],
                 Row::new(vec![
-                    Cell::from(""),
+                    head("±", HistSort::Direction),
                     Cell::from(format!(
                         "{:>amount_w$}",
-                        format!("amount XMR{}", mark(HistSort::Amount)),
+                        format!("amount XMR{}", mark(HistSort::Amount).0),
                         amount_w = amount_w
-                    )),
-                    Cell::from(format!("date{}", mark(HistSort::Date))),
-                    Cell::from(format!("address{}", mark(HistSort::Address))),
+                    ))
+                    .style(mark(HistSort::Amount).1),
+                    head("date", HistSort::Date),
+                    head("address", HistSort::Address),
                     // The hash gives way to the fiat figure: a clipped hash
                     // confirms a row already picked, while the worth of a
                     // payment is what a list is scanned for. The full hash
                     // is in the detail view and behind `c`.
-                    Cell::from(if fiat {
-                        format!("fiat{}", mark(HistSort::Fiat))
+                    if fiat {
+                        head("fiat", HistSort::Fiat)
                     } else {
-                        "hash".to_string()
-                    }),
+                        Cell::from("hash")
+                    },
                 ]),
             )
         };
@@ -2979,6 +3117,10 @@ impl App {
         // list still answers for the row under the pointer.
         let head = u16::from(inner.height >= 3);
         if head == 1 {
+            self.hit(
+                Rect::new(inner.x, inner.y, 2, 1),
+                Hit::HistorySort(HistSort::Direction),
+            );
             let mut x = inner.x + 2 + 2; // glyph column + column spacing
             self.hit(
                 Rect::new(x, inner.y, amount_w as u16, 1),
@@ -3395,7 +3537,7 @@ impl App {
                 &if h.time == 0 {
                     "unknown".to_string()
                 } else {
-                    utc_long(h.time)
+                    local_long(h.time)
                 },
                 theme::text(),
             );
@@ -3926,7 +4068,35 @@ impl App {
             ("buy", Focus::SwTo, &s.to),
         );
         form.field("sell amount", Focus::SwAmount, &s.amount, false);
-        form.field("receive to", Focus::SwPayout, &s.payout_addr, false);
+        // An empty payout is the wallet's own address, so show which one
+        // the swap will pay instead of an empty line that reads as "no
+        // address". Picking a subaddress is ↑↓ on this field; ^A switches
+        // the field between the name kept here and the raw address.
+        let own = s.to.eq_ignore_ascii_case("xmr");
+        let fallback = own && s.payout_addr.trim().is_empty();
+        let focused = self.focus == Some(Focus::SwPayout);
+        let payout = if fallback {
+            self.shown_address()
+        } else {
+            s.payout_addr.clone()
+        };
+        let own_label = self.receive_label();
+        let (shown, style, end) = if fallback {
+            let (text, toggle) = if s.show_payout_addr {
+                (payout.as_str(), "^a label")
+            } else {
+                (own_label.as_str(), "^a address")
+            };
+            let annotation = if focused {
+                format!("{toggle} · ↑↓ pick")
+            } else {
+                toggle.to_string()
+            };
+            (text, theme::muted(), Some((annotation, theme::muted())))
+        } else {
+            (payout.as_str(), theme::text(), None)
+        };
+        form.field_end_tint("receive to", Focus::SwPayout, shown, false, style, end);
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), rows[0]);
 
@@ -3943,9 +4113,9 @@ impl App {
         match &s.rate {
             Some(r) => best.raw(
                 &format!(
-                    "best · you get {} {} via {}",
+                    "best · you get {:.4} {} via {}",
                     r.amount_to,
-                    theme::clip(&s.to, 6),
+                    s.to.to_uppercase(),
                     r.provider
                 ),
                 theme::ok().add_modifier(Modifier::BOLD),
@@ -4062,6 +4232,31 @@ impl App {
             tail.note(Severity::Err, &s.message);
         } else {
             tail.blank();
+            // What the selected row's level actually means, said in full
+            // rather than left to the two-word label: no provider can
+            // promise it will never ask for ID.
+            if let Some(r) = &s.rate {
+                if let Some(q) = r
+                    .quotes
+                    .get(self.quote_sel.min(r.quotes.len().saturating_sub(1)))
+                {
+                    let st = match q.kyc_level {
+                        0 => theme::muted(),
+                        1 => theme::text(),
+                        _ => theme::err(),
+                    };
+                    tail.wrap(
+                        &format!(
+                            "{} · kyc {} {} — {}",
+                            q.provider,
+                            q.kyc_level,
+                            q.kyc_label(),
+                            q.kyc_note()
+                        ),
+                        st,
+                    );
+                }
+            }
             // The level is a risk rating, not a KYC yes/no: say what it
             // means next to the table that uses it.
             if n_quotes > 0 {
@@ -4080,7 +4275,7 @@ impl App {
         let d = &self.daemon;
         let remotes = nodes::for_network_idx(self.network_idx);
         let inner = card(f, area, "nodes");
-        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(4)]).split(inner);
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(6)]).split(inner);
         let widths = [
             Constraint::Length(15),
             Constraint::Min(10),
@@ -4099,6 +4294,10 @@ impl App {
                     !d.url.is_empty() && d.url == r.url() && d.status != ConnStatus::Failed;
                 let (state, st) = if connected {
                     ("● connected", theme::ok())
+                } else if r.onion() {
+                    // The host ending in .onion already says it; this says
+                    // that the app knows what that means.
+                    ("tor", theme::accent_soft())
                 } else {
                     ("", theme::muted())
                 };
@@ -4159,7 +4358,12 @@ impl App {
             form.dim(&format!("not connected · {}", self.network_name()));
         } else {
             form.dim(&format!(
-                "{} · {} · height {} · scanned {} · {}",
+                "{}{} · {} · height {} · scanned {} · {}",
+                if tor::is_onion(&d.url) {
+                    "via tor · "
+                } else {
+                    ""
+                },
                 d.mode_label(),
                 d.url,
                 theme::num(d.height),
@@ -4178,6 +4382,14 @@ impl App {
                 form.dim("balance provisional — older history still scanning");
             }
         }
+        form.dim(&match self.tor {
+            tor::Mode::Off => "tor off — .onion nodes need /set tor on".to_string(),
+            tor::Mode::On => format!("tor on · socks {}", tor::socks_addr()),
+            tor::Mode::Only => format!(
+                "tor only · socks {} · clearnet daemons refused",
+                tor::socks_addr()
+            ),
+        });
         #[cfg(feature = "local-node")]
         form.dim("or /connect local — embedded cuprate (~200GB mainnet, stagenet first)");
         #[cfg(not(feature = "local-node"))]
@@ -4402,6 +4614,68 @@ impl App {
         f.render_widget(Paragraph::new(lines), inner);
     }
 
+    fn draw_contact_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.contact_picker else {
+            return;
+        };
+        if area.height < 5 || area.width < 30 {
+            return;
+        }
+        let w = area.width.saturating_sub(4).clamp(30, 62);
+        let h = (self.contacts.len() as u16 + 5).min(area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, "contacts");
+        let mut form = Form::new(inner);
+        if self.contacts.is_empty() {
+            form.dim("no contacts on this network yet");
+            form.blank();
+            form.hint("add one with /contact add <name> <address>");
+        } else {
+            let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
+            let top = picker.sel.saturating_sub(list_rows.saturating_sub(1)).min(
+                self.contacts
+                    .len()
+                    .saturating_sub(list_rows.min(self.contacts.len())),
+            );
+            // The address column starts after the longest name on screen,
+            // capped so one pasted paragraph cannot push every address
+            // off the card.
+            let name_w = self
+                .contacts
+                .iter()
+                .map(|c| c.name.chars().count())
+                .max()
+                .unwrap_or(0)
+                .min(24);
+            let addr_w = (inner.width as usize).saturating_sub(name_w + 7).max(8);
+            for (i, c) in self.contacts.iter().enumerate().skip(top).take(list_rows) {
+                let active = i == picker.sel;
+                form.rows(vec![Span::styled(
+                    format!(
+                        " {} {:<name_w$}  {}",
+                        if active { theme::SEL } else { " " },
+                        c.name,
+                        theme::clip(&c.address, addr_w),
+                    ),
+                    if active { theme::chip() } else { theme::text() },
+                )]);
+            }
+            form.blank();
+            form.hint(if self.pane == Pane::Send {
+                "↑↓ pick · enter fills the destination · esc close"
+            } else {
+                "↑↓ pick · enter copies the address · esc close"
+            });
+        }
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn draw_help(&self, f: &mut Frame, area: Rect) {
         let inner = card(f, area, "keys");
         let mut form = Form::new(inner);
@@ -4443,6 +4717,7 @@ const HELP: &[(&str, &str, &str, &str)] = &[
         "same, from the prompt",
     ),
     ("n", "new receive address", "↑↓", "switch receive address"),
+    ("⌃O", "address book", "/contact", "add · rm · list"),
     ("⌃L", "lock now", "/set lock", "idle limit, 0 = off"),
     ("/sweep", "empty the wallet", "below", "only small outputs"),
     (
@@ -4466,12 +4741,8 @@ fn clock() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    format!(
-        "{:02}:{:02}:{:02}",
-        (secs / 3600) % 24,
-        (secs / 60) % 60,
-        secs % 60
-    )
+    let (_, _, _, hour, minute) = local_parts(secs);
+    format!("{hour:02}:{minute:02}:{:02}", secs % 60)
 }
 
 fn clamp(v: i32, n: usize) -> usize {
@@ -4623,6 +4894,35 @@ impl Form {
         self.raw(text, theme::muted());
     }
 
+    /// A paragraph too long for one row, wrapped on words at the pane's
+    /// width. The continuation rows keep the content indent, so a wrapped
+    /// note still reads as one block rather than spilling to the border.
+    fn wrap(&mut self, text: &str, style: Style) {
+        let indent = theme::GUTTER as usize + 2;
+        let width = (self.w as usize).saturating_sub(indent).max(1);
+        let mut line = String::new();
+        for word in text.split_whitespace() {
+            let fits = line.chars().count() + 1 + word.chars().count() <= width;
+            if !line.is_empty() && !fits {
+                self.wrapped_row(&line, indent, style);
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        if !line.is_empty() {
+            self.wrapped_row(&line, indent, style);
+        }
+    }
+
+    fn wrapped_row(&mut self, text: &str, indent: usize, style: Style) {
+        let mut spans = vec![Span::raw(" ".repeat(indent))];
+        spans.push(Span::styled(text.to_string(), style));
+        self.rows(spans);
+    }
+
     fn heading(&mut self, text: &str) {
         let mut spans = self.lead();
         spans.push(Span::styled(text.to_string(), theme::accent_bold()));
@@ -4714,6 +5014,20 @@ impl Form {
         secret: bool,
         end: Option<(String, Style)>,
     ) {
+        self.field_end_tint(label, f, value, secret, theme::text(), end);
+    }
+
+    /// `field_end`, with the value in a chosen style: an address the app
+    /// will use on its own is dim, while one typed here is real input.
+    fn field_end_tint(
+        &mut self,
+        label: &str,
+        f: Focus,
+        value: &str,
+        secret: bool,
+        vstyle: Style,
+        end: Option<(String, Style)>,
+    ) {
         let focused = self.focus == Some(f);
         // 3, not 2: one space of air between the value and the annotation.
         let end_w = end.as_ref().map_or(0, |(t, _)| t.chars().count() + 3);
@@ -4737,7 +5051,7 @@ impl Form {
             Span::raw(" "),
         ];
         spans.push(self.label(label));
-        spans.push(Span::styled(shown, theme::text()));
+        spans.push(Span::styled(shown, vstyle));
         if focused {
             self.cursor = Some(Position::new(
                 self.x + VALUE_X + (skip + shown_len) as u16,
@@ -5105,5 +5419,61 @@ mod tests {
             Some("https://stagenet.xmrchain.net/tx/a1b2")
         );
         assert_eq!(explorer_url(2, hash), None, "no testnet guess");
+    }
+
+    /// The payout field borrows the receive pane's selection: ↑↓ on it
+    /// walks main and the subaddresses, and choosing one replaces an
+    /// address typed by hand. Off XMR the arrows stay on the quote list,
+    /// because this wallet can only supply an XMR address.
+    #[test]
+    fn swap_payout_arrows_walk_the_wallets_addresses() {
+        let mut app = App::new();
+        app.unlocked = true;
+        app.pane = Pane::Swap;
+        app.swap.to = "xmr".to_string();
+        app.view.known = 2;
+        app.receive_index = Some(0);
+        app.focus = Some(Focus::SwPayout);
+
+        app.nav(1);
+        assert_eq!(app.receive_index, Some(1), "main then sub 1");
+        app.swap.payout_addr = "typed elsewhere".to_string();
+        app.nav(1);
+        assert_eq!(app.receive_index, Some(2));
+        assert!(
+            app.swap.payout_addr.is_empty(),
+            "picking one of ours replaces the typed address"
+        );
+
+        app.nav(1);
+        assert_eq!(app.receive_index, Some(2), "clamped to the last address");
+        app.swap.to = "btc".to_string();
+        app.nav(1);
+        assert_eq!(app.receive_index, Some(2), "no own address for btc");
+    }
+
+    /// `^A` swaps what the `receive to` field shows: the name kept here
+    /// or the raw address. It is a display toggle, so neither the payout
+    /// buffer nor the selected address moves.
+    #[test]
+    fn the_payout_field_toggles_between_name_and_address() {
+        let mut app = App::new();
+        app.unlocked = true;
+        app.swap.to = "xmr".to_string();
+        app.view.known = 1;
+        app.view.labels.insert((0, 1), "rent".to_string());
+        app.receive_index = Some(1);
+        assert_eq!(app.receive_label(), "sub 1 rent");
+
+        assert!(!app.swap.show_payout_addr, "the name is what is shown");
+        let msg = app.toggle_payout_addr();
+        assert!(app.swap.show_payout_addr);
+        assert!(msg.contains("address"), "{msg}");
+
+        let msg = app.toggle_payout_addr();
+        assert!(!app.swap.show_payout_addr);
+        assert!(msg.contains("sub 1 rent"), "{msg}");
+        assert_eq!(app.receive_index, Some(1));
+        assert!(app.swap.payout_addr.is_empty());
     }
 }

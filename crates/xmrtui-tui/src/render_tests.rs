@@ -10,7 +10,7 @@ use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 
 use xmrtui_core::wallet::AddressBalance;
 
-use crate::tui::{App, Click, Focus, HistSort, HistoryRow, Hit, Pane, WalletView};
+use crate::tui::{App, Click, ContactPicker, Focus, HistSort, HistoryRow, Hit, Pane, WalletView};
 
 /// Draw `app` at `w`x`h` and return the frame as text.
 fn draw(app: &App, w: u16, h: u16) -> String {
@@ -40,6 +40,19 @@ fn buffer_text(buf: &Buffer) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The fixture times rendered the way the activity list does. They are
+/// block timestamps shown in the machine's timezone, so the expected
+/// text has to be computed rather than hard-coded.
+fn local_short(secs: u64) -> String {
+    let (_, month, day, hour, minute) = crate::tui::local_parts(secs);
+    format!("{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+fn local_long(secs: u64) -> String {
+    let (year, month, day, hour, minute) = crate::tui::local_parts(secs);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} local")
 }
 
 fn unlocked() -> App {
@@ -221,6 +234,35 @@ fn a_stale_tip_is_never_called_synced() {
 }
 
 #[test]
+fn node_pane_says_how_daemons_are_reached() {
+    use xmrtui_core::tor::Mode;
+    let mut app = unlocked();
+    app.set_pane(Pane::Node);
+    app.tor = Mode::Off;
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("tor off"), "mode shown:\n{out}");
+    assert!(out.contains("stormycloud-tor"), "onion row listed:\n{out}");
+    // An onion row is marked, so the list itself says what needs Tor.
+    assert!(out.contains("tor "), "onion rows carry the mark:\n{out}");
+
+    app.tor = Mode::On;
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("tor on"), "mode shown:\n{out}");
+    assert!(out.contains("socks"), "the proxy is named:\n{out}");
+
+    // A connected onion daemon says its route in the pane and the chrome.
+    app.daemon.url = "http://abc.onion:18081".to_string();
+    app.daemon.status = crate::daemon::ConnStatus::Ready;
+    app.tor = Mode::Only;
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("via tor"), "route named:\n{out}");
+    assert!(
+        out.contains("clearnet daemons refused"),
+        "only mode is explicit:\n{out}"
+    );
+}
+
+#[test]
 fn title_names_the_connection_state() {
     use crate::daemon::ConnStatus;
     // No URL, no tip: nothing dialled yet.
@@ -306,7 +348,10 @@ fn balance_pane_shows_money_address_and_activity() {
     // Amount column is right-aligned and grouped, direction glyphs differ.
     assert!(out.contains("▲"), "in glyph:\n{out}");
     assert!(out.contains("▼"), "out glyph:\n{out}");
-    assert!(out.contains("11-14 22:13"), "dated row:\n{out}");
+    assert!(
+        out.contains(&local_short(1_700_000_000)),
+        "dated row:\n{out}"
+    );
 }
 
 /// Each row says what that payment was worth, at the same quote as the
@@ -987,6 +1032,45 @@ fn activity_headers_order_the_list_and_flip_direction() {
     );
 }
 
+/// Direction is a column too: `/sort direction` groups incoming and
+/// outgoing, and the glyph header carries the arrow and is clickable.
+#[test]
+fn activity_can_be_ordered_by_direction() {
+    let mut app = unlocked();
+    // The arrow is on screen before the column is active, so the header
+    // reads as a control without anyone having to find `/sort` first.
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("±↕"),
+        "direction column advertises its arrow:\n{out}"
+    );
+    let (x, y) = find_hit(&app, 100, 40, |h| {
+        h == Hit::HistorySort(HistSort::Direction)
+    })
+    .expect("glyph header is clickable before it is active");
+    assert_eq!(app.click(x, y), None);
+    assert_eq!(app.hist_sort, HistSort::Direction);
+    assert!(app.hist_desc, "first click on a new column is descending");
+
+    assert_eq!(
+        app.sort_cmd(Some(HistSort::from_arg("in/out").unwrap()), Some(false)),
+        "activity order: direction ↑"
+    );
+    resort(&mut app);
+    assert_eq!(app.view.history[0].kind, '+', "incoming first ascending");
+    assert_eq!(app.view.history[1].kind, '-');
+
+    app.sort_cmd(None, Some(true));
+    resort(&mut app);
+    assert_eq!(app.view.history[0].kind, '-', "outgoing first descending");
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("±↓"), "arrow on the direction column:\n{out}");
+
+    assert_eq!(app.click(x, y), None);
+    assert_eq!(app.hist_sort, HistSort::Direction);
+    assert!(!app.hist_desc, "clicking the column in use flips it");
+}
+
 /// The fiat column is a column like the others: clicking its header
 /// orders the list, and the arrow lands on `fiat` rather than on
 /// `amount`. The order is the same list — every row shares one rate —
@@ -1457,7 +1541,10 @@ fn tx_detail_replaces_the_table() {
         .unwrap_or_default();
     assert!(confirmations.contains('5'), "counted:\n{out}");
     assert!(out.contains("2,845,098"), "grouped height:\n{out}");
-    assert!(out.contains("2023-11-14 22:13 UTC"), "block time:\n{out}");
+    assert!(
+        out.contains(&local_long(1_700_000_000)),
+        "block time:\n{out}"
+    );
     // The full hash is the point of the detail view.
     assert!(out.contains("a1b2c3d4e5f6071829"), "full hash:\n{out}");
     assert!(out.contains("o opens the explorer"), "link hint:\n{out}");
@@ -1487,7 +1574,10 @@ fn history_rows_carry_a_date_and_name_their_address() {
         .lines()
         .find(|l| l.contains("sub 12"))
         .unwrap_or_else(|| panic!("subaddress row:\n{out}"));
-    assert!(row.contains("11-14 22:13"), "date on the row:\n{out}");
+    assert!(
+        row.contains(&local_short(1_700_000_000)),
+        "date on the row:\n{out}"
+    );
     // A payment that arrived on the main address says `main`. Leaving it
     // blank made it look like an address that had never been recorded.
     let row = out
@@ -1495,7 +1585,10 @@ fn history_rows_carry_a_date_and_name_their_address() {
         .find(|l| l.contains("0.5"))
         .unwrap_or_else(|| panic!("main-address row:\n{out}"));
     assert!(row.contains("main"), "main is named:\n{out}");
-    assert!(row.contains("11-13 18:26"), "its date:\n{out}");
+    assert!(
+        row.contains(&local_short(1_699_900_000)),
+        "its date:\n{out}"
+    );
 
     // A file with no times shows `unknown`, not 1970.
     app.view.history[1].time = 0;
@@ -1512,16 +1605,19 @@ fn a_narrow_card_drops_the_hash_not_the_date() {
     let app = unlocked();
     let out = draw(&app, 80, 24);
     assert!(
-        out.contains("11-14 22:13"),
+        out.contains(&local_short(1_700_000_000)),
         "date intact at 80 cols:\n{out}"
     );
-    assert!(out.contains("11-13 18:26"), "second date intact:\n{out}");
+    assert!(
+        out.contains(&local_short(1_699_900_000)),
+        "second date intact:\n{out}"
+    );
     assert!(out.contains("main"), "address still named:\n{out}");
 }
 
 #[test]
 fn block_time_maths_lands_on_the_right_day() {
-    use crate::tui::utc_parts;
+    use xmrtui_core::time::utc_parts;
     assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0));
     assert_eq!(utc_parts(1_700_000_000), (2023, 11, 14, 22, 13));
     // A leap day, which is where a naive 365-day year goes wrong.
@@ -2061,7 +2157,8 @@ mod keys {
         press(&ctx, &mut app, KeyCode::Home);
         assert_eq!(app.node_sel, 0, "home slams to the first row");
         press(&ctx, &mut app, KeyCode::End);
-        assert_eq!(app.node_sel, 8, "end slams to the last");
+        let last = xmrtui_core::nodes::for_network_idx(app.network_idx).len() - 1;
+        assert_eq!(app.node_sel, last, "end slams to the last");
 
         let mut app = unlocked();
         app.unlocked = true;
@@ -2172,6 +2269,56 @@ mod keys {
         app.node_url.clear();
         let want = xmrtui_core::nodes::for_network_idx(app.network_idx)[1].url();
         assert_eq!(crate::pick_node_url(&app), Some(want));
+    }
+
+    /// On the swap pane the letter keys belong to the payout buffer:
+    /// `^N`/`^R`/`^A` are the actions, never the bare letters.
+    #[test]
+    fn swap_letters_stay_in_the_payout_buffer() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.focus = Some(Focus::SwPayout);
+        app.swap.to = "xmr".to_string();
+        type_str(&ctx, &mut app, "nra");
+        assert_eq!(app.swap.payout_addr, "nra");
+        assert!(app.prompt.is_empty(), "no shortcut ate a letter");
+    }
+
+    #[test]
+    fn ctrl_a_switches_the_payout_field_between_name_and_address() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.focus = Some(Focus::SwPayout);
+        app.swap.to = "xmr".to_string();
+        assert!(!app.swap.show_payout_addr);
+        crate::handle_key(&ctx, &mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert!(app.swap.show_payout_addr);
+    }
+
+    /// `r` on the receive pane opens the naming prompt; on the main
+    /// address there is nothing to name, so it says why instead.
+    #[test]
+    fn r_on_the_receive_pane_asks_for_a_name() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Receive);
+        app.view.known = 1;
+        app.receive_index = Some(1);
+        press(&ctx, &mut app, KeyCode::Char('r'));
+        assert_eq!(app.prompt, "/name ");
+        assert!(app.focus.is_none(), "the prompt owns typing");
+
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Receive);
+        app.receive_index = Some(0);
+        press(&ctx, &mut app, KeyCode::Char('r'));
+        assert!(app.prompt.is_empty(), "the main address takes no name");
     }
 
     #[test]
@@ -2318,6 +2465,48 @@ fn theme_picker_lists_every_theme_and_marks_the_current_one() {
         "cursor on the live theme: {text}"
     );
     crate::theme::set(was);
+}
+
+#[test]
+fn the_contact_picker_lists_names_and_takes_the_highlighted_one() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    app.contacts = vec![
+        xmrtui_core::contacts::Contact {
+            name: "rent".to_string(),
+            address: "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A".to_string(),
+        },
+        xmrtui_core::contacts::Contact {
+            name: "alice smith".to_string(),
+            address: "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY".to_string(),
+        },
+    ];
+    app.contact_picker = Some(ContactPicker { sel: 1 });
+    let text = draw(&app, 100, 30);
+    assert!(text.contains("contacts"), "the card is named:\n{text}");
+    assert!(text.contains("rent"), "{text}");
+    assert!(text.contains("alice smith"), "{text}");
+    assert!(
+        text.contains("enter fills the destination"),
+        "the send hint says what enter does:\n{text}"
+    );
+    let picked = app.take_contact_picker().expect("highlighted row");
+    assert_eq!(picked.name, "alice smith", "enter takes the highlight");
+    assert!(
+        app.contact_picker.is_none(),
+        "the picker closes on a choice"
+    );
+}
+
+#[test]
+fn an_empty_contact_picker_says_how_to_add_one() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    app.contact_picker = Some(ContactPicker { sel: 0 });
+    let text = draw(&app, 100, 30);
+    assert!(text.contains("no contacts"), "{text}");
+    assert!(text.contains("/contact add"), "{text}");
+    assert!(app.take_contact_picker().is_none(), "nothing to pick");
 }
 
 #[test]

@@ -7,11 +7,13 @@
 //!
 //! Anything that needs a screen belongs in the other crate.
 
+pub mod contacts;
 pub mod nodes;
 pub mod price;
 pub mod session;
 pub mod swap;
 pub mod time;
+pub mod tor;
 pub mod wallet;
 
 #[cfg(feature = "local-node")]

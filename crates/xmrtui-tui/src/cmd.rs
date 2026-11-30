@@ -73,7 +73,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "set",
-        desc: "settings — /set theme|fiat|lock|sound <value>",
+        desc: "settings — /set theme|fiat|lock|sound|tor <value>",
         locked_ok: false,
     },
     MenuItem {
@@ -103,7 +103,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "sort",
-        desc: "activity order — /sort [date|amount|fiat|address] [asc|desc]",
+        desc: "activity order — /sort [date|amount|fiat|address|direction] [asc|desc]",
         locked_ok: false,
     },
     MenuItem {
@@ -142,8 +142,13 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "contact",
+        desc: "address book — /contact [add <name> <address> | rm <name>]",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "rescan",
-        desc: "re-read the chain — /rescan <height>",
+        desc: "re-read the chain — /rescan <height|date>",
         locked_ok: false,
     },
     MenuItem {
@@ -229,6 +234,12 @@ pub enum Parsed {
     /// `/find [text]`. Also prose: a note is what people search for.
     Find {
         text: String,
+    },
+    /// `/contact [add <name> <address> | rm <name> | list]`. The rest of
+    /// the line is kept whole: a contact's name may contain spaces, and
+    /// splitting it word by word would break `alice smith`.
+    Contact {
+        rest: String,
     },
     /// `/export [path]`. A path can contain spaces, so it is prose too.
     Export {
@@ -346,6 +357,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "note" => Some(Parsed::Note { text: rest }),
         "name" => Some(Parsed::Name { text: rest }),
         "find" => Some(Parsed::Find { text: rest }),
+        "contact" | "contacts" => Some(Parsed::Contact { rest }),
         "export" => Some(Parsed::Export {
             path: if rest.is_empty() { None } else { Some(rest) },
         }),
@@ -394,6 +406,10 @@ mod tests {
         ));
         assert!(matches!(
             parse("/rescan 3598592"),
+            Some(Parsed::Rescan { height: Some(_) })
+        ));
+        assert!(matches!(
+            parse("/rescan 2026-11-28"),
             Some(Parsed::Rescan { height: Some(_) })
         ));
         assert!(matches!(
@@ -523,6 +539,20 @@ mod tests {
     #[test]
     fn password_is_a_bare_command() {
         assert!(matches!(parse("/password"), Some(Parsed::Password)));
+    }
+
+    /// A contact's name is prose too, so `/contact` keeps the rest of
+    /// the line intact and parses the words inside the handler.
+    #[test]
+    fn contact_takes_the_rest_of_the_line() {
+        match parse("/contact add alice smith 4AdUnd").unwrap() {
+            Parsed::Contact { rest } => assert_eq!(rest, "add alice smith 4AdUnd"),
+            _ => panic!("contact"),
+        }
+        assert!(matches!(
+            parse("/contact"),
+            Some(Parsed::Contact { rest }) if rest.is_empty()
+        ));
     }
 
     /// A name is prose, spaces included, and a bare `/name` clears it.

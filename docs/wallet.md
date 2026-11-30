@@ -160,9 +160,11 @@ text.
 | `wallets/<name>.xmrw` | encrypted wallet |
 | `restore-index` | plain text `fingerprint -> earliest receive height`, so restoring a seed this machine has scanned starts near its funds instead of block 0 |
 | `node` | daemon that last answered, one `<network> <url>` row per network |
+| `tor` | `off`, `on` or `only` — whether daemons go through Tor, `0600` |
 | `fee` | chosen fee priority (a preference of the person, not of the wallet) |
 | `fiat` | chosen quote currency, or `off` |
 | `theme` | chosen palette |
+| `contacts` | address book, one `<network>\t<name>\t<address>` row per contact, `0600` |
 | `exports/` | CSV exports |
 | `cuprate/<network>` | embedded node data, `--features local-node` only |
 
@@ -247,10 +249,13 @@ including outputs to subaddresses.
   once per batch, because a scan otherwise leaves hundreds of megabytes
   resident after it finishes.
 
-`/rescan <height>` moves the cursor back and reads forward again. Outputs
-already found are kept — ingest de-duplicates by one-time key — so a
-rescan costs time, not a balance. Block times are filled in for history
-rows the scan already has but has not dated yet.
+`/rescan <height>` moves the cursor back and reads forward again. A date
+(`/rescan 2026-11-28`) is resolved to a height by binary-searching block
+headers over the daemon — the same lookup a restore uses — and starts one
+day early so a payment on that local date is found whatever the machine's
+UTC offset is. Outputs already found are kept — ingest de-duplicates by
+one-time key — so a rescan costs time, not a balance. Block times are
+filled in for history rows the scan already has but has not dated yet.
 
 ### Balances
 
@@ -332,8 +337,8 @@ and a QR code.
   subaddresses a CLI wallet created before xmrtui ever ran.
 - `c` copies the address on screen via OSC52, so it works over SSH
   without a clipboard daemon.
-- `/name [text]` names the address on screen, and a bare `/name` clears
-  it. The name rides after the index everywhere the address is shown —
+- `/name [text]` names the address on screen (`r` opens the prompt), and
+  a bare `/name` clears it. The name rides after the index everywhere the address is shown —
   `sub 3 rent` in the activity list, the receive header and holdings —
   because the index is what the chain and a receipt agree on, and the
   name is only a reminder of who was given it. Saved with the wallet at
@@ -370,13 +375,51 @@ a decoder plus mixer for one second of sound would cost more than it is
 worth. The sample is the royalty-free "Cha-Ching Sound Effect" from
 Royalty Free Sounds, trimmed to the hit and normalised.
 
+## Address book
+
+Contacts are names for the addresses you pay, kept in
+`~/.xmrtui/contacts` one tab-separated row per contact:
+`<network>\t<name>\t<address>`, file mode `0600`. The network is part of
+the row because a mainnet address in a stagenet form is money sent
+nowhere, so the picker only offers this wallet's network.
+
+- `/contact add <name> <address>` saves a contact. The address must parse
+  for the current network at add time; the name may contain spaces, is
+  unique per network regardless of case, and is capped at 40 characters.
+- `/contact rm <name>` forgets one (aliases `remove`, `delete`).
+- `/contact` (or `^O` on the send and receive panes) opens the picker:
+  `↑↓` walks it, Enter copies the address and, on the send pane, fills
+  the destination field (the current row of a batch form).
+
+A malformed line in the file costs that row, not the list. Nothing is
+sent anywhere when a contact is used: it is a convenience over pasting,
+and the review screen still shows the real address and its fingerprint.
+
 ## Activity
 
 The list holds one row per payment in or out: direction, amount, height,
-UTC date, confirmations against the last known tip, and `sub n` for a
-subaddress payment. Confirmation counts include the block itself, and
+the date in the computer's local timezone, confirmations against the
+last known tip, and `sub n` for a subaddress payment. Confirmation counts include the block itself, and
 read `unknown` when no tip has been read — an unread height is not zero
 confirmations.
+
+A payment that arrived in several outputs is still one row, and a spend
+detected by the scan is one row carrying the *spending* transaction's
+hash, with the change it returned and the fee it paid subtracted: the
+amount is what the recipients were paid, and the fee is kept on the row
+so it can be shown separately, exactly like a send recorded at
+broadcast. Rows written by older builds recorded the fee inside the
+amount — there was no fee field yet — and named the row after the
+transaction that *funded* the spent output, one row per input. Those rows
+are repaired as the wallet syncs: a few transactions per pass have their
+fee fetched from the daemon and subtracted from the amount, and rows whose
+hash is a funding transaction from an earlier block are rewritten from the
+transaction that actually spent the coins, using the block they were seen
+in. Per-input rows for one spend collapse to one payment. No rescan is
+needed, and a row that already carries a spending hash is left alone. The date and hash are the transaction the row names, not the
+payment that funded it. Change sent back to the wallet is
+balance, not income, so it is stored as an output without an incoming
+row of its own.
 
 A send is written at height 0 when it is broadcast and reads `pending`
 in place of a date: the tip it was built against is not the block that
@@ -384,14 +427,24 @@ mines it, so claiming a confirmation there would be a guess. The scan
 completes the row — real height and block time — when it finds the
 hash in a block, and the detail view says `pending — broadcast, waiting
 for a block` until then. A transaction that is dropped and never mined
-keeps saying pending rather than ageing into confirmations; its hex
-stays on the row for a rebroadcast.
+does not age into confirmations: once it has been gone from the chain and
+the node's pool for a day (rows from before broadcast times were kept are
+treated as already old), the row is removed and the inputs the chain still
+reports unspent go back into the balance. A transaction that is only
+briefly missing, is still in a pool, or that a node cannot answer about is
+left pending. Its hex stays on the row until reconciliation decides. A row
+is only ever removed while every input it spends is still unspent on the
+chain: an input spent in a block or a pool means the money left, so the row
+is kept — even when the daemon cannot find its hash — and a `/rescan` or the
+funding-hash repair can name the transaction that spent it.
 
 - **Sorting**: click a header to sort, click again to flip; `/sort
-  [date|amount|fiat|address] [asc|desc]` does the same from the prompt, and
-  a bare `/sort` steps through the columns. `fiat` orders by worth, which
-  is the same list as `amount` — every row is priced at one rate — but the
-  arrow lands on the column that was clicked.
+  [date|amount|fiat|address|direction] [asc|desc]` does the same from the
+  prompt, and a bare `/sort` steps through the columns. `fiat` orders by
+  worth, which is the same list as `amount` — every row is priced at one
+  rate — but the arrow lands on the column that was clicked. `direction`
+  groups incoming and outgoing (`in`, `out` and `in/out` are accepted), with
+  the date ordering each group; the `±` header is its click target.
 - **Notes**: `/note [text]` writes up to 200 characters on the selected
   transaction, stored in the wallet file keyed by txid. `/note` with no
   text clears it. Rescans and reopenings find it again.
@@ -535,6 +588,14 @@ environment cannot shadow the key a checkout is configured with.
 one, the pane says so instead of quoting. The MCP server reads the same
 variable, so both surfaces are configured once.
 
+The `receive to` field pays the wallet's own address when it is left
+empty on an XMR payout. It borrows the receive pane's selection, so `↑↓`
+walks main and the subaddresses, `^N` issues a new one without leaving the
+swap, `^R` names it, and `^A` switches the field between that name and
+the address itself. Typing an address replaces the wallet's choice. Paying
+another coin needs an address this wallet cannot derive, so the field
+stays empty there and the swap refuses to start without one.
+
 After a swap is created the pane tracks it: `enter` refetches the status
 from CypherGoat and the trade line follows it until the exchange is
 done.
@@ -546,11 +607,14 @@ does not embed consensus rules apart from what `monero-wallet` needs to
 scan and build.
 
 - **Node picker**: a hardcoded, curated list (Feather's clearnet
-  operators, trimmed to ones with a reputation), 15 entries across
+  operators, trimmed to ones with a reputation), 18 entries across
   mainnet, stagenet and testnet. Hardcoded on purpose: a live crawl can
   change under the user, and monero.fail itself warns that
-  chain-analysis nodes can sit in its dump. No onion or i2p entries —
-  those need Tor first.
+  chain-analysis nodes can sit in its dump. Four mainnet rows are
+  `.onion` operators checked through Tor before being listed
+  (`stormycloud-tor`, `unredacted-tor`, `monero.one-us`, `monero.one-eu`)
+  and need `/set tor on` or `only`; the Node pane marks them `tor`.
+  Any other onion is typed (`/connect <name>.onion:18081`). No i2p.
 - `/connect <label|url|local>` (alias `/node`) picks one, or takes any
   `http://host:port`. Connecting runs `get_info`, which is the latency
   test. A node that answers is remembered in `~/.xmrtui/node` under the
@@ -560,6 +624,20 @@ scan and build.
   a public node behind the person's back.
 - `/network mainnet|stagenet|testnet` switches; the address encoding and
   the node list follow.
+- **Tor**: `/set tor off|on|only` (persisted in `~/.xmrtui/tor`). A
+  `.onion` daemon is reachable with `on` or `only`: the client cannot
+  speak SOCKS itself, so a loopback bridge is opened for that daemon's
+  `host:port` and every request is tunnelled through the proxy at
+  `XMRTUI_TOR_SOCKS` (default `127.0.0.1:9050`). `only` also refuses a
+  clearnet daemon, because dialling one directly is the leak Tor was
+  turned on to avoid; loopback is exempt since a local node never leaves
+  the machine. Quotes and swaps take the same proxy, so `only` does not
+  leak them either. Tor is not embedded: run `tor` (or Tor Browser's
+  `9150`) yourself, and a missing proxy surfaces as a connect error
+  naming it. Onion daemons are plain `http`; `https://…onion` is refused.
+  The Node pane always shows the mode in force and the SOCKS endpoint,
+  and an onion connection is labelled `via tor` there and in the balance
+  header.
 - **Embedded node**: `--features local-node` links Cuprate in-process and
   adds a `local` target. That binary is AGPL-3.0 and needs the chain on
   disk; default builds are remote-only and MIT. Use a sidecar process if
@@ -614,26 +692,27 @@ session only: locking clears it, because every line may name an address.
 | `/network [mainnet\|stagenet\|testnet]` | show or switch network |
 | `/theme [name]` | pick or set the palette |
 | `/fee [low\|normal\|elevated\|priority]` | next send's priority |
-| `/sort [date\|amount\|fiat\|address] [asc\|desc]` | activity order |
+| `/sort [date\|amount\|fiat\|address\|direction] [asc\|desc]` | activity order |
 | `/note [text]` | note on the selected payment (bare clears) |
 | `/find [text]` | filter activity (bare clears) |
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
+| `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive) |
 | `/fiat [code\|off]` | quote currency (bare opens the list; type to filter, `^s` sorts, `^p` pins) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
-| `/set theme\|fiat\|lock\|sound <value>` | settings (see below) |
+| `/set theme\|fiat\|lock\|sound\|tor <value>` | settings (see below) |
 | `/sound` | play the receive cue now |
 | `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
 | `/save` | write the wallet now |
-| `/rescan <height>` | re-read the chain from a height |
+| `/rescan <height\|YYYY-MM-DD>` | re-read the chain from a height or a date |
 | `/copy` | copy the address on screen |
 | `/debug [clear]` | session event log |
 | `/exit` | save and leave |
 
 `/set` keys: `theme`, `fiat` (any quoted code, or `off`), `lock` (seconds
 idle, 0 = off), `sound` (`on`/`off`, the bell that rings when a payment
-lands). There is no `key`: the CypherGoat key comes from
+lands), `tor` (`off`, `on` or `only`; see Daemons). There is no `key`: the CypherGoat key comes from
 `CYPHERGOAT_API_KEY` or the `.env` (see Swaps), and `/set key` explains
 that instead of accepting one.
 
@@ -650,6 +729,7 @@ sees a command line anyone typed.
 | `XMRTUI_PASSWORD` | password inline (visible in `/proc/<pid>/environ`) |
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
+| `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
 | `CYPHERGOAT_API_KEY` | CypherGoat key; a `.env` in the launch directory wins |
 
 A missing wallet is not fatal: the server starts and each tool explains
@@ -737,9 +817,9 @@ needed fails as a test instead of as a mistyped address.
   aggregate balance and the main address.
 - Issuing an address past the lookahead re-reads from the restore height;
   inside the range it is free.
-- A scan that looks short is redone by hand with `/rescan <height>`;
-  nothing notices on its own that a payment should have appeared unless
-  it lands on the edge of the scanned range.
+- A scan that looks short is redone by hand with `/rescan <height>` or
+  `/rescan <date>`; nothing notices on its own that a payment should have
+  appeared unless it lands on the edge of the scanned range.
 - No swap status polling, so a trade's completion is checked at the
   provider.
 - No confirmation step for agent tools, and no per-transaction spend

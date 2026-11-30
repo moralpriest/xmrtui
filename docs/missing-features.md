@@ -86,7 +86,7 @@ Notes:
 | OpenAlias recipient | yes | yes | **no** | good | P1 |
 | Amount typed in fiat | no | yes | **no** | good | P2 |
 | Dust-change guard (`ignore-fractional-outputs`) | yes | no | **no** | good | P2 |
-| Address book / contacts | yes | yes | **no** | good | P1 |
+| ~~Address book / contacts~~ | yes | yes | yes (`/contact`, `^O`) | good | — |
 | Open a tx in an explorer | no | no | yes (`o`) | good | — |
 
 Notes:
@@ -104,6 +104,10 @@ Notes:
   `sub_label_named` keeping the index in front of the name
   (`sub 3 rent`). Everything that already calls `wallet::sub_label`
   needed only the name handed to it.
+- ~~**Address book**~~ — shipped: `~/.xmrtui/contacts` holds one
+  `<network>\t<name>\t<address>` row per contact (`0600`), `/contact
+  add|rm|list` manages it, and `^O` on the send and receive panes opens
+  the picker (Enter fills the send destination and copies the address).
 - **OpenAlias** is a DNS TXT lookup (`oa1:xmr…`) before address parsing,
   plus a resolution spinner because DNS can hang. Add
   `hickory-resolver`; do not reuse the daemon client.
@@ -123,7 +127,7 @@ Notes:
 | Receive with an amount baked in | `integrated_address` only | yes (request/invoice) | **no** | good | P1 |
 | Subaddress labels | yes | yes | yes (`/name`) | good | — |
 | Per-address balance ("holdings") | no | yes | yes | good | — |
-| Address book / contacts | yes | yes | **no** | good | P1 |
+| ~~Address book / contacts~~ | yes | yes | yes (`/contact`, `^O`) | good | — |
 | Transaction notes | yes | yes | yes (`/note`) | good | — |
 | Pending (mempool) outgoing txs | yes | yes | yes (height 0, scan confirms) | good | — |
 | Filter/sort history | partial | yes | yes | good | — |
@@ -153,14 +157,14 @@ Notes:
 | Feature | CLI | Cake | xmrtui | TUI fit | Pri |
 | --- | --- | --- | --- | --- | --- |
 | Remote daemon | yes | yes | yes | good | — |
-| Curated node list | no | yes | yes (15, hardcoded) | good | — |
+| Curated node list | no | yes | yes (18, hardcoded) | good | — |
 | Custom node URL | yes | yes | yes | good | — |
 | Persist the chosen node | yes | yes | yes (`~/.xmrtui/node`) | good | — |
 | Node auth (user:pass / cookie) | yes | yes | **no** | good | P2 |
 | Node latency/height before commit | no | yes | partial (`get_info` on connect) | good | P1 |
 | Automatic node failover | no | partial | **no** | good | P2 |
-| Tor / SOCKS5 proxy | yes (`set proxy`) | yes | **no** | good | P1 |
-| `.onion` nodes | no (needs Tor) | yes | **no** (documented) | good | P1 |
+| Tor / SOCKS5 proxy | yes (`set proxy`) | yes | yes (`/set tor`) | good | — |
+| `.onion` nodes | no (needs Tor) | yes | yes (4 mainnet + typed) | good | — |
 | Embedded node | no | no | yes (`local-node`) | good | — |
 | Multiple networks | yes | yes | yes | good | — |
 | OpenAlias | yes | yes | **no** | good | P1 |
@@ -171,11 +175,16 @@ Notes:
   `<network> <url>` rows, written when a connect succeeds and loaded at
   unlock before the first scan. A failing saved node is reported, not
   replaced by a public one.
-- **Tor** is a transport change, not a UI one: one SOCKS5 connector for
-  the daemon, the price API and CypherGoat, with a "fail closed" switch so
-  a proxy outage does not silently leak the IP over clearnet — that is
-  the whole point, and Cake's docs make the same distinction. Add onion
-  entries to the curated list only after Tor works.
+- ~~**Tor**~~ — shipped: `/set tor off|on|only` in `~/.xmrtui/tor`.
+  The hyper-based daemon transport cannot speak SOCKS, so an onion daemon
+  is reached through a loopback bridge that tunnels each connection
+  through the SOCKS5 proxy (`XMRTUI_TOR_SOCKS`, default `127.0.0.1:9050`);
+  the REST helpers that build their own URLs route through the same
+  bridge, and price/CypherGoat use reqwest's SOCKS support. `only`
+  refuses clearnet (loopback exempt), so an outage fails closed. Four
+  mainnet onion operators were checked through Tor before being added
+  (`stormycloud-tor`, `unredacted-tor`, `monero.one-us`, `monero.one-eu`);
+  the Node pane marks them and shows the mode and SOCKS endpoint.
 - **Node health**: `/connect` already calls `get_info`; keep the latency
   and height, show them in the Node pane, and re-test the list on `r`.
 
@@ -291,21 +300,24 @@ have to undo earlier file-format decisions.
 
 ### M1 — Privacy and control (`M`/`L`, one or two releases)
 
-1. **Tor / SOCKS5** — one `Socks5` connector shared by
-   `daemon.rs`, `price.rs` and `swap.rs`; `/set tor on|off|only`
-   persisted in `~/.xmrtui/tor`; `only` fails closed. Add `.onion`
-   entries to `nodes.rs` only after it works. Test with a local SOCKS
-   listener that records destinations.
+1. ~~**Tor / SOCKS5**~~ — shipped: `core/tor.rs` holds the SOCKS5
+   dial, the loopback bridge used by the daemon transport (and its REST
+   helpers) and the reqwest proxy used by price and swaps;
+   `/set tor on|off|only` persists in `~/.xmrtui/tor`, `only` fails
+   closed. Tests use a local SOCKS listener that records destinations.
+   Verified against public onion daemons over a real Tor, and four of
+   them are now curated mainnet rows; the Node pane shows the mode in
+   force, the SOCKS endpoint and `via tor` on an onion connection.
 2. **Coin control** — freeze flags keyed by key image (append-only
    section 15); `/outputs` pane listing amount, height, address, frozen;
    `f` freezes, `s` selects; `draft_send` gains
    `Option<&[usize]>`; frozen outputs excluded from automatic selection
    and from sweeps. Tests: frozen output never in a build; a rescan keeps
    the freeze.
-3. **Address book** — `~/.xmrtui/contacts` (`0600`, name + address +
-   network), `/contact add|remove|list`, and a picker in the send and
-   receive screens. Validate at add time; refuse a name that is blank or
-   duplicated.
+3. ~~**Address book**~~ — shipped: `~/.xmrtui/contacts` (`0600`, network
+   + name + address), `/contact add|rm|list`, and the `^O` picker on the
+   send and receive screens. Validation happens at add time; blank,
+   duplicated and wrong-network entries are refused there.
 4. **OpenAlias** — resolve before parsing in the send form and on
    restore; `hickory-resolver` with a short timeout; show the resolved
    address for confirmation, never send to the name directly.
@@ -380,7 +392,7 @@ behind a password.
 | Milestone | Theme | Size | Blocked by |
 | --- | --- | --- | --- |
 | M0 | paper cuts — all shipped | S–M | — |
-| M1 | Tor, coin control, contacts, OpenAlias, node health | M–L | — |
+| M1 | Tor, coin control, OpenAlias, node health | M–L | — |
 | M2 | accounts, receive-with-amount, fiat entry | M–L | — |
 | M3 | tx keys, proofs, key images | M | — |
 | M4 | MCP read tools, spend caps, swap status | M | — |

@@ -100,6 +100,7 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; embedded node data in
 | `XMRTUI_PASSWORD` | password inline (visible in `/proc/<pid>/environ`) |
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
+| `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
 | `CYPHERGOAT_API_KEY` | CypherGoat swap key; a `.env` in the launch directory wins |
 
 A missing wallet is not fatal. The server still starts and every tool
@@ -178,7 +179,8 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
   every address that exists — including ones a CLI wallet used before
   this app ever ran — and `c` copies the one on screen, so an address
   with history can be handed out again instead of a new one minted next
-  to it. Each address can carry a name (`/name rent`), kept in front of
+  to it. Each address can carry a name (`/name rent`, or `r` on the
+  receive pane), kept in front of
   its index so `sub 3 rent` still says which one it is. What is missing
   is the rest of what a full wallet does with them: change and spends
   come out of the aggregate balance, not the address chosen.
@@ -188,7 +190,7 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
   that address may already be on chain. Inside the range, issuing is
   free.
 - **No automatic recovery from a wrong range.** A scan that looks short
-  is redone by hand with `/rescan <height>`; nothing notices on its own
+  is redone by hand with `/rescan <height>` or `/rescan <date>`; nothing notices on its own
   that a payment should have appeared unless it lands on the edge of the
   scanned range.
 - **No swap status tool.** The flow is quote → create → send, with no way
@@ -206,8 +208,9 @@ buffer needed fails as a test instead of as a mistyped address.
 
 Typing `/` lists them. The commands that change wallet state beyond a
 pane: `/save` writes the wallet now (the scan checkpoints on its own every
-`SAVE_EVERY` and 2,000 blocks), `/rescan <height>` moves the scan
-cursor back to that height and reads forward again, and `/note [text]`
+`SAVE_EVERY` and 2,000 blocks), `/rescan <height|date>` moves the scan
+cursor back to that height (or to the block before that date) and reads
+forward again, and `/note [text]`
 writes a memo onto the selected transaction. Outputs found
 before are kept — ingest de-duplicates — so a rescan costs time, not a
 balance. A batch already fetched when the rescan lands is dropped
@@ -298,6 +301,15 @@ limit and `/set lock 0` turns it off. A lock saves what the scan applied
 (if the wallet is free at that instant), then clears the activity list,
 the send form and the log, so a screen left untouched shows no address and
 no balance.
+
+`/set tor off|on|only` decides how daemons are reached and survives a
+restart in `~/.xmrtui/tor`. `on` tunnels a `.onion` daemon through the
+Tor SOCKS proxy (default `127.0.0.1:9050`, or `XMRTUI_TOR_SOCKS`) while
+clearnet stays direct; `only` additionally refuses a clearnet daemon, so
+nothing about the wallet leaves the machine outside Tor. Quotes and swaps
+use the same proxy. Tor itself is not embedded — the proxy has to be
+running. With Tor on, four verified mainnet `.onion` operators are in the
+node picker alongside the clearnet ones.
 
 `/send +` opens the batch form: one row per recipient, `^A` adds a row,
 `^D` removes the selected one, and ↑↓ walk the rows. `/send amount

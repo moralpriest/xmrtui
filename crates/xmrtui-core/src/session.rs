@@ -111,9 +111,12 @@ impl Session {
     /// Connect a daemon. Separate from `open` so a caller can fail on a
     /// bad URL before it touches the wallet file.
     pub async fn connect(daemon_url: &str) -> Result<Daemon, String> {
+        // A `.onion` daemon comes back as a loopback bridge (see `tor`),
+        // and `only` mode refuses a clearnet host here rather than later.
+        let dial = crate::tor::dial(daemon_url).await?;
         // `SimpleRequestTransport::new` hands back the ready-made
         // `MoneroDaemon<SimpleRequestTransport>` client, not a transport.
-        SimpleRequestTransport::new(daemon_url.to_string())
+        SimpleRequestTransport::new(dial)
             .await
             .map_err(|e| format!("connect {daemon_url}: {e}"))
     }
@@ -214,6 +217,41 @@ impl Session {
             > 0
         {
             wallet::save(&self.wallet)?;
+        }
+        // Older files recorded an outgoing amount with the network fee
+        // still inside it. Ask for a few fees per call so the rows correct
+        // themselves as the wallet syncs, without a full rescan.
+        if wallet::backfill_fees(&self.daemon, &mut self.wallet, wallet::FEE_BACKFILL_MAX)
+            .await
+            .unwrap_or(0)
+            > 0
+        {
+            wallet::save(&self.wallet)?;
+        }
+        // Old files also named an outgoing row after the transaction that
+        // funded the spent output, one row per input. Recover the spend
+        // from the block the row was seen in so the history names what the
+        // chain does.
+        if wallet::repair_outgoing_history(
+            &self.daemon,
+            &mut self.wallet,
+            wallet::OUTGOING_REPAIR_MAX,
+        )
+        .await
+        .unwrap_or(0)
+            > 0
+        {
+            wallet::save(&self.wallet)?;
+        }
+        // A pending send that never reached a block or a pool is not a
+        // payment: drop the row and give its inputs back to the balance.
+        let pending = self.wallet.pending_outgoing();
+        if !pending.is_empty() {
+            if let Ok(outcomes) = wallet::check_pending_outgoing(&self.daemon_url, &pending).await {
+                if self.wallet.settle_pending(&outcomes) > 0 {
+                    wallet::save(&self.wallet)?;
+                }
+            }
         }
         let mut new_outputs = 0u64;
         let mut batches = 0u32;

@@ -261,7 +261,9 @@ pub struct CypherGoat {
 impl CypherGoat {
     pub fn new(api_key: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::tor::proxy_builder(reqwest::Client::builder())
+                .build()
+                .unwrap_or_default(),
             base: API_BASE.to_string(),
             api_key: api_key.trim().to_string(),
         }
@@ -403,6 +405,10 @@ pub struct SwapState {
     pub to: String,
     pub amount: String,
     pub payout_addr: String,
+    /// Show the payout field as the address itself instead of the name
+    /// this wallet keeps for it. Display only: the address submitted is
+    /// the same either way.
+    pub show_payout_addr: bool,
     pub rate: Option<Rate>,
     pub trade: Option<Trade>,
     pub message: String,

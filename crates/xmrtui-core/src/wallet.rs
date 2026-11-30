@@ -16,6 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use argon2::Argon2;
@@ -37,8 +38,8 @@ use monero_wallet::{
     address::{MoneroAddress, SubaddressIndex},
     ed25519::{Point, Scalar},
     interface::{
-        FeePriority, FeeRate, ProvidesBlockchain, ProvidesUnvalidatedBlockchain,
-        ProvidesUnvalidatedFeeRates, ProvidesUnvalidatedOutputs,
+        FeePriority, FeeRate, ProvidesBlockchain, ProvidesTransactions,
+        ProvidesUnvalidatedBlockchain, ProvidesUnvalidatedFeeRates, ProvidesUnvalidatedOutputs,
         ProvidesUnvalidatedScannableBlocks, ProvidesUnvalidatedTransactions, PublishTransaction,
         ScannableBlock,
     },
@@ -664,6 +665,8 @@ pub async fn height_for_timestamp(daemon_url: &str, tip: u64, ts: u64) -> Result
     if tip == 0 {
         return Err("no tip yet".to_string());
     }
+    // An onion daemon is only reachable through the loopback bridge.
+    let daemon_url = crate::tor::dial(daemon_url).await?;
     let url = format!("{}/json_rpc", daemon_url.trim_end_matches('/'));
     let client = http_client()?;
     search_height(tip, ts, |h| {
@@ -702,9 +705,20 @@ where
 /// through `/json_rpc` (it answers "Method not found"), so the body is
 /// the params alone and the method lives in the path.
 pub async fn height_of_transaction(daemon_url: &str, txid: &str) -> Result<u64, String> {
+    transaction_chain_height(daemon_url, txid)
+        .await?
+        .ok_or_else(|| "transaction not found or not mined yet".to_string())
+}
+
+/// Ask the chain for a transaction's height, distinguishing "this node does
+/// not have it" (`Ok(None)`) from "the question could not be answered"
+/// (`Err`). Reconciliation must not drop a live row because a node hiccuped.
+async fn transaction_chain_height(daemon_url: &str, txid: &str) -> Result<Option<u64>, String> {
+    let daemon_url = crate::tor::dial(daemon_url).await?;
     let url = format!("{}/get_transactions", daemon_url.trim_end_matches('/'));
+    let hash = txid.trim().to_lowercase();
     let body = serde_json::json!({
-        "txs_hashes": [txid.trim().to_lowercase()],
+        "txs_hashes": [hash],
     });
     let client = http_client()?;
     let res: serde_json::Value = client
@@ -726,9 +740,31 @@ pub async fn height_of_transaction(daemon_url: &str, txid: &str) -> Result<u64, 
             return Err(format!("get_transactions: {status}"));
         }
     }
-    res.pointer("/txs/0/block_height")
+    if res
+        .get("missed_tx")
+        .and_then(|v| v.as_array())
+        .is_some_and(|missed| missed.iter().any(|h| h.as_str() == Some(hash.as_str())))
+    {
+        return Ok(None);
+    }
+    let Some(tx) = res.pointer("/txs/0") else {
+        return Ok(None);
+    };
+    if tx.get("in_pool").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(None);
+    }
+    Ok(tx
+        .get("block_height")
         .and_then(|v| v.as_u64())
-        .ok_or_else(|| "transaction not found or not mined yet".to_string())
+        .filter(|h| *h > 0))
+}
+
+/// Wall-clock seconds since the epoch, used to date a pending broadcast.
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Turn whatever the restore field held into a height `tip`-capped.
@@ -1278,18 +1314,40 @@ impl OpenWallet {
 
     /// Ingest freshly scanned outputs (burning-bug duplicates skipped).
     ///
-    /// Returns the total they are worth. The count is not enough to tell
-    /// someone they were paid: a batch of one output can be a dust attack
-    /// or a month of mining, and the amount is what the screen says.
-    pub fn ingest(&mut self, found: Vec<(WalletOutput, u64)>, time: u64) -> u64 {
+    /// Returns what the payments are worth and how many *payments* that
+    /// is: change from a spend of ours is stored as an output but is not
+    /// income, and several outputs of one transaction are one payment.
+    /// The count is not enough to tell someone they were paid anyway: a
+    /// batch of one output can be a dust attack or a month of mining, and
+    /// the amount is what the screen says.
+    pub fn ingest(&mut self, found: Vec<(WalletOutput, u64)>, time: u64) -> (u64, usize) {
+        // A transaction this wallet spent from already has an outgoing
+        // row, so its remaining outputs are change coming back, not a
+        // payment received: storing the output keeps the balance right,
+        // but announcing it would read as money arriving. And a payment
+        // that lands in several outputs is still one payment, so its
+        // rows are summed rather than listed once per output.
+        let spent: HashSet<[u8; 32]> = self
+            .history
+            .iter()
+            .filter(|h| h.kind == EntryKind::Out)
+            .map(|h| h.tx_hash)
+            .collect();
+        let mut rows: HashMap<([u8; 32], u64), usize> = self
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.kind == EntryKind::In)
+            .map(|(i, h)| ((h.tx_hash, h.height), i))
+            .collect();
         let mut received = 0u64;
+        let mut counted = 0usize;
         for (output, height) in found {
             let key = output.key().compress().to_bytes();
             if !self.seen_keys.insert(key) {
                 continue; // burning-bug duplicate: unspendable, skip
             }
             let amount = output.commitment().amount;
-            received += amount;
             let tx_hash = output.transaction();
             let subaddress = output.subaddress().map(|i| (i.account(), i.address()));
             let ki = key_image(&self.keys, &output);
@@ -1302,6 +1360,19 @@ impl OpenWallet {
                 spent: false,
                 key_image: ki,
             });
+            if spent.contains(&tx_hash) {
+                continue;
+            }
+            received += amount;
+            if let Some(&i) = rows.get(&(tx_hash, height)) {
+                let h = &mut self.history[i];
+                h.amount = h.amount.saturating_add(amount);
+                if h.subaddress != subaddress {
+                    h.subaddress = None;
+                }
+                continue;
+            }
+            rows.insert((tx_hash, height), self.history.len());
             self.history.push(HistoryEntry {
                 kind: EntryKind::In,
                 height,
@@ -1314,8 +1385,9 @@ impl OpenWallet {
                 hex: None,
                 note: None,
             });
+            counted += 1;
         }
-        received
+        (received, counted)
     }
 
     /// Complete a send this wallet broadcast but has not seen mined.
@@ -1339,33 +1411,72 @@ impl OpenWallet {
     }
 
     /// Mark our outputs spent by key image (detects spends incl. restores).
-    pub fn mark_spent_images(&mut self, images: &[[u8; 32]], height: u64, time: u64) -> Vec<u64> {
-        let mut newly = vec![];
+    ///
+    /// One transaction is one row: a spend that draws on two of our
+    /// outputs is not two transfers. The row carries the *spending*
+    /// transaction's hash, so its date and figures are the transaction it
+    /// names — the funding hash made a send look like the payment that
+    /// paid for it. `change` is what that transaction returned to this
+    /// wallet and `fee` what it paid the network; neither left as a
+    /// payment, so neither is part of the amount. Keeping the fee for the
+    /// row also makes a scanned spend agree with one recorded at
+    /// broadcast: recipients in `amount`, fee in `fee`.
+    pub fn mark_spent_images(
+        &mut self,
+        images: &[[u8; 32]],
+        height: u64,
+        time: u64,
+        tx_hash: [u8; 32],
+        change: u64,
+        fee: u64,
+    ) -> u64 {
+        // The row exists already — normally a send recorded at broadcast
+        // that has just been mined — so the scan has nothing to add. But
+        // an input can also have been marked spent by a pending send that
+        // was later dropped, and the transaction that really spent it
+        // still deserves a row.
+        if self
+            .history
+            .iter()
+            .any(|h| h.kind == EntryKind::Out && h.tx_hash == tx_hash)
+        {
+            return 0;
+        }
+        let mut spent = 0u64;
+        let mut tags = vec![];
         for img in images {
             if let Some(&idx) = self.key_images.get(img) {
                 if !self.outputs[idx].spent {
                     self.outputs[idx].spent = true;
-                    newly.push(self.outputs[idx].amount);
-                    let tx_hash = self.outputs[idx].output.transaction();
-                    self.history.push(HistoryEntry {
-                        kind: EntryKind::Out,
-                        height,
-                        amount: self.outputs[idx].amount,
-                        tx_hash,
-                        label: "spent".to_string(),
-                        subaddress: self.outputs[idx]
-                            .output
-                            .subaddress()
-                            .map(|i| (i.account(), i.address())),
-                        time,
-                        fee: None,
-                        hex: None,
-                        note: None,
-                    });
                 }
+                spent = spent.saturating_add(self.outputs[idx].amount);
+                tags.push(self.outputs[idx].subaddress_tag());
             }
         }
-        newly
+        let Some(first) = tags.first().copied() else {
+            return 0;
+        };
+        // A spend from several subaddresses has no single source, so the
+        // row falls back to `main` rather than naming one of them.
+        let subaddress = if tags.iter().all(|t| *t == first) {
+            first
+        } else {
+            None
+        };
+        let amount = spent.saturating_sub(change).saturating_sub(fee);
+        self.history.push(HistoryEntry {
+            kind: EntryKind::Out,
+            height,
+            amount,
+            tx_hash,
+            label: "spent".to_string(),
+            subaddress,
+            time,
+            fee: Some(fee),
+            hex: None,
+            note: None,
+        });
+        amount
     }
 
     /// Attach a note to a transaction, by hex hash. An empty (or blank)
@@ -1398,6 +1509,522 @@ impl OpenWallet {
 /// Block times dated per pass: enough to chip away at an old history
 /// without turning one sync into a chain of hundreds of fetches.
 pub const TIME_BACKFILL_MAX: usize = 16;
+
+impl OpenWallet {
+    /// Outgoing rows written before fees were kept carry the fee inside
+    /// `amount`. Only the chain can say how much of that was the fee, so
+    /// this names the transactions still to ask about, deduplicated and
+    /// `max` at a time.
+    pub fn outgoing_needing_fee(&self, max: usize) -> Vec<[u8; 32]> {
+        let mut hashes: Vec<[u8; 32]> = self
+            .history
+            .iter()
+            .filter(|h| h.kind == EntryKind::Out && h.fee.is_none() && h.height > 0)
+            .map(|h| h.tx_hash)
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes.truncate(max);
+        hashes
+    }
+
+    /// Split a fee out of an old outgoing amount.
+    ///
+    /// Those rows recorded `inputs - change`, which is the recipients
+    /// plus the fee; the corrected figure is what a send records at
+    /// broadcast. Entries already carrying a fee are left alone, so this
+    /// is safe to run again after an interrupted repair.
+    pub fn apply_fees(&mut self, fees: &[([u8; 32], u64)]) -> usize {
+        let mut changed = 0;
+        for entry in self
+            .history
+            .iter_mut()
+            .filter(|h| h.kind == EntryKind::Out && h.fee.is_none() && h.height > 0)
+        {
+            if let Some(&(_, fee)) = fees.iter().find(|(hash, _)| *hash == entry.tx_hash) {
+                // A pre-RingCT transaction has no fee field; it also cannot
+                // spend this wallet's CLSAG outputs, so leave the row as it is.
+                if fee == 0 {
+                    continue;
+                }
+                entry.amount = entry.amount.saturating_sub(fee);
+                entry.fee = Some(fee);
+                changed += 1;
+            }
+        }
+        changed
+    }
+}
+
+/// Outgoing rows repaired per pass, like [`TIME_BACKFILL_MAX`]: enough to
+/// make progress on an old file without a sync spent entirely on fetches.
+pub const FEE_BACKFILL_MAX: usize = 64;
+
+/// Ask the daemon what each transaction paid in fees.
+///
+/// Pruned transactions are enough — the fee lives in the RingCT base — and
+/// the hashes are the wallet's own, so this is one small batch rather than
+/// a block download.
+pub async fn fetch_fees(
+    daemon: &Daemon,
+    hashes: &[[u8; 32]],
+) -> Result<Vec<([u8; 32], u64)>, String> {
+    if hashes.is_empty() {
+        return Ok(vec![]);
+    }
+    // The validated interface checks each transaction hashes to what was
+    // asked for, which matters before an amount is changed on its word.
+    let txs = ProvidesTransactions::pruned_transactions(daemon, hashes)
+        .await
+        .map_err(|e| format!("transaction fees: {e}"))?;
+    let mut fees = Vec::with_capacity(txs.len());
+    for (hash, tx) in hashes.iter().zip(txs) {
+        let fee = match tx {
+            Transaction::V2 {
+                proofs: Some(proofs),
+                ..
+            } => proofs.base.fee,
+            _ => 0,
+        };
+        if fee > 0 {
+            fees.push((*hash, fee));
+        }
+    }
+    Ok(fees)
+}
+
+/// Split fees out of outgoing history rows recorded before fees were kept.
+///
+/// One batch of `max` transactions per call, best-effort: a repair must not
+/// hold up a sync that otherwise works.
+pub async fn backfill_fees(
+    daemon: &Daemon,
+    wallet: &mut OpenWallet,
+    max: usize,
+) -> Result<usize, String> {
+    let hashes = wallet.outgoing_needing_fee(max);
+    if hashes.is_empty() {
+        return Ok(0);
+    }
+    let fees = fetch_fees(daemon, &hashes).await?;
+    Ok(wallet.apply_fees(&fees))
+}
+
+/// A transaction as the outgoing-history repair needs it: the transaction
+/// hash that should name the row, what it spent, and what it paid.
+#[derive(Clone, Debug)]
+pub struct BlockSpend {
+    pub hash: [u8; 32],
+    pub fee: u64,
+    pub images: Vec<[u8; 32]>,
+}
+
+/// Did this wallet have an output from `hash` before `height`?
+///
+/// That is the signature of a row written by an old build: it named the
+/// transaction that funded a spent output, not the transaction that spent
+/// it. A real spending transaction's own change appears in the spending
+/// block, never earlier, so it cannot be mistaken for this.
+fn funded_before(
+    mut funding: impl Iterator<Item = ([u8; 32], u64)>,
+    hash: [u8; 32],
+    height: u64,
+) -> bool {
+    funding.any(|(funded, seen)| funded == hash && seen < height)
+}
+
+impl OpenWallet {
+    /// Heights holding outgoing rows from an old build, one row per spent
+    /// input, named after the funding transaction. The funding output is
+    /// local evidence: it predates the block the row calls its own.
+    pub fn outgoing_repair_heights(&self, max: usize) -> Vec<u64> {
+        let mut heights: Vec<u64> = self
+            .history
+            .iter()
+            .filter(|h| h.kind == EntryKind::Out && h.height > 0)
+            .filter(|h| {
+                funded_before(
+                    self.outputs
+                        .iter()
+                        .map(|o| (o.output.transaction(), o.seen_height)),
+                    h.tx_hash,
+                    h.height,
+                )
+            })
+            .map(|h| h.height)
+            .collect();
+        heights.sort_unstable();
+        heights.dedup();
+        heights.truncate(max);
+        heights
+    }
+
+    /// Rewrite old outgoing rows from the transactions that actually spent
+    /// the coins. Each block is asked for once; rows that cannot be matched
+    /// are left alone so a node that lacks the block cannot lose history.
+    pub fn apply_outgoing_repairs(&mut self, blocks: &[(u64, Vec<BlockSpend>)]) -> usize {
+        // Snapshot the ownership facts before history is borrowed mutably:
+        // each key image says which of our outputs it spends and what that
+        // output was funded by.
+        let mut by_image: HashMap<[u8; 32], (u64, [u8; 32])> = HashMap::new();
+        let mut change: HashMap<[u8; 32], u64> = HashMap::new();
+        let mut funding: HashMap<[u8; 32], u64> = HashMap::new();
+        for o in &self.outputs {
+            let funded_by = o.output.transaction();
+            by_image.insert(o.key_image, (o.amount, funded_by));
+            *change.entry(funded_by).or_default() += o.amount;
+            let seen = funding.entry(funded_by).or_insert(o.seen_height);
+            *seen = (*seen).min(o.seen_height);
+        }
+        let mut changed = 0;
+        for (height, spends) in blocks {
+            for entry in self
+                .history
+                .iter_mut()
+                .filter(|h| h.kind == EntryKind::Out && h.height == *height)
+            {
+                let old_hash = entry.tx_hash;
+                if !funding
+                    .get(&old_hash)
+                    .is_some_and(|seen| *seen < entry.height)
+                {
+                    continue;
+                }
+                let Some(tx) = spends.iter().find(|tx| {
+                    tx.images
+                        .iter()
+                        .any(|img| by_image.get(img).is_some_and(|(_, by)| *by == old_hash))
+                }) else {
+                    continue;
+                };
+                let spent: u64 = tx
+                    .images
+                    .iter()
+                    .filter_map(|img| by_image.get(img).map(|(amount, _)| *amount))
+                    .sum();
+                let back = change.get(&tx.hash).copied().unwrap_or(0);
+                let amount = spent.saturating_sub(back).saturating_sub(tx.fee);
+                entry.tx_hash = tx.hash;
+                entry.amount = amount;
+                entry.fee = Some(tx.fee);
+                entry.label = "spent".to_string();
+                changed += 1;
+            }
+        }
+        changed + self.dedupe_outgoing()
+    }
+
+    /// One transaction is one payment: old per-input rows for the same
+    /// spend collapse to one now that they carry the same hash.
+    fn dedupe_outgoing(&mut self) -> usize {
+        let before = self.history.len();
+        let mut seen = HashSet::new();
+        self.history
+            .retain(|h| h.kind != EntryKind::Out || h.height == 0 || seen.insert(h.tx_hash));
+        before - self.history.len()
+    }
+}
+
+/// Outgoing rows repaired per pass. Each one needs its block, so this is
+/// smaller than the fee batch; a handful of old rows is the common case.
+pub const OUTGOING_REPAIR_MAX: usize = 8;
+
+/// Fetch the transactions of one block, with the key images they spend.
+pub async fn fetch_block_spends(daemon: &Daemon, height: u64) -> Result<Vec<BlockSpend>, String> {
+    let bulk = AtomicBool::new(false);
+    let mut blocks = fetch_chunk(daemon, height, height, &bulk).await?;
+    let block = blocks
+        .pop()
+        .ok_or_else(|| format!("block {height}: empty response"))?;
+    let mut spends = Vec::with_capacity(block.transactions.len());
+    for (hash, tx) in block
+        .block
+        .transactions
+        .iter()
+        .copied()
+        .zip(block.transactions.iter())
+    {
+        let fee = match tx {
+            Transaction::V2 {
+                proofs: Some(proofs),
+                ..
+            } => proofs.base.fee,
+            _ => 0,
+        };
+        let mut images = Vec::new();
+        for input in tx.prefix().inputs.iter() {
+            if let Input::ToKey { key_image, .. } = input {
+                images.push(key_image.to_bytes());
+            }
+        }
+        spends.push(BlockSpend { hash, fee, images });
+    }
+    Ok(spends)
+}
+
+/// Rewrite outgoing rows that an old build named after their funding
+/// transaction. Best-effort, a few blocks per pass.
+pub async fn repair_outgoing_history(
+    daemon: &Daemon,
+    wallet: &mut OpenWallet,
+    max: usize,
+) -> Result<usize, String> {
+    let heights = wallet.outgoing_repair_heights(max);
+    if heights.is_empty() {
+        return Ok(0);
+    }
+    let mut blocks = Vec::with_capacity(heights.len());
+    for height in heights {
+        match fetch_block_spends(daemon, height).await {
+            Ok(spends) => blocks.push((height, spends)),
+            // Keep what was fetched: a node that fails one block must not
+            // discard the repairs already in hand.
+            Err(e) => {
+                if blocks.is_empty() {
+                    return Err(e);
+                }
+                break;
+            }
+        }
+    }
+    Ok(wallet.apply_outgoing_repairs(&blocks))
+}
+
+/// A send recorded at broadcast but not yet seen in a block.
+#[derive(Clone, Debug)]
+pub struct PendingOutgoing {
+    pub hash: [u8; 32],
+    /// When it was broadcast, in Unix seconds. Zero for rows written before
+    /// broadcast times were kept.
+    pub time: u64,
+    /// The signed transaction, so its inputs can be named without asking a
+    /// node for a transaction it has already forgotten.
+    pub hex: Option<String>,
+}
+
+/// What reconciliation decided about one pending row.
+#[derive(Clone, Debug)]
+pub enum PendingOutcome {
+    /// The chain has it after all; fill in the block and let the scan date it.
+    Mined(u64),
+    /// It is not in the chain or the pool and never will be. Inputs still
+    /// unspent on chain go back to the wallet.
+    Dropped { unlock: Vec<[u8; 32]> },
+}
+
+/// How long an unmined transaction gets to reappear before it is treated as
+/// dropped. A transaction can sit in a peer's pool out of sight, and a fee
+/// too low for the current block can still be mined later.
+const PENDING_GRACE: u64 = 24 * 60 * 60;
+
+/// Rows written before broadcast times were kept are given the benefit of
+/// the doubt in the same way an old transaction is: they are old enough.
+fn pending_is_ripe(time: u64, now: u64) -> bool {
+    time == 0 || now.saturating_sub(time) >= PENDING_GRACE
+}
+
+/// The inputs a ripe send may give back, when it may be called dropped.
+///
+/// Only a send whose inputs are all *still unspent* can be deleted: nobody
+/// took the coins, so no payment happened. If even one input is spent — in
+/// a block or in a pool — the money did leave, whatever hash the row
+/// carries, and removing the row would erase a real payment from the
+/// history. Such a row is kept and left for the scan, a `/rescan`, or the
+/// funding-hash repair to name the transaction that spent the coins.
+fn dropped_images(images: &[[u8; 32]], status: &[u64]) -> Option<Vec<[u8; 32]>> {
+    if status.iter().any(|s| *s != 0) {
+        return None;
+    }
+    Some(images.to_vec())
+}
+
+impl OpenWallet {
+    /// Outgoing rows still waiting for a block, with the signed bytes that
+    /// say which inputs they would spend.
+    pub fn pending_outgoing(&self) -> Vec<PendingOutgoing> {
+        self.history
+            .iter()
+            .filter(|h| h.kind == EntryKind::Out && h.height == 0)
+            .map(|h| PendingOutgoing {
+                hash: h.tx_hash,
+                time: h.time,
+                hex: h.hex.clone(),
+            })
+            .collect()
+    }
+
+    /// Apply reconstructed outcomes. Returns how many rows or outputs
+    /// changed, so a caller knows whether to save.
+    pub fn settle_pending(&mut self, outcomes: &[([u8; 32], PendingOutcome)]) -> usize {
+        let mut changed = 0;
+        for (hash, outcome) in outcomes {
+            match outcome {
+                PendingOutcome::Mined(height) => {
+                    for entry in self
+                        .history
+                        .iter_mut()
+                        .filter(|h| h.kind == EntryKind::Out && h.height == 0 && h.tx_hash == *hash)
+                    {
+                        entry.height = *height;
+                        // Back to "time unknown", so the block-time repair
+                        // dates it with the block rather than the broadcast.
+                        entry.time = 0;
+                        changed += 1;
+                    }
+                }
+                PendingOutcome::Dropped { unlock } => {
+                    let before = self.history.len();
+                    self.history.retain(|h| {
+                        !(h.kind == EntryKind::Out && h.height == 0 && h.tx_hash == *hash)
+                    });
+                    changed += before - self.history.len();
+                    for image in unlock {
+                        if let Some(&idx) = self.key_images.get(image) {
+                            if self.outputs[idx].spent {
+                                self.outputs[idx].spent = false;
+                                changed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+}
+
+/// Parse the key images a signed transaction spends from its stored hex.
+fn tx_key_images(hex_str: &str) -> Result<Vec<[u8; 32]>, String> {
+    let bytes = hex::decode(hex_str.trim()).map_err(|e| format!("pending tx hex: {e}"))?;
+    let tx: Transaction =
+        Transaction::read(&mut bytes.as_slice()).map_err(|e| format!("pending tx bytes: {e}"))?;
+    let mut images = Vec::new();
+    for input in tx.prefix().inputs.iter() {
+        if let Input::ToKey { key_image, .. } = input {
+            images.push(key_image.to_bytes());
+        }
+    }
+    Ok(images)
+}
+
+/// Hashes a node currently holds in its transaction pool.
+async fn pool_hashes(daemon_url: &str) -> Result<HashSet<[u8; 32]>, String> {
+    let daemon_url = crate::tor::dial(daemon_url).await?;
+    let url = format!(
+        "{}/get_transaction_pool_hashes",
+        daemon_url.trim_end_matches('/')
+    );
+    let client = http_client()?;
+    let res: serde_json::Value = client
+        .post(&url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .map_err(|e| format!("transaction pool: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("transaction pool: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("transaction pool: {e}"))?;
+    if let Some(e) = res.get("error") {
+        return Err(format!("transaction pool: {e}"));
+    }
+    if res.get("untrusted").and_then(|v| v.as_bool()) == Some(true) {
+        return Err("transaction pool: node is in bootstrap mode".to_string());
+    }
+    let hashes = res
+        .get("tx_hashes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "transaction pool: no hashes".to_string())?;
+    Ok(hashes
+        .iter()
+        .filter_map(|h| h.as_str())
+        .filter_map(|h| hex::decode(h).ok())
+        .filter_map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .collect())
+}
+
+/// 0 = unspent, 1 = spent in a block, 2 = spent in the pool, for each
+/// key image, in order.
+async fn key_image_status(daemon_url: &str, images: &[[u8; 32]]) -> Result<Vec<u64>, String> {
+    let daemon_url = crate::tor::dial(daemon_url).await?;
+    let url = format!("{}/is_key_image_spent", daemon_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "key_images": images.iter().map(hex::encode).collect::<Vec<_>>(),
+    });
+    let client = http_client()?;
+    let res: serde_json::Value = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("key images: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("key images: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("key images: {e}"))?;
+    if let Some(e) = res.get("error") {
+        return Err(format!("key images: {e}"));
+    }
+    let status = res
+        .get("spent_status")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "key images: no status".to_string())?;
+    let status: Vec<u64> = status.iter().filter_map(|v| v.as_u64()).collect();
+    if status.len() != images.len() {
+        return Err("key images: status length mismatch".to_string());
+    }
+    Ok(status)
+}
+
+/// Decide what happened to pending sends. Network first, no wallet lock
+/// needed; the caller applies the answers with [`OpenWallet::settle_pending`].
+pub async fn check_pending_outgoing(
+    daemon_url: &str,
+    pending: &[PendingOutgoing],
+) -> Result<Vec<([u8; 32], PendingOutcome)>, String> {
+    if pending.is_empty() {
+        return Ok(vec![]);
+    }
+    let pool = pool_hashes(daemon_url).await?;
+    let now = now_unix();
+    let mut outcomes = Vec::new();
+    for tx in pending {
+        if pool.contains(&tx.hash) {
+            continue;
+        }
+        match transaction_chain_height(daemon_url, &hex::encode(tx.hash)).await {
+            Ok(Some(height)) => {
+                outcomes.push((tx.hash, PendingOutcome::Mined(height)));
+                continue;
+            }
+            // A node that could not answer must not make a transaction
+            // look dropped. Ask again on the next pass.
+            Err(_) => continue,
+            Ok(None) => {}
+        }
+        if !pending_is_ripe(tx.time, now) {
+            continue;
+        }
+        let Some(hex) = &tx.hex else {
+            continue;
+        };
+        let Ok(images) = tx_key_images(hex) else {
+            continue;
+        };
+        let Ok(status) = key_image_status(daemon_url, &images).await else {
+            continue;
+        };
+        // A spent input means the money left, and a copy in the pool means
+        // the story is not over: either way the row and its inputs stay.
+        let Some(unlock) = dropped_images(&images, &status) else {
+            continue;
+        };
+        outcomes.push((tx.hash, PendingOutcome::Dropped { unlock }));
+    }
+    Ok(outcomes)
+}
 
 /// Fill in block times for history recorded before times were kept.
 ///
@@ -1470,7 +2097,8 @@ pub struct FetchLanes {
 const LANE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 async fn open_lane(url: &str) -> Result<Daemon, String> {
-    SimpleRequestTransport::with_custom_timeout(url.to_string(), LANE_TIMEOUT)
+    let dial = crate::tor::dial(url).await?;
+    SimpleRequestTransport::with_custom_timeout(dial, LANE_TIMEOUT)
         .await
         .map_err(|e| format!("lane: {e}"))
 }
@@ -2138,27 +2766,46 @@ fn scan_block(
     block: ScannableBlock,
     height: u64,
 ) -> Result<(usize, u64), String> {
-    // Collect key images to detect our spends (miner tx only creates
-    // coins, so only non-miner transactions can spend).
-    let mut images = vec![];
-    for tx in block.transactions.iter() {
-        for input in tx.prefix().inputs.iter() {
-            if let Input::ToKey { key_image, .. } = input {
-                images.push(key_image.to_bytes());
+    // Key images per transaction, so a spend is recorded against the
+    // transaction that spent the coins, not the one that funded them.
+    // Miner transactions only create coins, so only the others can spend.
+    let images_by_tx: Vec<Vec<[u8; 32]>> = block
+        .transactions
+        .iter()
+        .map(|tx| {
+            let mut images = vec![];
+            for input in tx.prefix().inputs.iter() {
+                if let Input::ToKey { key_image, .. } = input {
+                    images.push(key_image.to_bytes());
+                }
             }
-        }
-    }
+            images
+        })
+        .collect();
+    // The fee is part of the transaction, not of the payment: a scanned
+    // spend has to report it the way a send recorded at broadcast does.
+    // Read before `scan` takes ownership of the block.
+    let fees: Vec<u64> = block
+        .transactions
+        .iter()
+        .map(|tx| match tx {
+            Transaction::V2 {
+                proofs: Some(proofs),
+                ..
+            } => proofs.base.fee,
+            // A v1 transaction predates RingCT and carries no fee field;
+            // it also cannot spend this wallet's CLSAG outputs.
+            _ => 0,
+        })
+        .collect();
     // The block header is the only place a timestamp exists: outputs and
     // transactions carry none, so this is the moment to keep it.
     let time = block.block.header.timestamp;
-    if !images.is_empty() {
-        wallet.mark_spent_images(&images, height, time);
-    }
-    // A send recorded at broadcast is pending until its block shows up.
     // The hashes come from the block itself, which is the only place they
     // are stated; the transactions are aligned with them by position.
     let hashes: Vec<[u8; 32]> = block.block.transactions.to_vec();
-    wallet.confirm_pending(&hashes, height, time);
+    // Scanning first lets a spend be netted against its own change: our
+    // outputs of the same transaction are what came back, not what left.
     let found: Vec<(WalletOutput, u64)> = wallet
         .scanner
         .scan(block)
@@ -2167,8 +2814,21 @@ fn scan_block(
         .into_iter()
         .map(|o| (o, height))
         .collect();
-    let count = found.len();
-    let received = wallet.ingest(found, time);
+    let mut change: HashMap<[u8; 32], u64> = HashMap::new();
+    for (output, _) in &found {
+        *change.entry(output.transaction()).or_default() += output.commitment().amount;
+    }
+    for (i, images) in images_by_tx.iter().enumerate() {
+        let Some(tx_hash) = hashes.get(i) else { break };
+        if !images.is_empty() {
+            let back = change.get(tx_hash).copied().unwrap_or(0);
+            let fee = fees.get(i).copied().unwrap_or(0);
+            wallet.mark_spent_images(images, height, time, *tx_hash, back, fee);
+        }
+    }
+    // A send recorded at broadcast is pending until its block shows up.
+    wallet.confirm_pending(&hashes, height, time);
+    let (received, count) = wallet.ingest(found, time);
     Ok((count, received))
 }
 
@@ -2644,7 +3304,10 @@ async fn sign_and_publish(
         tx_hash: hash,
         label,
         subaddress,
-        time: 0,
+        // The broadcast moment, not a block time. A pending row has no
+        // block to date it; this is what tells a later reconciliation
+        // how long the transaction has had to reach a block or the pool.
+        time: now_unix(),
         fee: Some(fee),
         hex: Some(hex::encode(tx.serialize())),
         note: None,
@@ -3335,13 +3998,14 @@ pub fn export_csv(wallet: &OpenWallet) -> String {
             EntryKind::Out => "out",
         };
         let fee = h.fee.map(format_xmr).unwrap_or_default();
-        let time = if h.time == 0 {
+        // A pending send has a broadcast time but no block; both columns
+        // stay blank, because `0` would read as block zero and a date
+        // would imply the transaction was mined.
+        let time = if h.time == 0 || h.height == 0 {
             String::new()
         } else {
             crate::time::rfc3339(h.time)
         };
-        // A pending send has no block, so both columns stay blank: `0`
-        // would read as block zero in a spreadsheet.
         let height = if h.height == 0 {
             String::new()
         } else {
@@ -4903,5 +5567,195 @@ mod tests {
         assert!(!words[..24].contains(&"abbey"));
         words[24] = "abbey";
         assert!(Keys::from_seed_words(&words.join(" ")).is_err());
+    }
+
+    /// Rows written before fees were kept carry the fee inside `amount`.
+    /// Once the chain says what the fee was, the repair subtracts it and
+    /// leaves rows that are already right — or not mined yet — alone.
+    #[test]
+    fn old_outgoing_amounts_lose_their_fee_once_it_is_known() {
+        let mut w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            1_000,
+        );
+        let row = |kind, height, amount, tx_hash, fee| HistoryEntry {
+            kind,
+            height,
+            amount,
+            tx_hash,
+            label: String::new(),
+            subaddress: None,
+            time: 0,
+            fee,
+            hex: None,
+            note: None,
+        };
+        w.history
+            .push(row(EntryKind::Out, 1_001, 1_000, [1; 32], None));
+        w.history
+            .push(row(EntryKind::Out, 1_002, 2_000, [2; 32], Some(5)));
+        w.history
+            .push(row(EntryKind::In, 1_003, 3_000, [3; 32], None));
+        // A pending send has no block yet, so no fee to fetch.
+        w.history.push(row(EntryKind::Out, 0, 4_000, [4; 32], None));
+
+        assert_eq!(w.outgoing_needing_fee(8), vec![[1; 32]]);
+        assert_eq!(w.apply_fees(&[([1; 32], 40)]), 1);
+        assert_eq!(w.history[0].amount, 960, "the fee is no longer an amount");
+        assert_eq!(w.history[0].fee, Some(40));
+        assert_eq!(w.history[1].amount, 2_000, "already corrected");
+        assert_eq!(w.history[2].amount, 3_000, "incoming untouched");
+        assert_eq!(w.history[3].amount, 4_000, "pending untouched");
+        assert_eq!(w.apply_fees(&[([1; 32], 40)]), 0, "repair is idempotent");
+    }
+
+    /// An old row named the transaction that funded the spent output. The
+    /// funding output must predate the row's block; a spending transaction's
+    /// own change does not, so a correct row is never mistaken for one.
+    #[test]
+    fn an_older_funding_transaction_marks_a_legacy_outgoing_row() {
+        let funded = [([1; 32], 100), ([2; 32], 150)];
+        assert!(funded_before(funded.into_iter(), [1; 32], 160));
+        assert!(
+            !funded_before(funded.into_iter(), [1; 32], 100),
+            "the funding block is not earlier"
+        );
+        assert!(
+            !funded_before(funded.into_iter(), [9; 32], 160),
+            "not one of our outputs"
+        );
+    }
+
+    /// Once two old per-input rows are rewritten to the same spending
+    /// transaction, they are one payment and must not be shown twice.
+    #[test]
+    fn duplicate_outgoing_rows_for_one_spend_collapse() {
+        let mut w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            1_000,
+        );
+        let row = |kind, height, amount, tx_hash| HistoryEntry {
+            kind,
+            height,
+            amount,
+            tx_hash,
+            label: "spent".to_string(),
+            subaddress: None,
+            time: 0,
+            fee: Some(5),
+            hex: None,
+            note: None,
+        };
+        w.history.push(row(EntryKind::Out, 1_001, 900, [7; 32]));
+        w.history.push(row(EntryKind::Out, 1_001, 900, [7; 32]));
+        w.history.push(row(EntryKind::In, 1_001, 900, [8; 32]));
+        assert_eq!(w.dedupe_outgoing(), 1);
+        assert_eq!(w.history.len(), 2);
+        assert!(matches!(w.history[1].kind, EntryKind::In), "incoming kept");
+        assert_eq!(w.dedupe_outgoing(), 0, "idempotent");
+    }
+
+    /// A transaction gets a day to reappear before it is called dropped;
+    /// rows from before broadcast times were kept are old enough already.
+    #[test]
+    fn a_pending_row_matures_before_it_can_be_dropped() {
+        let now = 1_700_000_000;
+        assert!(pending_is_ripe(0, now), "no broadcast time is old");
+        assert!(!pending_is_ripe(now - 60, now), "a minute is not a day");
+        assert!(
+            pending_is_ripe(now - PENDING_GRACE, now),
+            "the grace period is enough"
+        );
+        assert!(!pending_is_ripe(now + 60, now), "a clock skew is not age");
+    }
+
+    /// Deleting a pending send is only safe while nobody has taken its
+    /// coins: an input spent in a block (1) or in a pool (2) means the
+    /// money left, so the row has to stay.
+    #[test]
+    fn a_send_is_only_dropped_while_its_coins_are_unspent() {
+        let images = [[1; 32], [2; 32]];
+        assert_eq!(
+            dropped_images(&images, &[0, 0]),
+            Some(images.to_vec()),
+            "nothing spent: nothing paid"
+        );
+        assert_eq!(dropped_images(&images, &[0, 1]), None, "mined spend");
+        assert_eq!(dropped_images(&images, &[2, 0]), None, "pool spend");
+        assert_eq!(dropped_images(&images, &[9]), None, "unknown status");
+    }
+
+    /// A pending row is either completed with the chain's height or
+    /// removed; an incoming row with the same hash is never touched.
+    #[test]
+    fn settlement_confirms_or_removes_only_the_pending_send() {
+        let mut w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            1_000,
+        );
+        let row = |kind, height, tx_hash| HistoryEntry {
+            kind,
+            height,
+            amount: 900,
+            tx_hash,
+            label: "spent".to_string(),
+            subaddress: None,
+            time: 1_700_000_000,
+            fee: Some(5),
+            hex: None,
+            note: None,
+        };
+        w.history.push(row(EntryKind::Out, 0, [1; 32]));
+        w.history.push(row(EntryKind::Out, 0, [2; 32]));
+        w.history.push(row(EntryKind::In, 1_000, [1; 32]));
+
+        assert_eq!(
+            w.settle_pending(&[([1; 32], PendingOutcome::Mined(1_234))]),
+            1
+        );
+        assert_eq!(w.history[0].height, 1_234);
+        assert_eq!(w.history[0].time, 0, "the block must date it");
+        assert_eq!(w.history[2].height, 1_000, "incoming untouched");
+
+        assert_eq!(
+            w.settle_pending(&[([2; 32], PendingOutcome::Dropped { unlock: vec![] })]),
+            1
+        );
+        assert!(!w
+            .history
+            .iter()
+            .any(|h| h.kind == EntryKind::Out && h.tx_hash == [2; 32]));
+        assert_eq!(w.history.len(), 2, "the confirmed and incoming rows stay");
+    }
+
+    /// A pending send has no block: its broadcast time must not leak into
+    /// the CSV as if the transaction had been mined.
+    #[test]
+    fn csv_leaves_a_pending_sends_time_blank() {
+        let mut w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            1_000,
+        );
+        w.history.push(HistoryEntry {
+            kind: EntryKind::Out,
+            height: 0,
+            amount: 900,
+            tx_hash: [1; 32],
+            label: "sent".to_string(),
+            subaddress: None,
+            time: 1_700_000_000,
+            fee: Some(5),
+            hex: None,
+            note: None,
+        });
+        let csv = export_csv(&w);
+        let row = csv.lines().nth(1).expect("one row");
+        let fields: Vec<&str> = row.split(',').collect();
+        assert_eq!(fields[3], "", "no height");
+        assert_eq!(fields[4], "", "no block time");
     }
 }

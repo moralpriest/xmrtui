@@ -184,14 +184,19 @@ pub async fn rate(currency: &str) -> Result<f64, String> {
     let url = format!(
         "https://api.coingecko.com/api/v3/simple/price?ids=monero&vs_currencies={currency}"
     );
-    let client = reqwest::Client::builder()
-        // CoinGecko answers 403 to a request that carries no User-Agent,
-        // and reqwest sends none by default. Without this the poll fails
-        // silently on every round, which looks exactly like a dead API.
-        .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("price client: {e}"))?;
+    // A price poll reveals what the wallet is looking at; with Tor on it
+    // takes the same route as the daemon (and fails closed in `only`).
+    let client = crate::tor::proxy_builder(
+        reqwest::Client::builder()
+            // CoinGecko answers 403 to a request that carries no
+            // User-Agent, and reqwest sends none by default. Without this
+            // the poll fails silently on every round, which looks exactly
+            // like a dead API.
+            .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(10)),
+    )
+    .build()
+    .map_err(|e| format!("price client: {e}"))?;
     let body = client
         .get(&url)
         .send()

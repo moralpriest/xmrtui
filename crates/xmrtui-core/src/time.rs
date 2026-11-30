@@ -1,9 +1,11 @@
-//! UTC wall-clock arithmetic, without a date crate.
+//! Wall-clock arithmetic, without a date crate.
 //!
-//! Block times are Unix seconds and the chain agreed on them, so every
-//! screen and every export reads them in UTC. A timezone database would
-//! be the wrong tool: it would make the same transaction print two
-//! different times depending on where the terminal runs.
+//! Block times are Unix seconds. Screens print them in the computer's
+//! local timezone, because that is the clock the person reading them
+//! keeps; exports stay in UTC so a spreadsheet and a block explorer
+//! agree. The calendar itself is one implementation: [`local_parts`]
+//! only asks the OS for the offset and hands the shifted seconds to
+//! [`utc_parts`].
 
 /// Unix seconds as `(year, month, day, hour, minute)` in UTC.
 ///
@@ -29,6 +31,37 @@ pub fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
         (rem / 3600) as u32,
         ((rem % 3600) / 60) as u32,
     )
+}
+
+/// Unix seconds as `(year, month, day, hour, minute)` in the computer's
+/// local timezone.
+///
+/// The OS supplies the offset in force at `secs`, so DST is whatever the
+/// machine's timezone says rather than a guess. A platform without
+/// `localtime_r` falls back to zero offset, i.e. UTC.
+pub fn local_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    let local = (secs as i64).saturating_add(local_offset(secs)).max(0) as u64;
+    utc_parts(local)
+}
+
+/// Seconds east of UTC in force at `secs`, as the OS reports them.
+#[cfg(unix)]
+fn local_offset(secs: u64) -> i64 {
+    let t = secs.min(i64::MAX as u64) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` fills a caller-owned `tm`; nothing else reads
+    // or writes it, and it is the reentrant form of `localtime`.
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if ok {
+        tm.tm_gmtoff as i64
+    } else {
+        0
+    }
+}
+
+#[cfg(not(unix))]
+fn local_offset(_secs: u64) -> i64 {
+    0
 }
 
 /// RFC 3339 in UTC: `2023-11-14T22:13:20Z`.
