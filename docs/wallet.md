@@ -633,15 +633,20 @@ scan and build.
   turned on to avoid; loopback is exempt since a local node never leaves
   the machine. Quotes and swaps take the same proxy, so `only` does not
   leak them either. Tor is not embedded: run `tor` (or Tor Browser's
-  `9150`) yourself, and a missing proxy surfaces as a connect error
-  naming it. Onion daemons are plain `http`; `https://…onion` is refused.
+  `9150`) yourself. A proxy that is not listening is reported as `tor
+  not running` in the Node pane and on the rows it broke, rather than as
+  a `connection refused` that looks like the node's fault. Onion daemons
+  are plain `http`; `https://…onion` is refused.
   The Node pane always shows the mode in force and the SOCKS endpoint,
   and an onion connection is labelled `via tor` there and in the balance
   header.
 - **Node health**: `r` in the Node pane asks every listed node for its
   height, all at once, and fills a `probe` column with the time it took
   and the height it reported (`842ms · 3,817,846`); a refusal or timeout
-  is shown in the row instead of a number. Probe results are keyed by
+  is shown in the row instead of a number. An onion row waits longer
+  (30s, against 8s for clearnet) because the first dial after Tor starts
+  has to build a circuit and a cold one can take 16s or more. Probe
+  results are keyed by
   URL, so switching network leaves stale answers unused rather than
   pairing them with the wrong host. It works while locked too — picking
   a fast node is a reason to open the picker before a wallet exists.

@@ -4445,14 +4445,32 @@ impl App {
                 form.dim("balance provisional — older history still scanning");
             }
         }
-        form.dim(&match self.tor {
-            tor::Mode::Off => "tor off — .onion nodes need /set tor on".to_string(),
-            tor::Mode::On => format!("tor on · socks {}", tor::socks_addr()),
-            tor::Mode::Only => format!(
-                "tor only · socks {} · clearnet daemons refused",
-                tor::socks_addr()
-            ),
-        });
+        // A proxy that is not listening is local, so the daemon error is
+        // a plain refuse and every onion row looks just as dead. Say which
+        // piece is missing here, with the address it was looked for on;
+        // the signal is the shortened dial error already on screen.
+        let tor_down = self.tor != tor::Mode::Off
+            && (self.daemon.error == tor::NOT_RUNNING
+                || self.node_health.iter().any(|h| h.error == tor::NOT_RUNNING));
+        if tor_down {
+            form.raw(
+                &format!(
+                    "{} — nothing listening on socks {}",
+                    tor::NOT_RUNNING,
+                    tor::socks_addr()
+                ),
+                theme::err(),
+            );
+        } else {
+            form.dim(&match self.tor {
+                tor::Mode::Off => "tor off — .onion nodes need /set tor on".to_string(),
+                tor::Mode::On => format!("tor on · socks {}", tor::socks_addr()),
+                tor::Mode::Only => format!(
+                    "tor only · socks {} · clearnet daemons refused",
+                    tor::socks_addr()
+                ),
+            });
+        }
         form.dim(if self.node_testing {
             "testing every listed node…"
         } else {

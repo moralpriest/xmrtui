@@ -291,6 +291,50 @@ fn node_pane_says_how_daemons_are_reached() {
 }
 
 #[test]
+fn node_pane_blames_tor_when_the_proxy_is_missing() {
+    use xmrtui_core::tor::{Mode, NOT_RUNNING};
+    let mut app = unlocked();
+    app.set_pane(Pane::Node);
+    app.tor = Mode::On;
+    // A dead proxy refuses the local connection, which on its own reads
+    // as the daemon being offline. The pane should name Tor instead.
+    app.daemon.error = NOT_RUNNING.to_string();
+    let out = draw(&app, 120, 40);
+    assert!(
+        out.contains("tor not running — nothing listening on socks"),
+        "proxy blamed:\n{out}"
+    );
+    assert!(
+        !out.contains("tor on · socks"),
+        "mode line replaced:\n{out}"
+    );
+
+    // Once the error is gone the ordinary mode line comes back.
+    app.daemon.error.clear();
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("tor on · socks"), "mode line returns:\n{out}");
+    assert!(!out.contains(NOT_RUNNING), "no stale hint:\n{out}");
+
+    // A failed re-test carries the same signal on its onion rows.
+    let onion = xmrtui_core::nodes::for_network_idx(app.network_idx)
+        .iter()
+        .find(|r| r.onion())
+        .expect("an onion row")
+        .url();
+    app.node_health = vec![crate::tui::NodeHealth {
+        url: onion,
+        ms: 0,
+        height: 0,
+        error: NOT_RUNNING.to_string(),
+    }];
+    let out = draw(&app, 120, 40);
+    assert!(
+        out.contains("tor not running — nothing listening on socks"),
+        "hint from a probe:\n{out}"
+    );
+}
+
+#[test]
 fn title_names_the_connection_state() {
     use crate::daemon::ConnStatus;
     // No URL, no tip: nothing dialled yet.

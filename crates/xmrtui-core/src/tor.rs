@@ -39,6 +39,17 @@ pub const SOCKS_ENV: &str = "XMRTUI_TOR_SOCKS";
 /// How long a SOCKS handshake may take before the daemon dial is failed.
 const SOCKS_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a failed proxy dial is shortened to on screen. It is a constant
+/// so the Node pane can recognise the failure and explain the fix, rather
+/// than matching prose that a reword would silently break.
+pub const NOT_RUNNING: &str = "tor not running";
+
+/// Whether a dial error means the SOCKS proxy was not there at all, as
+/// opposed to the onion itself refusing the connection.
+pub fn proxy_missing(error: &str) -> bool {
+    error.contains("is tor running?")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Mode {
     /// Never use Tor; a `.onion` daemon is refused.
@@ -446,6 +457,11 @@ mod tests {
         .await
         .expect_err("no proxy");
         assert!(err.contains("is tor running?"), "{err}");
+        // The UI keys its "tor not running" hint off this, not the prose.
+        assert!(proxy_missing(&err), "{err}");
+        // An onion that answered with a refuse through a live proxy is a
+        // different failure and must not be blamed on Tor.
+        assert!(!proxy_missing("socks: connection refused"));
     }
 
     /// The shape of Tor's SOCKS listener: no-auth greeting, CONNECT by

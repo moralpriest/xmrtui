@@ -65,11 +65,16 @@ const TIP_POLL: Duration = Duration::from_secs(30);
 /// is measured against.
 const TIP_WAIT: Duration = Duration::from_secs(20);
 
-/// One node gets this long to answer the re-test. A dead onion takes the
-/// full timeout through Tor, and fourteen of those serially would make
-/// `r` feel broken; the probes run concurrently, so the wait is this and
-/// not this times the list.
+/// One clearnet node gets this long to answer the re-test. A dead node
+/// takes the full timeout, and fourteen of those serially would make `r`
+/// feel broken; the probes run concurrently, so the wait is this and not
+/// this times the list. Onions get `ONION_PROBE_WAIT` instead.
 const NODE_PROBE_WAIT: Duration = Duration::from_secs(8);
+
+/// An onion gets longer than a clearnet node: the first dial after Tor
+/// starts has to build a circuit, which has been measured at 16s cold.
+/// Eight seconds would report a healthy node as `timed out`.
+const ONION_PROBE_WAIT: Duration = Duration::from_secs(30);
 
 pub struct Shared {
     pub wallet: Option<Arc<tokio::sync::Mutex<OpenWallet>>>,
@@ -1400,9 +1405,14 @@ fn nodes_test(ctx: &Ctx, app: &App) {
 /// a connection and then says nothing is not fast.
 async fn probe_node(url: String) -> tui::NodeHealth {
     let started = Instant::now();
+    let wait = if tor::is_onion(&url) {
+        ONION_PROBE_WAIT
+    } else {
+        NODE_PROBE_WAIT
+    };
     let ask = async {
         let dial = tor::dial(&url).await?;
-        let daemon = SimpleRequestTransport::with_custom_timeout(dial, NODE_PROBE_WAIT)
+        let daemon = SimpleRequestTransport::with_custom_timeout(dial, wait)
             .await
             .map_err(|e| e.to_string())?;
         use monero_wallet::interface::ProvidesBlockchainMeta;
@@ -1411,7 +1421,7 @@ async fn probe_node(url: String) -> tui::NodeHealth {
             .await
             .map_err(|e| e.to_string())
     };
-    match tokio::time::timeout(NODE_PROBE_WAIT, ask).await {
+    match tokio::time::timeout(wait, ask).await {
         Ok(Ok(height)) => tui::NodeHealth {
             url,
             ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
@@ -2601,6 +2611,11 @@ fn lock_wallet(ctx: &Ctx, app: &mut App) {
 fn short_error(e: &str) -> String {
     let e = e.split("message:").next().unwrap_or(e);
     let e = e.trim().trim_end_matches(['.', ',']);
+    // Checked before "refused": a proxy that is not listening also refuses
+    // the local connection, and "connection refused" hides the real fix.
+    if tor::proxy_missing(e) {
+        return tor::NOT_RUNNING.to_string();
+    }
     if e.contains("refused") {
         return "connection refused".to_string();
     }
