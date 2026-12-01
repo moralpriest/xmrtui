@@ -1224,14 +1224,20 @@ fn copy_key(ctx: &Ctx, app: &App) {
             // Repeat both ends of an address after a copy: a clipboard
             // that quietly swapped it still has to match what is on
             // screen, and this is the line that catches the swap.
-            match address_fingerprint(&t) {
-                Some(fp) => toast(ctx, format!("copied · {fp}")),
-                // A payment link is not an address, so it gets its own
-                // line rather than a fingerprint of the wrong thing.
-                None if t.starts_with("monero:") => {
-                    toast(ctx, "copied payment link with the amount (OSC52)")
+            // A payment link is fingerprinted on its address, not on the
+            // whole URI: the ends of `monero:…?tx_amount=` say nothing
+            // about whether the right address went to the clipboard.
+            if let Some(rest) = t.strip_prefix("monero:") {
+                let addr = rest.split('?').next().unwrap_or(rest);
+                match address_fingerprint(addr) {
+                    Some(fp) => toast(ctx, format!("copied link · {fp}")),
+                    None => toast(ctx, "copied payment link (OSC52)"),
                 }
-                None => toast(ctx, "copied (OSC52)"),
+            } else {
+                match address_fingerprint(&t) {
+                    Some(fp) => toast(ctx, format!("copied · {fp}")),
+                    None => toast(ctx, "copied (OSC52)"),
+                }
             }
         }
         _ => toast_err(ctx, "nothing to copy here"),

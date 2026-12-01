@@ -549,13 +549,21 @@ fn receive_pane_can_ask_for_an_amount() {
         "a bare address is still a payload"
     );
 
+    // A real address is 95 characters, which is what sizes the request
+    // QR: the short fixture would not prove the real payload fits.
+    app.view.known = 1;
+    app.view.issued = 1;
+    app.receive_index = Some(1);
+    app.view.receive_address =
+        "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY"
+            .to_string();
     app.recv_amount = Some(250_000_000_000);
     let link = app.receive_request().expect("a link");
     assert!(
         link.ends_with("tx_amount=0.25"),
         "the amount rides in the URI: {link}"
     );
-    let out = draw(&app, 100, 40);
+    let out = draw(&app, 120, 40);
     assert!(out.contains("request"), "the pane names it:\n{out}");
     assert!(out.contains("0.25 XMR"), "and the amount:\n{out}");
     assert!(

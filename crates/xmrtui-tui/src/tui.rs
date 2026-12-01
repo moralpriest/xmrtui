@@ -3973,11 +3973,29 @@ impl App {
         } else {
             &self.view.receive_address
         };
-        let (text_rect, qr_rect) = if area.width >= 76 {
+        // Encode before laying out: the payload's length picks the QR
+        // version, and a request link is ~30 bytes more than an address,
+        // which is one version wider. A fixed column silently dropped the
+        // code the moment it outgrew it, so the column is the code's own
+        // width (quiet zone included) instead.
+        // The request link when there is one: it still starts with the
+        // address, so a scanner that ignores the suffix pays the right
+        // place.
+        let request = self.receive_request();
+        let payload = request.as_deref().unwrap_or(addr);
+        let rows = if self.stealth { None } else { qr_rows(payload) };
+        let qr_cols = rows
+            .as_ref()
+            .map(|r| qr_width(r))
+            .filter(|w| *w > 0)
+            .unwrap_or(48);
+        // The card's two border columns are on top of the code's width.
+        let card_cols = qr_cols + 2;
+        let (text_rect, qr_rect) = if area.width >= 28 + card_cols {
             let c = Layout::horizontal([
                 Constraint::Min(0),
                 Constraint::Length(2),
-                Constraint::Length(48),
+                Constraint::Length(card_cols),
             ])
             .split(area);
             (c[0], Some(c[2]))
@@ -4008,7 +4026,6 @@ impl App {
         // number in instead of being told it separately. It is a request
         // and not a holding, so it is never saved and the amount is
         // masked under stealth with everything else.
-        let request = self.receive_request();
         if let Some(amount) = self.recv_amount.filter(|p| *p > 0) {
             form.kv("request", &format!("{} XMR", self.xmr(amount)), theme::ok());
         }
@@ -4080,45 +4097,36 @@ impl App {
             if self.stealth {
                 f.render_widget(Paragraph::new(Line::styled("hidden", theme::muted())), qa);
             } else {
-                // The request link when there is one: it still starts
-                // with the address, so a scanner that ignores the suffix
-                // pays the right place.
-                self.draw_qr(f, request.as_deref().unwrap_or(addr), qa);
+                match &rows {
+                    // Half a code is worse than none: a clipped QR still
+                    // looks like one and cannot be scanned.
+                    Some(rows) if rows.len() > qa.height as usize => {
+                        f.render_widget(
+                            Paragraph::new(Line::styled(
+                                "taller terminal for the QR",
+                                theme::muted(),
+                            )),
+                            qa,
+                        );
+                    }
+                    Some(rows) => self.draw_qr(f, rows, qa),
+                    None => {}
+                }
             }
         }
         None
     }
 
-    /// A display QR: low error correction, because the address is printed
-    /// next to it in full and scanners only have to read it once. It buys
-    /// the rows and columns a 24-row terminal doesn't have.
-    fn draw_qr(&self, f: &mut Frame, payload: &str, area: Rect) {
-        if area.height == 0 || payload.is_empty() {
+    fn draw_qr(&self, f: &mut Frame, rows: &[String], area: Rect) {
+        if area.height == 0 {
             return;
         }
-        let Ok(code) =
-            qrcode::QrCode::with_error_correction_level(payload.as_bytes(), qrcode::EcLevel::L)
-        else {
-            return;
-        };
-        let qr = code
-            .render::<qrcode::render::unicode::Dense1x2>()
-            .dark_color(qrcode::render::unicode::Dense1x2::Dark)
-            .light_color(qrcode::render::unicode::Dense1x2::Light)
-            .build();
-        let rows: Vec<&str> = qr.lines().take(area.height as usize).collect();
-        if rows.is_empty() {
-            return;
-        }
-        let w = rows.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
-        if w > area.width {
-            return; // doesn't fit this terminal; the text is the fallback
-        }
+        let w = qr_width(rows);
         let x = area.x + area.width.saturating_sub(w) / 2;
         let y = area.y + area.height.saturating_sub(rows.len() as u16) / 2;
         for (i, l) in rows.iter().enumerate() {
             f.render_widget(
-                Paragraph::new(Line::styled((*l).to_string(), theme::text())),
+                Paragraph::new(Line::styled(l.clone(), theme::text())),
                 Rect::new(x, y + i as u16, w, 1),
             );
         }
@@ -4880,6 +4888,30 @@ fn clamp(v: i32, n: usize) -> usize {
     } else {
         (v.max(0) as usize).min(n - 1)
     }
+}
+
+/// A display QR: low error correction, because the address is printed
+/// next to it in full and scanners only have to read it once. It buys the
+/// rows and columns a 24-row terminal doesn't have. The quiet zone the
+/// renderer adds is kept: it is what a camera uses to find the code, and
+/// the card's border is not a substitute for it.
+fn qr_rows(payload: &str) -> Option<Vec<String>> {
+    if payload.is_empty() {
+        return None;
+    }
+    let code =
+        qrcode::QrCode::with_error_correction_level(payload.as_bytes(), qrcode::EcLevel::L).ok()?;
+    let qr = code
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .dark_color(qrcode::render::unicode::Dense1x2::Dark)
+        .light_color(qrcode::render::unicode::Dense1x2::Light)
+        .build();
+    Some(qr.lines().map(str::to_string).collect())
+}
+
+/// The columns those rows need, quiet zone included.
+fn qr_width(rows: &[String]) -> u16 {
+    rows.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16
 }
 
 /// Every pane is one rounded card: outline, title in the top border, and
