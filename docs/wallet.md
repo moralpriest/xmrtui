@@ -335,12 +335,16 @@ and a QR code.
   payer is never handed to another, even after a restart.
 - `↑↓` / `/receive main` / `/receive <n>` walks what exists, including
   subaddresses a CLI wallet created before xmrtui ever ran.
-- `a` (or `/request [xmr]`) asks for an amount: the QR switches to
-  `monero:<address>?tx_amount=1.5`, which a payer's wallet reads as the
-  number to send. The pane adds a `request` row with the amount, and `c`
-  then copies the link instead of the bare address. A bare `/request`
-  clears it, and nothing is saved — a request is an invitation, not a
-  holding. The amount is masked under stealth like every other figure.
+- `a` (or `/request [xmr]`) opens the request card: an amount field,
+  the address it is for (`↑↓` walks the addresses), and the QR those two
+  produce, redrawn as the number is typed. Enter sets the request and
+  closes the card, esc cancels. An empty field on Enter clears it. The
+  pane then shows a `request` row, the QR carries
+  `monero:<address>?tx_amount=1.5`, and `c` copies that link instead of
+  the bare address. Nothing is saved — a request is an invitation, not a
+  holding — and the amount is masked under stealth like every other
+  figure. A window too short for the code says so in the card; `c` still
+  copies the link.
 - `c` copies the address on screen via OSC52, so it works over SSH
   without a clipboard daemon.
 - `/name [text]` names the address on screen (`r` opens the prompt), and
@@ -708,7 +712,7 @@ session only: locking clears it, because every line may name an address.
 | `/send [amount] [address]` | one payment; `/send +` for several |
 | `/sweep <address> [below <xmr>]` | empty the wallet, or its small outputs |
 | `/receive [new\|main\|N]` | show or mint an address |
-| `/request [xmr]` | amount the receive QR asks for (`a`; bare clears) |
+| `/request [xmr]` | request card: amount + address + QR (`a`; empty clears) |
 | `/swap` | instant exchange |
 | `/connect [label\|url\|local]` | pick a daemon (alias `/node`) |
 | `/network [mainnet\|stagenet\|testnet]` | show or switch network |

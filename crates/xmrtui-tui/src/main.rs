@@ -879,6 +879,21 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // The request card is a modal too: the amount is a buffer, so no
+    // shortcut may fire while it is open. ↑↓ picks the address the ask is
+    // for, which is the other input the card has.
+    if app.request_card.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_request_card(),
+            KeyCode::Enter => submit_request(ctx, app),
+            KeyCode::Up => app.step_receive(-1),
+            KeyCode::Down => app.step_receive(1),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        }
+        return false;
+    }
     // The address book is a modal list: arrows walk it, Enter uses the
     // highlighted contact, esc closes it.
     if app.contact_picker.is_some() {
@@ -1003,13 +1018,10 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             name_subaddress_prompt(ctx, app);
             false
         }
-        // `a` asks for an amount on the receive pane. Typed into the
-        // prompt rather than a field: the address stays whole on screen
-        // and the number goes through the same parser a send does.
+        // `a` asks for an amount on the receive pane: a card with the
+        // number, the address, and the QR it would produce.
         KeyCode::Char('a') if idle(app) && app.pane == Pane::Receive => {
-            app.focus = None;
-            app.prompt = "/request ".to_string();
-            app.menu_sel = 0;
+            app.open_request_card(None);
             false
         }
         // The two display toggles get a key each. They change what the
@@ -1761,7 +1773,9 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             },
             None => app.set_pane(Pane::Receive),
         },
-        cmd::Parsed::Request { amount } => request_amount_cmd(ctx, app, amount.as_deref()),
+        // `/request` and `a` are one surface: the argument only prefills
+        // the card, so there is no way to set an amount nobody looked at.
+        cmd::Parsed::Request { amount } => app.open_request_card(amount.as_deref()),
         cmd::Parsed::Swap => {
             app.set_pane(Pane::Swap);
             app.focus = Some(tui::Focus::SwAmount);
@@ -3976,26 +3990,32 @@ fn note_selected(ctx: &Ctx, app: &App, text: &str) {
     }
 }
 
-/// `/request [xmr]`: put an amount in the receive pane's payment link.
+/// Enter in the request card: the typed amount becomes the pane's
+/// request, or clears it when the field is empty (which is the undo).
 ///
-/// The amount is parsed by the same helper a send uses, so `0,5` and an
-/// overflow are refused here rather than becoming a QR nobody can pay.
-/// A bare `/request` clears, which is how a wrong amount is undone; the
-/// amount is not saved, because it belongs to the invitation and not to
-/// the wallet.
-fn request_amount_cmd(ctx: &Ctx, app: &mut App, amount: Option<&str>) {
-    let Some(text) = amount.map(str::trim).filter(|t| !t.is_empty()) else {
+/// The number is parsed by the same helper a send uses, so a comma and an
+/// overflow are refused here rather than becoming a QR nobody can pay,
+/// and the card stays open with the reason rather than closing on a
+/// request it did not set.
+fn submit_request(ctx: &Ctx, app: &mut App) {
+    let text = app
+        .request_card
+        .as_ref()
+        .map(|c| c.amount.trim().to_string())
+        .unwrap_or_default();
+    if text.is_empty() {
         app.recv_amount = None;
+        app.cancel_request_card();
         toast(
             ctx,
             "payment request cleared — the QR is the plain address again",
         );
         return;
-    };
-    match wallet::parse_xmr(text) {
+    }
+    match wallet::parse_xmr(&text) {
         Ok(p) if p > 0 => {
             app.recv_amount = Some(p);
-            app.set_pane(Pane::Receive);
+            app.cancel_request_card();
             toast(
                 ctx,
                 format!(
@@ -4004,8 +4024,11 @@ fn request_amount_cmd(ctx: &Ctx, app: &mut App, amount: Option<&str>) {
                 ),
             );
         }
-        Ok(_) => toast_err(ctx, "an amount above zero, or a bare /request to clear"),
-        Err(e) => toast_err(ctx, format!("amount: {e}")),
+        Ok(_) => app.note(
+            Severity::Err,
+            "an amount above zero, or an empty field to clear",
+        ),
+        Err(e) => app.note(Severity::Err, format!("amount: {e}")),
     }
 }
 

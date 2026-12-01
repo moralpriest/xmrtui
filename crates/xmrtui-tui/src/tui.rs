@@ -558,6 +558,8 @@ pub enum Focus {
     PwCurrent,
     PwNew,
     PwConfirm,
+    // /request card
+    ReqAmount,
 }
 
 /// `/themes`: a modal list where moving the highlight re-skins the whole
@@ -642,6 +644,14 @@ pub struct PasswordChange {
     pub current: Zeroizing<String>,
     pub new: Zeroizing<String>,
     pub confirm: Zeroizing<String>,
+}
+
+/// The `/request` card (and `a` on the receive pane): the amount to ask
+/// for and the address to ask it to. Text until Enter, like every other
+/// form here, so a half-typed number is never a request.
+#[derive(Default)]
+pub struct RequestCard {
+    pub amount: String,
 }
 
 /// One editable line of the batch form. Kept as text until review, so a
@@ -755,6 +765,9 @@ pub struct App {
     /// Open `/password` card, if any. Takes the whole keyboard: a
     /// password typed into a hidden pane would be a bug, not a shortcut.
     pub pw_change: Option<PasswordChange>,
+    /// The `/request` amount card, if open. Modals own the keyboard, so
+    /// this sits with the password card rather than with the pane state.
+    pub request_card: Option<RequestCard>,
     /// `~/.xmrtui/wallets` listing for the /open picker.
     pub wallet_files: Vec<String>,
     pub wallet_sel: usize,
@@ -885,6 +898,7 @@ impl App {
             contact_picker: None,
             fiat_favorites: Vec::new(),
             pw_change: None,
+            request_card: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
             rm_pending: None,
@@ -1172,6 +1186,7 @@ impl App {
         // A half-typed password change must not outlive the keys it was
         // about to re-encrypt.
         self.pw_change = None;
+        self.request_card = None;
         self.view = WalletView::default();
         self.send_confirm = None;
         self.send_prebuilt = None;
@@ -1241,6 +1256,43 @@ impl App {
         self.pw_change = None;
         self.focus = None;
         self.clear_note();
+    }
+
+    /// `/request` or `a`: the amount and the address in one card, with
+    /// the QR previewed from what has been typed so far. The amount is
+    /// prefilled from the current request (or the typed argument), so
+    /// reopening to tweak a digit is not retyping.
+    pub fn open_request_card(&mut self, amount: Option<&str>) {
+        let amount = amount
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.recv_amount
+                    .filter(|p| *p > 0)
+                    .map(wallet::format_xmr_short)
+            })
+            .unwrap_or_default();
+        // After `set_pane`, which drops the focus and any note: the
+        // card is what the keys belong to now.
+        self.set_pane(Pane::Receive);
+        self.request_card = Some(RequestCard { amount });
+        self.focus = Some(Focus::ReqAmount);
+    }
+
+    /// Close the card without changing the request on the pane.
+    pub fn cancel_request_card(&mut self) {
+        self.request_card = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// `↑↓` in the request card: which address the ask is for. Same list
+    /// as the receive pane, so the two surfaces cannot disagree.
+    pub fn step_receive(&mut self, delta: i32) {
+        let shown = self.receive_shown() as i32 + delta.signum();
+        let next = clamp(shown, self.view.known as usize + 1);
+        self.receive_index = Some(next as u32);
     }
 
     /// Open the multi-row form (`/send +`). What was typed into the
@@ -1487,6 +1539,7 @@ impl App {
             Focus::PwCurrent => return self.pw_change.as_mut().map(|p| &mut *p.current),
             Focus::PwNew => return self.pw_change.as_mut().map(|p| &mut *p.new),
             Focus::PwConfirm => return self.pw_change.as_mut().map(|p| &mut *p.confirm),
+            Focus::ReqAmount => return self.request_card.as_mut().map(|r| &mut r.amount),
             _ => {}
         }
         // In the batch form the two send fields belong to the selected
@@ -1510,7 +1563,7 @@ impl App {
             Focus::NodeUrl => &mut self.node_url,
             // Handled by the early returns above; kept exhaustive so a
             // new focus cannot silently type into the wrong buffer.
-            Focus::PwCurrent | Focus::PwNew | Focus::PwConfirm => return None,
+            Focus::PwCurrent | Focus::PwNew | Focus::PwConfirm | Focus::ReqAmount => return None,
         })
     }
 
@@ -1597,11 +1650,7 @@ impl App {
                 // Main plus every address handed out: up is older, down is
                 // newer, and there is nothing past the newest — an address
                 // nobody has been given is not worth walking to.
-                Pane::Receive => {
-                    let shown = self.receive_shown() as i32 + delta.signum();
-                    let next = clamp(shown, self.view.known as usize + 1);
-                    self.receive_index = Some(next as u32);
-                }
+                Pane::Receive => self.step_receive(delta),
                 _ => {}
             },
         }
@@ -2391,6 +2440,8 @@ impl App {
             self.draw_contact_picker(f, body);
         } else if self.pw_change.is_some() {
             cursor = self.draw_password(f, body);
+        } else if self.request_card.is_some() {
+            cursor = self.draw_request(f, body);
         } else if self.show_help {
             self.draw_help(f, body);
         } else if !self.unlocked {
@@ -3427,6 +3478,90 @@ impl App {
         cursor
     }
 
+    /// The `/request` (and `a`) card: the amount, the address it is for,
+    /// and the QR all three produce, previewed live from what has been
+    /// typed. A box rather than a command line, because the number and
+    /// the picture are the same decision.
+    fn draw_request(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(card_state) = &self.request_card else {
+            return None;
+        };
+        let amount = wallet::parse_xmr(&card_state.amount)
+            .ok()
+            .filter(|p| *p > 0);
+        // The code the Enter key would hand out, so the preview cannot
+        // disagree with the pane behind it.
+        let payload = wallet::payment_uri(&self.shown_address(), amount);
+        let rows = if self.stealth || amount.is_none() {
+            None
+        } else {
+            qr_rows(&payload)
+        };
+        let qr_cols = rows.as_ref().map(|r| qr_width(r)).unwrap_or(0);
+        // Wide enough for the code plus a readable field column; the same
+        // height as the code, so nothing is clipped to fit.
+        let w = area.width.min(qr_cols.saturating_add(42).max(52));
+        let h = area
+            .height
+            .min(rows.as_ref().map(|r| r.len() as u16).unwrap_or(9).max(13) + 2);
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, card_area, "request");
+        let (text_rect, qr_rect) = if qr_cols > 0 && inner.width >= qr_cols + 24 {
+            let c = Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(2),
+                Constraint::Length(qr_cols),
+            ])
+            .split(inner);
+            (c[0], Some(c[2]))
+        } else {
+            (inner, None)
+        };
+        let mut form = Form::new(text_rect);
+        form.kv("address", &self.receive_label(), theme::muted());
+        form.blank();
+        form.set_focus(self.focus);
+        form.field("amount", Focus::ReqAmount, &card_state.amount, false);
+        match amount {
+            Some(p) => form.dim(&format!("asks for {} XMR", wallet::format_xmr_short(p))),
+            None if card_state.amount.trim().is_empty() => form.dim("empty clears the request"),
+            None => form.dim("not an amount yet"),
+        }
+        if qr_rect.is_none() && amount.is_some() {
+            form.dim("no room for the QR in this window");
+        }
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        form.blank();
+        // Two short lines rather than one that gets clipped: the column
+        // beside the code is about 28 wide.
+        form.hint("enter sets it  ·  esc cancels");
+        form.hint("↑↓ picks the address");
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), text_rect);
+        if let Some(qa) = qr_rect {
+            if let Some(rows) = rows {
+                if rows.len() > qa.height as usize {
+                    let mut short = Form::new(qa);
+                    short.dim("no room for the QR");
+                    short.dim(&format!("{} rows, {} needed", qa.height, rows.len()));
+                    let (lines, _) = short.finish();
+                    f.render_widget(Paragraph::new(lines), qa);
+                } else {
+                    self.draw_qr(f, &rows, qa);
+                }
+            }
+        }
+        cursor
+    }
+
     /// The `/password` card. Masked like the unlock form, because the
     /// point of a password is that it is not on screen.
     fn draw_password(&self, f: &mut Frame, area: Rect) -> Option<Position> {
@@ -4099,15 +4234,20 @@ impl App {
             } else {
                 match &rows {
                     // Half a code is worse than none: a clipped QR still
-                    // looks like one and cannot be scanned.
+                    // looks like one and cannot be scanned. Say what is
+                    // missing and what still works, so a short window is
+                    // not mistaken for a broken one.
                     Some(rows) if rows.len() > qa.height as usize => {
-                        f.render_widget(
-                            Paragraph::new(Line::styled(
-                                "taller terminal for the QR",
-                                theme::muted(),
-                            )),
-                            qa,
-                        );
+                        let mut short = Form::new(qa);
+                        short.dim("no room for the QR here");
+                        short.dim(&format!("{} rows tall, {} needed", qa.height, rows.len()));
+                        short.dim(if request.is_some() {
+                            "c copies the payment link"
+                        } else {
+                            "c copies the address"
+                        });
+                        let (lines, _) = short.finish();
+                        f.render_widget(Paragraph::new(lines), qa);
                     }
                     Some(rows) => self.draw_qr(f, rows, qa),
                     None => {}

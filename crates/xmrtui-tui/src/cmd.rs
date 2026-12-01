@@ -53,7 +53,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "request",
-        desc: "ask for an amount — /request [xmr] (bare clears), QR carries it",
+        desc: "ask for an amount — /request [xmr] opens the card (a)",
         locked_ok: false,
     },
     MenuItem {

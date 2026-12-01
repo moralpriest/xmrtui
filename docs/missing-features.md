@@ -139,9 +139,10 @@ Notes:
 Notes:
 
 - ~~**Receive-with-amount**~~ — shipped: `a` on the receive pane (or
-  `/request <xmr>`) adds a `request` row and switches the QR to the
-  `monero:<address>?tx_amount=<xmr>` link other wallets scan; `c` copies
-  that link. A bare `/request` clears it, and it is never saved — the
+  `/request [xmr]`) opens a card with the amount, the address and a live
+  QR preview; Enter sets a `request` row and switches the pane's QR to
+  the `monero:<address>?tx_amount=<xmr>` link other wallets scan, which
+  `c` copies. An empty amount clears it, and it is never saved — the
   amount belongs to the invitation, not the wallet.
 - ~~**Pending sends**~~ — shipped: a send is recorded at height 0 when
   it is broadcast, the activity row says `pending` instead of a date, the

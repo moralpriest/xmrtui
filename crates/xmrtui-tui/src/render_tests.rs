@@ -587,6 +587,72 @@ fn receive_pane_can_ask_for_an_amount() {
     assert!(out.contains("c copy address"), "plain hint back:\n{out}");
 }
 
+/// `a` and `/request` open a card, not the command prompt: a field for
+/// the amount, the address it is for, and the code it would produce —
+/// updated as the number is typed, so the picture and the request cannot
+/// disagree.
+#[test]
+fn the_request_card_has_a_field_and_previews_the_code() {
+    let mut app = unlocked();
+    app.open_request_card(Some("0.25"));
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("request"), "card title:\n{out}");
+    assert!(out.contains("amount"), "the field:\n{out}");
+    assert!(out.contains("asks for 0.25 XMR"), "live value:\n{out}");
+    assert!(out.contains("enter sets it"), "the keys:\n{out}");
+    assert!(
+        out.contains("esc cancels"),
+        "the way out is not clipped:\n{out}"
+    );
+    assert!(
+        out.contains("picks the address"),
+        "the address key is not clipped:\n{out}"
+    );
+    assert!(out.contains('█'), "preview code:\n{out}");
+
+    // Typing extends the preview rather than waiting for Enter.
+    app.type_char('5');
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("asks for 0.255 XMR"), "typed:\n{out}");
+
+    // Empty is the clear, and it says so instead of drawing a code for
+    // zero.
+    app.request_card.as_mut().unwrap().amount.clear();
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("empty clears the request"), "clear:\n{out}");
+    assert!(!out.contains('█'), "no code for nothing:\n{out}");
+
+    // A half-typed amount is neither a request nor an error yet.
+    app.type_char('0');
+    app.type_char('.');
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("not an amount yet"), "half typed:\n{out}");
+}
+
+/// A short window cannot hold a request QR (it is a version-6 code at
+/// half-height, 23 rows) and half a code would be a lie. The card says so
+/// and names what still works, instead of going blank as if the picture
+/// had failed.
+#[test]
+fn a_short_window_says_why_the_qr_is_not_there() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    app.view.known = 1;
+    app.view.issued = 1;
+    app.receive_index = Some(1);
+    app.recv_amount = Some(250_000_000_000);
+    let out = draw(&app, 120, 24);
+    assert!(
+        out.contains("no room for the QR here"),
+        "explains the blank card:\n{out}"
+    );
+    assert!(
+        out.contains("c copies the payment link"),
+        "names the fallback:\n{out}"
+    );
+    assert!(!out.contains('█'), "no clipped code:\n{out}");
+}
+
 /// A name decorates the index rather than replacing it: `sub 12 gifts`
 /// still says which of the gift addresses a payment went to.
 #[test]
