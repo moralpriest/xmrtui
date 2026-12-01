@@ -309,7 +309,9 @@ clearnet stays direct; `only` additionally refuses a clearnet daemon, so
 nothing about the wallet leaves the machine outside Tor. Quotes and swaps
 use the same proxy. Tor itself is not embedded — the proxy has to be
 running. With Tor on, four verified mainnet `.onion` operators are in the
-node picker alongside the clearnet ones.
+node picker alongside the clearnet ones. `r` in the Node pane re-tests
+every listed node at once and puts its latency and height in a `probe`
+column, so a slow or stale node is visible before it is connected to.
 
 `/send +` opens the batch form: one row per recipient, `^A` adds a row,
 `^D` removes the selected one, and ↑↓ walk the rows. `/send amount

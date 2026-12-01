@@ -249,6 +249,34 @@ fn node_pane_says_how_daemons_are_reached() {
     let out = draw(&app, 100, 40);
     assert!(out.contains("tor on"), "mode shown:\n{out}");
     assert!(out.contains("socks"), "the proxy is named:\n{out}");
+    assert!(
+        out.contains("r re-tests the list"),
+        "the key is on screen:\n{out}"
+    );
+
+    // A probe answer sits on the row it was measured for, and a refused
+    // node says so instead of showing a phantom height.
+    let list = xmrtui_core::nodes::for_network_idx(app.network_idx);
+    app.node_health = vec![
+        crate::tui::NodeHealth {
+            url: list[1].url(),
+            ms: 842,
+            height: 3_817_846,
+            error: String::new(),
+        },
+        crate::tui::NodeHealth {
+            url: list[2].url(),
+            ms: 0,
+            height: 0,
+            error: "connection refused".to_string(),
+        },
+    ];
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("842ms · 3,817,846"),
+        "latency + height:\n{out}"
+    );
+    assert!(out.contains("connection refus"), "failure named:\n{out}");
 
     // A connected onion daemon says its route in the pane and the chrome.
     app.daemon.url = "http://abc.onion:18081".to_string();

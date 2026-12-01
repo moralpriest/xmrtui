@@ -638,6 +638,13 @@ scan and build.
   The Node pane always shows the mode in force and the SOCKS endpoint,
   and an onion connection is labelled `via tor` there and in the balance
   header.
+- **Node health**: `r` in the Node pane asks every listed node for its
+  height, all at once, and fills a `probe` column with the time it took
+  and the height it reported (`842ms · 3,817,846`); a refusal or timeout
+  is shown in the row instead of a number. Probe results are keyed by
+  URL, so switching network leaves stale answers unused rather than
+  pairing them with the wrong host. It works while locked too — picking
+  a fast node is a reason to open the picker before a wallet exists.
 - **Embedded node**: `--features local-node` links Cuprate in-process and
   adds a `local` target. That binary is AGPL-3.0 and needs the chain on
   disk; default builds are remote-only and MIT. Use a sidecar process if
@@ -665,6 +672,7 @@ screen, not part of that cycle.
 | `^L` | lock now |
 | `^A` / `^D` | add / remove a row in the batch send form |
 | `n` | new receive address |
+| `r` | re-test the listed nodes (Node pane) |
 | `f` | fiat quote on / off |
 | `s` | stealth: hide amounts, balances and addresses |
 | `^C` | quit (saves first) |

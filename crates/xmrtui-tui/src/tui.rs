@@ -591,6 +591,39 @@ pub struct FiatPicker {
     alpha: bool,
 }
 
+/// One row's answer from the Node pane's `r` re-test.
+#[derive(Clone, Debug)]
+pub struct NodeHealth {
+    pub url: String,
+    /// Time to the node's height. Zero when `error` explains why there is
+    /// no answer.
+    pub ms: u64,
+    pub height: u64,
+    pub error: String,
+}
+
+/// A host that fits its column. Onion names are 62 characters, so the
+/// row would otherwise cut off the `.onion` suffix that says what it is;
+/// keeping the start and the end leaves both the operator and the reason
+/// for the `tor` mark readable.
+fn host_text(host: &str) -> String {
+    const KEEP: usize = 40;
+    if host.len() <= KEEP {
+        return host.to_string();
+    }
+    format!("{}…{}", &host[..8], &host[host.len() - 24..])
+}
+
+/// `842ms` / `1.8s` — a number that fits the probe column and reads at a
+/// glance; nobody needs millisecond precision on a second-long dial.
+fn ms_text(ms: u64) -> String {
+    if ms >= 1_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
 /// `/contact`: the address book. A modal list with no search: a name is
 /// what the list is for, and a wallet usually holds a handful. It is
 /// opened by the command and by `^O` from the send and receive panes,
@@ -764,6 +797,13 @@ pub struct App {
     // node
     pub node_url: String,
     pub daemon: DaemonState,
+    /// Results of the last `r` re-test in the Node pane, keyed by URL so a
+    /// network switch simply leaves stale rows unused rather than
+    /// pairing an answer with the wrong host.
+    pub node_health: Vec<NodeHealth>,
+    /// A re-test is in flight: untested rows show a placeholder rather
+    /// than "offline".
+    pub node_testing: bool,
     /// How daemons are reached (`/set tor`). Read once at start and kept
     /// in step by the command, so the chrome does not stat a file every
     /// frame.
@@ -867,6 +907,8 @@ impl App {
             },
             node_url: String::new(),
             daemon: DaemonState::default(),
+            node_health: Vec::new(),
+            node_testing: false,
             tor: tor::mode(),
             logo: None,
             logo_sm: None,
@@ -2590,7 +2632,7 @@ impl App {
             return "↑↓ preview  enter apply  esc cancel";
         }
         if self.lock_pane == Some(Pane::Node) {
-            return "↑↓ pick  enter connect  tab custom  esc back";
+            return "↑↓ pick  enter connect  r re-test  tab custom  esc back";
         }
         if self.pw_change.is_some() {
             return "tab field  enter change  esc cancel";
@@ -2624,7 +2666,7 @@ impl App {
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap => "tab field  enter quote  ↑↓ pick  ^n new  ^r name  ^a label/address",
-            Pane::Node => "↑↓ pick  enter connect  tab custom  esc back",
+            Pane::Node => "↑↓ pick  enter connect  r re-test  tab custom  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
     }
@@ -4275,16 +4317,24 @@ impl App {
         let d = &self.daemon;
         let remotes = nodes::for_network_idx(self.network_idx);
         let inner = card(f, area, "nodes");
+        // Six rows is what the card fits at 24 lines: the field, the
+        // hairline and the four hint rows. One more and the `r` hint
+        // disappears off the bottom on exactly the terminals that need it.
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(6)]).split(inner);
         let widths = [
             Constraint::Length(15),
             Constraint::Min(10),
             Constraint::Length(12),
+            Constraint::Length(18),
         ];
         let header = Row::new(vec![
             Cell::from("node"),
             Cell::from("host"),
             Cell::from("state"),
+            // The column names its own key: the values are empty until
+            // one is pressed, and an empty column with no hint reads as
+            // a broken feature.
+            Cell::from("probe · r"),
         ])
         .style(theme::muted());
         let items: Vec<Row> = remotes
@@ -4301,10 +4351,23 @@ impl App {
                 } else {
                     ("", theme::muted())
                 };
+                // A probe is per URL, so a stored answer is only shown
+                // against the row it was measured for.
+                let probe = self.node_health.iter().find(|h| h.url == r.url());
+                let (probe_text, probe_st) = match probe {
+                    Some(h) if !h.error.is_empty() => (theme::clip(&h.error, 17), theme::err()),
+                    Some(h) => (
+                        format!("{} · {}", ms_text(h.ms), theme::num(h.height)),
+                        theme::text(),
+                    ),
+                    None if self.node_testing => ("…".to_string(), theme::muted()),
+                    None => (String::new(), theme::muted()),
+                };
                 Row::new(vec![
                     Cell::from(r.label),
-                    Cell::from(Span::styled(r.host, theme::muted())),
+                    Cell::from(Span::styled(host_text(r.host), theme::muted())),
                     Cell::from(Span::styled(state, st)),
+                    Cell::from(Span::styled(probe_text, probe_st)),
                 ])
                 .style(theme::text())
             })
@@ -4389,6 +4452,11 @@ impl App {
                 "tor only · socks {} · clearnet daemons refused",
                 tor::socks_addr()
             ),
+        });
+        form.dim(if self.node_testing {
+            "testing every listed node…"
+        } else {
+            "r re-tests the list · enter connects to the highlight"
         });
         #[cfg(feature = "local-node")]
         form.dim("or /connect local — embedded cuprate (~200GB mainnet, stagenet first)");
@@ -4718,6 +4786,7 @@ const HELP: &[(&str, &str, &str, &str)] = &[
     ),
     ("n", "new receive address", "↑↓", "switch receive address"),
     ("⌃O", "address book", "/contact", "add · rm · list"),
+    ("r", "re-test nodes", "enter", "connect to the highlight"),
     ("⌃L", "lock now", "/set lock", "idle limit, 0 = off"),
     ("/sweep", "empty the wallet", "below", "only small outputs"),
     (

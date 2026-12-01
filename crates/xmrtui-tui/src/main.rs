@@ -65,6 +65,12 @@ const TIP_POLL: Duration = Duration::from_secs(30);
 /// is measured against.
 const TIP_WAIT: Duration = Duration::from_secs(20);
 
+/// One node gets this long to answer the re-test. A dead onion takes the
+/// full timeout through Tor, and fourteen of those serially would make
+/// `r` feel broken; the probes run concurrently, so the wait is this and
+/// not this times the list.
+const NODE_PROBE_WAIT: Duration = Duration::from_secs(8);
+
 pub struct Shared {
     pub wallet: Option<Arc<tokio::sync::Mutex<OpenWallet>>>,
     pub daemon: Option<Daemon>,
@@ -117,6 +123,11 @@ pub struct Shared {
     /// The last quote, with the currency it is in and when it arrived.
     /// Kept through a failed poll so an outage dims to an age, not a gap.
     pub price: Option<price::Price>,
+    /// Results of the Node pane's re-test, replaced as one round when all
+    /// probes finish. A per-row stream would draw half a round as if it
+    /// were the answer.
+    pub node_health: Vec<tui::NodeHealth>,
+    pub node_testing: bool,
     #[cfg(feature = "local-node")]
     pub local: Option<local::LocalNode>,
 }
@@ -167,6 +178,8 @@ impl Default for Shared {
             fiat: None,
             fiat_last: None,
             price: None,
+            node_health: Vec::new(),
+            node_testing: false,
             #[cfg(feature = "local-node")]
             local: None,
         }
@@ -413,6 +426,8 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     app.daemon.status = sh.daemon_status.clone();
     app.daemon.error = sh.daemon_error.clone();
     app.daemon.stats = sh.scan_stats.clone();
+    app.node_testing = sh.node_testing;
+    app.node_health = sh.node_health.clone();
     // The embedded node is the only "local" mode, and `Shared` is what
     // actually knows whether one is running. Without the feature there
     // can never be one, so the flag simply stays false.
@@ -966,6 +981,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             issue_subaddress(ctx, app, false);
             false
         }
+        // `r` in the Node pane re-tests every listed node. It works
+        // locked too: finding a fast node is a reason to open the picker
+        // before a wallet exists.
+        KeyCode::Char('r')
+            if idle(app)
+                && (app.lock_pane == Some(Pane::Node)
+                    || (app.unlocked && app.pane == Pane::Node)) =>
+        {
+            nodes_test(ctx, app);
+            false
+        }
         // `r` names the address on screen, the same as the shelf's rename
         // key. Only on the receive pane: elsewhere `r` is a letter.
         KeyCode::Char('r') if idle(app) && app.pane == Pane::Receive => {
@@ -1321,6 +1347,90 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
     }
     connect_daemon(ctx, app, url);
     false
+}
+
+/// `r` in the Node pane: ask every listed node for its height and keep the
+/// time it took. One node's silence must not hold the rest, so the probes
+/// run together and the round is published once, whole.
+fn nodes_test(ctx: &Ctx, app: &App) {
+    // A second round would race the first one's answers into the same
+    // rows; the running round is already the answer to another press.
+    let busy = ctx.shared.lock().unwrap().node_testing;
+    if busy {
+        toast_err(ctx, "a node test is already running");
+        return;
+    }
+    let urls: Vec<String> = nodes::for_network_idx(app.network_idx)
+        .iter()
+        .map(|r| r.url())
+        .collect();
+    let total = urls.len();
+    let shared = ctx.shared.clone();
+    {
+        let mut sh = shared.lock().unwrap();
+        sh.node_testing = true;
+        sh.node_health.clear();
+        sh.say(Severity::Info, format!("testing {total} nodes…"));
+    }
+    ctx.rt.spawn(async move {
+        let mut handles = Vec::with_capacity(urls.len());
+        for (i, url) in urls.into_iter().enumerate() {
+            handles.push((i, tokio::spawn(probe_node(url))));
+        }
+        let mut results: Vec<Option<tui::NodeHealth>> = vec![None; total];
+        for (i, handle) in handles {
+            if let Ok(answer) = handle.await {
+                results[i] = Some(answer);
+            }
+        }
+        let results: Vec<tui::NodeHealth> = results.into_iter().flatten().collect();
+        let up = results.iter().filter(|h| h.error.is_empty()).count();
+        let mut sh = shared.lock().unwrap();
+        sh.node_testing = false;
+        sh.node_health = results;
+        sh.say(
+            if up == 0 { Severity::Err } else { Severity::Ok },
+            format!("{up} of {total} nodes answered — enter connects"),
+        );
+    });
+}
+
+/// Time one node's height, through the same Tor routing a connect uses.
+/// The clock stops at the answer, not at the socket: a node that accepts
+/// a connection and then says nothing is not fast.
+async fn probe_node(url: String) -> tui::NodeHealth {
+    let started = Instant::now();
+    let ask = async {
+        let dial = tor::dial(&url).await?;
+        let daemon = SimpleRequestTransport::with_custom_timeout(dial, NODE_PROBE_WAIT)
+            .await
+            .map_err(|e| e.to_string())?;
+        use monero_wallet::interface::ProvidesBlockchainMeta;
+        daemon
+            .latest_block_number()
+            .await
+            .map_err(|e| e.to_string())
+    };
+    match tokio::time::timeout(NODE_PROBE_WAIT, ask).await {
+        Ok(Ok(height)) => tui::NodeHealth {
+            url,
+            ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            height: height as u64,
+            error: String::new(),
+        },
+        Ok(Err(e)) => tui::NodeHealth {
+            url,
+            ms: 0,
+            height: 0,
+            error: short_error(&e),
+        },
+        Err(_) => tui::NodeHealth {
+            url,
+            ms: 0,
+            height: 0,
+            error: "timed out".to_string(),
+        },
+    }
 }
 
 /// Commands available before a wallet exists. Connecting is just HTTP,
@@ -2578,6 +2688,9 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
         sh.say(Severity::Info, format!("connecting {url}…"));
     }
     ctx.rt.spawn(async move {
+        // The Node pane's probe column starts with this dial: the row for
+        // the node just connected must not look untested.
+        let started = Instant::now();
         // An onion host becomes a loopback bridge here; `only` mode
         // refuses a clearnet host before a socket is opened.
         let dial = match tor::dial(&url).await {
@@ -2601,6 +2714,13 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
                             sh.set_tip(tip as u64);
                             sh.daemon_status = daemon::ConnStatus::Ready;
                             sh.daemon_error.clear();
+                            sh.node_health.retain(|h| h.url != url);
+                            sh.node_health.push(tui::NodeHealth {
+                                url: url.clone(),
+                                ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                                height: tip as u64,
+                                error: String::new(),
+                            });
                             sh.say(Severity::Ok, format!("connected, tip {tip}"));
                             sh.bump_gen()
                         };

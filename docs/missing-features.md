@@ -161,7 +161,7 @@ Notes:
 | Custom node URL | yes | yes | yes | good | — |
 | Persist the chosen node | yes | yes | yes (`~/.xmrtui/node`) | good | — |
 | Node auth (user:pass / cookie) | yes | yes | **no** | good | P2 |
-| Node latency/height before commit | no | yes | partial (`get_info` on connect) | good | P1 |
+| Node latency/height before commit | no | yes | yes (`r` re-test) | good | — |
 | Automatic node failover | no | partial | **no** | good | P2 |
 | Tor / SOCKS5 proxy | yes (`set proxy`) | yes | yes (`/set tor`) | good | — |
 | `.onion` nodes | no (needs Tor) | yes | yes (4 mainnet + typed) | good | — |
@@ -185,8 +185,11 @@ Notes:
   mainnet onion operators were checked through Tor before being added
   (`stormycloud-tor`, `unredacted-tor`, `monero.one-us`, `monero.one-eu`);
   the Node pane marks them and shows the mode and SOCKS endpoint.
-- **Node health**: `/connect` already calls `get_info`; keep the latency
-  and height, show them in the Node pane, and re-test the list on `r`.
+- ~~**Node health**~~ — shipped: `r` in the Node pane probes every
+  curated node concurrently through the same Tor routing a connect uses,
+  and a `probe` column holds each answer's latency and height (or the
+  failure). Results are keyed by URL. `/connect`'s own dial time is not
+  kept as a separate figure — the probe is the measurement.
 
 ## 5. Proofs, auditing, interoperability
 
@@ -321,8 +324,8 @@ have to undo earlier file-format decisions.
 4. **OpenAlias** — resolve before parsing in the send form and on
    restore; `hickory-resolver` with a short timeout; show the resolved
    address for confirmation, never send to the name directly.
-5. **Node health** — keep latency and height from `/connect`; Node pane
-   lists the curated nodes with `r` to re-test.
+5. ~~**Node health**~~ — shipped: `r` re-tests the curated list and the
+   Node pane's `probe` column shows latency and height per row.
 
 ### M2 — Accounts and receiving (`M`/`L`)
 
