@@ -533,6 +533,52 @@ fn receive_pane_lists_what_each_address_holds() {
     );
 }
 
+/// An amount typed for the request belongs in the same QR the address is
+/// in, so a payer's wallet fills the number in. It is a request, not a
+/// holding: clearing it leaves the plain address behind, and stealth
+/// masks it like every other amount.
+#[test]
+fn receive_pane_can_ask_for_an_amount() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    let out = draw(&app, 100, 40);
+    assert!(!out.contains("request"), "no request yet:\n{out}");
+    assert!(
+        app.receive_request()
+            .is_some_and(|u| u.starts_with("monero:") && !u.contains("tx_amount=")),
+        "a bare address is still a payload"
+    );
+
+    app.recv_amount = Some(250_000_000_000);
+    let link = app.receive_request().expect("a link");
+    assert!(
+        link.ends_with("tx_amount=0.25"),
+        "the amount rides in the URI: {link}"
+    );
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("request"), "the pane names it:\n{out}");
+    assert!(out.contains("0.25 XMR"), "and the amount:\n{out}");
+    assert!(
+        out.contains("c copy link"),
+        "copy says what it copies:\n{out}"
+    );
+    // A longer payload is a bigger QR, and one that no longer fits is
+    // dropped silently — so the picture itself is what this checks.
+    assert!(out.contains('█'), "the request QR still draws:\n{out}");
+
+    // The ask is as revealing as a balance, so a shared screen hides it.
+    app.stealth = true;
+    let out = draw(&app, 100, 40);
+    assert!(!out.contains("0.25 XMR"), "masked under stealth:\n{out}");
+    assert!(out.contains(crate::tui::HIDDEN), "mask shown:\n{out}");
+
+    app.stealth = false;
+    app.recv_amount = None;
+    let out = draw(&app, 100, 40);
+    assert!(!out.contains("request"), "cleared:\n{out}");
+    assert!(out.contains("c copy address"), "plain hint back:\n{out}");
+}
+
 /// A name decorates the index rather than replacing it: `sub 12 gifts`
 /// still says which of the gift addresses a payment went to.
 #[test]

@@ -3969,6 +3969,22 @@ pub fn format_xmr_short(pico: u64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// The `monero:` URI a payer's wallet scans, with the amount baked in
+/// when the request carries one: `monero:<address>?tx_amount=1.5`. The
+/// suffix is XMR as a plain decimal, trimmed of trailing zeros, because a
+/// scanner reads it as a number and `1.500000000000` is only noise. No
+/// amount is the bare address, which is still a valid payload.
+pub fn payment_uri(address: &str, amount: Option<u64>) -> String {
+    match amount.filter(|p| *p > 0) {
+        Some(p) => format!(
+            "monero:{}?tx_amount={}",
+            address.trim(),
+            format_xmr_short(p)
+        ),
+        None => format!("monero:{}", address.trim()),
+    }
+}
+
 /// RFC 4180 quoting: quote only a field that has to be quoted, and
 /// double the quotes inside it. `\r` is included even though a note is
 /// typed on one line — a paste can carry one, and a bare CR inside an
@@ -4164,6 +4180,25 @@ mod tests {
         assert_eq!(format_xmr_short(1_500_000_000_000), "1.5");
         assert_eq!(format_xmr_short(1), "0.000000000001");
         assert_eq!(format_xmr_short(0), "0");
+    }
+
+    /// A request QR is the address plus the amount a scanner should fill
+    /// in. The suffix follows the same trimmed decimal the screen shows,
+    /// so a request for 1.5 does not scan as `1.500000000000`, and no
+    /// amount is still a payload worth encoding.
+    #[test]
+    fn a_payment_uri_carries_the_amount_it_asks_for() {
+        let addr = "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY";
+        assert_eq!(payment_uri(addr, None), format!("monero:{addr}"));
+        assert_eq!(
+            payment_uri(addr, Some(1_500_000_000_000)),
+            format!("monero:{addr}?tx_amount=1.5")
+        );
+        // Zero is no request at all, not `tx_amount=0`.
+        assert_eq!(payment_uri(addr, Some(0)), format!("monero:{addr}"));
+        // The smallest unit survives the trim, so a dust request is not
+        // rounded away into `0`.
+        assert!(payment_uri(addr, Some(1)).ends_with("?tx_amount=0.000000000001"));
     }
 
     /// wallet2-compatible vector from monero-seed's own test suite

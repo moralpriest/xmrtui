@@ -1003,6 +1003,15 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             name_subaddress_prompt(ctx, app);
             false
         }
+        // `a` asks for an amount on the receive pane. Typed into the
+        // prompt rather than a field: the address stays whole on screen
+        // and the number goes through the same parser a send does.
+        KeyCode::Char('a') if idle(app) && app.pane == Pane::Receive => {
+            app.focus = None;
+            app.prompt = "/request ".to_string();
+            app.menu_sel = 0;
+            false
+        }
         // The two display toggles get a key each. They change what the
         // screen shows and nothing about the wallet, so they work from any
         // pane and while locked — a price in the title is as revealing as
@@ -1199,8 +1208,13 @@ fn copy_key(ctx: &Ctx, app: &App) {
     } else if app.pane == Pane::Receive {
         // The address on the receive pane, which is a subaddress once one
         // has been handed out: copying the main address instead would pay
-        // the wrong place.
-        Some(app.shown_address())
+        // the wrong place. With an amount asked for, the same copy is the
+        // payment link the QR encodes — the number is the point of it.
+        if app.recv_amount.is_some_and(|p| p > 0) {
+            app.receive_request()
+        } else {
+            Some(app.shown_address())
+        }
     } else {
         Some(app.view.address.clone())
     };
@@ -1212,6 +1226,11 @@ fn copy_key(ctx: &Ctx, app: &App) {
             // screen, and this is the line that catches the swap.
             match address_fingerprint(&t) {
                 Some(fp) => toast(ctx, format!("copied · {fp}")),
+                // A payment link is not an address, so it gets its own
+                // line rather than a fingerprint of the wrong thing.
+                None if t.starts_with("monero:") => {
+                    toast(ctx, "copied payment link with the amount (OSC52)")
+                }
                 None => toast(ctx, "copied (OSC52)"),
             }
         }
@@ -1736,6 +1755,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             },
             None => app.set_pane(Pane::Receive),
         },
+        cmd::Parsed::Request { amount } => request_amount_cmd(ctx, app, amount.as_deref()),
         cmd::Parsed::Swap => {
             app.set_pane(Pane::Swap);
             app.focus = Some(tui::Focus::SwAmount);
@@ -3947,6 +3967,39 @@ fn note_selected(ctx: &Ctx, app: &App, text: &str) {
     match save(&w) {
         Ok(()) => toast(ctx, msg),
         Err(e) => toast_err(ctx, format!("note set, but save failed: {e}")),
+    }
+}
+
+/// `/request [xmr]`: put an amount in the receive pane's payment link.
+///
+/// The amount is parsed by the same helper a send uses, so `0,5` and an
+/// overflow are refused here rather than becoming a QR nobody can pay.
+/// A bare `/request` clears, which is how a wrong amount is undone; the
+/// amount is not saved, because it belongs to the invitation and not to
+/// the wallet.
+fn request_amount_cmd(ctx: &Ctx, app: &mut App, amount: Option<&str>) {
+    let Some(text) = amount.map(str::trim).filter(|t| !t.is_empty()) else {
+        app.recv_amount = None;
+        toast(
+            ctx,
+            "payment request cleared — the QR is the plain address again",
+        );
+        return;
+    };
+    match wallet::parse_xmr(text) {
+        Ok(p) if p > 0 => {
+            app.recv_amount = Some(p);
+            app.set_pane(Pane::Receive);
+            toast(
+                ctx,
+                format!(
+                    "requesting {} XMR — c copies the link",
+                    wallet::format_xmr_short(p)
+                ),
+            );
+        }
+        Ok(_) => toast_err(ctx, "an amount above zero, or a bare /request to clear"),
+        Err(e) => toast_err(ctx, format!("amount: {e}")),
     }
 }
 

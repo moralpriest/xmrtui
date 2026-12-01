@@ -335,6 +335,12 @@ and a QR code.
   payer is never handed to another, even after a restart.
 - `↑↓` / `/receive main` / `/receive <n>` walks what exists, including
   subaddresses a CLI wallet created before xmrtui ever ran.
+- `a` (or `/request [xmr]`) asks for an amount: the QR switches to
+  `monero:<address>?tx_amount=1.5`, which a payer's wallet reads as the
+  number to send. The pane adds a `request` row with the amount, and `c`
+  then copies the link instead of the bare address. A bare `/request`
+  clears it, and nothing is saved — a request is an invitation, not a
+  holding. The amount is masked under stealth like every other figure.
 - `c` copies the address on screen via OSC52, so it works over SSH
   without a clipboard daemon.
 - `/name [text]` names the address on screen (`r` opens the prompt), and
@@ -536,8 +542,9 @@ same currency. `/fiat off` is the version that sticks.
 The hero reads `•••• XMR` with no worth line, the address card and the
 activity list's addresses become `••••`, row amounts are masked, the fiat
 column disappears, and the receive pane hides both the address and its QR
-(a camera defeats a mask aimed at a person). Copying still copies the
-real address and nothing about the wallet changes: it is the picture that
+(a camera defeats a mask aimed at a person), along with any amount it is
+asking for. Copying still copies the real address and nothing about the
+wallet changes: it is the picture that
 is private, for a screen share, a photograph or a queue at a counter.
 
 The mask is bullets rather than a same-width scramble, so it cannot leak
@@ -677,6 +684,7 @@ screen, not part of that cycle.
 | `^L` | lock now |
 | `^A` / `^D` | add / remove a row in the batch send form |
 | `n` | new receive address |
+| `a` | amount to request on the receive pane |
 | `r` | re-test the listed nodes (Node pane) |
 | `f` | fiat quote on / off |
 | `s` | stealth: hide amounts, balances and addresses |
@@ -700,6 +708,7 @@ session only: locking clears it, because every line may name an address.
 | `/send [amount] [address]` | one payment; `/send +` for several |
 | `/sweep <address> [below <xmr>]` | empty the wallet, or its small outputs |
 | `/receive [new\|main\|N]` | show or mint an address |
+| `/request [xmr]` | amount the receive QR asks for (`a`; bare clears) |
 | `/swap` | instant exchange |
 | `/connect [label\|url\|local]` | pick a daemon (alias `/node`) |
 | `/network [mainnet\|stagenet\|testnet]` | show or switch network |

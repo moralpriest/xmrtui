@@ -181,7 +181,9 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
   with history can be handed out again instead of a new one minted next
   to it. Each address can carry a name (`/name rent`, or `r` on the
   receive pane), kept in front of
-  its index so `sub 3 rent` still says which one it is. What is missing
+  its index so `sub 3 rent` still says which one it is. `a` asks for an
+  amount, so the QR carries a `monero:…?tx_amount=` link a payer's
+  wallet fills in rather than a bare address. What is missing
   is the rest of what a full wallet does with them: change and spends
   come out of the aggregate balance, not the address chosen.
 - **A handed-out address past the lookahead costs a rescan.** Issuing

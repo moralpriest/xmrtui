@@ -732,6 +732,10 @@ pub struct App {
     /// one handed out, so opening the app after giving an address out
     /// offers that address again rather than the main one. 0 is main.
     pub receive_index: Option<u32>,
+    /// `/request <xmr>`: the amount the receive pane's QR asks for, in
+    /// piconero. A request is an invitation, not wallet state, so it
+    /// lives here rather than in the file and dies with the session.
+    pub recv_amount: Option<u64>,
     pub quote_sel: usize,
     pub node_sel: usize,
     /// Open `/themes` list, if any. Takes the arrows and Enter.
@@ -872,6 +876,7 @@ impl App {
             show_tx: false,
             stealth: false,
             receive_index: None,
+            recv_amount: None,
             quote_sel: 0,
             node_sel: 0,
             theme_picker: None,
@@ -1178,6 +1183,7 @@ impl App {
         self.s_rows = vec![SendRow::default()];
         self.s_row = 0;
         self.receive_index = None;
+        self.recv_amount = None;
         self.hist_filter = None;
         self.show_tx = false;
         self.swap.rate = None;
@@ -1628,6 +1634,18 @@ impl App {
         } else {
             self.view.receive_address.clone()
         }
+    }
+
+    /// The payment link for the address on screen when an amount was
+    /// asked for, which is what the QR encodes and `c` copies: the bare
+    /// address when there is no amount, and nothing before a wallet loads
+    /// so an empty surface never yields a URL to nowhere.
+    pub fn receive_request(&self) -> Option<String> {
+        let addr = self.shown_address();
+        if addr.is_empty() {
+            return None;
+        }
+        Some(wallet::payment_uri(&addr, self.recv_amount))
     }
 
     /// The same `main` / `sub 3` label the activity list uses, so a
@@ -3985,6 +4003,15 @@ impl App {
                 form.value(&String::from_utf8_lossy(chunk), theme::text());
             }
         }
+        // A request is the address plus an amount: the QR then carries a
+        // `monero:…?tx_amount=` link, so the payer's wallet fills the
+        // number in instead of being told it separately. It is a request
+        // and not a holding, so it is never saved and the amount is
+        // masked under stealth with everything else.
+        let request = self.receive_request();
+        if let Some(amount) = self.recv_amount.filter(|p| *p > 0) {
+            form.kv("request", &format!("{} XMR", self.xmr(amount)), theme::ok());
+        }
         // Which address actually holds the money. A subaddress that a CLI
         // handed out is invisible otherwise: the balance above is one
         // number, and sending spends from all of them. Only funded
@@ -4039,7 +4066,13 @@ impl App {
             format!("{shown} of {known} addresses · {issued} handed out")
         };
         form.dim(&which);
-        form.hint("n new  ·  c copy address  ·  esc back");
+        form.hint(
+            if request.as_ref().is_some_and(|u| u.contains("tx_amount=")) {
+                "n new  ·  a amount  ·  c copy link  ·  esc back"
+            } else {
+                "n new  ·  a amount  ·  c copy address  ·  esc back"
+            },
+        );
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), text_area);
         if let Some(qa) = qr_rect {
@@ -4047,7 +4080,10 @@ impl App {
             if self.stealth {
                 f.render_widget(Paragraph::new(Line::styled("hidden", theme::muted())), qa);
             } else {
-                self.draw_qr(f, addr, qa);
+                // The request link when there is one: it still starts
+                // with the address, so a scanner that ignores the suffix
+                // pays the right place.
+                self.draw_qr(f, request.as_deref().unwrap_or(addr), qa);
             }
         }
         None
@@ -4802,7 +4838,13 @@ const HELP: &[(&str, &str, &str, &str)] = &[
         "/sort",
         "same, from the prompt",
     ),
-    ("n", "new receive address", "↑↓", "switch receive address"),
+    ("n", "new receive address", "a", "ask for an amount"),
+    (
+        "↑↓",
+        "switch receive address",
+        "r",
+        "name the receive address",
+    ),
     ("⌃O", "address book", "/contact", "add · rm · list"),
     ("r", "re-test nodes", "enter", "connect to the highlight"),
     ("⌃L", "lock now", "/set lock", "idle limit, 0 = off"),

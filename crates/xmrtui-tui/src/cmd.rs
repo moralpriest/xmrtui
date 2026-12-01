@@ -52,6 +52,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "request",
+        desc: "ask for an amount — /request [xmr] (bare clears), QR carries it",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "swap",
         desc: "instant exchange via cyphergoat",
         locked_ok: false,
@@ -182,6 +187,11 @@ pub enum Parsed {
     SweepUsage,
     Receive {
         arg: Option<String>,
+    },
+    /// `/request [xmr]`: the receive pane's QR asks for this amount. Bare
+    /// clears it, which is also how a wrong amount is undone.
+    Request {
+        amount: Option<String>,
     },
     Swap,
     Connect {
@@ -330,6 +340,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
             _ => Some(Parsed::SweepUsage),
         },
         "receive" => Some(Parsed::Receive { arg: arg(0) }),
+        "request" => Some(Parsed::Request { amount: arg(0) }),
         "swap" => Some(Parsed::Swap),
         "connect" | "node" => Some(Parsed::Connect { arg: arg(0) }),
         "network" => Some(Parsed::Network { arg: arg(0) }),
@@ -577,6 +588,20 @@ mod tests {
         match parse("/fee elevated").unwrap() {
             Parsed::Fee { arg } => assert_eq!(arg.as_deref(), Some("elevated")),
             _ => panic!("/fee elevated"),
+        }
+    }
+
+    /// `/request` takes one amount and a bare one clears: parsing must
+    /// not quietly accept a second word as an amount nobody sees.
+    #[test]
+    fn request_takes_an_optional_amount() {
+        assert!(matches!(
+            parse("/request"),
+            Some(Parsed::Request { amount: None })
+        ));
+        match parse("/request 0.25").unwrap() {
+            Parsed::Request { amount } => assert_eq!(amount.as_deref(), Some("0.25")),
+            _ => panic!("/request"),
         }
     }
 

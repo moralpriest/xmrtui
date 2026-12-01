@@ -124,7 +124,7 @@ Notes:
 | Walk/select existing addresses | yes | yes | yes | good | — |
 | QR code render | no | yes | yes | good | — |
 | QR code scan | no | yes | **no** | no | won't |
-| Receive with an amount baked in | `integrated_address` only | yes (request/invoice) | **no** | good | P1 |
+| Receive with an amount baked in | `integrated_address` only | yes (request/invoice) | yes (`a`, `monero:…?tx_amount=`) | good | — |
 | Subaddress labels | yes | yes | yes (`/name`) | good | — |
 | Per-address balance ("holdings") | no | yes | yes | good | — |
 | ~~Address book / contacts~~ | yes | yes | yes (`/contact`, `^O`) | good | — |
@@ -138,10 +138,11 @@ Notes:
 
 Notes:
 
-- **Receive-with-amount** is a small, high-value feature: the request
-  screen needs an amount field and the QR must encode
-  `monero:<address>?tx_amount=<xmr>`, which is what other wallets scan.
-  No wallet-format change.
+- ~~**Receive-with-amount**~~ — shipped: `a` on the receive pane (or
+  `/request <xmr>`) adds a `request` row and switches the QR to the
+  `monero:<address>?tx_amount=<xmr>` link other wallets scan; `c` copies
+  that link. A bare `/request` clears it, and it is never saved — the
+  amount belongs to the invitation, not the wallet.
 - ~~**Pending sends**~~ — shipped: a send is recorded at height 0 when
   it is broadcast, the activity row says `pending` instead of a date, the
   detail view states that it is waiting for a block, and a scanned block
@@ -338,8 +339,9 @@ have to undo earlier file-format decisions.
    accounts: the CLI derives them from the same seed, but a wallet
    restored from a hex pair may not carry them, and that has to be
    refused rather than half-supported.
-2. **Receive-with-amount** — amount field in the receive pane; QR payload
-   `monero:<addr>?tx_amount=…`; `c` copies the full URI.
+2. ~~**Receive-with-amount**~~ — shipped: `a` / `/request <xmr>` sets
+   the amount, the QR payload becomes
+   `monero:<addr>?tx_amount=…`, and `c` copies the full URI.
 3. **Fiat amount entry** — `$50` in the amount field converts at the
    displayed quote; the review shows XMR and USD.
 
