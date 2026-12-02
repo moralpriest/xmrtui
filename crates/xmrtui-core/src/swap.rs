@@ -2,8 +2,10 @@
 //!
 //! One key, many exchanges: `/estimate` ranks every partner's rate and
 //! `/swap` is created with the one that was picked. CypherGoat takes no
-//! cut of a swap and holds no funds, so there is no referral disclosure
-//! to make — the exchange named in the quote is the one that gets paid.
+//! cut of a swap and holds no funds — the exchange named in the quote is
+//! the one that gets paid. A created swap carries this build's affiliate
+//! code (see [`AFFILIATE`]), which is how a referral earns its share
+//! without changing the rate the user is shown.
 //!
 //! The key is a credential, so it is read from the environment at run
 //! time rather than baked into the binary. The repo's `.env` is picked
@@ -27,6 +29,37 @@ pub const NO_KEY: &str = "no cyphergoat key — set CYPHERGOAT_API_KEY";
 
 /// What the caller is told about who takes a cut.
 pub const NOTE: &str = "Rates from CypherGoat, a non-custodial aggregator: it adds no fee of its own and holds no funds. The exchange named in the quote handles the swap.";
+
+/// The affiliate code sent with every created swap, so completed swaps
+/// pay this project's referral commission. It does not change a quote:
+/// the percentage comes out of CypherGoat's own cut, not the user's.
+pub const AFFILIATE: &str = "CGE4907244";
+
+/// Overrides [`AFFILIATE`] for a fork or a second deployment.
+pub const AFFILIATE_ENV: &str = "CYPHERGOAT_AFFILIATE";
+
+/// The affiliate code for a new swap: the environment's when it is set,
+/// else the built-in referral.
+pub fn affiliate() -> String {
+    for name in [AFFILIATE_ENV, "CYPHERGOAT_REF"] {
+        if let Ok(v) = std::env::var(name) {
+            let v = affiliate_choice(Some(&v));
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    AFFILIATE.to_string()
+}
+
+/// An override is trimmed and blank counts as absent, so an empty export
+/// cannot silently drop the referral.
+fn affiliate_choice(env: Option<&str>) -> String {
+    env.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(AFFILIATE)
+        .to_string()
+}
 
 pub fn api_key() -> String {
     for name in [KEY_ENV, KEY_ENV_ALT] {
@@ -371,6 +404,9 @@ impl CypherGoat {
             ("amount".to_string(), amount_from.to_string()),
             ("address".to_string(), address.to_string()),
             ("partner".to_string(), provider.to_string()),
+            // Who gets the commission, and which client sent the swap.
+            ("affiliate".to_string(), affiliate()),
+            ("source".to_string(), "xmrtui".to_string()),
         ];
         if !estimate_id.is_empty() {
             extra.push(("estimateid".to_string(), estimate_id.to_string()));
@@ -499,6 +535,13 @@ mod tests {
         v["transaction"]["Status"] = Value::String("something-new".into());
         v["transaction"]["Done"] = Value::Bool(true);
         assert_eq!(parse_trade(&v).status, TradeStatus::Finished);
+    }
+
+    #[test]
+    fn the_affiliate_override_falls_back_to_the_referral() {
+        assert_eq!(affiliate_choice(None), AFFILIATE);
+        assert_eq!(affiliate_choice(Some(" CGE123 ")), "CGE123");
+        assert_eq!(affiliate_choice(Some("   ")), AFFILIATE, "blank is absent");
     }
 
     #[test]
