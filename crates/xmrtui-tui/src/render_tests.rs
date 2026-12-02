@@ -598,7 +598,15 @@ fn the_request_card_has_a_field_and_previews_the_code() {
     let out = draw(&app, 120, 40);
     assert!(out.contains("request"), "card title:\n{out}");
     assert!(out.contains("amount"), "the field:\n{out}");
-    assert!(out.contains("asks for 0.25 XMR"), "live value:\n{out}");
+    assert!(out.contains("asks for"), "the live value row:\n{out}");
+    assert!(out.contains("0.25 XMR"), "live value:\n{out}");
+    // The address itself, not only its name: it is what the payer checks
+    // against and what the code encodes.
+    assert!(
+        out.contains(&app.shown_address()[..16]),
+        "the address is on the card:\n{out}"
+    );
+    assert!(out.contains("scan to pay"), "the code is labelled:\n{out}");
     assert!(out.contains("enter sets it"), "the keys:\n{out}");
     assert!(
         out.contains("esc cancels"),
@@ -613,7 +621,7 @@ fn the_request_card_has_a_field_and_previews_the_code() {
     // Typing extends the preview rather than waiting for Enter.
     app.type_char('5');
     let out = draw(&app, 120, 40);
-    assert!(out.contains("asks for 0.255 XMR"), "typed:\n{out}");
+    assert!(out.contains("0.255 XMR"), "typed:\n{out}");
 
     // Empty is the clear, and it says so instead of drawing a code for
     // zero.
@@ -629,10 +637,10 @@ fn the_request_card_has_a_field_and_previews_the_code() {
     assert!(out.contains("not an amount yet"), "half typed:\n{out}");
 }
 
-/// A short window cannot hold a request QR (it is a version-6 code at
-/// half-height, 23 rows) and half a code would be a lie. The card says so
-/// and names what still works, instead of going blank as if the picture
-/// had failed.
+/// A short window cannot hold a request QR: a real 95-character address
+/// with an amount is a version-6 code, 21 rows even without its quiet
+/// zone. Half a code would be a lie, so the pane says so and names what
+/// still works, instead of going blank as if the picture had failed.
 #[test]
 fn a_short_window_says_why_the_qr_is_not_there() {
     let mut app = unlocked();
@@ -640,6 +648,10 @@ fn a_short_window_says_why_the_qr_is_not_there() {
     app.view.known = 1;
     app.view.issued = 1;
     app.receive_index = Some(1);
+    // The fixture address is too short to size a real request code.
+    app.view.receive_address =
+        "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY"
+            .to_string();
     app.recv_amount = Some(250_000_000_000);
     let out = draw(&app, 120, 24);
     assert!(
@@ -651,6 +663,35 @@ fn a_short_window_says_why_the_qr_is_not_there() {
         "names the fallback:\n{out}"
     );
     assert!(!out.contains('█'), "no clipped code:\n{out}");
+}
+
+/// A 25-row window is a common full-screen terminal, and the pane's
+/// card has 21 rows inside it — four short of the code with its quiet
+/// zone. The code is still shown, trimmed, instead of being dropped.
+#[test]
+fn a_25_row_window_still_shows_the_code() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    app.view.known = 1;
+    app.view.issued = 1;
+    app.receive_index = Some(1);
+    app.view.receive_address =
+        "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY"
+            .to_string();
+    app.recv_amount = Some(250_000_000_000);
+    let out = draw(&app, 144, 25);
+    assert!(out.contains('█'), "the pane's code fits:\n{out}");
+    assert!(
+        !out.contains("no room for the QR here"),
+        "and is not refused:\n{out}"
+    );
+
+    // The card previews the same code, without waiting for Enter.
+    app.open_request_card(Some("0.25"));
+    let out = draw(&app, 144, 25);
+    assert!(out.contains("asks for"), "the live amount:\n{out}");
+    assert!(out.contains('█'), "the live code:\n{out}");
+    assert!(!out.contains("no room for the QR"), "not refused:\n{out}");
 }
 
 /// A name decorates the index rather than replacing it: `sub 12 gifts`

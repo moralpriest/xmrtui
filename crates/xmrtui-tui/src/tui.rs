@@ -3492,18 +3492,28 @@ impl App {
         // The code the Enter key would hand out, so the preview cannot
         // disagree with the pane behind it.
         let payload = wallet::payment_uri(&self.shown_address(), amount);
+        // What the card can hold inside its border. The code is fitted to
+        // that first, so a 25-row window gets the trimmed code rather than
+        // no code at all — and the caption is only drawn when there is a
+        // spare row for it.
+        let budget = area.height.saturating_sub(2);
         let rows = if self.stealth || amount.is_none() {
             None
         } else {
-            qr_rows(&payload)
+            qr_rows_fitted(&payload, budget)
         };
+        let caption = rows.as_ref().is_some_and(|r| r.len() < budget as usize);
         let qr_cols = rows.as_ref().map(|r| qr_width(r)).unwrap_or(0);
-        // Wide enough for the code plus a readable field column; the same
+        // Wide enough for the code, a caption, and a column that can hold
+        // the whole address (95 characters in readable chunks); the same
         // height as the code, so nothing is clipped to fit.
-        let w = area.width.min(qr_cols.saturating_add(42).max(52));
-        let h = area
-            .height
-            .min(rows.as_ref().map(|r| r.len() as u16).unwrap_or(9).max(13) + 2);
+        let w = area.width.min(qr_cols.saturating_add(51).max(60));
+        let h = area.height.min(
+            rows.as_ref()
+                .map(|r| r.len() as u16 + if caption { 3 } else { 2 })
+                .unwrap_or(0)
+                .max(16),
+        );
         let card_area = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
             area.y + area.height.saturating_sub(h) / 2,
@@ -3523,17 +3533,37 @@ impl App {
             (inner, None)
         };
         let mut form = Form::new(text_rect);
-        form.kv("address", &self.receive_label(), theme::muted());
-        form.blank();
+        // The number first: it is what the card is for and what the
+        // keyboard is editing. Green because it is money, the same tint
+        // the pane gives a request, and only once it parses — a half-typed
+        // `0.2` is not an amount yet.
         form.set_focus(self.focus);
         form.field("amount", Focus::ReqAmount, &card_state.amount, false);
         match amount {
-            Some(p) => form.dim(&format!("asks for {} XMR", wallet::format_xmr_short(p))),
+            Some(p) => form.kv(
+                "asks for",
+                &format!("{} XMR", wallet::format_xmr_short(p)),
+                theme::ok(),
+            ),
             None if card_state.amount.trim().is_empty() => form.dim("empty clears the request"),
             None => form.dim("not an amount yet"),
         }
         if qr_rect.is_none() && amount.is_some() {
             form.dim("no room for the QR in this window");
+        }
+        form.hairline();
+        // The address itself, not just its name: this is the string the
+        // payer compares against and the code encodes. Chunked rather
+        // than wrapped, like the receive pane, so the pieces line up.
+        form.heading(&self.receive_label());
+        let addr = self.addr(&self.shown_address());
+        if addr.is_empty() {
+            form.dim("no address yet");
+        } else {
+            let w = ((text_rect.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
+            for chunk in addr.as_bytes().chunks(w) {
+                form.value(&String::from_utf8_lossy(chunk), theme::text());
+            }
         }
         if let Some((sev, msg)) = self.note_get() {
             form.blank();
@@ -3541,21 +3571,42 @@ impl App {
         }
         form.blank();
         // Two short lines rather than one that gets clipped: the column
-        // beside the code is about 28 wide.
-        form.hint("enter sets it  ·  esc cancels");
-        form.hint("↑↓ picks the address");
+        // beside the code is about 40 wide, and narrower still once the
+        // card has to share a small terminal with the code.
+        if text_rect.width >= 36 {
+            form.keys(&[("enter", "sets it"), ("esc", "cancels")]);
+            form.keys(&[("↑↓", "picks the address")]);
+        } else {
+            form.keys(&[("enter", "set"), ("esc", "cancel")]);
+            form.keys(&[("↑↓", "address")]);
+        }
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), text_rect);
         if let Some(qa) = qr_rect {
             if let Some(rows) = rows {
-                if rows.len() > qa.height as usize {
-                    let mut short = Form::new(qa);
-                    short.dim("no room for the QR");
-                    short.dim(&format!("{} rows, {} needed", qa.height, rows.len()));
-                    let (lines, _) = short.finish();
-                    f.render_widget(Paragraph::new(lines), qa);
+                // A caption so the code reads as the thing to scan, not
+                // decoration: the card has no second border to label. It
+                // is the first thing to go when a short window needs the
+                // row for the code itself.
+                let code = if caption {
+                    let parts =
+                        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(qa);
+                    f.render_widget(
+                        Paragraph::new(Line::styled("scan to pay", theme::accent_soft())),
+                        parts[0],
+                    );
+                    parts[1]
                 } else {
-                    self.draw_qr(f, &rows, qa);
+                    qa
+                };
+                if rows.len() > code.height as usize {
+                    let mut short = Form::new(code);
+                    short.dim("no room for the QR");
+                    short.dim(&format!("{} rows, {} needed", code.height, rows.len()));
+                    let (lines, _) = short.finish();
+                    f.render_widget(Paragraph::new(lines), code);
+                } else {
+                    self.draw_qr(f, &rows, code);
                 }
             }
         }
@@ -4118,7 +4169,23 @@ impl App {
         // place.
         let request = self.receive_request();
         let payload = request.as_deref().unwrap_or(addr);
-        let rows = if self.stealth { None } else { qr_rows(payload) };
+        // The card's inner height is what the code has to fit in. When
+        // only the trimmed code fits, it is drawn as a white panel on the
+        // full body height instead of inside a card: the border would sit
+        // against the modules, and a code with no margin is not scannable.
+        // The panel's spare row and column are that margin.
+        let room = area.height.saturating_sub(2) as usize;
+        let (rows, panel) = if self.stealth {
+            (None, false)
+        } else {
+            match qr_rows(payload) {
+                Some(full) if full.len() <= room => (Some(full), false),
+                _ => match qr_rows_quiet(payload, false) {
+                    Some(tight) if tight.len() + 2 <= area.height as usize => (Some(tight), true),
+                    tight => (tight, false),
+                },
+            }
+        };
         let qr_cols = rows
             .as_ref()
             .map(|r| qr_width(r))
@@ -4227,7 +4294,9 @@ impl App {
         );
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), text_area);
-        if let Some(qa) = qr_rect {
+        if let Some((qa, rows)) = qr_rect.zip(rows.as_ref()).filter(|_| panel) {
+            self.draw_qr(f, rows, qa);
+        } else if let Some(qa) = qr_rect {
             let qa = card_pad(f, qa, "scan", 0);
             if self.stealth {
                 f.render_widget(Paragraph::new(Line::styled("hidden", theme::muted())), qa);
@@ -4261,12 +4330,19 @@ impl App {
         if area.height == 0 {
             return;
         }
+        // A code is a code in every palette: dark modules on white, the
+        // polarity scanners expect. The white panel is also the quiet
+        // zone when the code does not fill the card.
+        const PAPER: Color = Color::Rgb(0xFF, 0xFF, 0xFF);
+        const INK: Color = Color::Rgb(0x11, 0x12, 0x16);
+        f.render_widget(Block::default().style(Style::default().bg(PAPER)), area);
+        let ink = Style::default().fg(INK).bg(PAPER);
         let w = qr_width(rows);
         let x = area.x + area.width.saturating_sub(w) / 2;
         let y = area.y + area.height.saturating_sub(rows.len() as u16) / 2;
         for (i, l) in rows.iter().enumerate() {
             f.render_widget(
-                Paragraph::new(Line::styled(l.clone(), theme::text())),
+                Paragraph::new(Line::styled(l.clone(), ink)),
                 Rect::new(x, y + i as u16, w, 1),
             );
         }
@@ -5033,9 +5109,18 @@ fn clamp(v: i32, n: usize) -> usize {
 /// A display QR: low error correction, because the address is printed
 /// next to it in full and scanners only have to read it once. It buys the
 /// rows and columns a 24-row terminal doesn't have. The quiet zone the
-/// renderer adds is kept: it is what a camera uses to find the code, and
-/// the card's border is not a substitute for it.
+/// renderer adds is kept whenever the window can afford it: it is what a
+/// camera uses to find the code. `qr_rows_fitted` is what trims it on a
+/// short window rather than showing nothing.
 fn qr_rows(payload: &str) -> Option<Vec<String>> {
+    qr_rows_quiet(payload, true)
+}
+
+/// The same code without its quiet zone. A 25-row window has 21 rows
+/// inside the card: the four-module margin costs two of them, and four
+/// rows of margin is a luxury next to showing no code at all. The card's
+/// light fill around the code is the quiet zone in that case.
+fn qr_rows_quiet(payload: &str, quiet: bool) -> Option<Vec<String>> {
     if payload.is_empty() {
         return None;
     }
@@ -5043,10 +5128,22 @@ fn qr_rows(payload: &str) -> Option<Vec<String>> {
         qrcode::QrCode::with_error_correction_level(payload.as_bytes(), qrcode::EcLevel::L).ok()?;
     let qr = code
         .render::<qrcode::render::unicode::Dense1x2>()
+        .quiet_zone(quiet)
         .dark_color(qrcode::render::unicode::Dense1x2::Dark)
         .light_color(qrcode::render::unicode::Dense1x2::Light)
         .build();
     Some(qr.lines().map(str::to_string).collect())
+}
+
+/// The code sized for `height` rows: the full one when it fits, else the
+/// one without the quiet zone. It returns the trimmed code even when that
+/// is still too tall, so the caller can say how many rows are missing.
+fn qr_rows_fitted(payload: &str, height: u16) -> Option<Vec<String>> {
+    let full = qr_rows(payload)?;
+    if full.len() <= height as usize {
+        return Some(full);
+    }
+    qr_rows_quiet(payload, false)
 }
 
 /// The columns those rows need, quiet zone included.
@@ -5239,6 +5336,21 @@ impl Form {
 
     fn hint(&mut self, text: &str) {
         self.raw(text, theme::muted());
+    }
+
+    /// A row of key hints: the keys take the accent, what they do stays
+    /// muted, so the eye finds the keys without reading the sentence.
+    fn keys(&mut self, pairs: &[(&str, &str)]) {
+        let mut spans = self.lead();
+        for (i, (k, d)) in pairs.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled("  ·  ", theme::rule()));
+            }
+            spans.push(Span::styled((*k).to_string(), theme::accent_bold()));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled((*d).to_string(), theme::muted()));
+        }
+        self.rows(spans);
     }
 
     fn note(&mut self, sev: Severity, text: &str) {
