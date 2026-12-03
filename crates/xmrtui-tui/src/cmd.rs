@@ -47,6 +47,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "outputs",
+        desc: "coins: freeze one, pick the ones a send spends — /outputs",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "receive",
         desc: "address + QR — /receive [new|main|N]",
         locked_ok: false,
@@ -190,6 +195,8 @@ pub enum Parsed {
     /// A `/sweep` line of the wrong shape. Named rather than `None` so
     /// the handler can show the usage instead of "unknown command".
     SweepUsage,
+    /// `/outputs`: the coin-control pane.
+    Outputs,
     Receive {
         arg: Option<String>,
     },
@@ -346,6 +353,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
             }),
             _ => Some(Parsed::SweepUsage),
         },
+        "outputs" | "coins" => Some(Parsed::Outputs),
         "receive" => Some(Parsed::Receive { arg: arg(0) }),
         "request" => Some(Parsed::Request { amount: arg(0) }),
         "swap" => Some(Parsed::Swap),
@@ -418,6 +426,9 @@ mod tests {
         assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
         assert!(matches!(parse("/exit"), Some(Parsed::Quit)));
         assert!(matches!(parse("/seed"), Some(Parsed::Seed)));
+        // Both spellings open the same coin-control pane.
+        assert!(matches!(parse("/outputs"), Some(Parsed::Outputs)));
+        assert!(matches!(parse("/coins"), Some(Parsed::Outputs)));
         // The unlock form's node row names `/nodes`, so the command the
         // hint offers has to exist.
         assert!(matches!(

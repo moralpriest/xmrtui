@@ -985,6 +985,12 @@ pub struct OpenWallet {
     /// seed: a label is a note-to-self, and losing it must never make a
     /// payment address unspendable.
     pub labels: HashMap<(u32, u32), String>,
+    /// Key images the person has frozen. A frozen output is never picked
+    /// automatically, never swept, and cannot fund a send until it is
+    /// thawed. Keyed by key image rather than by index because a rescan
+    /// renumbers the outputs, while a key image is derived from the
+    /// output itself and therefore stable.
+    pub frozen: HashSet<[u8; 32]>,
     pub file: PathBuf,
     pub password: Zeroizing<String>,
     /// Exclusive lock on `<file>.lock`, held by [`open_locked`] for as
@@ -1016,6 +1022,7 @@ impl OpenWallet {
             key_images: HashMap::new(),
             history: vec![],
             labels: HashMap::new(),
+            frozen: HashSet::new(),
             file: PathBuf::new(),
             password: Zeroizing::new(String::new()),
             lock: None,
@@ -1105,6 +1112,31 @@ impl OpenWallet {
         subaddress
             .and_then(|i| self.labels.get(&i))
             .map(String::as_str)
+    }
+
+    /// Whether this output may not be spent. The set holds key images,
+    /// so it survives a rescan that renumbers the output list.
+    pub fn is_frozen(&self, key_image: &[u8; 32]) -> bool {
+        self.frozen.contains(key_image)
+    }
+
+    /// Freeze or thaw one output. Returns whether the state changed, so a
+    /// caller only rewrites the file when there is something to write.
+    pub fn set_frozen(&mut self, key_image: [u8; 32], frozen: bool) -> bool {
+        if frozen {
+            self.frozen.insert(key_image)
+        } else {
+            self.frozen.remove(&key_image)
+        }
+    }
+
+    /// What the frozen outputs are worth in total, unspent only.
+    pub fn frozen_balance(&self) -> u64 {
+        self.outputs
+            .iter()
+            .filter(|o| !o.spent && self.is_frozen(&o.key_image))
+            .map(|o| o.amount)
+            .sum()
     }
 
     /// Name a subaddress, or clear its name with an empty string.
@@ -2974,30 +3006,79 @@ fn check_payments(payments: &[(MoneroAddress, u64)]) -> Result<(), String> {
 }
 
 /// Whether one output is available to a sweep: unspent, past the
-/// 10-block lock, and — when a bound is set — no larger than it.
+/// 10-block lock, not frozen, and — when a bound is set — no larger
+/// than it.
 pub fn sweep_takes(
     amount: u64,
     seen_height: u64,
     spent: bool,
+    frozen: bool,
     tip: u64,
     below: Option<u64>,
 ) -> bool {
-    !spent && seen_height + UNLOCK_WINDOW <= tip && below.is_none_or(|b| amount <= b)
+    !spent && !frozen && seen_height + UNLOCK_WINDOW <= tip && below.is_none_or(|b| amount <= b)
 }
 
 /// The outputs a sweep may draw on, oldest first. Age first because a
 /// sweep is emptying the wallet, not proving a point about which coins
-/// to spend.
+/// to spend. Frozen outputs stay behind: freezing is how a person keeps
+/// a coin out of every automatic spend, a sweep included.
 pub fn sweep_candidates(wallet: &OpenWallet, tip: u64, below: Option<u64>) -> Vec<usize> {
     let mut idxs: Vec<usize> = wallet
         .outputs
         .iter()
         .enumerate()
-        .filter(|(_, o)| sweep_takes(o.amount, o.seen_height, o.spent, tip, below))
+        .filter(|(_, o)| {
+            sweep_takes(
+                o.amount,
+                o.seen_height,
+                o.spent,
+                wallet.is_frozen(&o.key_image),
+                tip,
+                below,
+            )
+        })
         .map(|(i, _)| i)
         .collect();
     idxs.sort_by_key(|&i| wallet.outputs[i].seen_height);
     idxs
+}
+
+/// Turn picked key images into output indices for an explicit send.
+///
+/// Picking is the promise that exactly these coins fund the transaction,
+/// so anything that would silently change the set is an error instead: an
+/// output that is gone, young, spent or frozen means the screen was
+/// describing a wallet the build cannot see.
+pub fn picked_indexes(
+    wallet: &OpenWallet,
+    picked: &[[u8; 32]],
+    tip: u64,
+) -> Result<Vec<usize>, String> {
+    if picked.is_empty() {
+        return Err(
+            "no outputs picked — press s on /outputs, or esc for automatic selection".to_string(),
+        );
+    }
+    let mut idxs = Vec::with_capacity(picked.len());
+    for key_image in picked {
+        let Some(&i) = wallet.key_images.get(key_image) else {
+            return Err("a picked output is not in this wallet any more".to_string());
+        };
+        let o = &wallet.outputs[i];
+        if o.spent {
+            return Err("a picked output has already been spent".to_string());
+        }
+        if o.seen_height + UNLOCK_WINDOW > tip {
+            return Err("a picked output is still locked (10-block lock)".to_string());
+        }
+        if wallet.is_frozen(key_image) {
+            return Err("a picked output is frozen — press f on /outputs to thaw it".to_string());
+        }
+        idxs.push(i);
+    }
+    idxs.sort_unstable();
+    Ok(idxs)
 }
 
 /// What a sweep leaves to send once the fee is taken. A sweep has no
@@ -3057,17 +3138,52 @@ async fn signable_for(
     payments: &[(MoneroAddress, u64)],
     tip: u64,
     priority: FeePriority,
+    picked: Option<&[[u8; 32]]>,
 ) -> Result<(SignableTransaction, Vec<usize>), String> {
-    let mut candidates: Vec<usize> = wallet
+    let unlocked = wallet
         .outputs
         .iter()
-        .enumerate()
-        .filter(|(_, o)| !o.spent && o.seen_height + UNLOCK_WINDOW <= tip)
-        .map(|(i, _)| i)
-        .collect();
+        .filter(|o| !o.spent && o.seen_height + UNLOCK_WINDOW <= tip)
+        .count();
+    let mut candidates: Vec<usize> = match picked {
+        // An explicit pick is the whole input set: adding another output
+        // would be the coin control the user just turned down.
+        Some(keys) => {
+            let idxs = picked_indexes(wallet, keys, tip)?;
+            let fee_rate = daemon
+                .fee_rate(priority)
+                .await
+                .map_err(|e| format!("fee rate: {e}"))?;
+            let signable = build_with(
+                daemon,
+                wallet,
+                &idxs,
+                payments,
+                Change::new(wallet.keys.view_pair(), None),
+                tip,
+                fee_rate,
+            )
+            .await
+            .map_err(|e| format!("the picked outputs cannot cover this send: {e}"))?;
+            return Ok((signable, idxs));
+        }
+        None => wallet
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                !o.spent && !wallet.is_frozen(&o.key_image) && o.seen_height + UNLOCK_WINDOW <= tip
+            })
+            .map(|(i, _)| i)
+            .collect(),
+    };
     candidates.sort_by_key(|&i| wallet.outputs[i].seen_height);
     if candidates.is_empty() {
-        return Err("no unlocked outputs (wait 10 blocks after receiving)".to_string());
+        return Err(if unlocked > 0 {
+            format!("all {unlocked} unlocked outputs are frozen — press f on /outputs to thaw one")
+        } else {
+            "no unlocked outputs (wait 10 blocks after receiving)".to_string()
+        });
     }
 
     let fee_rate = daemon
@@ -3120,12 +3236,13 @@ pub async fn draft_send(
     payments: &[(MoneroAddress, u64)],
     tip: u64,
     priority: FeePriority,
+    picked: Option<&[[u8; 32]]>,
 ) -> Result<SendDraft, String> {
     if wallet.is_partial() {
         return Err("wallet is still backfilling history — wait for it to finish".to_string());
     }
     check_payments(payments)?;
-    let (signable, idxs) = signable_for(daemon, wallet, payments, tip, priority).await?;
+    let (signable, idxs) = signable_for(daemon, wallet, payments, tip, priority, picked).await?;
     let fee = signable.necessary_fee();
     let total = payment_total(payments);
     let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
@@ -3164,9 +3281,11 @@ pub async fn draft_sweep(
     }
     let idxs = sweep_candidates(wallet, tip, below);
     if idxs.is_empty() {
-        return Err(match below {
-            Some(b) => format!("nothing unlocked at or below {}", format_xmr(b)),
-            None => "no unlocked outputs to sweep (10-block lock)".to_string(),
+        let frozen = wallet.frozen_balance();
+        return Err(match (below, frozen > 0) {
+            (Some(b), _) => format!("nothing unlocked at or below {}", format_xmr(b)),
+            (None, true) => format!("no outputs to sweep — {} XMR is frozen", format_xmr(frozen)),
+            (None, false) => "no unlocked outputs to sweep (10-block lock)".to_string(),
         });
     }
     let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
@@ -3256,7 +3375,7 @@ pub async fn build_and_send(
     tip: u64,
     priority: FeePriority,
 ) -> Result<SendResult, String> {
-    let draft = draft_send(daemon, wallet, payments, tip, priority).await?;
+    let draft = draft_send(daemon, wallet, payments, tip, priority, None).await?;
     send_draft(daemon, wallet, draft, payments).await
 }
 
@@ -3503,6 +3622,15 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
         put_u64(&mut p, u64::from(minor));
         put_u64(&mut p, name.len() as u64);
         p.extend_from_slice(name.as_bytes());
+    }
+    // Then the frozen key images, sorted for the same reproducible-file
+    // reason as the names. A file that ends at the names is simply older
+    // and opens with nothing frozen.
+    let mut frozen: Vec<[u8; 32]> = wallet.frozen.iter().copied().collect();
+    frozen.sort_unstable();
+    put_u64(&mut p, frozen.len() as u64);
+    for key_image in frozen {
+        p.extend_from_slice(&key_image);
     }
 
     let mut rng = OsRng;
@@ -3829,6 +3957,22 @@ pub fn open(
             }
         }
     }
+    // Frozen key images ride last. As with every optional tail, a file
+    // that ends before them opens with nothing frozen.
+    let mut frozen = HashSet::new();
+    let mut frozen_at = labels_at;
+    if tail_ok && frozen_at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut frozen_at).unwrap_or(0) as usize;
+        for _ in 0..n {
+            if frozen_at + 32 > pt.len() {
+                break;
+            }
+            let mut key_image = [0u8; 32];
+            key_image.copy_from_slice(&pt[frozen_at..frozen_at + 32]);
+            frozen_at += 32;
+            frozen.insert(key_image);
+        }
+    }
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
     wallet.scanned = scanned;
@@ -3841,6 +3985,7 @@ pub fn open(
     wallet.seen_keys = seen_keys;
     wallet.history = history;
     wallet.labels = labels;
+    wallet.frozen = frozen;
     wallet.start_hint = start_hint;
     wallet.start_at_tip = start_at_tip;
     wallet.fast = fast;
@@ -4413,6 +4558,47 @@ mod tests {
         assert!(Keys::from_seed_words("not a seed at all").is_err());
     }
 
+    /// A freeze is a promise about a coin, so it is kept by key image
+    /// rather than by position and has to outlive a save/reopen: a rescan
+    /// may renumber the outputs, but not the coin.
+    #[test]
+    fn frozen_key_images_survive_a_reopen() {
+        let dir = tmp_dir("frozen");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("f.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        let coin = [0xAA; 32];
+        assert!(w.set_frozen(coin, true), "freezing changes the state");
+        assert!(!w.set_frozen(coin, true), "freezing twice does not");
+        assert!(w.is_frozen(&coin));
+        save(&w).expect("save");
+
+        let mut opened = open(&w.file, "pw", None).expect("open");
+        assert!(opened.is_frozen(&coin));
+        assert!(!opened.is_frozen(&[0xBB; 32]));
+        assert!(opened.set_frozen(coin, false), "thawing changes it back");
+        save(&opened).expect("save thawed");
+        let opened = open(&w.file, "pw", None).expect("open thawed");
+        assert!(!opened.is_frozen(&coin), "a thaw survives the file too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picked set is exact: an empty pick and a key image this wallet
+    /// does not hold are refused instead of quietly falling back to
+    /// automatic selection.
+    #[test]
+    fn a_picked_output_must_be_one_this_wallet_holds() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        assert!(picked_indexes(&w, &[], 1_000_100)
+            .unwrap_err()
+            .contains("no outputs picked"));
+        assert!(picked_indexes(&w, &[[1; 32]], 1_000_100)
+            .unwrap_err()
+            .contains("not in this wallet"));
+    }
+
     #[test]
     fn restore_save_open_roundtrip() {
         // The full restore path minus the daemon: seed -> keys -> wallet
@@ -4697,12 +4883,25 @@ mod tests {
         // The dust bound excludes outputs above it, and the 10-block
         // lock excludes outputs that are too young to spend — a bound of
         // zero would sweep nothing, not everything.
-        assert!(sweep_takes(1_000, 100, false, 200, None));
-        assert!(sweep_takes(1_000, 100, false, 200, Some(1_000)));
-        assert!(!sweep_takes(1_001, 100, false, 200, Some(1_000)));
-        assert!(!sweep_takes(1_000, 195, false, 200, Some(1_000)), "young");
-        assert!(sweep_takes(1_000, 190, false, 200, None), "10 blocks old");
-        assert!(!sweep_takes(1_000, 100, true, 200, None), "already spent");
+        assert!(sweep_takes(1_000, 100, false, false, 200, None));
+        assert!(sweep_takes(1_000, 100, false, false, 200, Some(1_000)));
+        assert!(!sweep_takes(1_001, 100, false, false, 200, Some(1_000)));
+        assert!(
+            !sweep_takes(1_000, 195, false, false, 200, Some(1_000)),
+            "young"
+        );
+        assert!(
+            sweep_takes(1_000, 190, false, false, 200, None),
+            "10 blocks old"
+        );
+        assert!(
+            !sweep_takes(1_000, 100, true, false, 200, None),
+            "already spent"
+        );
+        // Frozen is a deliberate exclusion, like spent: no bound or age
+        // makes a frozen output eligible again.
+        assert!(!sweep_takes(1_000, 100, false, true, 200, None));
+        assert!(!sweep_takes(1_000, 100, false, true, 200, Some(10_000)));
     }
 
     /// A sent transaction keeps the fee it paid and its own raw bytes

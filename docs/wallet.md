@@ -144,6 +144,8 @@ In order:
 12. fee and raw signed hex per history entry
 13. notes, keyed by transaction hash
 14. subaddress names, `(account, minor)` plus the text, sorted by index
+15. frozen key images, sorted — the coins `/outputs` keeps out of every
+    automatic spend
 
 Notes are keyed by txid rather than row on purpose: a rescan rebuilds the
 history, and a note must follow its payment, not whatever now sits at
@@ -207,8 +209,10 @@ itself, so an unlocked session someone walked up to is not enough. A
 wallet file stores keys, not words, so the card re-encodes the spend key;
 the words it shows always restore this wallet without a passphrase, which
 for a wallet created with a seed offset is not the phrase written down at
-creation — that one only works alongside its passphrase. Enter or esc
-puts the words away; neither locks the wallet.
+creation — that one only works alongside its passphrase. `c` copies the
+words as one line (OSC52); the clipboard is a copy of the wallet, so the
+status line reminds you to clear it, since that copy outlives the card.
+Enter or esc puts the words away; neither locks the wallet.
 
 Only one wallet is open per process. Locking drops it entirely.
 
@@ -334,6 +338,27 @@ the wallet.
 - Refused while the wallet is partial, and refused to the wallet's own
   address.
 
+### Coin control
+
+`/outputs` lists every unspent output: amount, the block it landed in,
+which address it sits on, and whether it is frozen or picked.
+
+- `f` freezes or thaws the highlighted output. A frozen output is left
+  out of automatic sends **and** sweeps until it is thawed. The flag is
+  stored against the output's **key image**, not its position in the
+  file: a rescan may renumber the outputs, but the coin is the same.
+- `s` (or Enter) picks the highlighted output for the next send. Picks
+  are session state, not wallet state: they say which coins fund *this*
+  transaction and are not written to the file. A send funded by picked
+  outputs uses exactly them — it never adds another output to cover the
+  amount or fee, and refuses the review if they cannot pay.
+- With nothing picked, sends select automatically as before, skipping
+  frozen coins. If every unlocked output is frozen, the quote says so
+  and names `f` rather than claiming there are no coins.
+- A freeze survives `/rescan` and a reopen; a pick does not survive a
+  restart. Freezing a picked coin unpicks it, because a frozen coin
+  cannot fund the send it was picked for.
+
 ## Receiving
 
 The receive pane shows the main address plus any subaddresses, as text
@@ -356,8 +381,12 @@ and a QR code.
   copies the link.
 - `c` copies the address on screen via OSC52, so it works over SSH
   without a clipboard daemon.
-- `/name [text]` names the address on screen (`r` opens the prompt), and
-  a bare `/name` clears it. The name rides after the index everywhere the address is shown —
+- `r` names the address on screen in place: a `name sub 3:` bar opens
+  at the bottom prefilled with the current name, typing edits it, Enter
+  saves and esc leaves it as it was. No `/name` to type, and the keys
+  that normally act on the pane are ordinary letters while the bar is
+  open. `/name [text]` does the same from the command line, and a bare
+  `/name` clears it. The name rides after the index everywhere the address is shown —
   `sub 3 rent` in the activity list, the receive header and holdings —
   because the index is what the chain and a receipt agree on, and the
   name is only a reminder of who was given it. Saved with the wallet at
@@ -680,11 +709,11 @@ under the wallet lock, so a slow node cannot wedge the UI.
 
 ## Terminal UI
 
-Five panes: **Balance**, **Send**, **Receive**, **Swap**, **Node**. A
-pane is opened by its command (`/send`, `/receive`, `/swap`, `/connect`)
-or by picking it in the palette: `/` opens it, typing filters it, and
-`esc` returns to the balance. The debug console (`/debug`) is a sixth
-screen, not part of that cycle.
+Panes: **Balance**, **Send**, **Receive**, **Swap**, **Node**,
+**Outputs**. A pane is opened by its command (`/send`, `/receive`,
+`/swap`, `/connect`, `/outputs`) or by picking it in the palette: `/`
+opens it, typing filters it, and `esc` returns to the balance. The debug
+console (`/debug`) is another screen, not part of that cycle.
 
 | Key | Action |
 | --- | --- |
@@ -698,7 +727,7 @@ screen, not part of that cycle.
 | `^A` / `^D` | add / remove a row in the batch send form |
 | `n` | new receive address |
 | `a` | amount to request on the receive pane |
-| `r` | re-test the listed nodes (Node pane) |
+| `r` | name the address on screen (Receive pane); re-test nodes (Node pane) |
 | `f` | fiat quote on / off |
 | `s` | stealth: hide amounts, balances and addresses |
 | `^C` | quit (saves first) |
@@ -720,6 +749,7 @@ session only: locking clears it, because every line may name an address.
 | `/rename <old> <new>` | rename a wallet file |
 | `/send [amount] [address]` | one payment; `/send +` for several |
 | `/sweep <address> [below <xmr>]` | empty the wallet, or its small outputs |
+| `/outputs` | coins: freeze one, pick the ones a send spends (alias `/coins`) |
 | `/receive [new\|main\|N]` | show or mint an address |
 | `/request [xmr]` | request card: amount + address + QR (`a`; empty clears) |
 | `/swap` | instant exchange |

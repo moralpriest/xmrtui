@@ -11,7 +11,9 @@ use zeroize::Zeroizing;
 
 use xmrtui_core::wallet::AddressBalance;
 
-use crate::tui::{App, Click, ContactPicker, Focus, HistSort, HistoryRow, Hit, Pane, WalletView};
+use crate::tui::{
+    App, Click, ContactPicker, Focus, HistSort, HistoryRow, Hit, OutputRow, Pane, WalletView,
+};
 
 /// Draw `app` at `w`x`h` and return the frame as text.
 fn draw(app: &App, w: u16, h: u16) -> String {
@@ -133,6 +135,8 @@ fn unlocked() -> App {
         known: 0,
         history_total: 2,
         labels: Default::default(),
+        outputs: Vec::new(),
+        frozen_balance: 0,
         fiat: None,
         fiat_balance: None,
     };
@@ -1621,6 +1625,49 @@ fn send_pane_shows_a_fingerprint_once_the_address_parses() {
     );
 }
 
+/// The coin list is the coin-control screen: one row per unspent output,
+/// a frozen coin marked, a picked one ticked, and the two keys named
+/// where they act.
+#[test]
+fn the_outputs_pane_marks_frozen_and_picked_coins() {
+    let mut app = unlocked();
+    app.view.outputs = vec![
+        OutputRow {
+            key_image: [1; 32],
+            amount: 2_000_000_000_000,
+            height: 3_000_100,
+            subaddress: None,
+            frozen: false,
+        },
+        OutputRow {
+            key_image: [2; 32],
+            amount: 500_000_000_000,
+            height: 2_999_000,
+            subaddress: Some((0, 4)),
+            frozen: true,
+        },
+    ];
+    app.view.frozen_balance = 500_000_000_000;
+    app.out_picked.insert([1; 32]);
+    app.set_pane(Pane::Outputs);
+    let out = draw(&app, 110, 24);
+    assert!(out.contains("outputs"), "its own title:\n{out}");
+    assert!(out.contains("2 XMR"), "the picked coin:\n{out}");
+    assert!(out.contains("0.5 XMR"), "the frozen coin:\n{out}");
+    assert!(out.contains("sub 4"), "which address it sits on:\n{out}");
+    assert!(out.contains("frozen"), "the state:\n{out}");
+    assert!(out.contains("►"), "the picked row is highlighted:\n{out}");
+    assert!(out.contains("1 output · 2 XMR"), "picked total:\n{out}");
+    assert!(
+        out.contains("0.5 XMR — kept out of automatic sends and sweeps"),
+        "the frozen total says what freezing costs:\n{out}"
+    );
+    assert!(
+        out.contains("f freeze/thaw") && out.contains("s pick for send"),
+        "both keys are named:\n{out}"
+    );
+}
+
 #[test]
 fn send_review_shows_the_quoted_fee_and_the_change_separately() {
     let mut app = unlocked();
@@ -1637,6 +1684,7 @@ fn send_review_shows_the_quoted_fee_and_the_change_separately() {
         change: 1_499_970_000_000,
         priority: xmrtui_core::wallet::FeeLevel::Elevated,
         sweep: false,
+        picked_inputs: 0,
     });
     let out = draw(&app, 100, 24);
     assert!(out.contains("0.00003 XMR · elevated"), "quoted fee:\n{out}");
@@ -1687,6 +1735,7 @@ fn a_batch_review_lists_every_recipient_and_the_total() {
         change: 199_970_000_000,
         priority: xmrtui_core::wallet::FeeLevel::Normal,
         sweep: false,
+        picked_inputs: 0,
     });
     let out = draw(&app, 110, 32);
     assert!(out.contains("3 recipients"), "count:\n{out}");
@@ -1744,6 +1793,7 @@ fn a_sweep_review_says_it_empties_the_wallet() {
         change: 0,
         priority: xmrtui_core::wallet::FeeLevel::Normal,
         sweep: true,
+        picked_inputs: 0,
     });
     let out = draw(&app, 100, 26);
     assert!(
@@ -2597,6 +2647,21 @@ mod keys {
             !out.contains("**"),
             "the password buffer goes with it:\n{out}"
         );
+        assert!(out.contains("c copies"), "says how to copy them:\n{out}");
+
+        // Copying is the one shortcut the card keeps: it must not put the
+        // words away, and the note must warn about where they went.
+        press(&ctx, &mut app, KeyCode::Char('c'));
+        {
+            let sh = ctx.shared.lock().unwrap();
+            assert!(
+                sh.notice.contains("copied") && sh.notice.contains("clear the clipboard"),
+                "copy confirmed: {:?}",
+                sh.notice
+            );
+        }
+        assert!(app.seed_words.is_some(), "a copy keeps the words up");
+        assert!(app.seed_card.is_some(), "and the card open");
 
         press(&ctx, &mut app, KeyCode::Esc);
         assert!(app.seed_card.is_none(), "esc drops the card");
@@ -2845,26 +2910,50 @@ mod keys {
         assert!(app.swap.show_payout_addr);
     }
 
-    /// `r` on the receive pane opens the naming prompt; on the main
+    /// `r` on the receive pane edits the name in place: the highlight is
+    /// the address, so the only thing typed is the label. On the main
     /// address there is nothing to name, so it says why instead.
     #[test]
-    fn r_on_the_receive_pane_asks_for_a_name() {
+    fn r_on_the_receive_pane_edits_the_name_in_place() {
         let ctx = ctx();
         let mut app = App::new();
         app.unlocked = true;
         app.set_pane(Pane::Receive);
         app.view.known = 1;
         app.receive_index = Some(1);
+        app.view.labels.insert((0, 1), "rent".to_string());
         press(&ctx, &mut app, KeyCode::Char('r'));
-        assert_eq!(app.prompt, "/name ");
-        assert!(app.focus.is_none(), "the prompt owns typing");
+        assert_eq!(app.naming, Some(1));
+        assert_eq!(app.prompt, "rent", "the old name is the starting point");
+        assert!(app.focus.is_none(), "the footer bar owns typing");
+        // A letter is a letter: `c` and `n` must reach the buffer, not
+        // copy or hand out an address.
+        press(&ctx, &mut app, KeyCode::Backspace);
+        press(&ctx, &mut app, KeyCode::Char('c'));
+        press(&ctx, &mut app, KeyCode::Char('n'));
+        assert_eq!(app.prompt, "rencn");
+        assert_eq!(app.view.known, 1, "no address was handed out");
+        // The bar says which address and where the caret is, in place of
+        // the key hints the pane shows when nothing is being typed.
+        let (frame, caret) = draw_with_cursor(&app, 100, 30);
+        assert!(frame.contains("name sub 1: rencn"), "{frame}");
+        assert!(caret.is_some(), "the bar shows a caret");
+        // esc leaves the stored name alone and closes the editor.
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert_eq!(app.naming, None);
+        assert!(app.prompt.is_empty());
+        assert_eq!(
+            app.view.labels.get(&(0, 1)).map(String::as_str),
+            Some("rent")
+        );
 
         let mut app = App::new();
         app.unlocked = true;
         app.set_pane(Pane::Receive);
         app.receive_index = Some(0);
         press(&ctx, &mut app, KeyCode::Char('r'));
-        assert!(app.prompt.is_empty(), "the main address takes no name");
+        assert_eq!(app.naming, None, "the main address takes no name");
+        assert!(app.prompt.is_empty());
     }
 
     #[test]

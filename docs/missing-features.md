@@ -82,8 +82,8 @@ Notes:
 | Sweep one output by txid | yes | no | **no** | good | P2 |
 | Choose fee priority | yes | yes | yes (4 levels) | good | — |
 | Custom fee (multiplier / absolute) | partial | yes | **no** | good | P2 |
-| Freeze / thaw outputs | yes | yes | **no** | good | P1 |
-| Pick which outputs fund a send | `unspent_outputs`+manual | yes (coin control) | **no** | good | P1 |
+| Freeze / thaw outputs | yes | yes | yes (`/outputs`, `f`) | good | — |
+| Pick which outputs fund a send | `unspent_outputs`+manual | yes (coin control) | yes (`/outputs`, `s`) | good | — |
 | Label an output | no | yes | **no** (notes are per tx) | good | P1 |
 | Send from a chosen subaddress | yes | no | **no** (aggregate only) | good | P2 |
 | Locked transfer (`unlock` height) | yes | no | **no** | awkward | P2 |
@@ -96,14 +96,13 @@ Notes:
 
 Notes:
 
-- **Coin control** is the highest-value sending gap and the one that
-  separates a toy from a wallet. `StoredOutput` already knows amount,
-  height, key image and subaddress; `signable_for` picks inputs itself,
-  so the work is (a) a `freeze` flag surfaced in the build, (b) an
-  optional explicit input list on `draft_send`, (c) a pane listing
-  outputs with freeze/thaw. Persist frozen **key images**, not indices,
-  in a new append-only section of the wallet file — a rescan renumbers
-  outputs, a key image is stable.
+- ~~**Coin control**~~ — shipped: frozen key images live in an
+  append-only section 15 of the wallet file (a rescan renumbers outputs,
+  a key image is stable), `signable_for`/`draft_send` take an optional
+  picked set that is used exactly as chosen, frozen outputs are skipped
+  by automatic selection and by sweeps, and `/outputs` lists every
+  unspent coin with `f` to freeze/thaw and `s` to pick. Picks are
+  session state, freezes are saved.
 - **Subaddress labels** (shipped) are one more append-only map
   `(account, minor) -> String`, a `/name <text>` command, and
   `sub_label_named` keeping the index in front of the name
@@ -318,12 +317,14 @@ have to undo earlier file-format decisions.
    Verified against public onion daemons over a real Tor, and four of
    them are now curated mainnet rows; the Node pane shows the mode in
    force, the SOCKS endpoint and `via tor` on an onion connection.
-2. **Coin control** — freeze flags keyed by key image (append-only
-   section 15); `/outputs` pane listing amount, height, address, frozen;
-   `f` freezes, `s` selects; `draft_send` gains
-   `Option<&[usize]>`; frozen outputs excluded from automatic selection
-   and from sweeps. Tests: frozen output never in a build; a rescan keeps
-   the freeze.
+2. ~~**Coin control**~~ — shipped: freeze flags keyed by key image
+   (append-only section 15); `/outputs` pane listing amount, height,
+   address, frozen and picked; `f` freezes, `s` selects; `draft_send`
+   takes an optional picked set; frozen outputs are excluded from
+   automatic selection and from sweeps, with a message that names the
+   freeze instead of claiming no coins. Tests: a freeze survives a
+   reopen, a picked set must be the wallet's own, and a frozen output is
+   never a sweep candidate.
 3. ~~**Address book**~~ — shipped: `~/.xmrtui/contacts` (`0600`, network
    + name + address), `/contact add|rm|list`, and the `^O` picker on the
    send and receive screens. Validation happens at add time; blank,

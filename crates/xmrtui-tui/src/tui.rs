@@ -109,6 +109,20 @@ pub const LOGO_H: u16 = 18;
 pub const LOGO_SM_W: u16 = 22;
 pub const LOGO_SM_H: u16 = 10;
 
+/// One unspent output as the `/outputs` pane lists it.
+///
+/// The key image is the identity: a rescan can renumber the wallet's
+/// output list, but not the coin. The screen keeps only these fields so
+/// the render loop never needs the wallet lock.
+#[derive(Clone)]
+pub struct OutputRow {
+    pub key_image: [u8; 32],
+    pub amount: u64,
+    pub height: u64,
+    pub subaddress: Option<(u32, u32)>,
+    pub frozen: bool,
+}
+
 /// Snapshot of wallet state for rendering (updated by the worker).
 #[derive(Default, Clone)]
 pub struct WalletView {
@@ -159,6 +173,11 @@ pub struct WalletView {
     /// addresses by index, so it needs the whole map rather than the
     /// names that happened to reach a history row.
     pub labels: std::collections::HashMap<(u32, u32), String>,
+    /// Unspent outputs for the `/outputs` pane, newest first.
+    pub outputs: Vec<OutputRow>,
+    /// What the frozen outputs are worth, so the pane can say it without
+    /// summing rows the renderer already has.
+    pub frozen_balance: u64,
     /// `1 XMR ≈ $123.40`, already formatted. Display only: a fiat number
     /// never sizes a send, so it is a string here rather than money.
     pub fiat: Option<String>,
@@ -534,6 +553,7 @@ pub enum Pane {
     Receive,
     Swap,
     Node,
+    Outputs,
     Debug,
 }
 
@@ -888,6 +908,9 @@ pub struct SendConfirm {
     /// This is a sweep: the amount was solved from the inputs, there is
     /// no change, and broadcasting it empties the wallet.
     pub sweep: bool,
+    /// How many outputs were picked on `/outputs` to fund this quote.
+    /// Zero means automatic selection, which is what the review says.
+    pub picked_inputs: usize,
 }
 
 /// One line of the debug console. Notices used to overwrite each
@@ -925,6 +948,11 @@ pub struct App {
     pub focus: Option<Focus>,
     /// `/` prompt (owns the keyboard when no field is focused).
     pub prompt: String,
+    /// Inline label editor on the receive pane: the subaddress being
+    /// named, with the text living in `prompt`. `r` starts it, Enter
+    /// saves and esc leaves the name as it was — no `/name` prefix to
+    /// type and no command line in the way.
+    pub naming: Option<u32>,
     pub menu_sel: usize,
     pub hist_sel: usize,
     /// Activity ordering (display only) and whether it runs largest or
@@ -1021,6 +1049,12 @@ pub struct App {
     /// Row the cursor is on. Only the selected row takes typing, which
     /// is what makes a batch editable line by line.
     pub s_row: usize,
+    /// Row highlighted in the `/outputs` pane.
+    pub out_sel: usize,
+    /// Key images picked to fund the next send. Session state, not wallet
+    /// state: it is an intention about one transaction, and a restart is
+    /// a different intention.
+    pub out_picked: std::collections::HashSet<[u8; 32]>,
     pub send_confirm: Option<SendConfirm>,
     /// The unsigned transaction the quote was built from. Enter signs
     /// this, so the fee on screen is the fee paid even if the node's
@@ -1102,6 +1136,7 @@ impl App {
             form_open: false,
             focus: None,
             prompt: String::new(),
+            naming: None,
             menu_sel: 0,
             hist_sel: 0,
             hist_sort: HistSort::Date,
@@ -1143,6 +1178,8 @@ impl App {
             sweeping: false,
             sweep_below: None,
             s_row: 0,
+            out_sel: 0,
+            out_picked: std::collections::HashSet::new(),
             send_confirm: None,
             send_prebuilt: None,
             fee_level: wallet::FeeLevel::default(),
@@ -1398,6 +1435,7 @@ impl App {
             self.s_row = 0;
         }
         self.clear_note();
+        self.naming = None;
         self.prompt.clear();
         self.menu_sel = 0;
     }
@@ -1442,6 +1480,7 @@ impl App {
         self.unlock_mode = UnlockMode::Open;
         self.form_open = true;
         self.focus = Some(Focus::UPassword);
+        self.naming = None;
         self.prompt.clear();
         self.menu_sel = 0;
         self.clear_note();
@@ -1956,6 +1995,10 @@ impl App {
                     let n = nodes::for_network_idx(self.network_idx).len();
                     self.node_sel = clamp(self.node_sel as i32 + delta, n);
                 }
+                Pane::Outputs => {
+                    let n = self.view.outputs.len();
+                    self.out_sel = clamp(self.out_sel as i32 + delta, n);
+                }
                 // Main plus every address handed out: up is older, down is
                 // newer, and there is nothing past the newest — an address
                 // nobody has been given is not worth walking to.
@@ -1971,6 +2014,20 @@ impl App {
 
     pub fn selected_tx(&self) -> Option<&HistoryRow> {
         self.view.history.get(self.hist_sel)
+    }
+
+    /// The key images picked on `/outputs`, in a stable order. Zero means
+    /// automatic selection, which is what most sends use.
+    pub fn picked_key_images(&self) -> Vec<[u8; 32]> {
+        let mut picked: Vec<[u8; 32]> = self
+            .view
+            .outputs
+            .iter()
+            .filter(|o| self.out_picked.contains(&o.key_image))
+            .map(|o| o.key_image)
+            .collect();
+        picked.sort_unstable();
+        picked
     }
 
     // -- receiving -------------------------------------------------------
@@ -2380,7 +2437,35 @@ impl App {
     // -- palette ---------------------------------------------------------
 
     pub fn menu_open(&self) -> bool {
-        self.lock_pane.is_none() && self.prompt.starts_with('/')
+        self.lock_pane.is_none() && self.naming.is_none() && self.prompt.starts_with('/')
+    }
+
+    // -- naming ----------------------------------------------------------
+
+    /// `r` on the receive pane: edit the label in place, prefilled so it
+    /// can be corrected rather than retyped. The text is the prompt
+    /// buffer, but no command is parsed while `naming` is set.
+    pub fn begin_name(&mut self, index: u32, current: Option<&str>) {
+        self.naming = Some(index);
+        self.prompt = current.unwrap_or("").to_string();
+        self.focus = None;
+        self.menu_sel = 0;
+    }
+
+    /// esc: the wallet never saw the text, so nothing has to be undone.
+    pub fn cancel_name(&mut self) {
+        self.naming = None;
+        self.prompt.clear();
+        self.menu_sel = 0;
+    }
+
+    /// Enter: hand back the subaddress and what was typed. Empty text is
+    /// the clear, the same as a bare `/name`.
+    pub fn take_name(&mut self) -> Option<(u32, String)> {
+        let index = self.naming.take()?;
+        let text = std::mem::take(&mut self.prompt);
+        self.menu_sel = 0;
+        Some((index, text))
     }
 
     pub fn menu_matches(&self) -> Vec<&cmd::MenuItem> {
@@ -3015,6 +3100,7 @@ impl App {
                 Pane::Receive => self.draw_receive(f, body),
                 Pane::Swap => self.draw_swap(f, body),
                 Pane::Node => self.draw_node(f, body),
+                Pane::Outputs => self.draw_outputs(f, body),
                 Pane::Debug => self.draw_debug(f, body),
             };
         }
@@ -3203,10 +3289,14 @@ impl App {
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        let typing = !self.prompt.is_empty();
+        let typing = !self.prompt.is_empty() || self.naming.is_some();
+        let prefix = self
+            .naming
+            .map(|i| format!(" name sub {i}: "))
+            .unwrap_or_else(|| " ".to_string());
         let left = if typing {
             Line::from(vec![
-                Span::styled(" ", theme::text()),
+                Span::styled(prefix.clone(), theme::muted()),
                 Span::styled(self.prompt.clone(), theme::text()),
             ])
         } else {
@@ -3223,7 +3313,7 @@ impl App {
         );
         // The prompt cursor only matters when no field has the keyboard.
         if typing && self.focus.is_none() {
-            let col = 1 + self.prompt.chars().count() as u16;
+            let col = prefix.chars().count() as u16 + self.prompt.chars().count() as u16;
             Some(Position::new(area.x + col, area.y))
         } else {
             None
@@ -3266,7 +3356,7 @@ impl App {
         }
         if self.seed_card.is_some() {
             return if self.seed_words.is_some() {
-                "enter or esc puts the words away"
+                "c copies the words  ·  enter or esc puts them away"
             } else {
                 "type the file password  enter reveals  esc cancels"
             };
@@ -3305,6 +3395,7 @@ impl App {
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
             Pane::Node => "↑↓ pick  enter connect  r re-test  tab custom  esc back",
+            Pane::Outputs => "↑↓ row  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
     }
@@ -4531,7 +4622,7 @@ impl App {
                 if !tight {
                     form.blank();
                 }
-                form.hint("enter or esc puts the words away");
+                form.hint("c copies  ·  enter or esc puts the words away");
             }
         }
         let (lines, cursor) = form.finish();
@@ -4962,7 +5053,16 @@ impl App {
             }
             form.kv(
                 "inputs",
-                &format!("{} · {} XMR", c.n_inputs, format_xmr_short(c.inputs_sum)),
+                &format!(
+                    "{} · {} XMR{}",
+                    c.n_inputs,
+                    format_xmr_short(c.inputs_sum),
+                    if c.picked_inputs > 0 {
+                        format!(" · {} picked", c.picked_inputs)
+                    } else {
+                        String::new()
+                    }
+                ),
                 theme::text(),
             );
             form.kv(
@@ -4989,6 +5089,28 @@ impl App {
                 &format!("{} XMR", format_xmr_short(v.unlocked)),
                 theme::muted(),
             );
+            if !self.out_picked.is_empty() {
+                let total: u64 = v
+                    .outputs
+                    .iter()
+                    .filter(|o| self.out_picked.contains(&o.key_image))
+                    .map(|o| o.amount)
+                    .sum();
+                form.kv(
+                    "picked",
+                    &format!(
+                        "{} {} · {} XMR — s on /outputs changes this",
+                        self.out_picked.len(),
+                        if self.out_picked.len() == 1 {
+                            "output"
+                        } else {
+                            "outputs"
+                        },
+                        format_xmr_short(total)
+                    ),
+                    theme::accent_soft(),
+                );
+            }
             form.kv(
                 "fee",
                 &format!("{} (/fee to change)", self.fee_level.name()),
@@ -5037,6 +5159,123 @@ impl App {
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor
+    }
+
+    /// One row per unspent output: the coin control screen.
+    ///
+    /// Freezing is written to the wallet file and keeps the coin out of
+    /// automatic sends and sweeps; picking is an intention for the next
+    /// send and dies with the session. Both act on the key image, so a
+    /// rescan that renumbers the wallet does not move a freeze onto a
+    /// different coin.
+    fn draw_outputs(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let inner = card(f, area, "outputs");
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(5)]).split(inner);
+        let widths = [
+            Constraint::Length(19),
+            Constraint::Length(10),
+            Constraint::Length(14),
+            Constraint::Length(8),
+            Constraint::Length(6),
+        ];
+        let header =
+            Row::new(vec!["amount", "height", "address", "state", "pick"]).style(theme::muted());
+        let items: Vec<Row> = self
+            .view
+            .outputs
+            .iter()
+            .map(|o| {
+                let picked = self.out_picked.contains(&o.key_image);
+                let base = if o.frozen {
+                    theme::muted()
+                } else {
+                    theme::text()
+                };
+                Row::new(vec![
+                    Cell::from(Span::styled(format!("{} XMR", self.xmr(o.amount)), base)),
+                    Cell::from(Span::styled(theme::num(o.height), theme::muted())),
+                    Cell::from(Span::styled(
+                        wallet::sub_label_named(
+                            o.subaddress,
+                            o.subaddress
+                                .and_then(|i| self.view.labels.get(&i))
+                                .map(String::as_str),
+                        ),
+                        theme::muted(),
+                    )),
+                    Cell::from(Span::styled(
+                        if o.frozen { "frozen" } else { "" },
+                        theme::accent_soft(),
+                    )),
+                    Cell::from(Span::styled(
+                        if picked { theme::TICK } else { "" },
+                        theme::ok().add_modifier(Modifier::BOLD),
+                    )),
+                ])
+                .style(base)
+            })
+            .collect();
+        let table = Table::new(items, widths)
+            .header(header)
+            .column_spacing(1)
+            .highlight_symbol(Span::styled(
+                format!("{} ", theme::SEL),
+                theme::accent_bold(),
+            ))
+            .row_highlight_style(
+                Style::default()
+                    .bg(theme::palette().surface)
+                    .add_modifier(Modifier::BOLD),
+            );
+        let mut state = TableState::default();
+        state.select(
+            (!self.view.outputs.is_empty()).then(|| self.out_sel.min(self.view.outputs.len() - 1)),
+        );
+        f.render_stateful_widget(table, rows[0], &mut state);
+
+        let mut form = Form::new(rows[1]);
+        form.hairline();
+        if self.view.outputs.is_empty() {
+            form.dim("no unspent outputs yet");
+        } else {
+            let picked_total: u64 = self
+                .view
+                .outputs
+                .iter()
+                .filter(|o| self.out_picked.contains(&o.key_image))
+                .map(|o| o.amount)
+                .sum();
+            form.kv(
+                "picked",
+                &if self.out_picked.is_empty() {
+                    "none — sends pick automatically".to_string()
+                } else {
+                    format!(
+                        "{} {} · {} XMR",
+                        self.out_picked.len(),
+                        if self.out_picked.len() == 1 {
+                            "output"
+                        } else {
+                            "outputs"
+                        },
+                        self.xmr(picked_total)
+                    )
+                },
+                theme::text(),
+            );
+            form.kv(
+                "frozen",
+                &format!(
+                    "{} XMR — kept out of automatic sends and sweeps",
+                    self.xmr(self.view.frozen_balance)
+                ),
+                theme::muted(),
+            );
+        }
+        form.hint("↑↓ row  ·  f freeze/thaw  ·  s pick for send  ·  esc back");
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), rows[1]);
+        None
     }
 
     /// Address on the left, QR on the right. A 95-character address needs

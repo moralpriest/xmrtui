@@ -37,7 +37,7 @@ use monero_simple_request_rpc::SimpleRequestTransport;
 use monero_wallet::address::MoneroAddress;
 use ratatui_image::protocol::Protocol;
 use theme::Severity;
-use tui::{address_fingerprint, App, Click, HistoryRow, Pane};
+use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane};
 use wallet::{
     apply_batch, build_and_send, change_password, default_file, draft_send, fetch_batch,
     next_batch, open_locked, parse_xmr, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet,
@@ -580,6 +580,32 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             app.note_paid_row(&rows);
             app.set_history(rows);
             app.view.holdings = w.address_balances();
+            // Coins a rescan renumbered are still the same coins: the
+            // picked set is keyed by key image, so retain only the ones
+            // that are still unspent rather than clearing the picks on
+            // every new block.
+            app.out_picked
+                .retain(|k| w.outputs.iter().any(|o| o.key_image == *k && !o.spent));
+            let mut outputs: Vec<OutputRow> = w
+                .outputs
+                .iter()
+                .filter(|o| !o.spent)
+                .map(|o| OutputRow {
+                    key_image: o.key_image,
+                    amount: o.amount,
+                    height: o.seen_height,
+                    subaddress: o.subaddress_tag(),
+                    frozen: w.is_frozen(&o.key_image),
+                })
+                .collect();
+            // Newest first: a restored wallet has years of coins, and the
+            // one just received is the one being looked for.
+            outputs.sort_by(|a, b| b.height.cmp(&a.height));
+            app.view.outputs = outputs;
+            app.view.frozen_balance = w.frozen_balance();
+            if !app.view.outputs.is_empty() {
+                app.out_sel = app.out_sel.min(app.view.outputs.len() - 1);
+            }
             app.view.selected_address = app
                 .view
                 .history
@@ -738,7 +764,7 @@ fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
 /// no field focused and no command being written. Otherwise `c` and `1`
 /// have to reach the buffer they belong to.
 fn idle(app: &App) -> bool {
-    app.focus.is_none() && app.prompt.is_empty() && !app.menu_open()
+    app.focus.is_none() && app.prompt.is_empty() && app.naming.is_none() && !app.menu_open()
 }
 
 /// The welcome card with nothing over it: the shelf owns the keyboard, so
@@ -875,6 +901,25 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // Naming an address is typing, not commanding: the buffer is the
+    // label, so no shortcut may fire and Enter is the save. esc leaves
+    // the stored name untouched.
+    if app.naming.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_name(),
+            KeyCode::Enter => commit_name(ctx, app),
+            KeyCode::Backspace => {
+                app.prompt.pop();
+                app.menu_sel = 0;
+            }
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.prompt.push(c);
+                app.menu_sel = 0;
+            }
+            _ => {}
+        }
+        return false;
+    }
     // The password card is a modal too, and stricter than the rest: the
     // buffer holds the file password, so no shortcut may fire while it
     // is open. Enter is the only key that writes.
@@ -896,6 +941,9 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         match code {
             KeyCode::Esc => app.cancel_seed_card(),
             KeyCode::Enter => submit_seed(ctx, app),
+            // Once the words are up there is no field to type into, so
+            // `c` takes the words instead of a letter for the password.
+            KeyCode::Char('c' | 'C') if app.seed_words.is_some() => copy_seed(ctx, app),
             KeyCode::Backspace => app.backspace(),
             KeyCode::Char(c) => app.type_char(c),
             _ => {}
@@ -1082,6 +1130,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         // number, the address, and the QR it would produce.
         KeyCode::Char('a') if idle(app) && app.pane == Pane::Receive => {
             app.open_request_card(None);
+            false
+        }
+        // On the coin list `f` and `s` are the two actions the pane is
+        // for, so they act on the highlighted output instead of toggling
+        // fiat or stealth. Every other screen keeps those two toggles.
+        KeyCode::Char('f') if idle(app) && app.pane == Pane::Outputs => {
+            freeze_output(ctx, app);
+            false
+        }
+        KeyCode::Char('s') if idle(app) && app.pane == Pane::Outputs => {
+            pick_output(ctx, app);
             false
         }
         // The two display toggles get a key each. They change what the
@@ -1302,6 +1361,11 @@ fn copy_key(ctx: &Ctx, app: &App) {
         } else {
             Some(app.shown_address())
         }
+    } else if app.pane == Pane::Outputs {
+        // A coin row is an amount and a block, not an address to paste:
+        // copying the main address here would be a different thing from
+        // what the screen shows.
+        None
     } else {
         Some(app.view.address.clone())
     };
@@ -1425,6 +1489,9 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
         Pane::Node => {
             node_enter(ctx, app);
         }
+        // Enter picks the highlighted coin, the same action `s` takes:
+        // the two keys a list normally answers to should agree.
+        Pane::Outputs => pick_output(ctx, app),
         Pane::Debug => debug_line(app),
         Pane::Balance => {
             if app.prompt.trim().is_empty() {
@@ -1801,6 +1868,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             ctx,
             "usage: /sweep <address> [below <xmr>] — empties the wallet",
         ),
+        cmd::Parsed::Outputs => app.set_pane(Pane::Outputs),
         cmd::Parsed::Sweep { dest, below } => {
             // The bound is parsed here, where the network is known and a
             // usage message can be shown; the core takes piconero.
@@ -3413,6 +3481,9 @@ fn send_review(ctx: &Ctx, app: &mut App) {
     // confirm screen shows it when it arrives; nothing is signed until
     // Enter is pressed again.
     let priority = app.fee_level;
+    // The coins picked on `/outputs` fund exactly this quote. Empty means
+    // the send picks for itself, which is the normal case.
+    let picked = app.picked_key_images();
     // The footer, not the pane note: the note has no one to clear it if
     // the quote fails, and a stale "quoting…" under the fields would read
     // as work still in progress.
@@ -3458,30 +3529,61 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                 .say(Severity::Err, "refusing self-send (change handles that)");
             return;
         }
-        let mut cands: Vec<u64> = w
-            .outputs
-            .iter()
-            .filter(|o| !o.spent && o.seen_height + wallet::UNLOCK_WINDOW <= tip)
-            .map(|o| o.amount)
-            .collect();
+        let mut cands: Vec<u64> = if picked.is_empty() {
+            w.outputs
+                .iter()
+                .filter(|o| {
+                    !o.spent
+                        && !w.is_frozen(&o.key_image)
+                        && o.seen_height + wallet::UNLOCK_WINDOW <= tip
+                })
+                .map(|o| o.amount)
+                .collect()
+        } else {
+            // Resolve the picks now so a stale one is reported before a
+            // build, not as a confusing sign error.
+            match wallet::picked_indexes(&w, &picked, tip) {
+                Ok(idxs) => idxs.iter().map(|&i| w.outputs[i].amount).collect(),
+                Err(e) => {
+                    shared.lock().unwrap().say(Severity::Err, e);
+                    return;
+                }
+            }
+        };
         cands.sort();
         if cands.is_empty() {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "no unlocked outputs (10-block lock)");
+            shared.lock().unwrap().say(
+                Severity::Err,
+                "no unlocked outputs (10-block lock, or all frozen)",
+            );
             return;
         }
-        let take = 2.min(cands.len());
+        let take = if picked.is_empty() {
+            2.min(cands.len())
+        } else {
+            cands.len()
+        };
         let inputs_sum: u64 = cands[..take].iter().sum();
         if inputs_sum <= total {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "amount exceeds unlocked balance");
+            shared.lock().unwrap().say(
+                Severity::Err,
+                if picked.is_empty() {
+                    "amount exceeds unlocked balance"
+                } else {
+                    "the picked outputs cannot cover this amount"
+                },
+            );
             return;
         }
-        let quote = draft_send(&daemon, &w, &payments, tip, priority.priority()).await;
+        let quote = draft_send(
+            &daemon,
+            &w,
+            &payments,
+            tip,
+            priority.priority(),
+            (!picked.is_empty()).then_some(picked.as_slice()),
+        )
+        .await;
         drop(w);
         let mut sh = shared.lock().unwrap();
         match quote {
@@ -3498,6 +3600,7 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                         change: q.change,
                         priority,
                         sweep: false,
+                        picked_inputs: picked.len(),
                     },
                     draft,
                 ))
@@ -3592,6 +3695,7 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
                         change: q.change,
                         priority,
                         sweep: true,
+                        picked_inputs: 0,
                     },
                     draft,
                 ));
@@ -3868,7 +3972,8 @@ fn issue_subaddress(ctx: &Ctx, app: &mut App, stay: bool) {
 /// is the one place the text is entered. A field has to give the keys
 /// back, or the name would be typed into the payout address.
 fn name_subaddress_prompt(ctx: &Ctx, app: &mut App) {
-    if app.receive_shown() == 0 {
+    let shown = app.receive_shown();
+    if shown == 0 {
         toast_err(
             ctx,
             if app.view.known == 0 {
@@ -3879,9 +3984,8 @@ fn name_subaddress_prompt(ctx: &Ctx, app: &mut App) {
         );
         return;
     }
-    app.focus = None;
-    app.prompt = "/name ".to_string();
-    app.menu_sel = 0;
+    let current = app.view.labels.get(&(0, shown)).cloned();
+    app.begin_name(shown, current.as_deref());
 }
 
 /// `~/.xmrtui/exports`: where a bare `/export` puts the file. Not the
@@ -4155,6 +4259,18 @@ fn name_address(ctx: &Ctx, app: &mut App, text: &str) {
         toast_err(ctx, msg);
         return;
     }
+    name_subaddress(ctx, app, shown, text);
+}
+
+/// Enter in the inline editor: save what was typed against the address
+/// the editor was opened on, which may have moved out of view since.
+fn commit_name(ctx: &Ctx, app: &mut App) {
+    if let Some((index, text)) = app.take_name() {
+        name_subaddress(ctx, app, index, &text);
+    }
+}
+
+fn name_subaddress(ctx: &Ctx, app: &mut App, shown: u32, text: &str) {
     let wallet = ctx.shared.lock().unwrap().wallet.clone();
     let Some(wallet) = wallet else {
         toast_err(ctx, "open a wallet first");
@@ -4275,6 +4391,111 @@ fn submit_seed(ctx: &Ctx, app: &mut App) {
         Ok(words) => app.show_seed(words),
         Err(e) => app.note(Severity::Err, e),
     }
+}
+
+/// `c` in the `/seed` card: the words on screen, as one spaced line the
+/// way they are written down.
+///
+/// The toast names the copy without repeating a single word — the frame
+/// already shows them, and a status line that lingers is a bad place for
+/// a secret. The clipboard is, though, so the message says so.
+fn copy_seed(ctx: &Ctx, app: &App) {
+    let Some(words) = app.seed_words.as_deref() else {
+        return;
+    };
+    copy_osc52(words);
+    toast(
+        ctx,
+        "copied the 25 words (OSC52) — clear the clipboard after",
+    );
+}
+
+/// `f` on `/outputs`: freeze or thaw the highlighted coin.
+///
+/// Freezing is wallet state, so it is written to the file at once. The
+/// pick, if there was one, is dropped: a frozen coin cannot fund the send
+/// it was picked for, and leaving it picked would fail at review with a
+/// message about a state the screen no longer shows.
+fn freeze_output(ctx: &Ctx, app: &mut App) {
+    let Some(row) = app.view.outputs.get(app.out_sel).cloned() else {
+        toast_err(ctx, "no output selected");
+        return;
+    };
+    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(mut w) = wallet.try_lock() else {
+        toast_err(ctx, "wallet busy scanning — try again");
+        return;
+    };
+    let freeze = !w.is_frozen(&row.key_image);
+    w.set_frozen(row.key_image, freeze);
+    let saved = save(&w);
+    drop(w);
+    if freeze {
+        app.out_picked.remove(&row.key_image);
+    }
+    match saved {
+        Ok(()) => toast(
+            ctx,
+            format!(
+                "{} {} XMR{}",
+                if freeze { "froze" } else { "thawed" },
+                wallet::format_xmr(row.amount),
+                if freeze {
+                    " — automatic sends and sweeps leave it alone"
+                } else {
+                    ""
+                }
+            ),
+        ),
+        Err(e) => toast_err(
+            ctx,
+            format!("changed in memory, but the file was not saved: {e}"),
+        ),
+    }
+}
+
+/// `s` on `/outputs`: add or remove the highlighted coin from the next
+/// send's input set. Picking is session state, not wallet state, so
+/// nothing is written.
+fn pick_output(ctx: &Ctx, app: &mut App) {
+    let Some(row) = app.view.outputs.get(app.out_sel).cloned() else {
+        toast_err(ctx, "no output selected");
+        return;
+    };
+    if row.frozen {
+        toast_err(ctx, "that coin is frozen — press f to thaw it first");
+        return;
+    }
+    let unpicked = app.out_picked.remove(&row.key_image);
+    if !unpicked {
+        app.out_picked.insert(row.key_image);
+    }
+    let picked = app.picked_key_images();
+    if picked.is_empty() {
+        toast(ctx, "no coins picked — sends choose automatically");
+        return;
+    }
+    let total: u64 = app
+        .view
+        .outputs
+        .iter()
+        .filter(|o| app.out_picked.contains(&o.key_image))
+        .map(|o| o.amount)
+        .sum();
+    toast(
+        ctx,
+        format!(
+            "{} {} picked · {} XMR for the next send{}",
+            picked.len(),
+            if picked.len() == 1 { "coin" } else { "coins" },
+            wallet::format_xmr(total),
+            if unpicked { " (one removed)" } else { "" }
+        ),
+    );
 }
 
 fn save_now(ctx: &Ctx) {
@@ -4623,6 +4844,10 @@ fn paste_clipboard(ctx: &Ctx, app: &mut App) {
     );
 }
 
+/// Under `cfg(test)` this is a no-op: a test harness has no terminal of
+/// its own, so the escape would land on whatever terminal ran the tests
+/// and overwrite the clipboard it was launched from.
+#[cfg(not(test))]
 fn copy_osc52(text: &str) {
     use base64::Engine as _;
     let enc = base64::engine::general_purpose::STANDARD.encode(text);
@@ -4630,6 +4855,9 @@ fn copy_osc52(text: &str) {
     let _ = io::stdout().write_all(seq.as_bytes());
     let _ = io::stdout().flush();
 }
+
+#[cfg(test)]
+fn copy_osc52(_text: &str) {}
 
 #[cfg(test)]
 mod node_file_tests {

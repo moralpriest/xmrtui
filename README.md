@@ -179,8 +179,8 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
   every address that exists — including ones a CLI wallet used before
   this app ever ran — and `c` copies the one on screen, so an address
   with history can be handed out again instead of a new one minted next
-  to it. Each address can carry a name (`/name rent`, or `r` on the
-  receive pane), kept in front of
+  to it. Each address can carry a name: `r` on the receive pane opens an
+  inline bar to type it (`/name rent` also works), kept in front of
   its index so `sub 3 rent` still says which one it is. `a` opens a
   request card — amount, address, and the QR they produce — so the code
   carries a `monero:…?tx_amount=` link a payer's wallet fills in rather
@@ -336,6 +336,13 @@ sweeps only outputs up to that size, which is how dust gets consolidated.
 A sweep is refused while the wallet is still backfilling (an output the
 scan has not reached would be missing from the input set), and to the
 wallet's own address (the change output already does that for free).
+
+`/outputs` is the coin list: every unspent output with its amount, block,
+address and state. `f` freezes or thaws the highlighted coin and saves it
+to the wallet file, so it is left out of automatic sends and sweeps until
+thawed; `s` picks it for the next send, and a pick is used exactly as
+chosen — no extra output is added to cover the amount or fee. Picks live
+for the session; freezes survive a rescan and a restart.
 
 Every screen renders as text, no terminal required:
 
