@@ -714,6 +714,112 @@ fn a_subaddress_name_shows_beside_its_index() {
     assert!(out.contains("sub 1 rent"), "named receive header:\n{out}");
 }
 
+/// The swap form names the chain under the pair, and Enter on a side
+/// opens a list where the chain is a column rather than something to
+/// remember: `usdt` alone cannot say which network it moves on.
+#[test]
+fn the_swap_form_names_the_chain_and_lists_it_on_enter() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.swap.from = "btc".to_string();
+    app.swap.to = "usdt".to_string();
+    let out = draw(&app, 100, 30);
+    assert!(out.contains("chain"), "the chain row:\n{out}");
+    assert!(
+        out.contains("BTC on Bitcoin") && out.contains("USDT on Tron"),
+        "each side names its chain in caps, usdt defaulting to tron:\n{out}"
+    );
+    // The chain is a key/value row like the rest of the form, not a
+    // free-standing line indented by eye: its label and value sit in the
+    // same columns as the fields below it.
+    let chain_line = out.lines().find(|l| l.contains("USDT on Tron")).unwrap();
+    let amount_line = out.lines().find(|l| l.contains("sell amount")).unwrap();
+    assert_eq!(
+        chain_line.find("chain"),
+        amount_line.find("sell amount"),
+        "the chain label shares the label column:\n{out}"
+    );
+    // label column + the form's label width + its one space of gutter
+    let label_at = chain_line.find("chain").unwrap();
+    assert_eq!(
+        chain_line.find("BTC on"),
+        Some(label_at + crate::theme::LABEL_W as usize + 1),
+        "the chain value starts where every field's value starts:\n{out}"
+    );
+
+    app.swap.to_net = "eth".to_string();
+    let out = draw(&app, 100, 30);
+    assert!(
+        out.contains("USDT on Ethereum"),
+        "a picked chain shows by name:\n{out}"
+    );
+
+    app.open_asset_picker(crate::tui::SwapSide::Buy);
+    let out = draw(&app, 100, 30);
+    assert!(out.contains("buy · asset and chain"), "the list:\n{out}");
+    assert!(
+        out.lines().any(|l| l.contains("USDT")
+            && l.contains("Tether")
+            && (l.contains("Tron") || l.contains("Ethereum"))),
+        "a usdt row carries its ticker in caps and its chain by name:\n{out}"
+    );
+}
+
+/// Both swap lists answer the pointer: a click is the arrow keys plus
+/// Enter, landing on the row under the cursor rather than whichever row
+/// the keyboard had left highlighted.
+#[test]
+fn the_asset_and_receive_to_lists_are_clickable() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.open_asset_picker(crate::tui::SwapSide::Sell);
+    draw(&app, 100, 30);
+    let (x, y) = find_hit(&app, 100, 30, |h| h == Hit::Asset(3)).expect("a row");
+    assert_eq!(app.click(x, y), Some(Click::Asset));
+    assert_eq!(
+        app.asset_picker.as_ref().map(|p| p.sel),
+        Some(3),
+        "the click moved the highlight to the row under it"
+    );
+    let (side, asset) = app.take_asset_picker().expect("a row was taken");
+    assert_eq!(side, crate::tui::SwapSide::Sell);
+    assert_eq!(app.swap.from, asset.ticker);
+    assert_eq!(app.swap.from_net, asset.network);
+
+    app.open_payout_picker();
+    draw(&app, 100, 30);
+    let (x, y) = find_hit(&app, 100, 30, |h| h == Hit::Payout(0)).expect("the main address");
+    assert_eq!(app.click(x, y), Some(Click::Payout));
+    assert_eq!(
+        app.take_payout_picker(),
+        Some(crate::tui::PayoutChoice::Address(None))
+    );
+}
+
+/// Receive-to is a list of the wallet's own addresses ending in the row
+/// that hands out another one, so a subaddress is reachable from the
+/// form that pays it.
+#[test]
+fn the_receive_to_list_offers_a_new_subaddress() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.swap.to = "xmr".to_string();
+    app.view.known = 2;
+    app.receive_index = Some(1);
+    app.open_payout_picker();
+    let out = draw(&app, 100, 30);
+    assert!(out.contains("receive to · own address"), "the list:\n{out}");
+    assert!(out.contains("main address"), "main is a row:\n{out}");
+    assert!(
+        out.contains("+ new subaddress"),
+        "and so is the new one:\n{out}"
+    );
+    assert!(
+        out.contains("hands out 0/3"),
+        "which one it will be:\n{out}"
+    );
+}
+
 /// A bare `/fiat` is a question with fifty answers now, so the list opens
 /// at the top, on the dollar — the row most visits are for, and the one
 /// Enter's default should mean — while the currency actually in use is
@@ -1958,7 +2064,7 @@ fn a_create_form_notices_a_taken_name_before_the_password() {
 #[test]
 fn the_shelf_is_a_centered_block_not_a_left_edge_list() {
     let mut app = App::new();
-    app.wallet_files = vec!["main".to_string()];
+    app.wallet_files = vec!["main".to_string(), "savings".to_string()];
     let out = draw(&app, 100, 30);
     let line = out
         .lines()
@@ -2102,6 +2208,116 @@ fn open_picker_lists_files_and_empty_state() {
     empty.unlock_mode = crate::tui::UnlockMode::Open;
     let out = draw(&empty, 100, 30);
     assert!(out.contains("no wallet files yet"), "empty state:\n{out}");
+}
+
+/// The open form reads as one thing: the fields, then the shelf that
+/// fills them, then a rule and the node the app is actually using. The
+/// old order stranded the password between the list and the hints, and
+/// the old row listed every node that could be dialled instead of the
+/// one that is.
+#[test]
+fn the_open_form_puts_the_fields_above_the_shelf_and_names_its_node() {
+    let mut app = App::new();
+    app.form_open = true;
+    app.unlock_mode = crate::tui::UnlockMode::Open;
+    app.wallet_files = vec!["main".to_string()];
+    let out = draw(&app, 100, 24);
+    let password = out.find("password").expect("password field");
+    let shelf = out.find("wallets · 1").expect("shelf");
+    assert!(
+        password < shelf,
+        "password sits under the name, above the shelf:\n{out}"
+    );
+    assert!(
+        out.contains("not connected · Mainnet"),
+        "node state:\n{out}"
+    );
+    assert!(out.contains("/nodes"), "the list is a command away:\n{out}");
+
+    // A dialled node: its label here, not the catalogue's first rows.
+    let row = &xmrtui_core::nodes::for_network_idx(app.network_idx)[1];
+    let (label, url) = (row.label, row.url());
+    app.daemon.url = url;
+    app.daemon.status = crate::daemon::ConnStatus::Ready;
+    app.daemon.height = 3_819_352;
+    let out = draw(&app, 100, 24);
+    assert!(out.contains(label), "the node in use:\n{out}");
+    assert!(out.contains("connected"), "its state:\n{out}");
+}
+
+/// The node line is a door on both lock cards: the welcome card and the
+/// open form open the list `/nodes` names, with one click.
+#[test]
+fn the_node_row_opens_the_list_from_either_lock_card() {
+    let mut welcome = App::new();
+    welcome.wallet_files = vec!["main".to_string()];
+    draw(&welcome, 100, 24);
+    let (x, y) = find_hit(&welcome, 100, 24, |h| h == Hit::NodeList).expect("welcome node row");
+    assert_eq!(welcome.click(x, y), Some(Click::NodeList));
+
+    let mut form = App::new();
+    form.form_open = true;
+    form.unlock_mode = crate::tui::UnlockMode::Open;
+    form.wallet_files = vec!["main".to_string()];
+    // Wide enough for the mark column, so the hit has to land on the row
+    // the form was moved to, not where it was laid out.
+    draw(&form, 144, 25);
+    let (x, y) = find_hit(&form, 144, 25, |h| h == Hit::NodeList).expect("form node row");
+    assert_eq!(form.click(x, y), Some(Click::NodeList));
+    assert!(
+        x < 94,
+        "the hit stops at the form, not under the artwork: {x}"
+    );
+
+    // The welcome card says which node and how it is doing, not just that
+    // one exists: "no daemon" lived only in the title before.
+    let row = &xmrtui_core::nodes::for_network_idx(welcome.network_idx)[1];
+    let label = row.label;
+    welcome.daemon.url = row.url();
+    welcome.daemon.status = crate::daemon::ConnStatus::Ready;
+    welcome.daemon.height = 3_819_820;
+    let out = draw(&welcome, 100, 24);
+    assert!(out.contains(label), "the node in use:\n{out}");
+    assert!(out.contains("connected"), "its state:\n{out}");
+    assert!(out.contains("/nodes"), "the way to the list:\n{out}");
+}
+
+/// The node row carries the measured round trip — the dial's own timing
+/// or the last `r` test — so a slow node is on screen before a wallet has
+/// to live with it. A failed probe has no number to offer.
+#[test]
+fn the_node_line_shows_the_measured_latency() {
+    let row = &xmrtui_core::nodes::for_network_idx(0)[1];
+    let (label, url) = (row.label, row.url());
+
+    let mut app = App::new();
+    app.wallet_files = vec!["main".to_string()];
+    app.daemon.url = url.clone();
+    app.daemon.status = crate::daemon::ConnStatus::Ready;
+    app.node_health = vec![crate::tui::NodeHealth {
+        url: url.clone(),
+        ms: 42,
+        height: 3_819_820,
+        error: String::new(),
+    }];
+    let out = draw(&app, 100, 24);
+    assert!(out.contains("42ms"), "welcome line:\n{out}");
+    assert!(out.contains(label), "with the node it timed:\n{out}");
+
+    app.form_open = true;
+    app.unlock_mode = crate::tui::UnlockMode::Open;
+    let out = draw(&app, 144, 25);
+    assert!(out.contains("42ms"), "open form row:\n{out}");
+
+    // A second-long dial reads in seconds, the way the list shows it.
+    app.node_health[0].ms = 2_400;
+    let out = draw(&app, 100, 24);
+    assert!(out.contains("2.4s"), "slow:\n{out}");
+
+    // Nothing was measured for this node: no invented number.
+    app.node_health[0].error = "refused".to_string();
+    let out = draw(&app, 100, 24);
+    assert!(!out.contains("ms") && !out.contains("2.4s"), "{out}");
 }
 
 #[test]
@@ -2289,6 +2505,34 @@ mod keys {
         type_str(&ctx, &mut app, "/open ghost");
         press(&ctx, &mut app, KeyCode::Enter);
         assert_eq!(app.u_name, "ghost");
+    }
+
+    /// `esc` closes the unlock form, so `/` on an empty field is the
+    /// only way to reach `/nodes` from the card. A field that already
+    /// holds text keeps the character: a password may contain a slash.
+    #[test]
+    fn slash_reaches_the_palette_from_the_unlock_form() {
+        let ctx = ctx();
+        let mut app = App::new();
+        type_str(&ctx, &mut app, "/open");
+        press(&ctx, &mut app, KeyCode::Enter);
+        // Whatever the wallet dir holds, start from an empty name.
+        app.wallet_files.clear();
+        app.wallet_sel = 0;
+        app.u_name.clear();
+        app.focus = Some(Focus::UName);
+        type_str(&ctx, &mut app, "/nodes");
+        assert_eq!(app.prompt, "/nodes", "the empty field gave up the slash");
+        assert!(app.u_name.is_empty(), "nothing typed into the name");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(app.lock_pane, Some(Pane::Node));
+
+        let mut app = App::new();
+        app.form_open = true;
+        app.focus = Some(Focus::UPassword);
+        type_str(&ctx, &mut app, "pw/");
+        assert_eq!(app.u_password, "pw/", "a slash after text is a character");
+        assert!(app.prompt.is_empty(), "no command started mid-password");
     }
 
     #[test]

@@ -33,7 +33,7 @@ use crate::{
 };
 use xmrtui_core::{
     contacts, nodes, price,
-    swap::SwapState,
+    swap::{self, SwapState},
     tor,
     wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
 };
@@ -247,8 +247,16 @@ pub enum Hit {
     /// The ★/☆ in front of a fiat row: pin or unpin that row
     /// without quoting it.
     FiatStar(usize),
+    /// The node row on the lock screen's card or form: the door to the
+    /// list, not a row in it.
+    NodeList,
     /// Row of the node list.
     Node(usize),
+    /// Row of the swap pane's asset list (ticker + chain).
+    Asset(usize),
+    /// Row of the swap pane's receive-to list, including the row that
+    /// hands out a new subaddress.
+    Payout(usize),
 }
 
 /// What a click wants done that needs the event loop: running a command,
@@ -265,8 +273,15 @@ pub enum Click {
     FiatSort,
     /// Pin or unpin the highlighted fiat row.
     FiatPin,
+    /// Open the node list.
+    NodeList,
     /// Dial the node now highlighted (`App::node_sel`).
     Node,
+    /// Take the asset now highlighted into its side of the pair.
+    Asset,
+    /// Take the receive-to choice now highlighted, which may be "new
+    /// subaddress" and so needs the wallet.
+    Payout,
 }
 
 #[derive(Clone)]
@@ -626,6 +641,183 @@ fn ms_text(ms: u64) -> String {
     }
 }
 
+/// Which half of the pair an asset list is choosing for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapSide {
+    Sell,
+    Buy,
+}
+
+/// A chain as a person reads it: the catalogue's ids are short slugs
+/// (`poly`, `arb`, `bsc`) meant for requests, not for a screen. Unknown
+/// ids fall back to the id itself, capitalised, so a chain added to the
+/// catalogue tomorrow still shows as *something* rather than vanishing.
+pub(crate) fn network_name(net: &str) -> String {
+    let name = match net.trim().to_lowercase().as_str() {
+        "ada" => "Cardano",
+        "algo" => "Algorand",
+        "arb" => "Arbitrum",
+        "atom" => "Cosmos",
+        "avax" => "Avalanche",
+        "base" => "Base",
+        "bch" => "Bitcoin Cash",
+        "bnb" => "BNB Chain",
+        "bsc" => "BNB Chain",
+        "btc" => "Bitcoin",
+        "dash" => "Dash",
+        "dcr" => "Decred",
+        "doge" => "Dogecoin",
+        "dot" => "Polkadot",
+        "etc" => "Ethereum Classic",
+        "eth" => "Ethereum",
+        "firo" => "Firo",
+        "hbar" => "Hedera",
+        "hive" => "Hive",
+        "lightning" => "Lightning",
+        "ltc" => "Litecoin",
+        "matic" => "Polygon",
+        "near" => "NEAR",
+        "op" => "Optimism",
+        "poly" => "Polygon",
+        "sol" => "Solana",
+        "sui" => "Sui",
+        "ton" => "TON",
+        "tron" => "Tron",
+        "trx" => "Tron",
+        "xmr" => "Monero",
+        "xrp" => "XRP",
+        "zec" => "Zcash",
+        // A slug that is not a chain name already: `usdc` and `tusd`
+        // are ids in their own right, and upper case reads as the
+        // ticker they are rather than as a typo.
+        other if other.chars().count() <= 5 => return other.to_uppercase(),
+        other => return title_case(other),
+    };
+    name.to_string()
+}
+
+/// A coin's colour, as its own project wears it: bitcoin orange,
+/// monero's red-orange, tether green. A pair reads as coins rather than
+/// as two words, and the ticker stays findable at a glance in a list of
+/// sixty.
+///
+/// These are not palette tokens — a coin keeps its brand in every theme
+/// — but a light desk would swallow a saturated hue, so the same colour
+/// is darkened when the card behind it is bright. Unknown tickers keep
+/// the theme's text colour instead of inventing one.
+fn asset_color(ticker: &str) -> Option<Color> {
+    let (r, g, b) = match ticker.trim().to_lowercase().as_str() {
+        "aave" => (0xB6, 0x50, 0x9E),
+        "ada" => (0x34, 0x68, 0xD1),
+        "algo" => (0x00, 0xC4, 0xB3),
+        "apt" => (0x4C, 0x9E, 0xEB),
+        "arb" => (0x28, 0xA0, 0xF0),
+        "arrr" => (0x22, 0xB5, 0x73),
+        "atom" => (0x8E, 0x8F, 0xB5),
+        "avax" => (0xE8, 0x41, 0x42),
+        "ban" => (0xFB, 0xDD, 0x11),
+        "base" => (0x4C, 0x7D, 0xFF),
+        "bat" => (0xFF, 0x50, 0x00),
+        "bch" => (0x8D, 0xC3, 0x51),
+        "bnb" => (0xF0, 0xB9, 0x0B),
+        "btc" => (0xF7, 0x93, 0x1A),
+        "busd" => (0xF0, 0xB9, 0x0B),
+        "dai" => (0xF5, 0xAC, 0x37),
+        "dash" => (0x00, 0x8C, 0xE7),
+        "dcr" => (0x2E, 0xD6, 0xA1),
+        "doge" => (0xC2, 0xA6, 0x33),
+        "dot" => (0xE6, 0x00, 0x7A),
+        "etc" => (0x3A, 0xB8, 0x3A),
+        "eth" => (0x8A, 0x92, 0xE8),
+        "firo" => (0xD9, 0x4F, 0x8A),
+        "fusd" => (0x6E, 0x56, 0xCF),
+        "gusd" => (0x00, 0xA3, 0xC4),
+        "hbar" => (0x4E, 0xA8, 0xDE),
+        "hive" => (0xE3, 0x13, 0x37),
+        "leo" => (0xF5, 0xA6, 0x23),
+        "link" => (0x4F, 0x73, 0xE0),
+        "ltc" => (0x9E, 0xA7, 0xB3),
+        "near" => (0x00, 0xC0, 0x8B),
+        "op" => (0xFF, 0x04, 0x20),
+        "paxg" => (0xF0, 0xC1, 0x2A),
+        "poly" => (0x82, 0x47, 0xE5),
+        "shib" => (0xFF, 0xA4, 0x09),
+        "sol" => (0x99, 0x45, 0xFF),
+        "sui" => (0x6F, 0xBC, 0xF0),
+        "tel" => (0x14, 0xC8, 0xFF),
+        "trx" => (0xEF, 0x00, 0x27),
+        "tusd" => (0x27, 0xB4, 0xA6),
+        "usdc" => (0x27, 0x75, 0xCA),
+        "usdt" => (0x26, 0xA1, 0x7B),
+        "xmr" => (0xFF, 0x66, 0x00),
+        "xrp" => (0x6F, 0xA8, 0xE8),
+        "zec" => (0xF4, 0xB7, 0x28),
+        _ => return None,
+    };
+    let light = match theme::palette().card {
+        Color::Rgb(r, g, b) => (r as u16 + g as u16 + b as u16) / 3 > 140,
+        _ => false,
+    };
+    let shade = |c: u8| {
+        if light {
+            (c as u16 * 6 / 10) as u8
+        } else {
+            c
+        }
+    };
+    Some(Color::Rgb(shade(r), shade(g), shade(b)))
+}
+
+/// A ticker in its coin's colour, bold: the colour alone is decoration on
+/// a monochrome theme, the weight is what makes it read.
+fn asset_style(ticker: &str) -> Style {
+    let st = match asset_color(ticker) {
+        Some(c) => Style::default().fg(c),
+        None => theme::text(),
+    };
+    st.add_modifier(Modifier::BOLD)
+}
+
+/// First letter up, rest as it is: `wownero` becomes `Wownero`, and a
+/// string that already starts upper-case is left alone.
+fn title_case(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// The swap form's asset list: every ticker on every chain it moves on.
+///
+/// A pair is two assets, and an asset is a ticker *and* a chain: `usdt`
+/// on tron is not `usdt` on eth, and a list that showed only tickers
+/// would be inviting the wrong kind of transfer. Typing narrows the
+/// rows; Enter takes the highlighted one.
+#[derive(Clone)]
+pub struct AssetPicker {
+    pub side: SwapSide,
+    pub sel: usize,
+    pub query: String,
+}
+
+/// What the receive-to list can answer: one of the wallet's own
+/// addresses, or the next subaddress, which does not exist until asked
+/// for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayoutChoice {
+    Address(Option<u32>),
+    New,
+}
+
+/// The swap form's receive-to list: main, every subaddress handed out,
+/// and one row that hands out another. Picking that row is what makes a
+/// new address reachable without leaving the pane or knowing a chord.
+#[derive(Clone, Copy, Default)]
+pub struct PayoutPicker {
+    pub sel: usize,
+}
+
 /// `/contact`: the address book. A modal list with no search: a name is
 /// what the list is for, and a wallet usually holds a handful. It is
 /// opened by the command and by `^O` from the send and receive panes,
@@ -758,6 +950,18 @@ pub struct App {
     pub contacts: Vec<contacts::Contact>,
     /// Open `/contact` list, if any. Takes the arrows and Enter.
     pub contact_picker: Option<ContactPicker>,
+    /// The swap form's asset list, when it is open. It owns the keyboard:
+    /// a letter typed here is a search, not a ticker in the field behind.
+    pub asset_picker: Option<AssetPicker>,
+    /// The swap form's receive-to list, when it is open.
+    pub payout_picker: Option<PayoutPicker>,
+    /// The catalogue of assets and chains the list is drawn from. The
+    /// built-in copy is there from the first frame so the list is never
+    /// empty; a fetch replaces it with what the service offers today.
+    pub swap_assets: Vec<swap::Asset>,
+    /// Whether the catalogue has been asked for already. One read per run
+    /// is enough: the list of chains does not change by the minute.
+    pub swap_assets_fetched: bool,
     /// Currencies pinned to the top of that list, in the order they were
     /// pinned. A preference, not wallet state: it is read from disk at
     /// startup and written back by `p`, like the theme.
@@ -896,6 +1100,10 @@ impl App {
             fiat_picker: None,
             contacts: Vec::new(),
             contact_picker: None,
+            asset_picker: None,
+            payout_picker: None,
+            swap_assets: swap::builtin_assets(),
+            swap_assets_fetched: false,
             fiat_favorites: Vec::new(),
             pw_change: None,
             request_card: None,
@@ -1396,6 +1604,14 @@ impl App {
             self.hist_filter = None;
             return;
         }
+        // On the lock screen the prompt only ever holds a command, so esc
+        // puts a half-typed one down before it dismisses the form behind
+        // it.
+        if !self.unlocked && !self.prompt.is_empty() {
+            self.prompt.clear();
+            self.menu_sel = 0;
+            return;
+        }
         // A batch is a form, not a pane: esc leaves the form first, so a
         // half-typed batch is not thrown away by the same key that
         // should only put the cursor down.
@@ -1493,6 +1709,22 @@ impl App {
             if let Some(b) = self.buf_mut(f) {
                 b.push(c);
             }
+        }
+    }
+
+    /// Whether the focused field has nothing typed yet. The lock screen
+    /// uses it to tell a `/` that starts a command from one that is a
+    /// character in a password: an empty field has no character to lose.
+    pub fn field_empty(&self) -> bool {
+        match self.focus {
+            None => true,
+            Some(Focus::UName) => self.u_name.is_empty(),
+            Some(Focus::UPassword) => self.u_password.is_empty(),
+            Some(Focus::UPassphrase) => self.u_passphrase.is_empty(),
+            Some(Focus::USeed) => self.u_seed.is_empty(),
+            Some(Focus::UHeight) => self.u_height.is_empty(),
+            Some(Focus::UDaemon) => self.u_daemon.is_empty(),
+            Some(_) => false,
         }
     }
 
@@ -1613,6 +1845,12 @@ impl App {
                 // instead of leaving the pane.
                 Pane::Send if self.s_multi && self.focus.is_some() => {
                     self.s_row = clamp(self.s_row as i32 + delta, self.s_rows.len());
+                }
+                // On a sell or buy field the arrows walk the chains that
+                // ticker is offered on, which is the difference between
+                // usdt on tron and usdt on eth.
+                Pane::Swap if matches!(self.focus, Some(Focus::SwFrom) | Some(Focus::SwTo)) => {
+                    self.step_net(self.focus == Some(Focus::SwFrom), delta);
                 }
                 // With the payout field focused, the arrows walk the
                 // wallet's own addresses instead of the quote list: main,
@@ -1938,9 +2176,18 @@ impl App {
                 self.fiat_picker_goto(i);
                 Some(Click::FiatPin)
             }
+            Hit::NodeList => Some(Click::NodeList),
             Hit::Node(i) => {
                 self.node_sel = i;
                 Some(Click::Node)
+            }
+            Hit::Asset(i) => {
+                self.asset_picker_goto(i);
+                Some(Click::Asset)
+            }
+            Hit::Payout(i) => {
+                self.payout_picker_goto(i);
+                Some(Click::Payout)
             }
             Hit::HistorySort(key) => {
                 self.sort_by(key);
@@ -2391,6 +2638,234 @@ impl App {
         contact
     }
 
+    /// The asset rows on screen: the catalogue narrowed by the search.
+    /// A ticker matches, its name matches, and so does the chain — typing
+    /// `tron` is how someone who thinks in networks finds Tether.
+    pub fn asset_rows(&self) -> Vec<swap::Asset> {
+        let Some(picker) = &self.asset_picker else {
+            return Vec::new();
+        };
+        self.swap_assets
+            .iter()
+            .filter(|a| a.matches(&picker.query))
+            .cloned()
+            .collect()
+    }
+
+    /// Open the asset list for one side, highlighting what that side
+    /// already holds so Enter on a field is a look at the choice rather
+    /// than a reset of it.
+    pub fn open_asset_picker(&mut self, side: SwapSide) {
+        let (ticker, net) = match side {
+            SwapSide::Sell => (
+                self.swap.from.clone(),
+                self.swap.net_of(true, &self.swap_assets),
+            ),
+            SwapSide::Buy => (
+                self.swap.to.clone(),
+                self.swap.net_of(false, &self.swap_assets),
+            ),
+        };
+        let at = self
+            .swap_assets
+            .iter()
+            .position(|a| a.ticker.eq_ignore_ascii_case(ticker.trim()) && a.network == net);
+        self.asset_picker = Some(AssetPicker {
+            side,
+            sel: at.unwrap_or(0),
+            query: String::new(),
+        });
+        // The list owns the keyboard; leaving `/swap` in the prompt would
+        // make the next Enter run the command again.
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    /// `↑↓` on a sell or buy field: the next chain this ticker is offered
+    /// on. A ticker on one chain has nothing to walk, so the keys do
+    /// nothing there rather than pretending a choice exists.
+    pub fn step_net(&mut self, from_side: bool, delta: i32) {
+        let ticker = if from_side {
+            self.swap.from.trim().to_lowercase()
+        } else {
+            self.swap.to.trim().to_lowercase()
+        };
+        let nets: Vec<String> = self
+            .swap_assets
+            .iter()
+            .filter(|a| a.ticker == ticker)
+            .map(|a| a.network.clone())
+            .collect();
+        if nets.len() < 2 {
+            return;
+        }
+        let now = self.swap.net_of(from_side, &self.swap_assets);
+        let at = nets.iter().position(|n| *n == now).unwrap_or(0) as i32;
+        let next = nets[((at + delta).rem_euclid(nets.len() as i32)) as usize].clone();
+        if from_side {
+            self.swap.from_net = next;
+        } else {
+            self.swap.to_net = next;
+        }
+        // The quote priced the old chain, so it is not this pair's quote.
+        self.swap.rate = None;
+        self.swap.trade = None;
+        self.swap.message.clear();
+    }
+
+    pub fn asset_picker_move(&mut self, delta: i32) {
+        if self.asset_picker.is_none() {
+            return;
+        }
+        // Counted while the picker is still open: the rows are filtered
+        // by the query it holds, so a closed picker has no rows to walk.
+        let n = self.asset_rows().len().max(1) as i32;
+        if let Some(picker) = self.asset_picker.as_mut() {
+            picker.sel = (picker.sel as i32 + delta).rem_euclid(n) as usize;
+        }
+    }
+
+    pub fn asset_picker_goto(&mut self, i: usize) {
+        if self.asset_picker.is_none() {
+            return;
+        }
+        let last = self.asset_rows().len().saturating_sub(1);
+        if let Some(picker) = self.asset_picker.as_mut() {
+            picker.sel = i.min(last);
+        }
+    }
+
+    /// A letter narrows the list and sends the highlight back to the top:
+    /// the old index pointed into rows that are no longer there.
+    pub fn asset_picker_type(&mut self, c: char) {
+        let Some(picker) = self.asset_picker.as_mut() else {
+            return;
+        };
+        picker.query.push(c);
+        picker.sel = 0;
+    }
+
+    pub fn asset_picker_backspace(&mut self) {
+        let Some(picker) = self.asset_picker.as_mut() else {
+            return;
+        };
+        picker.query.pop();
+        picker.sel = 0;
+    }
+
+    /// `esc`: the first press clears the search, the second closes.
+    pub fn asset_picker_escape(&mut self) -> bool {
+        let Some(picker) = self.asset_picker.as_mut() else {
+            return false;
+        };
+        if picker.query.is_empty() {
+            return false;
+        }
+        picker.query.clear();
+        picker.sel = 0;
+        true
+    }
+
+    pub fn cancel_asset_picker(&mut self) {
+        self.asset_picker = None;
+    }
+
+    /// Close the list and take the highlighted asset into its side. The
+    /// ticker and the chain are set together, so a field can never name a
+    /// ticker on a chain that ticker is not offered on. A quote made for
+    /// the old pair is dropped: it priced a different swap.
+    pub fn take_asset_picker(&mut self) -> Option<(SwapSide, swap::Asset)> {
+        let picker = self.asset_picker.as_ref()?;
+        let (side, asset) = (picker.side, self.asset_rows().get(picker.sel).cloned()?);
+        self.asset_picker = None;
+        match side {
+            SwapSide::Sell => {
+                self.swap.from = asset.ticker.clone();
+                self.swap.from_net = asset.network.clone();
+            }
+            SwapSide::Buy => {
+                self.swap.to = asset.ticker.clone();
+                self.swap.to_net = asset.network.clone();
+                // A payout address is coin-specific, so it cannot survive
+                // a change of what is being bought. The receive pane's
+                // own XMR address needs no clearing: it is picked again
+                // when the buy side is xmr.
+            }
+        }
+        self.swap.rate = None;
+        self.swap.trade = None;
+        self.swap.message.clear();
+        Some((side, asset))
+    }
+
+    /// The receive-to rows: main first, then every address handed out,
+    /// then the row that hands out the next one.
+    pub fn payout_rows(&self) -> Vec<(String, PayoutChoice)> {
+        let mut rows = vec![("main address".to_string(), PayoutChoice::Address(None))];
+        for minor in 1..=self.view.known {
+            let label = self
+                .view
+                .labels
+                .get(&(0, minor))
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("subaddress 0/{minor}"));
+            rows.push((
+                format!("{label} · 0/{minor}"),
+                PayoutChoice::Address(Some(minor)),
+            ));
+        }
+        rows.push(("+ new subaddress".to_string(), PayoutChoice::New));
+        rows
+    }
+
+    /// Open the receive-to list on the address the form is paying now.
+    pub fn open_payout_picker(&mut self) {
+        let sel = self.payout_rows().iter().position(|(_, c)| {
+            *c == PayoutChoice::Address((self.receive_shown() > 0).then(|| self.receive_shown()))
+        });
+        self.payout_picker = Some(PayoutPicker {
+            sel: sel.unwrap_or(0),
+        });
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    pub fn payout_picker_move(&mut self, delta: i32) {
+        let Some(mut picker) = self.payout_picker.take() else {
+            return;
+        };
+        let n = self.payout_rows().len().max(1) as i32;
+        picker.sel = (picker.sel as i32 + delta).rem_euclid(n) as usize;
+        self.payout_picker = Some(picker);
+    }
+
+    pub fn payout_picker_goto(&mut self, i: usize) {
+        if self.payout_picker.is_none() {
+            return;
+        }
+        let last = self.payout_rows().len().saturating_sub(1);
+        if let Some(picker) = self.payout_picker.as_mut() {
+            picker.sel = i.min(last);
+        }
+    }
+
+    pub fn cancel_payout_picker(&mut self) {
+        self.payout_picker = None;
+    }
+
+    /// Close the list and take the highlighted choice. `None` on an empty
+    /// list; the new-subaddress row is never empty, so Enter there always
+    /// means the same thing.
+    pub fn take_payout_picker(&mut self) -> Option<PayoutChoice> {
+        let picker = self.payout_picker.as_ref()?;
+        let choice = self.payout_rows().get(picker.sel).map(|(_, c)| *c)?;
+        self.payout_picker = None;
+        Some(choice)
+    }
+
     // -- rendering -------------------------------------------------------
 
     pub fn draw(&self, f: &mut Frame) {
@@ -2438,6 +2913,10 @@ impl App {
             self.draw_fiat_picker(f, body);
         } else if self.contact_picker.is_some() {
             self.draw_contact_picker(f, body);
+        } else if self.asset_picker.is_some() {
+            self.draw_asset_picker(f, body);
+        } else if self.payout_picker.is_some() {
+            self.draw_payout_picker(f, body);
         } else if self.pw_change.is_some() {
             cursor = self.draw_password(f, body);
         } else if self.request_card.is_some() {
@@ -2700,6 +3179,12 @@ impl App {
         if self.theme_picker.is_some() {
             return "↑↓ preview  enter apply  esc cancel";
         }
+        if self.asset_picker.is_some() {
+            return "type filter  ↑↓ pick  enter take  ·  esc";
+        }
+        if self.payout_picker.is_some() {
+            return "↑↓ pick  enter take  ·  esc";
+        }
         if self.lock_pane == Some(Pane::Node) {
             return "↑↓ pick  enter connect  r re-test  tab custom  esc back";
         }
@@ -2722,7 +3207,11 @@ impl App {
             // while the payout field owns the keys — which is where they
             // are wanted.
             if self.pane == Pane::Swap {
-                return "tab next field  enter quote  ^n new  ^r name  ^a label/address";
+                // Enter does two things on this form, so the hint names
+                // both: a list on the pair and on receive-to, the quote
+                // everywhere else. The address actions stay chords: this
+                // form's fields take letters, and `n` is one of them.
+                return "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address";
             }
             return "tab next field  enter  esc back";
         }
@@ -2734,7 +3223,7 @@ impl App {
             Pane::Balance => "type /  ·  f fiat off  ·  s stealth",
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
-            Pane::Swap => "tab field  enter quote  ↑↓ pick  ^n new  ^r name  ^a label/address",
+            Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
             Pane::Node => "↑↓ pick  enter connect  r re-test  tab custom  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
@@ -2786,8 +3275,38 @@ impl App {
     }
 
     fn draw_locked(&self, f: &mut Frame, area: Rect) {
-        let w = area.width.saturating_sub(2).min(62);
-        let h = area.height.saturating_sub(2).min(22);
+        let w = area.width.saturating_sub(2).min(72);
+        let max_h = area.height.saturating_sub(2).min(22);
+        // The logo only stays when the list below it fits too: a mark
+        // that pushes the one thing the screen is for off the card is
+        // decoration, not identity.
+        let show_logo = max_h >= LOGO_SM_H + 6 && w >= LOGO_SM_W + 2;
+        let logo_h = if show_logo { LOGO_SM_H } else { 0 };
+        // The mark, a gap, the tagline and its hint, a gap, then the
+        // shelf. Without the gaps the four lines read as one paragraph
+        // pressed against the artwork. A single wallet needs no count
+        // heading: the one name is the whole list.
+        let gap_after_logo = if show_logo { 1 } else { 0 };
+        let shelf_head = u16::from(self.wallet_files.len() > 1);
+        // The node line sits between the tagline and the shelf: where the
+        // app is pointed is part of what this screen is, not a footer
+        // note. It is dropped on a card too short to hold it beside a
+        // wallet: the shelf is the thing the screen is for.
+        let node_h = u16::from(max_h >= 9);
+        // The block — mark, tagline, node, shelf — is centered as one, the
+        // way the tagline alone was: a card with everything pushed to the
+        // top reads as content that failed to load.
+        let mut rows = self.wallet_files.len() as u16;
+        if rows > 0 {
+            // Heading plus names, and the mark must still fit.
+            rows =
+                rows.min(max_h.saturating_sub(logo_h + gap_after_logo + 3 + node_h + shelf_head));
+        }
+        let content =
+            logo_h + gap_after_logo + 2 + node_h + if rows > 0 { 1 + shelf_head + rows } else { 0 };
+        // A card taller than its content is a frame around a hole: fit it
+        // to the block, with one row of air above and below.
+        let h = (content + 4).min(max_h);
         let card_area = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
             area.y + area.height.saturating_sub(h) / 2,
@@ -2795,20 +3314,6 @@ impl App {
             h,
         );
         let inner = card(f, card_area, "xmrtui");
-        // The logo only stays when the list below it fits too: a mark
-        // that pushes the one thing the screen is for off the card is
-        // decoration, not identity.
-        let show_logo = inner.height >= LOGO_SM_H + 6 && inner.width >= LOGO_SM_W;
-        let logo_h = if show_logo { LOGO_SM_H } else { 0 };
-        // The block — mark, tagline, shelf — is centered as one, the way
-        // the tagline alone was: a card with everything pushed to the top
-        // reads as content that failed to load.
-        let mut rows = self.wallet_files.len() as u16;
-        if rows > 0 {
-            // Heading plus names, and the mark must still fit.
-            rows = rows.min(inner.height.saturating_sub(logo_h + 3));
-        }
-        let content = logo_h + 2 + if rows > 0 { 1 + rows } else { 0 };
         let pad = inner.height.saturating_sub(content) / 2;
         let mut y = inner.y + pad;
         if show_logo {
@@ -2823,7 +3328,7 @@ impl App {
                 ),
                 false,
             );
-            y += LOGO_SM_H;
+            y += LOGO_SM_H + gap_after_logo;
         }
         if y < inner.bottom() {
             let lines = vec![
@@ -2843,7 +3348,71 @@ impl App {
             );
             y += 2;
         }
+        if node_h > 0 && y < inner.bottom() {
+            self.draw_welcome_node(f, inner, y);
+            y += 1;
+        }
+        if rows > 0 {
+            y += 1;
+        }
         self.draw_welcome_wallets(f, inner, y, rows as usize);
+    }
+
+    /// Where the app is pointed, under the tagline: the node's label, one
+    /// word for its state and the tip when it has one. Muted enough to sit
+    /// below the shelf in the reading order, coloured enough to be read at
+    /// a glance. The whole row is the door to `/nodes`.
+    fn draw_welcome_node(&self, f: &mut Frame, inner: Rect, y: u16) {
+        let d = &self.daemon;
+        let mut spans = Vec::new();
+        if d.url.is_empty() {
+            spans.push(Span::styled("○ ", theme::muted()));
+            spans.push(Span::styled(
+                format!("no node · {}", self.network_name()),
+                theme::muted(),
+            ));
+        } else {
+            let (state, st) = self.node_state();
+            let glyph = match state {
+                "offline" => "✗ ",
+                "connected" | "synced" => "● ",
+                _ => "◌ ",
+            };
+            let height = if d.height > 0 {
+                format!(" · {}", theme::num(d.height))
+            } else {
+                String::new()
+            };
+            let (probe, probe_st) = match self.node_probe() {
+                Some((text, style)) => (format!(" · {text}"), style),
+                None => (String::new(), theme::muted()),
+            };
+            // The name gives way, not the state, the probe or the
+            // command hint.
+            let fixed = glyph.chars().count()
+                + 3
+                + state.chars().count()
+                + probe.chars().count()
+                + height.chars().count()
+                + " · /nodes".chars().count();
+            let room = (inner.width as usize).saturating_sub(fixed).max(4);
+            spans.push(Span::styled(glyph, st));
+            spans.push(Span::styled(
+                theme::clip(&self.node_label(), room),
+                theme::text(),
+            ));
+            spans.push(Span::styled(" · ", theme::rule()));
+            spans.push(Span::styled(state.to_string(), st));
+            spans.push(Span::styled(probe, probe_st));
+            spans.push(Span::styled(height, theme::muted()));
+        }
+        // The command makes the row findable without a pointer.
+        spans.push(Span::styled(" · /nodes", theme::muted()));
+        f.render_widget(
+            Paragraph::new(Line::from(spans)).alignment(Alignment::Center),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        self.hit(Rect::new(inner.x, y, inner.width, 1), Hit::NodeList);
     }
 
     /// The wallet shelf on the lock screen: the files that exist, with
@@ -2853,8 +3422,10 @@ impl App {
         if shown == 0 || y >= inner.bottom() {
             return;
         }
-        let room = (inner.bottom() - y).min(1 + shown as u16);
         let n = self.wallet_files.len();
+        // One wallet is the list; two or more are worth counting.
+        let head_h = u16::from(n > 1);
+        let room = (inner.bottom() - y).min(head_h + shown as u16);
         let sel = self.wallet_sel.min(n - 1);
         let start = sel.saturating_sub(shown - 1).min(n.saturating_sub(shown));
         // The shelf is a block, not a list pinned to the left edge: under a
@@ -2872,10 +3443,13 @@ impl App {
         let head = format!("wallets  {n}");
         let block_w = (2 + name_w).max(head.chars().count()) as u16;
         let block_w = block_w.min(inner.width);
-        let mut lines = vec![Line::from(vec![
-            Span::styled("wallets", theme::muted()),
-            Span::styled(format!("  {n}"), theme::muted()),
-        ])];
+        let mut lines = Vec::new();
+        if n > 1 {
+            lines.push(Line::from(vec![
+                Span::styled("wallets", theme::muted()),
+                Span::styled(format!("  {n}"), theme::muted()),
+            ]));
+        }
         for (i, name) in self.wallet_files.iter().skip(start).take(shown).enumerate() {
             let active = start + i == sel;
             lines.push(Line::from(vec![
@@ -3383,37 +3957,25 @@ impl App {
         // One centered card, capped at a comfortable reading width. The
         // logo is a right-hand column and only when there is room: the
         // form is the thing that must never be clipped.
-        let w = area.width.min(96);
-        let h = area.height.min(24);
-        let card_area = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let title = match self.unlock_mode {
-            UnlockMode::Create => "create wallet",
-            UnlockMode::Restore => "restore wallet",
-            UnlockMode::Open => "open wallet",
-        };
-        let inner = card(f, card_area, title);
-        // The mark is a column only when it does not squeeze the form:
-        // hint lines and a 25-word seed need their columns more.
-        let (form_area, logo_area) = if inner.width >= 86 {
-            let c = Layout::horizontal([Constraint::Min(0), Constraint::Length(LOGO_SM_W)])
-                .split(inner);
-            (c[0], Some(c[1]))
-        } else {
-            (inner, None)
-        };
-        let mut form = Form::new(form_area);
+        let w = area.width.min(100);
+        // Two border columns and the card's two-column pad either side.
+        let inner_w = w.saturating_sub(6);
+        // The mark, the pad either side of it and the rule between the
+        // columns: a gap alone still let the artwork sit on the fields.
+        let logo_w = if inner_w >= 86 { LOGO_SM_W + 3 } else { 0 };
+        let form_w = inner_w.saturating_sub(logo_w);
+        // Build the form at an origin we do not draw at yet, so its
+        // height can decide the card's: a fixed 24-row box stranded the
+        // fields at the top of a mostly empty card. `translate` moves the
+        // cursor to wherever the card lands.
+        let mut form = Form::new(Rect::new(0, 0, form_w, 1));
         form.set_focus(self.focus);
         form.kv("network", self.network_name(), theme::accent_bold());
         form.blank();
         form.field("name", Focus::UName, &self.u_name, false);
-        if self.unlock_mode == UnlockMode::Open {
-            self.draw_wallet_picker(&mut form);
-        }
+        // The password belongs with the name, not under the shelf: both
+        // are inputs, the list only chooses which file they open. Leaving
+        // it below the list stranded it between two blocks of air.
         form.field("password", Focus::UPassword, &self.u_password, true);
         if self.unlock_mode == UnlockMode::Create && passphrase_supported() {
             form.field("passphrase", Focus::UPassphrase, &self.u_passphrase, true);
@@ -3432,21 +3994,23 @@ impl App {
             }
             form.field("restore height", Focus::UHeight, &self.u_height, false);
         }
-        if self.unlock_mode != UnlockMode::Open {
+        if self.unlock_mode == UnlockMode::Open {
+            // Below the fields it fills: the highlighted file is *what*
+            // the name and password above are for.
+            self.draw_wallet_picker(&mut form);
+        } else {
             form.field("daemon", Focus::UDaemon, &self.u_daemon, false);
         }
+        // A hairline separates the form from the dead reckoning below it:
+        // the node row is state the app already has, not something to
+        // fill in.
         form.blank();
-        let names: Vec<&str> = nodes::for_network_idx(self.network_idx)
-            .iter()
-            .take(4)
-            .map(|r| r.label)
-            .collect();
-        form.kv_end(
-            "nodes",
-            &names.join(" · "),
-            theme::muted(),
-            Some(("/node full list".to_string(), theme::muted())),
-        );
+        form.hairline();
+        self.draw_node_row(&mut form);
+        // Where that row lands in the form, so it can be a door once the
+        // card has been placed: the form is built at a placeholder
+        // origin and moved later.
+        let node_row = form.height().saturating_sub(1);
         if let Some((sev, msg)) = self.note_get() {
             form.blank();
             form.note(sev, msg);
@@ -3463,19 +4027,167 @@ impl App {
             UnlockMode::Restore => {
                 "enter restores · ctrl+v pastes 24/25 words · height / date / txid"
             }
-            UnlockMode::Open => "↑↓ pick a file · enter opens it with your password",
+            UnlockMode::Open => "↑↓ pick a file · enter opens it with your password · / command",
         });
+        let content = form.height();
+        // The mark's column needs its ten rows even when the fields are
+        // fewer (a create form is eight): a clipped mark is worse than a
+        // card with a row of air either side.
+        let floor = if logo_w > 0 { LOGO_SM_H + 4 } else { 0 };
+        let h = (content + 2).max(floor).min(area.height.min(24));
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let title = match self.unlock_mode {
+            UnlockMode::Create => "create wallet",
+            UnlockMode::Restore => "restore wallet",
+            UnlockMode::Open => "open wallet",
+        };
+        let inner = card(f, card_area, title);
+        let pad = inner.height.saturating_sub(content) / 2;
+        form.translate(inner.x, inner.y + pad);
         let (lines, cursor) = form.finish();
-        f.render_widget(Paragraph::new(lines), form_area);
-        if let Some(la) = logo_area {
-            let pad = la.height.saturating_sub(LOGO_SM_H) / 2;
+        f.render_widget(
+            Paragraph::new(lines),
+            Rect::new(
+                inner.x,
+                inner.y + pad,
+                form_w,
+                inner.height.saturating_sub(pad),
+            ),
+        );
+        // A click on the node row opens the list its `/nodes` hint names:
+        // the pointer takes the same path as the command.
+        let node_y = inner.y + pad + node_row;
+        if node_y < inner.bottom() {
+            self.hit(Rect::new(inner.x, node_y, form_w, 1), Hit::NodeList);
+        }
+        if logo_w > 0 {
+            // A hairline between the two columns, so the mark reads as a
+            // companion to the form rather than a texture over it.
+            let rule: Vec<Line> = (0..inner.height)
+                .map(|_| Line::from(Span::styled("│", theme::rule())))
+                .collect();
+            f.render_widget(
+                Paragraph::new(rule),
+                Rect::new(inner.x + form_w + 1, inner.y, 1, inner.height),
+            );
+            let pad = inner.height.saturating_sub(LOGO_SM_H) / 2;
+            let x = inner.x + inner.width.saturating_sub(LOGO_SM_W);
             self.draw_mark(
                 f,
-                Rect::new(la.x, la.y + pad, la.width, la.height - pad),
+                Rect::new(x, inner.y + pad, LOGO_SM_W, inner.height - pad),
                 false,
             );
         }
         cursor
+    }
+
+    /// The node the app is dialling, and what it says about itself. The
+    /// locked screen is not cut off from the chain — the title's price
+    /// and height are live — so the row answers "which one is it, and is
+    /// it alive" rather than listing the nodes that could be picked:
+    /// that list is a command away, and its name sits at the row's end.
+    fn draw_node_row(&self, form: &mut Form) {
+        const CMD: &str = "/nodes";
+        let d = &self.daemon;
+        let field_w = (form.w as usize)
+            .saturating_sub(VALUE_X as usize)
+            .saturating_sub(CMD.chars().count() + 3)
+            .max(4);
+        let mut spans = form.lead();
+        spans.push(form.label("node"));
+        if d.url.is_empty() {
+            let text = format!("not connected · {}", self.network_name());
+            spans.push(Span::styled(theme::clip(&text, field_w), theme::muted()));
+        } else {
+            let (state, st) = self.node_state();
+            let height = if d.height > 0 {
+                format!(" · {}", theme::num(d.height))
+            } else {
+                String::new()
+            };
+            let (probe, probe_st) = match self.node_probe() {
+                Some((text, style)) => (format!(" · {text}"), style),
+                None => (String::new(), theme::muted()),
+            };
+            // The name gives way first: the state, the probe and the
+            // height are the reason the row is here.
+            let room = field_w
+                .saturating_sub(
+                    3 + state.chars().count() + probe.chars().count() + height.chars().count(),
+                )
+                .max(4);
+            spans.push(Span::styled(
+                theme::clip(&self.node_label(), room),
+                theme::text(),
+            ));
+            spans.push(Span::styled(" · ", theme::rule()));
+            spans.push(Span::styled(state.to_string(), st));
+            spans.push(Span::styled(probe, probe_st));
+            spans.push(Span::styled(height, theme::muted()));
+        }
+        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        let pad = (form.w as usize).saturating_sub(used + CMD.chars().count() + 1);
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(CMD.to_string(), theme::muted()));
+        form.rows(spans);
+    }
+
+    /// The node the app is talking to, as the picker would name it; a
+    /// host typed by hand has no label, so its URL stands in.
+    fn node_label(&self) -> String {
+        let d = &self.daemon;
+        nodes::for_network_idx(self.network_idx)
+            .iter()
+            .find(|r| r.url() == d.url)
+            .map(|r| r.label.to_string())
+            .unwrap_or_else(|| d.url.clone())
+    }
+
+    /// The measured round trip for the node in use, from the last `r`
+    /// test in the node list. A failed probe has no number to offer, and
+    /// a probe for another node is that node's speed, not this one's. A
+    /// second-long dial is called out: that is the one number that says
+    /// a node is slow before a wallet has to live with it.
+    fn node_probe(&self) -> Option<(String, Style)> {
+        let d = &self.daemon;
+        self.node_health
+            .iter()
+            .find(|h| h.url == d.url && h.error.is_empty())
+            .map(|h| {
+                (
+                    ms_text(h.ms),
+                    if h.ms >= 1_000 {
+                        theme::accent_soft()
+                    } else {
+                        theme::muted()
+                    },
+                )
+            })
+    }
+
+    /// One word for what the daemon is doing, coloured by whether that
+    /// is good news. `connected` is the locked screen's word for a tip
+    /// with no wallet behind it: nothing is syncing yet.
+    fn node_state(&self) -> (&'static str, Style) {
+        let d = &self.daemon;
+        if d.status == ConnStatus::Failed {
+            ("offline", theme::err())
+        } else if d.status != ConnStatus::Ready {
+            ("connecting", theme::accent_soft())
+        } else if d.tip_stale {
+            ("tip stale", theme::accent_soft())
+        } else if !self.unlocked {
+            ("connected", theme::ok())
+        } else if d.synced {
+            ("synced", theme::ok())
+        } else {
+            ("syncing", theme::accent_soft())
+        }
     }
 
     /// The `/request` (and `a`) card: the amount, the address it is for,
@@ -4356,7 +5068,8 @@ impl App {
         let mid = 1 + 1 + table_rows + 1;
         let inner = card(f, area, "swap");
         let rows = Layout::vertical([
-            Constraint::Length(3),
+            // pair · chains · amount · receive to
+            Constraint::Length(4),
             Constraint::Length(mid as u16),
             Constraint::Min(0),
         ])
@@ -4369,6 +5082,52 @@ impl App {
             "→  ",
             ("buy", Focus::SwTo, &s.to),
         );
+        // The chain each side moves on. A ticker is not an asset on its
+        // own — `usdt` is on seven of them — so the pair line names the
+        // ticker and this line names the network the swap will use.
+        let (from_net, to_net) = (
+            s.net_of(true, &self.swap_assets),
+            s.net_of(false, &self.swap_assets),
+        );
+        let pair_hint = if self.focus == Some(Focus::SwFrom) || self.focus == Some(Focus::SwTo) {
+            "  enter picks the asset · ↑↓ chain"
+        } else {
+            ""
+        };
+        // `btc on Bitcoin  →  xmr on Monero`: the ticker in its coin's
+        // colour, the chain spelled the way a person says it, and the
+        // two ends told apart at a glance — the coins leaving and the
+        // chain they land on. The chain is the part that can burn a
+        // transfer, so it is the word that carries the weight.
+        let mut chain_row = form.lead();
+        chain_row.push(form.label("chain"));
+        for (i, (ticker, net, style)) in [
+            (&s.from, &from_net, theme::accent_bold()),
+            (&s.to, &to_net, theme::ok().add_modifier(Modifier::BOLD)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 1 {
+                chain_row.push(Span::styled("  →  ", theme::muted()));
+            }
+            let t = ticker.trim();
+            if t.is_empty() {
+                chain_row.push(Span::styled("—", theme::muted()));
+                continue;
+            }
+            let n = network_name(net);
+            // Tickers are upper case wherever they are shown: `BTC`,
+            // not `btc`. A coin is an acronym, and the chain beside it
+            // stays a spelled-out name (`on Bitcoin`).
+            chain_row.push(Span::styled(t.to_uppercase(), asset_style(t)));
+            chain_row.push(Span::styled(" on ", theme::muted()));
+            chain_row.push(Span::styled(n, style));
+        }
+        if !pair_hint.is_empty() {
+            chain_row.push(Span::styled(format!("    {pair_hint}"), theme::muted()));
+        }
+        form.rows(chain_row);
         form.field("sell amount", Focus::SwAmount, &s.amount, false);
         // An empty payout is the wallet's own address, so show which one
         // the swap will pay instead of an empty line that reads as "no
@@ -4390,7 +5149,7 @@ impl App {
                 (own_label.as_str(), "^a address")
             };
             let annotation = if focused {
-                format!("{toggle} · ↑↓ pick")
+                format!("enter list · ↑↓ pick · {toggle}")
             } else {
                 toggle.to_string()
             };
@@ -4513,7 +5272,7 @@ impl App {
             );
             tail.kv(
                 "send exactly",
-                &format!("{} {}", t.amount_from, t.ticker_from),
+                &format!("{} {}", t.amount_from, t.ticker_from.to_uppercase()),
                 theme::text(),
             );
             let deposit = self.addr(&t.deposit_addr);
@@ -4825,6 +5584,174 @@ impl App {
     /// with the symbol it will actually print. A code alone says nothing
     /// to most people about which dollar sign they will get, and `CA$`
     /// beside `A$` is the only place that difference is free to see.
+    /// The swap form's asset list. Every row names the chain as well as
+    /// the ticker, because that is the choice a swap actually makes.
+    fn draw_asset_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.asset_picker.clone() else {
+            return;
+        };
+        let rows = self.asset_rows();
+        if area.height < 5 || area.width < 30 {
+            return;
+        }
+        let side = match picker.side {
+            SwapSide::Sell => "sell",
+            SwapSide::Buy => "buy",
+        };
+        let w = area.width.saturating_sub(4).clamp(30, 60);
+        let h = (rows.len() as u16 + 5).clamp(8, area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, &format!("{side} · asset and chain"));
+        let mut form = Form::new(inner);
+        let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
+        let mut filter = vec![
+            Span::styled(" filter  ", theme::muted()),
+            Span::styled("› ", theme::muted()),
+        ];
+        if picker.query.is_empty() {
+            filter.push(Span::styled("ticker, name or chain", theme::muted()));
+        } else {
+            filter.push(Span::styled(picker.query.clone(), theme::text()));
+        }
+        form.rows(filter);
+        if rows.is_empty() {
+            form.rows(vec![Span::styled(
+                "          nothing matches — cyphergoat does not trade it",
+                theme::muted(),
+            )]);
+        }
+        let top = picker
+            .sel
+            .saturating_sub(list_rows.saturating_sub(1))
+            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
+        for (i, asset) in rows.iter().enumerate().skip(top).take(list_rows) {
+            let active = i == picker.sel;
+            let row_st = if active { theme::chip() } else { theme::text() };
+            // The chain column is the one that changes between two rows
+            // of the same ticker, so it carries the accent that keeps it
+            // from reading as more of the name.
+            let net_st = if active {
+                theme::chip()
+            } else {
+                theme::accent()
+            };
+            let name_st = if active {
+                theme::chip()
+            } else {
+                theme::muted()
+            };
+            let ticker = asset.ticker.to_uppercase();
+            let tick_st = if active {
+                theme::chip()
+            } else {
+                asset_style(&asset.ticker)
+            };
+            let net = network_name(&asset.network);
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {} ", if active { theme::SEL } else { " " }),
+                    row_st,
+                ),
+                Span::styled(format!("{:<6}", theme::clip(&ticker, 6)), tick_st),
+                Span::styled(format!("{:<20}", theme::clip(&asset.name, 20)), name_st),
+                // A single-chain asset says its chain anyway: the
+                // column is a column, and a gap there reads as
+                // "unknown network" rather than "not applicable".
+                Span::styled(theme::clip(&net, 14), net_st),
+            ];
+            if active {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(
+                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    theme::chip(),
+                ));
+            }
+            // One row per asset: a click is Enter on the row under the
+            // pointer, the same as the arrow keys plus Enter.
+            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Asset(i));
+            form.rows(spans);
+        }
+        form.blank();
+        let esc = if picker.query.is_empty() {
+            "esc close"
+        } else {
+            "esc clear"
+        };
+        form.dim(&format!(
+            " {}/{} · enter take · ↑↓ move · {esc}",
+            if rows.is_empty() { 0 } else { picker.sel + 1 },
+            rows.len()
+        ));
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// The receive-to list: the wallet's own addresses and the row that
+    /// hands out a new one, so a subaddress is one Enter away from the
+    /// form that pays it.
+    fn draw_payout_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.payout_picker else {
+            return;
+        };
+        let rows = self.payout_rows();
+        if area.height < 5 || area.width < 30 {
+            return;
+        }
+        let w = area.width.saturating_sub(4).clamp(30, 60);
+        let h = (rows.len() as u16 + 4).clamp(6, area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, "receive to · own address");
+        let mut form = Form::new(inner);
+        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
+        let top = picker
+            .sel
+            .saturating_sub(list_rows.saturating_sub(1))
+            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
+        for (i, (label, choice)) in rows.iter().enumerate().skip(top).take(list_rows) {
+            let active = i == picker.sel;
+            let row_st = if active { theme::chip() } else { theme::text() };
+            let mark = if active { theme::SEL } else { " " };
+            let mut spans = vec![Span::styled(
+                match choice {
+                    PayoutChoice::Address(_) => format!(" {mark} {label}"),
+                    // The action row is set apart: it is the one row that
+                    // changes the wallet rather than picking from it.
+                    PayoutChoice::New => {
+                        format!(" {mark} {label}  ·  hands out 0/{}", self.view.known + 1)
+                    }
+                },
+                row_st,
+            )];
+            if active {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(
+                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    theme::chip(),
+                ));
+            }
+            // A click takes the row, including `+ new subaddress`.
+            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Payout(i));
+            form.rows(spans);
+        }
+        form.dim(&format!(
+            " {}/{} · enter take · ↑↓ move · esc close",
+            picker.sel + 1,
+            rows.len()
+        ));
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn draw_fiat_picker(&self, f: &mut Frame, area: Rect) {
         let Some(picker) = self.fiat_picker.clone() else {
             return;
@@ -5498,7 +6425,7 @@ impl Form {
         self.field_end(label, f, value, secret, None);
     }
 
-    /// Two editable fields on one row — `sell btc → buy xmr` — so a pair
+    /// Two editable fields on one row — `sell BTC → buy XMR` — so a pair
     /// is a single ticket line instead of two stacked ones. Both cells are
     /// short (a ticker), so neither needs the full value column.
     fn field_pair(&mut self, a: (&str, Focus, &str), arrow: &str, b: (&str, Focus, &str)) {
@@ -5528,7 +6455,10 @@ impl Form {
             let lab = format!("{label:<5} ");
             spans.push(Span::styled(lab.clone(), theme::muted()));
             used += lab.chars().count();
-            let (shown, skip) = Self::tail(v, CELL);
+            // A ticker is shown upper case even while it is typed: the
+            // field, the chain row and the lists all spell a coin the
+            // same way.
+            let (shown, skip) = Self::tail(&v.to_uppercase(), CELL);
             let n = shown.chars().count();
             let on = self.focus == Some(f);
             let st = if on {
@@ -5593,6 +6523,22 @@ impl Form {
             }
             self.rows(spans);
         }
+    }
+
+    /// Rows filled so far, so a card can be sized to what it holds.
+    fn height(&self) -> u16 {
+        self.lines.len() as u16
+    }
+
+    /// Move a form built at a placeholder origin onto the card, taking
+    /// the cursor with it.
+    fn translate(&mut self, x: u16, y: u16) {
+        if let Some(c) = self.cursor.as_mut() {
+            c.x = c.x.saturating_sub(self.x).saturating_add(x);
+            c.y = c.y.saturating_sub(self.y).saturating_add(y);
+        }
+        self.x = x;
+        self.y = y;
     }
 
     fn finish(self) -> (Vec<Line<'static>>, Option<Position>) {
@@ -5832,6 +6778,93 @@ mod tests {
             Some("https://stagenet.xmrchain.net/tx/a1b2")
         );
         assert_eq!(explorer_url(2, hash), None, "no testnet guess");
+    }
+
+    /// The asset list is the pair picker: what is typed filters ticker,
+    /// name and chain, and Enter takes the whole row — ticker *and*
+    /// chain, because `usdt` alone is not an asset.
+    #[test]
+    fn the_asset_list_takes_the_ticker_and_its_chain() {
+        let mut app = App::new();
+        app.unlocked = true;
+        app.pane = Pane::Swap;
+        app.swap.rate = Some(swap::Rate::default());
+
+        app.open_asset_picker(SwapSide::Sell);
+        assert!(app.asset_picker.is_some());
+        assert_eq!(app.focus, None, "the list owns the keyboard");
+        for c in "tron".chars() {
+            app.asset_picker_type(c);
+        }
+        let rows = app.asset_rows();
+        assert!(rows.iter().all(|a| a.matches("tron")), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|a| a.ticker == "usdt" && a.network == "tron"),
+            "the chain finds the ticker: {rows:?}"
+        );
+
+        let sel = app
+            .asset_rows()
+            .iter()
+            .position(|a| a.ticker == "usdt" && a.network == "tron")
+            .expect("a usdt row on tron");
+        app.asset_picker_goto(sel);
+        let (side, asset) = app.take_asset_picker().expect("a pick");
+        assert_eq!(side, SwapSide::Sell);
+        assert_eq!(asset.network, "tron");
+        assert_eq!(app.swap.from, "usdt");
+        assert_eq!(app.swap.from_net, "tron");
+        assert!(app.swap.rate.is_none(), "the old quote priced another pair");
+        assert_eq!(app.focus, None);
+    }
+
+    /// ↑↓ on a sell or buy field walks the chains that ticker is offered
+    /// on; a single-chain ticker has nothing to walk and keeps still.
+    #[test]
+    fn the_arrows_walk_the_chains_of_a_multi_chain_ticker() {
+        let mut app = App::new();
+        app.unlocked = true;
+        app.pane = Pane::Swap;
+        app.swap.from = "usdt".to_string();
+        app.focus = Some(Focus::SwFrom);
+
+        let before = app.swap.net_of(true, &app.swap_assets);
+        app.nav(1);
+        let after = app.swap.net_of(true, &app.swap_assets);
+        assert_ne!(before, after, "usdt is on more than one chain");
+        assert_ne!(after, "usdt", "a chain id, not the ticker");
+
+        // One chain: the arrows leave the field alone.
+        app.swap.from = "xmr".to_string();
+        app.swap.from_net.clear();
+        app.nav(1);
+        assert_eq!(app.swap.net_of(true, &app.swap_assets), "xmr");
+        assert!(app.swap.from_net.is_empty());
+    }
+
+    /// Receive-to is a list, and it ends in the row that hands out a new
+    /// subaddress — the action that used to be a chord nobody knew.
+    #[test]
+    fn the_receive_to_list_ends_in_a_new_subaddress() {
+        let mut app = App::new();
+        app.unlocked = true;
+        app.pane = Pane::Swap;
+        app.swap.to = "xmr".to_string();
+        app.view.known = 2;
+        app.view.labels.insert((0, 1), "rent".to_string());
+
+        let rows = app.payout_rows();
+        assert_eq!(rows.len(), 4, "main, 0/1, 0/2, new: {rows:?}");
+        assert_eq!(rows[0].1, PayoutChoice::Address(None));
+        assert!(rows[1].0.contains("rent"), "the name is what is shown");
+        assert_eq!(rows[3].1, PayoutChoice::New);
+
+        app.receive_index = Some(0);
+        app.open_payout_picker();
+        app.payout_picker_move(-1);
+        assert_eq!(app.take_payout_picker(), Some(PayoutChoice::New));
+        assert!(app.payout_picker.is_none());
     }
 
     /// The payout field borrows the receive pane's selection: ↑↓ on it

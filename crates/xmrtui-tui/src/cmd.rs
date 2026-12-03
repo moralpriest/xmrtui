@@ -63,7 +63,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "connect",
-        desc: "daemon — /connect [label | url | local] (alias: /node)",
+        desc: "daemons — /connect [label | url | local] (aliases: /node, /nodes)",
         locked_ok: true,
     },
     MenuItem {
@@ -342,7 +342,9 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "receive" => Some(Parsed::Receive { arg: arg(0) }),
         "request" => Some(Parsed::Request { amount: arg(0) }),
         "swap" => Some(Parsed::Swap),
-        "connect" | "node" => Some(Parsed::Connect { arg: arg(0) }),
+        // `/nodes` is the name the unlock form's node row shows, so it
+        // has to be a command: a hint nobody can type is a dead end.
+        "connect" | "node" | "nodes" => Some(Parsed::Connect { arg: arg(0) }),
         "network" => Some(Parsed::Network { arg: arg(0) }),
         "theme" | "themes" => Some(Parsed::Theme { name: arg(0) }),
         "sound" => Some(Parsed::Sound),
@@ -407,6 +409,12 @@ mod tests {
         assert!(filter_menu("", false).iter().any(|m| m.name == "debug"));
         assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
         assert!(matches!(parse("/exit"), Some(Parsed::Quit)));
+        // The unlock form's node row names `/nodes`, so the command the
+        // hint offers has to exist.
+        assert!(matches!(
+            parse("/nodes"),
+            Some(Parsed::Connect { arg: None })
+        ));
         assert!(matches!(
             parse("/debug clear"),
             Some(Parsed::Debug { clear: true })

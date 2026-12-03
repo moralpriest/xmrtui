@@ -109,6 +109,9 @@ pub struct Shared {
     pub swap_rate: Option<swap::Rate>,
     pub swap_trade: Option<swap::Trade>,
     pub swap_msg: String,
+    /// The catalogue of assets and chains, once it has been read. Taken
+    /// by the UI on the next frame, like the rate.
+    pub swap_assets: Option<Vec<swap::Asset>>,
     /// A send whose fee has been quoted by the worker, with the built
     /// transaction that produced the quote. The UI takes both on the next
     /// refresh and turns them into the confirm screen, which is the only
@@ -178,6 +181,7 @@ impl Default for Shared {
             swap_rate: None,
             swap_trade: None,
             swap_msg: String::new(),
+            swap_assets: None,
             send_draft: None,
             pending_file: None,
             fiat: None,
@@ -469,6 +473,13 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     app.swap.rate = sh.swap_rate.clone();
     app.swap.trade = sh.swap_trade.clone();
     app.swap.message = sh.swap_msg.clone();
+    // The catalogue replaces the built-in copy only when it arrived: an
+    // empty or failed read leaves the list the picker already draws
+    // from rather than blanking it.
+    if let Some(assets) = sh.swap_assets.take() {
+        app.swap_assets = assets;
+        app.swap_assets_fetched = true;
+    }
     // Auto-fill the send form when an xmr-funded swap is created.
     if let Some(t) = &app.swap.trade {
         if t.ticker_from == "xmr" && app.swap_paid_for.as_deref() != Some(&t.trade_id) {
@@ -908,6 +919,43 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // The swap form's two lists are modals, and they own the keyboard:
+    // a letter typed here is a search, never a ticker in the field behind
+    // them.
+    if app.asset_picker.is_some() {
+        match code {
+            KeyCode::Esc => {
+                if !app.asset_picker_escape() {
+                    app.cancel_asset_picker();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => app.asset_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.asset_picker_move(1),
+            KeyCode::PageUp => app.asset_picker_move(-PAGE_JUMP),
+            KeyCode::PageDown => app.asset_picker_move(PAGE_JUMP),
+            KeyCode::Home => app.asset_picker_goto(0),
+            KeyCode::End => app.asset_picker_goto(usize::MAX),
+            KeyCode::Enter => asset_enter(ctx, app),
+            KeyCode::Backspace => app.asset_picker_backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.asset_picker_type(c)
+            }
+            _ => {}
+        }
+        return false;
+    }
+    if app.payout_picker.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_payout_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.payout_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.payout_picker_move(1),
+            KeyCode::Home => app.payout_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.payout_picker_move(PAGE_JUMP),
+            KeyCode::Enter => payout_enter(ctx, app),
+            _ => {}
+        }
+        return false;
+    }
     // The fiat list is a modal too, and quieter than the theme picker:
     // moving the highlight only moves the highlight, because a poll per
     // row would be fifty requests to a rate-limited API.
@@ -1090,7 +1138,15 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         KeyCode::Enter => action_enter(ctx, app),
         KeyCode::Char(c) => {
-            if app.focus.is_some() {
+            // `esc` closes the unlock form, so a `/` typed into an empty
+            // field is the only way to reach `/nodes`, `/theme` and
+            // `/network` from the card. A field with text in it keeps the
+            // character: a password may contain a slash.
+            if c == '/' && !app.unlocked && app.prompt.is_empty() && app.field_empty() {
+                app.focus = None;
+                app.prompt.push(c);
+                app.menu_sel = 0;
+            } else if app.focus.is_some() {
                 app.type_char(c);
             } else {
                 app.prompt.push(c);
@@ -1129,6 +1185,10 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
             // preview, so a click that only moved the highlight would
             // need a second click to do anything.
             Some(Click::Fiat(_)) => fiat_enter(ctx, app),
+            // A row in either swap list is the whole action, as Enter is:
+            // the choice is taken, not just highlighted.
+            Some(Click::Asset) => asset_enter(ctx, app),
+            Some(Click::Payout) => payout_enter(ctx, app),
             Some(Click::FiatPin) => pin_fiat(ctx, app),
             Some(Click::FiatSort) => sort_fiat(ctx, app),
             // Picking a node dials it — the list is only there to be
@@ -1137,6 +1197,9 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
             Some(Click::Node) => {
                 node_enter(ctx, app);
             }
+            // The lock screen's node row and the form's: both open the
+            // list the same way `/nodes` does.
+            Some(Click::NodeList) => open_node_list(app),
             None => {}
         },
         // Right-click is the back key: it closes the detail view, the
@@ -1319,6 +1382,29 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
             }
         }
         Pane::Receive => copy_key(ctx, app),
+        // Enter on the pair or on receive-to opens the list for that
+        // field: the form is a set of choices, and only the amount is
+        // typed. Anywhere else Enter still quotes, then creates.
+        Pane::Swap if app.asset_picker.is_none() && app.payout_picker.is_none() => {
+            match app.focus {
+                Some(tui::Focus::SwFrom) => {
+                    swap_load_assets(ctx, app);
+                    app.open_asset_picker(tui::SwapSide::Sell)
+                }
+                Some(tui::Focus::SwTo) => {
+                    swap_load_assets(ctx, app);
+                    app.open_asset_picker(tui::SwapSide::Buy)
+                }
+                Some(tui::Focus::SwPayout) if app.swap.to.eq_ignore_ascii_case("xmr") => {
+                    app.open_payout_picker()
+                }
+                _ => match &app.swap.trade {
+                    Some(t) if !t.status.done() => swap_refresh(ctx),
+                    _ if app.swap.rate.is_some() => swap_create(ctx, app),
+                    _ => swap_quote(ctx, app),
+                },
+            }
+        }
         Pane::Swap => match &app.swap.trade {
             Some(t) if !t.status.done() => swap_refresh(ctx),
             _ if app.swap.rate.is_some() => swap_create(ctx, app),
@@ -1550,11 +1636,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                 app.node_url = url.clone();
                 connect_daemon(ctx, app, url);
             }
-            None => {
-                app.lock_pane = Some(Pane::Node);
-                app.focus = None;
-                app.node_sel = 0;
-            }
+            None => open_node_list(app),
         },
         cmd::Parsed::Fee { arg } => set_fee_level(ctx, app, arg.as_deref()),
         // Settings are preferences, not wallet state: the welcome screen is
@@ -1778,7 +1860,10 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Request { amount } => app.open_request_card(amount.as_deref()),
         cmd::Parsed::Swap => {
             app.set_pane(Pane::Swap);
+            // The amount is the only thing that has to be typed, so it is
+            // where the cursor starts; Enter on the pair opens its list.
             app.focus = Some(tui::Focus::SwAmount);
+            swap_load_assets(ctx, app);
         }
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
             #[cfg(feature = "local-node")]
@@ -2283,6 +2368,14 @@ fn keep_theme(ctx: &Ctx, app: &mut App) {
             format!("theme: {name} ({}/{})", theme::position(), theme::count()),
         );
     }
+}
+
+/// The node list: from `/nodes` or from a click on a node row. One
+/// function so the two doors land in the same state.
+fn open_node_list(app: &mut App) {
+    app.lock_pane = Some(Pane::Node);
+    app.focus = None;
+    app.node_sel = 0;
 }
 
 // --- unlock -----------------------------------------------------------
@@ -4151,6 +4244,61 @@ fn cyphergoat_client() -> swap::CypherGoat {
     swap::CypherGoat::new(swap::api_key())
 }
 
+/// Read the asset catalogue once per run. The list already on screen is
+/// the built-in one, so a failed read costs nothing but the freshest
+/// chains — and the next `/swap` tries again.
+fn swap_load_assets(ctx: &Ctx, app: &mut App) {
+    if app.swap_assets_fetched {
+        return;
+    }
+    app.swap_assets_fetched = true;
+    let shared = ctx.shared.clone();
+    let t = cyphergoat_client();
+    ctx.rt.spawn(async move {
+        if let Ok(list) = t.assets().await {
+            shared.lock().unwrap().swap_assets = Some(list);
+        }
+    });
+}
+
+/// Enter in the asset list: the highlighted ticker and chain go into the
+/// field it was opened from, and the cursor lands back there.
+fn asset_enter(ctx: &Ctx, app: &mut App) {
+    match app.take_asset_picker() {
+        Some((side, asset)) => {
+            app.focus = Some(match side {
+                tui::SwapSide::Sell => tui::Focus::SwFrom,
+                tui::SwapSide::Buy => tui::Focus::SwTo,
+            });
+            toast(
+                ctx,
+                format!(
+                    "{} on {}",
+                    asset.ticker.to_uppercase(),
+                    tui::network_name(&asset.network)
+                ),
+            );
+        }
+        None => toast_err(ctx, "nothing matches — esc clears the search"),
+    }
+}
+
+/// Enter in the receive-to list. The new-subaddress row hands one out and
+/// leaves it selected, which is the same thing `n` does from this pane.
+fn payout_enter(ctx: &Ctx, app: &mut App) {
+    match app.take_payout_picker() {
+        Some(tui::PayoutChoice::Address(index)) => {
+            app.receive_index = Some(index.unwrap_or(0));
+            // A typed address is a different choice, so walking to one of
+            // ours replaces it rather than editing it.
+            app.swap.payout_addr.clear();
+            app.focus = Some(tui::Focus::SwPayout);
+        }
+        Some(tui::PayoutChoice::New) => issue_subaddress(ctx, app, true),
+        None => {}
+    }
+}
+
 fn swap_quote(ctx: &Ctx, app: &mut App) {
     let t = cyphergoat_client();
     if t.api_key.is_empty() {
@@ -4159,6 +4307,12 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
     }
     let from = app.swap.from.to_lowercase();
     let to = app.swap.to.to_lowercase();
+    // The chain the pair was picked on, not the ticker's usual one: usdt
+    // on tron and usdt on eth are different swaps at different rates.
+    let (from_net, to_net) = (
+        app.swap.net_of(true, &app.swap_assets),
+        app.swap.net_of(false, &app.swap_assets),
+    );
     let amount: f64 = app.swap.amount.trim().parse().unwrap_or(0.0);
     if amount <= 0.0 {
         app.swap.message = "enter an amount first".to_string();
@@ -4174,16 +4328,7 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
         sh.swap_msg = "quoting…".to_string();
     }
     ctx.rt.spawn(async move {
-        let msg = match t
-            .quote(
-                &from,
-                &to,
-                &swap::ticker_net(&from),
-                &swap::ticker_net(&to),
-                amount,
-            )
-            .await
-        {
+        let msg = match t.quote(&from, &to, &from_net, &to_net, amount).await {
             Ok(rate) => {
                 let mut sh = shared.lock().unwrap();
                 sh.swap_rate = Some(rate);
@@ -4217,6 +4362,10 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         return;
     }
     let (from, to) = (app.swap.from.to_lowercase(), app.swap.to.to_lowercase());
+    let (from_net, to_net) = (
+        app.swap.net_of(true, &app.swap_assets),
+        app.swap.net_of(false, &app.swap_assets),
+    );
     // Empty means the wallet's own address, but only when the payout is
     // XMR: any other coin needs an address this wallet cannot derive.
     // "Own address" is the receive pane's selection, so a swap can pay a
@@ -4240,8 +4389,8 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
                 &rate.trade_id,
                 &from,
                 &to,
-                &swap::ticker_net(&from),
-                &swap::ticker_net(&to),
+                &from_net,
+                &to_net,
                 rate.amount_from,
                 &payout,
                 &provider,
