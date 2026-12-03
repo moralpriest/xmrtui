@@ -67,6 +67,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "donate",
+        desc: "tip the project — /donate [xmr] (a normal send)",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "connect",
         desc: "daemons — /connect [label | url | local] (aliases: /node, /nodes)",
         locked_ok: true,
@@ -197,6 +202,10 @@ pub enum Parsed {
     SweepUsage,
     /// `/outputs`: the coin-control pane.
     Outputs,
+    /// `/donate [xmr]`: a tip, sent through the normal review.
+    Donate {
+        amount: Option<String>,
+    },
     Receive {
         arg: Option<String>,
     },
@@ -354,6 +363,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
             _ => Some(Parsed::SweepUsage),
         },
         "outputs" | "coins" => Some(Parsed::Outputs),
+        "donate" | "tip" => Some(Parsed::Donate { amount: arg(0) }),
         "receive" => Some(Parsed::Receive { arg: arg(0) }),
         "request" => Some(Parsed::Request { amount: arg(0) }),
         "swap" => Some(Parsed::Swap),
@@ -429,6 +439,17 @@ mod tests {
         // Both spellings open the same coin-control pane.
         assert!(matches!(parse("/outputs"), Some(Parsed::Outputs)));
         assert!(matches!(parse("/coins"), Some(Parsed::Outputs)));
+        // A donation is reachable before a wallet exists, from the palette
+        // and by name, and takes the amount it is asked for.
+        assert!(filter_menu("don", false).iter().any(|m| m.name == "donate"));
+        assert!(matches!(
+            parse("/donate"),
+            Some(Parsed::Donate { amount: None })
+        ));
+        match parse("/tip 0.05").unwrap() {
+            Parsed::Donate { amount } => assert_eq!(amount.as_deref(), Some("0.05")),
+            _ => panic!("a tip with an amount"),
+        }
         // The unlock form's node row names `/nodes`, so the command the
         // hint offers has to exist.
         assert!(matches!(

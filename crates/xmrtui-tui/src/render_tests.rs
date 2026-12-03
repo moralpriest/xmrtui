@@ -2619,6 +2619,63 @@ mod keys {
         assert!(app.prompt.is_empty(), "no command started mid-password");
     }
 
+    /// `/donate` shows the project's address with a code a phone can scan:
+    /// a tip should not depend on typing 95 characters correctly. It works
+    /// before a wallet is open, which is where a new user first looks.
+    #[test]
+    fn the_donate_card_shows_the_address_and_its_qr() {
+        // A donation is only useful if the address is one a wallet accepts.
+        assert!(
+            xmrtui_core::wallet::addr_valid(
+                monero_address::Network::Mainnet,
+                crate::tui::DONATE_ADDRESS
+            ),
+            "the donation address does not parse on mainnet"
+        );
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.open_donate_card(Some("0.05"));
+        let out = draw(&app, 120, 30);
+        assert!(out.contains("donate"), "card title:\n{out}");
+        assert!(out.contains("869qCzHT"), "the address is shown:\n{out}");
+        assert!(out.contains("0.05"), "the amount is on the card:\n{out}");
+        assert!(out.contains('█'), "a scannable code is drawn:\n{out}");
+        assert!(
+            out.contains("review the tip"),
+            "says what enter does:\n{out}"
+        );
+        // The common 25-row window still gets a code: the quiet zone goes
+        // before the code does.
+        let out = draw(&app, 120, 25);
+        assert!(out.contains('█'), "the code fits 25 rows:\n{out}");
+
+        // Enter is a send, not a copy: the amount and the fixed address move
+        // to the normal form, which is what quotes, signs and broadcasts.
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.donate_card.is_none(), "the card hands over");
+        assert_eq!(app.pane, Pane::Send);
+        assert_eq!(app.s_addr, crate::tui::DONATE_ADDRESS);
+        assert_eq!(app.s_amount, "0.05");
+
+        // Without an amount there is nothing to send, and the card stays up
+        // rather than sending something nobody typed.
+        app.open_donate_card(None);
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.donate_card.is_some(), "no amount, no tip");
+        {
+            let sh = ctx.shared.lock().unwrap();
+            assert!(
+                sh.notice.to_lowercase().contains("amount"),
+                "says what is missing: {:?}",
+                sh.notice
+            );
+        }
+
+        // esc leaves without sending anything.
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.donate_card.is_none(), "esc drops the card");
+    }
+
     /// `/seed` prints the wallet itself, so it asks for the file password
     /// first, and esc puts the words away without locking the session they
     /// were asked for in.

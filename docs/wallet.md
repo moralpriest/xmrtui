@@ -753,6 +753,7 @@ session only: locking clears it, because every line may name an address.
 | `/receive [new\|main\|N]` | show or mint an address |
 | `/request [xmr]` | request card: amount + address + QR (`a`; empty clears) |
 | `/swap` | instant exchange |
+| `/donate [xmr]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
 | `/connect [label\|url\|local]` | pick a daemon (alias `/node`) |
 | `/network [mainnet\|stagenet\|testnet]` | show or switch network |
 | `/theme [name]` | pick or set the palette |
@@ -781,6 +782,26 @@ idle, 0 = off), `sound` (`on`/`off`, the bell that rings when a payment
 lands), `tor` (`off`, `on` or `only`; see Daemons). There is no `key`: the CypherGoat key comes from
 `CYPHERGOAT_API_KEY` or the `.env` (see Swaps), and `/set key` explains
 that instead of accepting one.
+
+## Donations
+
+`/donate [xmr]` (or `/tip`) opens a card with the project's mainnet
+address, an amount to type, and a QR of the two — so a tip does not
+depend on typing 95 characters correctly. Enter hands the address and the
+amount to the normal send form and quotes it; the review's Enter is still
+what signs and broadcasts, so a tip is seen before it is paid. The
+destination is fixed: the card cannot be pointed at another address, and
+the amount is still the wallet's to refuse (bad amount, provisional
+balance, not enough funds). The card opens on the welcome screen for
+reading or scanning, but paying from it needs an unlocked wallet.
+
+```
+869qCzHTLkJEX4Q9B1KK8sdFroX1FQt1hWgojzVjSsAwDFrESZox3DeCGDNwcQTtR74jwawfAkKYh3WzHLPXT8C93XCtos6
+```
+
+The address is mainnet-only; test-network funds would pay nobody. It is
+compiled in rather than configured, so the card cannot point somewhere a
+user did not choose to support.
 
 ## The agent interface (MCP)
 

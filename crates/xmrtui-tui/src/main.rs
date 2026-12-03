@@ -950,6 +950,21 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // The donation card is a form too: the amount is a buffer, and Enter
+    // hands it to the send review rather than paying it directly. `c`
+    // still copies the address — it cannot be part of an amount, so the
+    // two never compete for the key.
+    if app.donate_card.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_donate_card(),
+            KeyCode::Enter => submit_donate(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char('c' | 'C') => copy_donate(ctx),
+            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => app.type_char(c),
+            _ => {}
+        }
+        return false;
+    }
     // The request card is a modal too: the amount is a buffer, so no
     // shortcut may fire while it is open. ↑↓ picks the address the ask is
     // for, which is the other input the card has.
@@ -1395,6 +1410,45 @@ fn copy_key(ctx: &Ctx, app: &App) {
     }
 }
 
+/// `c` on the donation card: the project's address, not the wallet's,
+/// with the same fingerprint the copy toast shows everywhere else.
+fn copy_donate(ctx: &Ctx) {
+    copy_osc52(tui::DONATE_ADDRESS);
+    match address_fingerprint(tui::DONATE_ADDRESS) {
+        Some(fp) => toast(ctx, format!("copied donation address · {fp}")),
+        None => toast(ctx, "copied donation address (OSC52)"),
+    }
+}
+
+/// `/donate` Enter: hand the tip to the normal send review. The card
+/// chooses the destination and the amount; nothing is built here, and the
+/// review's Enter is still what signs and broadcasts, so a tip is quoted
+/// before it is paid.
+fn submit_donate(ctx: &Ctx, app: &mut App) {
+    let Some(card) = &app.donate_card else {
+        return;
+    };
+    if !app.unlocked {
+        toast_err(ctx, "unlock a wallet first — a tip is paid from it");
+        return;
+    }
+    let text = card.amount.trim().to_string();
+    match wallet::parse_xmr(&text) {
+        Ok(p) if p > 0 => {}
+        _ => {
+            toast_err(ctx, "a tip needs an amount in XMR");
+            return;
+        }
+    }
+    app.cancel_donate_card();
+    app.set_pane(Pane::Send);
+    app.s_addr = tui::DONATE_ADDRESS.to_string();
+    app.s_amount = text;
+    app.sweeping = false;
+    app.sweep_below = None;
+    send_review(ctx, app);
+}
+
 /// Resolve the prompt the same way everywhere: explicit args win,
 /// otherwise the highlighted `/` menu match runs.
 fn resolve_prompt(app: &App) -> Option<cmd::Parsed> {
@@ -1690,6 +1744,10 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             });
         }
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
+        // A tip is a public address, so it needs no keys: the card opens
+        // on the lock screen too, where a new user is most likely to look
+        // for it.
+        cmd::Parsed::Donate { amount } => app.open_donate_card(amount.as_deref()),
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
         // A palette is a preference, not wallet state: it works on the
         // lock screen too, which is where a new user first sees the app.
@@ -1869,6 +1927,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             "usage: /sweep <address> [below <xmr>] — empties the wallet",
         ),
         cmd::Parsed::Outputs => app.set_pane(Pane::Outputs),
+        cmd::Parsed::Donate { amount } => app.open_donate_card(amount.as_deref()),
         cmd::Parsed::Sweep { dest, below } => {
             // The bound is parsed here, where the network is known and a
             // usage message can be shown; the core takes piconero.

@@ -200,6 +200,18 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
   to poll a trade to completion from an agent.
 - **No spend gate.** See the warning above.
 
+## Donations
+
+xmrtui is free and has no account, telemetry or paid tier. If it has been
+useful, the project address is
+
+```
+869qCzHTLkJEX4Q9B1KK8sdFroX1FQt1hWgojzVjSsAwDFrESZox3DeCGDNwcQTtR74jwawfAkKYh3WzHLPXT8C93XCtos6
+```
+
+or type `/donate` in the app to tip from the wallet (or just to get the
+address as a QR code).
+
 ## Testing
 
 `cargo test --workspace` covers amounts and seeds (including a
@@ -343,6 +355,13 @@ to the wallet file, so it is left out of automatic sends and sweeps until
 thawed; `s` picks it for the next send, and a pick is used exactly as
 chosen — no extra output is added to cover the amount or fee. Picks live
 for the session; freezes survive a rescan and a restart.
+
+`/donate [xmr]` (or `/tip`) is a tip form: type an amount on the card,
+and Enter sends it to the project's mainnet address through the normal
+review — the address is fixed and the quote, fee and change are shown
+before the second Enter signs and broadcasts. The QR carries the same
+amount, so a phone can pay the same tip. The card can be read before a
+wallet is open, but paying needs one unlocked.
 
 Every screen renders as text, no terminal required:
 

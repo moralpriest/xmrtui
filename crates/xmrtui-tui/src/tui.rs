@@ -61,6 +61,11 @@ const HOLDINGS_MAX: usize = 6;
 /// Braille spinner frame time. The 100ms draw loop advances it free.
 const SPIN_MS: u128 = 110;
 
+/// The project's donation address, shown by `/donate` with its QR so a
+/// supporter can scan or copy it instead of typing 95 characters. Mainnet
+/// only: a tip sent on a test network pays nobody.
+pub const DONATE_ADDRESS: &str = "869qCzHTLkJEX4Q9B1KK8sdFroX1FQt1hWgojzVjSsAwDFrESZox3DeCGDNwcQTtR74jwawfAkKYh3WzHLPXT8C93XCtos6";
+
 /// How old a tip may be and still be treated as the chain head. Two
 /// minutes is Monero's block time: past that the head has probably moved,
 /// and any "synced" claim is about a height nobody has confirmed.
@@ -597,6 +602,8 @@ pub enum Focus {
     SeedPassword,
     // /request card
     ReqAmount,
+    // /donate card
+    DonateAmount,
 }
 
 /// `/themes`: a modal list where moving the highlight re-skins the whole
@@ -878,6 +885,14 @@ pub struct RequestCard {
     pub amount: String,
 }
 
+/// The `/donate` card: an amount to tip, the project's address, and the
+/// QR the two make. Text until Enter, like every other form here — Enter
+/// opens the normal send review, which is what actually signs and pays.
+#[derive(Default)]
+pub struct DonateCard {
+    pub amount: String,
+}
+
 /// One editable line of the batch form. Kept as text until review, so a
 /// half-typed address is not mistaken for one that parses.
 #[derive(Default, Clone)]
@@ -1017,6 +1032,10 @@ pub struct App {
     /// The `/request` amount card, if open. Modals own the keyboard, so
     /// this sits with the password card rather than with the pane state.
     pub request_card: Option<RequestCard>,
+    /// `/donate`: how much to tip, the project's address, and its QR. A
+    /// card and not a pane because the address is not the person's to
+    /// choose; Enter hands the tip to the normal send review.
+    pub donate_card: Option<DonateCard>,
     /// `~/.xmrtui/wallets` listing for the /open picker.
     pub wallet_files: Vec<String>,
     pub wallet_sel: usize,
@@ -1161,6 +1180,7 @@ impl App {
             seed_card: None,
             seed_words: None,
             request_card: None,
+            donate_card: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
             rm_pending: None,
@@ -1455,6 +1475,7 @@ impl App {
         self.seed_card = None;
         self.seed_words = None;
         self.request_card = None;
+        self.donate_card = None;
         self.view = WalletView::default();
         self.send_confirm = None;
         self.send_prebuilt = None;
@@ -1580,6 +1601,29 @@ impl App {
     /// Close the card without changing the request on the pane.
     pub fn cancel_request_card(&mut self) {
         self.request_card = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// `/donate [xmr]`: the project's address, a QR of it, and how much
+    /// to send. The amount is prefilled from the command, so a decided
+    /// tip is one key away from the review; Enter there still signs it.
+    pub fn open_donate_card(&mut self, amount: Option<&str>) {
+        self.donate_card = Some(DonateCard {
+            amount: amount
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_string(),
+        });
+        self.focus = Some(Focus::DonateAmount);
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.clear_note();
+    }
+
+    pub fn cancel_donate_card(&mut self) {
+        self.donate_card = None;
         self.focus = None;
         self.clear_note();
     }
@@ -1878,6 +1922,7 @@ impl App {
             Focus::PwConfirm => return self.pw_change.as_mut().map(|p| &mut *p.confirm),
             Focus::SeedPassword => return self.seed_card.as_mut().map(|c| &mut *c.password),
             Focus::ReqAmount => return self.request_card.as_mut().map(|r| &mut r.amount),
+            Focus::DonateAmount => return self.donate_card.as_mut().map(|d| &mut d.amount),
             _ => {}
         }
         // In the batch form the two send fields belong to the selected
@@ -1905,7 +1950,8 @@ impl App {
             | Focus::PwNew
             | Focus::PwConfirm
             | Focus::SeedPassword
-            | Focus::ReqAmount => return None,
+            | Focus::ReqAmount
+            | Focus::DonateAmount => return None,
         })
     }
 
@@ -3073,6 +3119,8 @@ impl App {
             self.draw_asset_picker(f, body);
         } else if self.payout_picker.is_some() {
             self.draw_payout_picker(f, body);
+        } else if self.donate_card.is_some() {
+            cursor = self.draw_donate(f, body);
         } else if self.seed_card.is_some() {
             cursor = self.draw_seed(f, body);
         } else if self.pw_change.is_some() {
@@ -4491,6 +4539,107 @@ impl App {
                 } else {
                     self.draw_qr(f, &rows, code);
                 }
+            }
+        }
+        cursor
+    }
+
+    /// `/donate`: the project's address and the QR a phone can scan.
+    /// Not a pane and not a form — there is nothing to edit, so esc
+    /// leaves it and `c` copies the address.
+    fn draw_donate(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(card_state) = &self.donate_card else {
+            return None;
+        };
+        let amount = wallet::parse_xmr(&card_state.amount)
+            .ok()
+            .filter(|p| *p > 0);
+        // The same link Enter would pay, so a phone scanning the card and
+        // a wallet sending from this screen ask for the same thing.
+        let payload = wallet::payment_uri(DONATE_ADDRESS, amount);
+        // A 95-character address is a ~41x21 code. A short window gets
+        // the code without its quiet zone rather than none at all; one
+        // that still does not fit is left out instead of clipped, because
+        // half a QR looks like one and cannot be scanned.
+        let budget = area.height.saturating_sub(2);
+        let rows = qr_rows_fitted(&payload, budget);
+        let qr_cols = rows.as_ref().map(|r| qr_width(r)).unwrap_or(0);
+        let w = area.width.min(qr_cols.saturating_add(51).max(60));
+        let h = area.height.min(
+            rows.as_ref()
+                .map(|r| r.len() as u16 + 2)
+                .unwrap_or(0)
+                .max(12),
+        );
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, card_area, "donate");
+        let (text_rect, qr_rect) = if qr_cols > 0 && inner.width >= qr_cols + 24 {
+            let c = Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(2),
+                Constraint::Length(qr_cols),
+            ])
+            .split(inner);
+            (c[0], Some(c[2]))
+        } else {
+            (inner, None)
+        };
+        let mut form = Form::new(text_rect);
+        // The amount first: it is what the keyboard edits and what Enter
+        // reviews. The address under it is fixed, not a field.
+        form.set_focus(self.focus);
+        form.field("amount", Focus::DonateAmount, &card_state.amount, false);
+        match amount {
+            Some(p) => form.kv(
+                "tips",
+                &format!("{} XMR", wallet::format_xmr_short(p)),
+                theme::ok(),
+            ),
+            None if card_state.amount.trim().is_empty() => form.dim("type an amount in XMR"),
+            None => form.dim("not an amount yet"),
+        }
+        form.kv("network", "mainnet", theme::muted());
+        form.dim("a tip keeps the app free");
+        form.hairline();
+        form.heading("xmrtui");
+        // Chunked like the receive pane: an address is copied and
+        // compared in pieces, not read as one 95-character line.
+        let cw = ((text_rect.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
+        for chunk in DONATE_ADDRESS.as_bytes().chunks(cw) {
+            form.value(&String::from_utf8_lossy(chunk), theme::text());
+        }
+        form.blank();
+        form.keys(&[("enter", "review the tip"), ("esc", "cancel")]);
+        form.keys(&[("c", "copy address")]);
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), text_rect);
+        if let Some((qa, rows)) = qr_rect.zip(rows.as_ref()) {
+            // A caption inside the card's own border, the same way the
+            // request card labels its code: a second box would cost two
+            // rows out of the code on a 25-row terminal.
+            let code = if rows.len() < qa.height as usize {
+                let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(qa);
+                f.render_widget(
+                    Paragraph::new(Line::styled("scan to tip", theme::accent_soft())),
+                    parts[0],
+                );
+                parts[1]
+            } else {
+                qa
+            };
+            if rows.len() > code.height as usize {
+                let mut short = Form::new(code);
+                short.dim("no room for the QR here");
+                short.dim("c copies the address");
+                let (lines, _) = short.finish();
+                f.render_widget(Paragraph::new(lines), code);
+            } else {
+                self.draw_qr(f, rows, code);
             }
         }
         cursor
