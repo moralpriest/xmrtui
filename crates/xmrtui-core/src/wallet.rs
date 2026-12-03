@@ -316,6 +316,19 @@ impl Keys {
     pub fn main_address(&self, network: Network) -> String {
         self.view_pair().legacy_address(network).to_string()
     }
+
+    /// The 25 English words these keys restore from.
+    ///
+    /// A wallet file holds scalars, not words, so this encodes the spend
+    /// key again. What comes back always restores *this* wallet without a
+    /// passphrase, which is not necessarily the phrase written down at
+    /// creation: a wallet made with an offset has words that encode
+    /// `spend + offset` and only work alongside that passphrase.
+    pub fn mnemonic(&self) -> Result<Zeroizing<String>, String> {
+        let seed = Seed::from_entropy(Language::English, Zeroizing::new(self.spend.to_bytes()))
+            .ok_or("these keys have no seed form — back up the key pair instead")?;
+        Ok(seed.to_string())
+    }
 }
 
 /// Register the subaddresses in `0..accounts` × `0..=minors` that are
@@ -3539,6 +3552,16 @@ fn decrypt_file(path: &Path, password: &str) -> Result<Vec<u8>, String> {
     pt
 }
 
+/// Whether `password` is the one this wallet's file is encrypted with.
+///
+/// Answered by decrypting the file, not by comparing with the copy held in
+/// memory: the file is what a backup has to be opened with, and a handle
+/// that outlived a re-encryption elsewhere should not vouch for a password
+/// the file no longer accepts.
+pub fn check_password(wallet: &OpenWallet, password: &str) -> Result<(), String> {
+    decrypt_file(&wallet.file, password).map(|_| ())
+}
+
 /// Re-encrypt the wallet file under a new password.
 ///
 /// The current password is checked by decrypting the file, not by
@@ -4346,6 +4369,33 @@ mod tests {
         let again = Keys::from_seed_words(&words).unwrap();
         assert_eq!(keys.spend.to_bytes(), again.spend.to_bytes());
         assert_eq!(keys.view.to_bytes(), again.view.to_bytes());
+    }
+
+    /// `/seed` writes the words again from the keys, so they have to be
+    /// the same words and they have to restore the same wallet.
+    #[test]
+    fn the_keys_write_their_seed_again() {
+        let (keys, words) = Keys::generate_mnemonic();
+        let again = keys.mnemonic().expect("plain keys have a seed form");
+        assert_eq!(*again, *words, "the same keys produce the same words");
+        let restored = Keys::from_seed_words(&again).unwrap();
+        assert_eq!(restored.spend.to_bytes(), keys.spend.to_bytes());
+        // A vector seed reads back word for word too, not just one this
+        // program minted.
+        let vector = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        assert_eq!(*vector.mnemonic().unwrap(), VECTOR_WORDS.to_string());
+    }
+
+    /// The words shown for a passphrase wallet restore it on their own,
+    /// which is a different — and valid — backup than the phrase written
+    /// down at creation; that one needs the passphrase back.
+    #[cfg(feature = "seed-passphrase")]
+    #[test]
+    fn the_redrawn_seed_needs_no_passphrase() {
+        let (keys, _) = Keys::generate_mnemonic_with_passphrase(OFFSET_WORDS).unwrap();
+        let words = keys.mnemonic().unwrap();
+        let restored = Keys::from_seed_words(&words).unwrap();
+        assert_eq!(restored.spend.to_bytes(), keys.spend.to_bytes());
     }
 
     #[test]

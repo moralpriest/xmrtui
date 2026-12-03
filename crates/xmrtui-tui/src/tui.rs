@@ -573,6 +573,8 @@ pub enum Focus {
     PwCurrent,
     PwNew,
     PwConfirm,
+    // /seed card
+    SeedPassword,
     // /request card
     ReqAmount,
 }
@@ -838,6 +840,16 @@ pub struct PasswordChange {
     pub confirm: Zeroizing<String>,
 }
 
+/// The `/seed` card: the file password, then the 25 words.
+///
+/// The words are the wallet itself, so an unlocked session is not enough
+/// to print them — someone who walked up to the terminal is exactly who
+/// the file password is for.
+#[derive(Default)]
+pub struct SeedCard {
+    pub password: Zeroizing<String>,
+}
+
 /// The `/request` card (and `a` on the receive pane): the amount to ask
 /// for and the address to ask it to. Text until Enter, like every other
 /// form here, so a half-typed number is never a request.
@@ -969,6 +981,11 @@ pub struct App {
     /// Open `/password` card, if any. Takes the whole keyboard: a
     /// password typed into a hidden pane would be a bug, not a shortcut.
     pub pw_change: Option<PasswordChange>,
+    /// Open `/seed` card, if any. Modal for the same reason as the
+    /// password card: what it holds opens the wallet.
+    pub seed_card: Option<SeedCard>,
+    /// The words `/seed` revealed, shown until the card closes.
+    pub seed_words: Option<Zeroizing<String>>,
     /// The `/request` amount card, if open. Modals own the keyboard, so
     /// this sits with the password card rather than with the pane state.
     pub request_card: Option<RequestCard>,
@@ -1106,6 +1123,8 @@ impl App {
             swap_assets_fetched: false,
             fiat_favorites: Vec::new(),
             pw_change: None,
+            seed_card: None,
+            seed_words: None,
             request_card: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
@@ -1392,8 +1411,11 @@ impl App {
     pub fn lock(&mut self, name: Option<String>) {
         self.unlocked = false;
         // A half-typed password change must not outlive the keys it was
-        // about to re-encrypt.
+        // about to re-encrypt, and a revealed seed is the wallet in plain
+        // text: both go with the keys.
         self.pw_change = None;
+        self.seed_card = None;
+        self.seed_words = None;
         self.request_card = None;
         self.view = WalletView::default();
         self.send_confirm = None;
@@ -1462,6 +1484,34 @@ impl App {
     /// Drop the card and whatever was typed into it.
     pub fn cancel_password_change(&mut self) {
         self.pw_change = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// `/seed`: ask for the file password before printing the words.
+    pub fn open_seed_card(&mut self) {
+        self.seed_card = Some(SeedCard::default());
+        self.seed_words = None;
+        self.focus = Some(Focus::SeedPassword);
+        self.prompt.clear();
+        self.clear_note();
+    }
+
+    /// Show the words the password was given for. The password itself has
+    /// done its job and is dropped rather than kept beside the seed.
+    pub fn show_seed(&mut self, words: Zeroizing<String>) {
+        if let Some(card) = self.seed_card.as_mut() {
+            card.password.clear();
+        }
+        self.seed_words = Some(words);
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// Drop the card, the words and the typed password.
+    pub fn cancel_seed_card(&mut self) {
+        self.seed_card = None;
+        self.seed_words = None;
         self.focus = None;
         self.clear_note();
     }
@@ -1583,6 +1633,12 @@ impl App {
     /// `esc`: close help, else drop back to the balance pane. Also the
     /// way out of the node picker on the unlock screen.
     pub fn close(&mut self) {
+        // The seed card hides on esc even after the words are up, so the
+        // second esc is not what puts them away.
+        if self.seed_card.is_some() {
+            self.cancel_seed_card();
+            return;
+        }
         // The password card is the outermost layer: esc drops what was
         // typed and nothing else, exactly like the other modals.
         if self.pw_change.is_some() {
@@ -1633,6 +1689,15 @@ impl App {
     /// surface owns Tab: an open pane's fields win even on the unlock
     /// screen, else Tab types into a hidden form.
     fn fields(&self) -> Vec<Focus> {
+        // Once the words are up there is nothing left to type, so Tab has
+        // no field to walk to.
+        if self.seed_card.is_some() {
+            return if self.seed_words.is_some() {
+                vec![]
+            } else {
+                vec![Focus::SeedPassword]
+            };
+        }
         if self.pw_change.is_some() {
             return vec![Focus::PwCurrent, Focus::PwNew, Focus::PwConfirm];
         }
@@ -1733,8 +1798,9 @@ impl App {
     /// trailing newline would otherwise read as Enter and submit.
     pub fn insert_text(&mut self, text: &str) {
         // The backup gate owns the keyboard; a stray paste must not type
-        // into a form the user cannot see.
-        if self.pending_backup.is_some() {
+        // into a form the user cannot see. The same goes for a revealed
+        // seed, whose card has no field left to type into.
+        if self.pending_backup.is_some() || (self.seed_card.is_some() && self.focus.is_none()) {
             return;
         }
         // A clipboard can hold megabytes; a field only ever needs a line.
@@ -1771,6 +1837,7 @@ impl App {
             Focus::PwCurrent => return self.pw_change.as_mut().map(|p| &mut *p.current),
             Focus::PwNew => return self.pw_change.as_mut().map(|p| &mut *p.new),
             Focus::PwConfirm => return self.pw_change.as_mut().map(|p| &mut *p.confirm),
+            Focus::SeedPassword => return self.seed_card.as_mut().map(|c| &mut *c.password),
             Focus::ReqAmount => return self.request_card.as_mut().map(|r| &mut r.amount),
             _ => {}
         }
@@ -1795,7 +1862,11 @@ impl App {
             Focus::NodeUrl => &mut self.node_url,
             // Handled by the early returns above; kept exhaustive so a
             // new focus cannot silently type into the wrong buffer.
-            Focus::PwCurrent | Focus::PwNew | Focus::PwConfirm | Focus::ReqAmount => return None,
+            Focus::PwCurrent
+            | Focus::PwNew
+            | Focus::PwConfirm
+            | Focus::SeedPassword
+            | Focus::ReqAmount => return None,
         })
     }
 
@@ -2917,6 +2988,8 @@ impl App {
             self.draw_asset_picker(f, body);
         } else if self.payout_picker.is_some() {
             self.draw_payout_picker(f, body);
+        } else if self.seed_card.is_some() {
+            cursor = self.draw_seed(f, body);
         } else if self.pw_change.is_some() {
             cursor = self.draw_password(f, body);
         } else if self.request_card.is_some() {
@@ -3190,6 +3263,13 @@ impl App {
         }
         if self.pw_change.is_some() {
             return "tab field  enter change  esc cancel";
+        }
+        if self.seed_card.is_some() {
+            return if self.seed_words.is_some() {
+                "enter or esc puts the words away"
+            } else {
+                "type the file password  enter reveals  esc cancels"
+            };
         }
         if self.form_open {
             return "tab field  enter  esc back";
@@ -4353,6 +4433,107 @@ impl App {
         }
         form.blank();
         form.hint("enter re-encrypts the file · esc cancels");
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cursor
+    }
+
+    /// The `/seed` card: the password that stands between the terminal
+    /// and the master secret, then the 25 words themselves. The words are
+    /// the wallet, so this is the one card that is drawn as a warning.
+    fn draw_seed(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(sc) = &self.seed_card else {
+            return None;
+        };
+        let w = area.width.min(78);
+        // Five to a row is the card's natural width; a narrower terminal
+        // drops to four rather than clipping the last word off the row.
+        let per_row = if w.saturating_sub(6) >= 70 { 5 } else { 4 };
+        let words = self.seed_words.as_deref();
+        let rows = words.map_or(0, |w| w.split_whitespace().count().div_ceil(per_row));
+        // The card is only as tall as what it holds: the ask is three
+        // rows of prose plus the field, the reveal is the words.
+        let want = match words {
+            Some(_) => rows as u16 + 7,
+            None if self.note_get().is_some() => 11,
+            None => 9,
+        };
+        let h = area.height.min(want);
+        // A short window cannot hold the words and both warnings, and a
+        // clipped card is worse than a terser one: the second warning is
+        // the row that goes.
+        let tight = h < want;
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, card_area, "seed backup");
+        // Prose rows start past the gutter, so the clip has to leave it
+        // out or the right edge of every warning is cut.
+        let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
+        let mut form = Form::new(inner);
+        form.set_focus(self.focus);
+        match words {
+            None => {
+                form.raw(
+                    &theme::clip("THESE 25 WORDS RESTORE THIS WALLET", text_w),
+                    theme::err().add_modifier(Modifier::BOLD),
+                );
+                form.raw(
+                    &theme::clip(
+                        "the file password again — anyone at this keyboard could read them",
+                        text_w,
+                    ),
+                    theme::muted(),
+                );
+                form.blank();
+                form.field("password", Focus::SeedPassword, &sc.password, true);
+                if let Some((sev, msg)) = self.note_get() {
+                    form.blank();
+                    form.note(sev, msg);
+                }
+                form.blank();
+                form.hint("enter reveals them · esc cancels");
+            }
+            Some(words) => {
+                form.raw(
+                    &theme::clip("BACK UP THESE 25 WORDS", text_w),
+                    theme::err().add_modifier(Modifier::BOLD),
+                );
+                if !tight {
+                    form.raw(
+                        &theme::clip(
+                            "anyone holding them owns the funds · esc hides them",
+                            text_w,
+                        ),
+                        theme::err(),
+                    );
+                }
+                form.blank();
+                for (r, chunk) in words
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .chunks(per_row)
+                    .enumerate()
+                {
+                    let mut spans = vec![Span::raw(" ".repeat(theme::GUTTER as usize))];
+                    for (i, word) in chunk.iter().enumerate() {
+                        spans.push(Span::styled(
+                            format!("{:02} ", r * per_row + i + 1),
+                            theme::muted(),
+                        ));
+                        spans.push(Span::styled(format!("{word:<11}"), theme::text()));
+                    }
+                    form.rows(spans);
+                }
+                if !tight {
+                    form.blank();
+                }
+                form.hint("enter or esc puts the words away");
+            }
+        }
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor
@@ -6533,9 +6714,14 @@ impl Form {
     /// Move a form built at a placeholder origin onto the card, taking
     /// the cursor with it.
     fn translate(&mut self, x: u16, y: u16) {
+        // Where the form started, not where it ended: `rows` walks `y`
+        // down as it builds them, so by now `self.y` sits one past the
+        // last row. Subtracting that put the caret at the card's top
+        // edge — typing a password moved it onto the network line.
+        let top = self.y.saturating_sub(self.lines.len() as u16);
         if let Some(c) = self.cursor.as_mut() {
             c.x = c.x.saturating_sub(self.x).saturating_add(x);
-            c.y = c.y.saturating_sub(self.y).saturating_add(y);
+            c.y = c.y.saturating_sub(top).saturating_add(y);
         }
         self.x = x;
         self.y = y;

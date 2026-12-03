@@ -6,7 +6,8 @@
 
 use std::time::{Duration, Instant};
 
-use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
+use ratatui::{backend::TestBackend, buffer::Buffer, layout::Position, style::Color, Terminal};
+use zeroize::Zeroizing;
 
 use xmrtui_core::wallet::AddressBalance;
 
@@ -17,6 +18,14 @@ fn draw(app: &App, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
     term.draw(|f| app.draw(f)).expect("draw");
     buffer_text(term.backend().buffer())
+}
+
+/// `draw`, plus the caret the frame asked the terminal for.
+fn draw_with_cursor(app: &App, w: u16, h: u16) -> (String, Option<Position>) {
+    let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+    term.draw(|f| app.draw(f)).expect("draw");
+    let at = term.get_cursor_position().ok();
+    (buffer_text(term.backend().buffer()), at)
 }
 
 /// A point on the last frame that hits `want`, the way a pointer would
@@ -2245,6 +2254,31 @@ fn the_open_form_puts_the_fields_above_the_shelf_and_names_its_node() {
     assert!(out.contains("connected"), "its state:\n{out}");
 }
 
+/// The caret has to sit in the field being typed into. The form is
+/// built at a placeholder origin and moved onto the card afterwards, and
+/// that move once dragged the caret to the card's first row, so typing a
+/// password walked the cursor across the network line.
+#[test]
+fn the_password_caret_stays_on_the_password_line() {
+    let mut app = App::new();
+    app.form_open = true;
+    app.unlock_mode = crate::tui::UnlockMode::Open;
+    app.wallet_files.clear();
+    app.focus = Some(Focus::UPassword);
+    app.u_password = "pw".to_string();
+    let (text, at) = draw_with_cursor(&app, 100, 24);
+    let at = at.expect("a caret in the focused field");
+    let row = text.lines().nth(at.y as usize).expect("the caret's row");
+    assert!(
+        row.contains("password") && row.contains("**"),
+        "caret sits on the password line, got {row:?}:\n{text}"
+    );
+    // One column past the mask: the caret is where the next `*` goes.
+    let stars = row.find("**").expect("the mask");
+    let col = row[..stars].chars().count() + 2;
+    assert_eq!(at.x as usize, col, "caret follows the typed mask: {row:?}");
+}
+
 /// The node line is a door on both lock cards: the welcome card and the
 /// open form open the list `/nodes` names, with one click.
 #[test]
@@ -2533,6 +2567,41 @@ mod keys {
         type_str(&ctx, &mut app, "pw/");
         assert_eq!(app.u_password, "pw/", "a slash after text is a character");
         assert!(app.prompt.is_empty(), "no command started mid-password");
+    }
+
+    /// `/seed` prints the wallet itself, so it asks for the file password
+    /// first, and esc puts the words away without locking the session they
+    /// were asked for in.
+    #[test]
+    fn the_seed_card_asks_for_the_password_and_shows_the_words() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.open_seed_card();
+        type_str(&ctx, &mut app, "pw");
+        let out = draw(&app, 100, 30);
+        assert!(out.contains("seed backup"), "card title:\n{out}");
+        assert!(out.contains("password"), "asks for it:\n{out}");
+        assert!(out.contains("**"), "the password stays masked:\n{out}");
+        assert!(!out.contains("word01"), "no words before it:\n{out}");
+
+        let words = (1..=25)
+            .map(|i| format!("word{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        app.show_seed(Zeroizing::new(words));
+        let out = draw(&app, 100, 30);
+        for i in 1..=25 {
+            assert!(out.contains(&format!("word{i:02}")), "word {i}:\n{out}");
+        }
+        assert!(
+            !out.contains("**"),
+            "the password buffer goes with it:\n{out}"
+        );
+
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.seed_card.is_none(), "esc drops the card");
+        assert!(app.seed_words.is_none(), "and the words with it");
+        assert!(app.unlocked, "hiding the seed is not locking the wallet");
     }
 
     #[test]

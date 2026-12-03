@@ -33,7 +33,7 @@ or more, usually because core changes are involved).
 | Seed passphrase (offset) | yes | yes | behind `seed-passphrase` | good | — |
 | 13 mnemonic languages on restore | yes | yes | yes | good | — |
 | Choose seed language on create | yes | yes | English only | good | P2 |
-| Show seed again after creation | yes (`seed`) | yes (with password) | **no** | good | P1 |
+| Show seed again after creation | yes (`seed`) | yes (with password) | yes (`/seed`, with password) | good | — |
 | Change wallet password | yes (`password`) | yes | yes (`/password`) | good | — |
 | Multiple wallets, list/switch/delete | yes | yes | yes (list, `/rm`, `/rename`) | good | — |
 | Encrypted backup file export/import | no | yes | the wallet file *is* it | good | P2 |
@@ -52,6 +52,11 @@ Notes:
   memory and the container is rewritten wholesale on every save, so this
   is "re-encrypt with a new Argon2 key, save, verify by reopening". No
   format change.
+- ~~**Show the seed again**~~ — shipped: `/seed` asks for the file
+  password, then prints the 25 words. The file holds scalars, so the
+  words are re-encoded from the spend key; that always restores the
+  wallet without a passphrase, and for a wallet created with an offset
+  it is not the phrase written down at creation. No file-format change.
 - ~~**Multiple wallets**~~ — shipped: the lock screen is the shelf
   (`list_wallets()`, ↑↓ + enter unlocks the highlighted file), `/open`
   still works, and `/rm <name>` (typed twice) and `/rename <old> <new>`
@@ -369,9 +374,8 @@ have to undo earlier file-format decisions.
 ### M5 — Long tail (optional, each `M`/`L`)
 
 Watch-only wallets, offline signing, custom fees, payment IDs,
-locked transfers, per-tx fiat, hidden balances, notifications, swap
-history UI, price chart, seed language on create, second seed display
-behind a password.
+locked transfers, per-tx fiat, notifications, swap history UI, price
+chart, seed language on create.
 
 ## What we will not build
 

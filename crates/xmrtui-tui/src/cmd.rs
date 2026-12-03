@@ -97,6 +97,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: true,
     },
     MenuItem {
+        name: "seed",
+        desc: "show the 25-word seed again — /seed (asks for the password)",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "password",
         desc: "re-encrypt the wallet file — /password",
         locked_ok: false,
@@ -258,6 +263,8 @@ pub enum Parsed {
     Copy,
     /// `/password`: re-encrypt the wallet file under a new password.
     Password,
+    /// `/seed`: show the 25 words the open wallet restores from.
+    Seed,
     /// `/lock`. Same as `^L`: drop the wallet and ask for the password
     /// again.
     Lock,
@@ -347,6 +354,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "connect" | "node" | "nodes" => Some(Parsed::Connect { arg: arg(0) }),
         "network" => Some(Parsed::Network { arg: arg(0) }),
         "theme" | "themes" => Some(Parsed::Theme { name: arg(0) }),
+        "seed" => Some(Parsed::Seed),
         "sound" => Some(Parsed::Sound),
         // The whole rest of the line: a currency may be named in words
         // (`/fiat canadian dollar`), which is not an argument list.
@@ -409,6 +417,7 @@ mod tests {
         assert!(filter_menu("", false).iter().any(|m| m.name == "debug"));
         assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
         assert!(matches!(parse("/exit"), Some(Parsed::Quit)));
+        assert!(matches!(parse("/seed"), Some(Parsed::Seed)));
         // The unlock form's node row names `/nodes`, so the command the
         // hint offers has to exist.
         assert!(matches!(

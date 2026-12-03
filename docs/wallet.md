@@ -201,6 +201,15 @@ same save path as any other write, which re-derives the key from a fresh
 salt. The old password stops working as soon as that write lands; the
 open wallet keeps its keys, so no re-unlock is needed.
 
+**Show the seed** (`/seed`) prints the 25 words the open wallet restores
+from, after asking for the file password again: the words are the wallet
+itself, so an unlocked session someone walked up to is not enough. A
+wallet file stores keys, not words, so the card re-encodes the spend key;
+the words it shows always restore this wallet without a passphrase, which
+for a wallet created with a seed offset is not the phrase written down at
+creation — that one only works alongside its passphrase. Enter or esc
+puts the words away; neither locks the wallet.
+
 Only one wallet is open per process. Locking drops it entirely.
 
 ## Locking
@@ -728,6 +737,7 @@ session only: locking clears it, because every line may name an address.
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
 | `/set theme\|fiat\|lock\|sound\|tor <value>` | settings (see below) |
 | `/sound` | play the receive cue now |
+| `/seed` | show the 25 words again (asks for the file password) |
 | `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
 | `/save` | write the wallet now |

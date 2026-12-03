@@ -890,6 +890,18 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // The seed card holds the master secret, so it owns the keyboard for
+    // the same reason the password card does.
+    if app.seed_card.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_seed_card(),
+            KeyCode::Enter => submit_seed(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        }
+        return false;
+    }
     // The request card is a modal too: the amount is a buffer, so no
     // shortcut may fire while it is open. ↑↓ picks the address the ask is
     // for, which is the other input the card has.
@@ -1925,6 +1937,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Export { path } => export_csv_cmd(ctx, path),
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Password => app.open_password_change(),
+        cmd::Parsed::Seed => app.open_seed_card(),
         cmd::Parsed::Lock => lock_wallet(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::Rescan { height } => rescan(ctx, height),
@@ -4219,6 +4232,47 @@ fn submit_password_change(ctx: &Ctx, app: &mut App) {
             app.cancel_password_change();
             toast(ctx, "password changed — the file is re-encrypted");
         }
+        Err(e) => app.note(Severity::Err, e),
+    }
+}
+
+/// Enter in the `/seed` card.
+///
+/// The password is proved by decrypting the file, so a typo is a message
+/// rather than a seed. Once the words are up the card only waits to be
+/// put down, and Enter (like esc) does that.
+fn submit_seed(ctx: &Ctx, app: &mut App) {
+    if app.seed_words.is_some() {
+        app.cancel_seed_card();
+        return;
+    }
+    let Some(card) = app.seed_card.as_ref() else {
+        return;
+    };
+    if card.password.is_empty() {
+        app.focus = Some(tui::Focus::SeedPassword);
+        app.note(Severity::Err, "the file password is required");
+        return;
+    }
+    let typed = card.password.to_string();
+    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let Some(wallet) = wallet else {
+        app.cancel_seed_card();
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(w) = wallet.try_lock() else {
+        app.note(Severity::Err, "wallet busy scanning — try again");
+        return;
+    };
+    // The file's own error says "or corrupt file", which is a worrying
+    // thing to read when all that happened is a typo in a password.
+    if wallet::check_password(&w, &typed).is_err() {
+        app.note(Severity::Err, "that is not the file password");
+        return;
+    }
+    match w.keys.mnemonic() {
+        Ok(words) => app.show_seed(words),
         Err(e) => app.note(Severity::Err, e),
     }
 }
