@@ -110,13 +110,169 @@ pub fn load_key_from_dotenv() {
 /// Network name CypherGoat expects: the lowercase chain id. Coins with a
 /// single network use their own ticker; the two with several have to
 /// pick one, and these are the ones people mean — Tether on Tron, USDC
-/// on Ethereum.
+/// on Ethereum. Only the default: an [`Asset`] picked from the catalogue
+/// carries the network the user actually chose.
 pub fn ticker_net(t: &str) -> String {
     match t.to_lowercase().as_str() {
         "usdt" => "tron".to_string(),
         "usdc" => "eth".to_string(),
         other => other.to_string(),
     }
+}
+
+/// One thing CypherGoat can trade, on one chain.
+///
+/// The network is part of the asset, not a detail of it: `usdt` exists on
+/// seven chains, and a swap is only possible on the chain the other side
+/// uses. Sending the wrong one is not a cheaper trade, it is a lost one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Asset {
+    pub ticker: String,
+    pub name: String,
+    pub network: String,
+}
+
+impl Asset {
+    fn new(ticker: &str, name: &str, network: &str) -> Self {
+        Self {
+            ticker: ticker.to_lowercase(),
+            name: name.to_string(),
+            network: network.to_lowercase(),
+        }
+    }
+
+    /// What a field shows: the ticker, and the chain when there is a
+    /// choice to keep in view.
+    pub fn label(&self, multi: bool) -> String {
+        let t = self.ticker.to_uppercase();
+        if multi {
+            format!("{} · {}", t, self.network)
+        } else {
+            t
+        }
+    }
+
+    /// Ticker, name or chain, case-insensitively: `tron` should find
+    /// Tether, and so should `usdt`.
+    pub fn matches(&self, query: &str) -> bool {
+        if query.trim().is_empty() {
+            return true;
+        }
+        let q = query.trim().to_lowercase();
+        self.ticker.contains(&q) || self.name.to_lowercase().contains(&q) || self.network == q
+    }
+}
+
+/// The catalogue CypherGoat's own pair picker is built from. Public and
+/// unauthenticated, and the only place the full chain list is written
+/// down — a chain added there is offerable here with no new build.
+pub const COINS_URL: &str = "https://cyphergoat.com/static/coins.json";
+
+/// Parse that catalogue. Rows are one asset on one chain, so duplicates
+/// (the same ticker listed twice for the same chain) collapse and the
+/// order is by ticker then chain, which is how the list is browsed.
+pub fn parse_assets(json: &str) -> Vec<Asset> {
+    let Ok(v) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(rows) = v.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<Asset> = Vec::new();
+    for row in rows {
+        let a = Asset::new(
+            &str_field(row, "ticker"),
+            &str_field(row, "name"),
+            &str_field(row, "network"),
+        );
+        if a.ticker.is_empty() || a.network.is_empty() {
+            continue;
+        }
+        if out.contains(&a) {
+            continue;
+        }
+        out.push(a);
+    }
+    out.sort_by(|a, b| a.ticker.cmp(&b.ticker).then(a.network.cmp(&b.network)));
+    out
+}
+
+/// The common assets, for when the catalogue cannot be read. Copied from
+/// the live list, so a picker still opens on a plane; anything added
+/// after that fetch is what the fetch is for.
+pub fn builtin_assets() -> Vec<Asset> {
+    const TABLE: &[(&str, &str, &str)] = &[
+        ("1inch", "1inch", "1inch"),
+        ("aave", "Aave", "aave"),
+        ("ada", "Cardano", "ada"),
+        ("apt", "Aptos", "apt"),
+        ("ark", "Ark", "ark"),
+        ("arrr", "Pirate Chain", "arrr"),
+        ("avax", "Avalanche", "avax"),
+        ("ban", "Banano", "banano"),
+        ("bat", "Basic Attention Token", "bat"),
+        ("bch", "Bitcoin Cash", "bch"),
+        ("bnb", "Binance Coin", "bnb"),
+        ("btc", "Bitcoin", "btc"),
+        ("btc", "Bitcoin", "lightning"),
+        ("busd", "Binance USD", "bsc"),
+        ("busd", "Binance USD", "eth"),
+        ("dai", "Dai", "bsc"),
+        ("dai", "Dai", "eth"),
+        ("dai", "Dai", "op"),
+        ("dai", "Dai", "poly"),
+        ("dash", "Dash", "dash"),
+        ("dcr", "Decred", "dcr"),
+        ("doge", "Dogecoin", "doge"),
+        ("dot", "Polkadot", "dot"),
+        ("etc", "Ethereum Classic", "etc"),
+        ("eth", "Ethereum", "eth"),
+        ("firo", "Firo", "firo"),
+        ("fusd", "Freedom Dollar", "fusd"),
+        ("gusd", "Gemini Dollar", "gusd"),
+        ("hbar", "Hedera", "hbar"),
+        ("hive", "Hive", "hive"),
+        ("leo", "Leo Token", "leo"),
+        ("link", "Chainlink", "link"),
+        ("ltc", "Litecoin", "ltc"),
+        ("paxg", "Paxos Gold", "paxg"),
+        ("shib", "Shiba Inu", "shib"),
+        ("sol", "Solana", "sol"),
+        ("sui", "Sui", "sui"),
+        ("tel", "Telcoin", "tel"),
+        ("trx", "Tron", "trx"),
+        ("tusd", "True USD", "tron"),
+        ("tusd", "True USD", "tusd"),
+        ("usdc", "USDC Coin", "algo"),
+        ("usdc", "USDC Coin", "arb"),
+        ("usdc", "USDC Coin", "base"),
+        ("usdc", "USDC Coin", "bsc"),
+        ("usdc", "USDC Coin", "op"),
+        ("usdc", "USDC Coin", "poly"),
+        ("usdc", "USDC Coin", "sol"),
+        ("usdc", "USDC Coin", "tron"),
+        ("usdc", "USDC Coin", "usdc"),
+        ("usdt", "Tether USD", "algo"),
+        ("usdt", "Tether USD", "arb"),
+        ("usdt", "Tether USD", "bsc"),
+        ("usdt", "Tether USD", "eth"),
+        ("usdt", "Tether USD", "poly"),
+        ("usdt", "Tether USD", "sol"),
+        ("usdt", "Tether USD", "tron"),
+        ("wbtc", "Wrapped Bitcoin", "wbtc"),
+        ("wow", "Wownero", "wow"),
+        ("xmr", "Monero", "xmr"),
+        ("xno", "Nano", "xno"),
+        ("xrp", "Ripple", "xrp"),
+        ("zano", "Zano", "zano"),
+        ("zec", "Zcash", "zec"),
+    ];
+    let mut out: Vec<Asset> = TABLE
+        .iter()
+        .map(|(t, n, net)| Asset::new(t, n, net))
+        .collect();
+    out.sort_by(|a, b| a.ticker.cmp(&b.ticker).then(a.network.cmp(&b.network)));
+    out
 }
 
 /// Parse a JSON number-or-string into f64.
@@ -302,6 +458,30 @@ impl CypherGoat {
         }
     }
 
+    /// The catalogue of assets and chains.
+    ///
+    /// The built-in list is deliberately not merged in: a chain this
+    /// build once knew and the service has dropped cannot be quoted, so
+    /// offering it would only produce a request that fails.
+    pub async fn assets(&self) -> Result<Vec<Asset>, String> {
+        let res = self
+            .client
+            .get(COINS_URL)
+            .send()
+            .await
+            .map_err(|e| format!("http: {e}"))?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(format!("coins: HTTP {}", status.as_u16()));
+        }
+        let body = res.text().await.unwrap_or_default();
+        let list = parse_assets(&body);
+        if list.is_empty() {
+            return Err("coins: empty catalogue".to_string());
+        }
+        Ok(list)
+    }
+
     async fn get(&self, path: &str, params: Vec<(String, String)>) -> Result<Value, String> {
         let url = format!("{}{}", self.base, path);
         let res = self
@@ -439,6 +619,11 @@ impl CypherGoat {
 pub struct SwapState {
     pub from: String,
     pub to: String,
+    /// The chain each side moves on, as picked from the catalogue. Empty
+    /// means the ticker's usual chain ([`ticker_net`]), which is what a
+    /// ticker typed by hand gets.
+    pub from_net: String,
+    pub to_net: String,
     pub amount: String,
     pub payout_addr: String,
     /// Show the payout field as the address itself instead of the name
@@ -448,6 +633,43 @@ pub struct SwapState {
     pub rate: Option<Rate>,
     pub trade: Option<Trade>,
     pub message: String,
+}
+
+impl SwapState {
+    /// The chain for one side: what was picked, else the ticker's usual
+    /// one. Never empty for a non-empty ticker.
+    ///
+    /// A picked chain is only used while the ticker is actually offered
+    /// on it: a ticker edited by hand leaves the old chain behind, and
+    /// quoting that pair would ask for a market that does not exist.
+    pub fn net_of(&self, from_side: bool, assets: &[Asset]) -> String {
+        let (net, ticker) = if from_side {
+            (&self.from_net, &self.from)
+        } else {
+            (&self.to_net, &self.to)
+        };
+        let net = net.trim().to_lowercase();
+        let t = ticker.trim().to_lowercase();
+        let offered = assets.is_empty() || assets.iter().any(|a| a.ticker == t && a.network == net);
+        if !net.is_empty() && offered {
+            return net;
+        }
+        ticker_net(ticker)
+    }
+
+    /// Whether the ticker is offered on more than one chain, which is
+    /// what decides whether a field has to name the chain it means.
+    pub fn multi_net(ticker: &str, assets: &[Asset]) -> bool {
+        let t = ticker.trim().to_lowercase();
+        let mut first: Option<&str> = None;
+        for a in assets.iter().filter(|a| a.ticker == t) {
+            match first {
+                Some(n) if n != a.network => return true,
+                _ => first = Some(&a.network),
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -535,6 +757,121 @@ mod tests {
         v["transaction"]["Status"] = Value::String("something-new".into());
         v["transaction"]["Done"] = Value::Bool(true);
         assert_eq!(parse_trade(&v).status, TradeStatus::Finished);
+    }
+
+    /// The affiliate only earns when the code reaches CypherGoat, so the
+    /// request itself is checked against a local listener: it is the one
+    /// proof that needs no real trade to be placed.
+    #[tokio::test]
+    async fn a_created_swap_carries_the_affiliate_code() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut seen = String::new();
+            let mut buf = [0u8; 1024];
+            while !seen.contains("\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            let body = r#"{"transaction":{"CGID":"CG-test","Address":"4addr","Status":"waiting"}}"#;
+            let res = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(res.as_bytes()).await.unwrap();
+            seen
+        });
+
+        // A direct client: the test must not depend on Tor being up.
+        let cg = CypherGoat {
+            client: reqwest::Client::new(),
+            base: format!("http://{addr}"),
+            api_key: "test".to_string(),
+        };
+        cg.create("", "xmr", "btc", "xmr", "btc", 1.0, "4addr", "fixedfloat")
+            .await
+            .unwrap();
+
+        let request = server.await.unwrap();
+        let line = request.lines().next().unwrap_or_default();
+        assert!(line.starts_with("GET /swap?"), "{line}");
+        assert!(line.contains("affiliate=CGE4907244"), "{line}");
+        assert!(line.contains("source=xmrtui"), "{line}");
+    }
+
+    #[test]
+    fn the_catalogue_collapses_duplicate_rows() {
+        let json = r#"[
+            {"ticker":"usdt","name":"Tether USD","network":"tron"},
+            {"ticker":"usdt","name":"Tether USD","network":"eth"},
+            {"ticker":"usdt","name":"Tether USD","network":"tron"},
+            {"ticker":"","name":"nameless","network":"eth"},
+            {"ticker":"doge","name":"Dogecoin"}
+        ]"#;
+        let assets = parse_assets(json);
+        assert_eq!(assets.len(), 2, "one row per ticker and chain: {assets:?}");
+        assert_eq!(assets[0].network, "eth");
+        assert_eq!(assets[1].network, "tron");
+        // A row with no chain cannot name one, so it is not offered.
+        assert!(parse_assets("not json").is_empty());
+    }
+
+    #[test]
+    fn a_search_finds_an_asset_by_ticker_name_or_chain() {
+        let tether = Asset::new("usdt", "Tether USD", "tron");
+        assert!(tether.matches("usdt"));
+        assert!(tether.matches("tether"));
+        assert!(tether.matches("tron"));
+        assert!(tether.matches("  "));
+        assert!(!tether.matches("sol"));
+    }
+
+    #[test]
+    fn the_builtin_catalogue_keeps_every_chain_of_a_multi_chain_asset() {
+        let assets = builtin_assets();
+        assert!(SwapState::multi_net("usdt", &assets), "usdt is on several");
+        assert!(!SwapState::multi_net("xmr", &assets), "xmr is on one");
+        let tether = assets.iter().filter(|a| a.ticker == "usdt").count();
+        assert!(
+            tether >= 7,
+            "tron, eth, bsc, sol, poly, arb, algo: {tether}"
+        );
+    }
+
+    #[test]
+    fn a_side_falls_back_to_the_tickers_usual_chain() {
+        let s = SwapState {
+            to: "usdt".to_string(),
+            ..Default::default()
+        };
+        let assets = builtin_assets();
+        assert_eq!(
+            s.net_of(false, &assets),
+            "tron",
+            "nothing picked: the classic chain"
+        );
+        let s = SwapState {
+            to: "usdt".to_string(),
+            to_net: "eth".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(s.net_of(false, &assets), "eth", "a picked chain wins");
+        // A ticker edited after the chain was picked cannot keep it.
+        let s = SwapState {
+            to: "doge".to_string(),
+            to_net: "eth".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(s.net_of(false, &assets), "doge", "doge is not on eth");
     }
 
     #[test]
