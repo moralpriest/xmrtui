@@ -45,23 +45,27 @@ monero's curve arithmetic, and an unoptimised build measured about 14×
 slower than an optimised one on the same node (1.5 vs 21 blocks/s). The
 network is not the limit — it is the second thing to blame.
 
-The root is a virtual workspace, so it has no features of its own. Name
-the package when using the embedded node:
+## The local node, and AGPL
 
-```bash
-cargo build -p xmrtui-tui --features local-node
-```
+`xmrtui` can run a Cuprate node from inside the TUI: the `local` row in the
+Node pane, `/connect local`, or `--local-node` at launch. The flag starts the
+node on the open wallet's network and keeps the current daemon until the local
+tip catches up, so a fresh mainnet node does not replace a working connection
+while it syncs. `/local` opens the node's own pane — state, height against the
+tip, how long it has been up, its chain and log paths, and the RPC error when
+it answers nothing — and `enter` there starts or dials it.
 
-## The embedded node, and AGPL
+It is one binary. The TUI re-executes itself as the node child, with the node
+in its own process for crash isolation and a clean SIGTERM shutdown; there is
+nothing extra to install or download.
 
-`--features local-node` links `cuprated` in-process, which makes that
-binary **AGPL-3.0**. Default builds are remote-only and stay MIT as
-declared.
+`cuprated` is linked into the binary, so every build is **AGPL-3.0**, not MIT.
+Starting the node is opt-in at runtime, but the licence applies either way.
 
-If you want Cuprate *and* a permissive licence, run it as a separate
-sidecar process over RPC instead of linking it. Same functionality, the
-licence boundary stays intact. Decide that before distributing binaries,
-because it is not reversible for anyone who already has one.
+Mainnet is a ~200-300 GB, multi-day sync; cuprated 0.1.0-preview has no pruning
+and cannot import a monerod database. Test on stagenet first. Settings live in
+`~/.config/xmrtui/cuprate.toml` (created once, never rewritten), chain data in
+`~/.xmrtui/cuprate/`, and the child's log in `~/.local/state/xmrtui/`.
 
 ## Seed passphrases
 
@@ -85,8 +89,8 @@ The feature links Monero's own C through `cryptonight-rs`, so that build
 needs a C compiler and an x86_64 CPU with AES-NI. The default build stays
 Rust-only and portable.
 
-Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; embedded node data in
-`~/.xmrtui/cuprate/<network>`.
+Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
+`~/.xmrtui/cuprate/`.
 
 ## The agent interface
 
@@ -306,6 +310,16 @@ testnet, so the key says so rather than guess a URL. Confirmations count
 the block itself and read `unknown` when no tip has been read — an
 unread height is not zero confirmations.
 
+A send this wallet built also keeps its per-transaction secret key. The
+detail screen shows it, and `p` copies the triple a recipient can check
+— `<txid> <tx key> <address>`; a batch copies the first two and says the
+recipients' addresses are needed one per line. `/check <txid> <tx key>
+<address>` asks the node for the transaction, re-derives the shared
+secrets, matches the outputs against the address and opens the chain's
+commitments, so the answer is the amount that address was actually paid
+and how many confirmations it has. An incoming payment has no tx key:
+only the sender ever knew it.
+
 `^L` (or `/lock`) puts the keys away without quitting: the wallet is
 closed, and the unlock form comes back with the same file's name in it,
 asking for the password. The password is not kept — unlocking derives the
@@ -317,16 +331,32 @@ limit and `/set lock 0` turns it off. A lock saves what the scan applied
 the send form and the log, so a screen left untouched shows no address and
 no balance.
 
-`/set tor off|on|only` decides how daemons are reached and survives a
-restart in `~/.xmrtui/tor`. `on` tunnels a `.onion` daemon through the
-Tor SOCKS proxy (default `127.0.0.1:9050`, or `XMRTUI_TOR_SOCKS`) while
+`/tor off|on|only` (also `/set tor off|on|only`) decides how daemons are
+reached and survives a restart in `~/.xmrtui/tor`. A bare `/tor` reports
+the mode and checks that the proxy is actually listening. `on` tunnels a
+`.onion` daemon through the Tor SOCKS proxy (default `127.0.0.1:9050`, or `XMRTUI_TOR_SOCKS`) while
 clearnet stays direct; `only` additionally refuses a clearnet daemon, so
 nothing about the wallet leaves the machine outside Tor. Quotes and swaps
-use the same proxy. Tor itself is not embedded — the proxy has to be
-running. With Tor on, four verified mainnet `.onion` operators are in the
-node picker alongside the clearnet ones. `r` in the Node pane re-tests
+use the same proxy. Tor is not embedded, but switching Tor on — or
+launching with it saved on and nothing answering — starts a proxy: the
+system service first, then a private `tor` with its own state under
+`~/.local/share/xmrtui/tor` and a log at `~/.xmrtui/tor.log`. The pid of a
+proxy this app spawned is kept in `~/.xmrtui/tor.pid`, and `/tor off`
+stops that one; a system Tor or a Tor Browser already listening is left
+alone. While a Tor this app started is bootstrapping, the Node pane shows
+its progress (`bootstrapping 45% (loading_descriptors)`) instead of only
+up or down. With Tor on, four verified mainnet `.onion`
+operators are in the node picker alongside the clearnet ones. `r` in the Node pane re-tests
 every listed node at once and puts its latency and height in a `probe`
 column, so a slow or stale node is visible before it is connected to.
+The picker lists mainnet, stagenet and testnet together — the open
+network first, the rest tagged `main`/`stage`/`test` — so picking a
+stagenet node before opening a wallet switches and dials it in one go;
+with a wallet open the pick says to lock first. `n` narrows the list to
+one network at a time (every network, mainnet, stagenet, testnet, and
+round again), which is what a screen too short for the whole catalogue
+needs; the title says which filter is on, and the local row only appears
+on the network the child would run on.
 
 `/send +` opens the batch form: one row per recipient, `^A` adds a row,
 `^D` removes the selected one, and ↑↓ walk the rows. `/send amount
@@ -350,11 +380,13 @@ scan has not reached would be missing from the input set), and to the
 wallet's own address (the change output already does that for free).
 
 `/outputs` is the coin list: every unspent output with its amount, block,
-address and state. `f` freezes or thaws the highlighted coin and saves it
-to the wallet file, so it is left out of automatic sends and sweeps until
-thawed; `s` picks it for the next send, and a pick is used exactly as
-chosen — no extra output is added to cover the amount or fee. Picks live
-for the session; freezes survive a rescan and a restart.
+name, address and state. `r` names the highlighted coin (kept by key
+image, so it follows the coin through a rescan); `f` freezes or thaws it
+and saves it to the wallet file, so it is left out of automatic sends and
+sweeps until thawed; `s` picks it for the next send, and a pick is used
+exactly as chosen — no extra output is added to cover the amount or fee.
+Picks live for the session; names and freezes survive a rescan and a
+restart.
 
 `/donate [xmr]` (or `/tip`) is a tip form: type an amount on the card,
 and Enter sends it to the project's mainnet address through the normal

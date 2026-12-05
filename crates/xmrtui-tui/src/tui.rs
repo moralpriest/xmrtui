@@ -32,7 +32,7 @@ use crate::{
     theme::{self, Severity},
 };
 use xmrtui_core::{
-    contacts, nodes, price,
+    contacts, local, nodes, price,
     swap::{self, SwapState},
     tor,
     wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
@@ -126,6 +126,9 @@ pub struct OutputRow {
     pub height: u64,
     pub subaddress: Option<(u32, u32)>,
     pub frozen: bool,
+    /// The name this coin was given, if any. Keyed by key image in the
+    /// wallet, so a rescan that renumbers the list does not move it.
+    pub label: String,
 }
 
 /// Snapshot of wallet state for rendering (updated by the worker).
@@ -190,6 +193,10 @@ pub struct WalletView {
     /// formatted. `None` when the price is off or the balance is zero,
     /// so the hero does not stack a second meaningless `≈ $0.00`.
     pub fiat_balance: Option<String>,
+    /// The raw XMR quote, kept alongside the formatted strings because
+    /// the swap amounts are only known at draw time. Display only, like
+    /// the two above.
+    pub xmr_price: Option<price::Price>,
 }
 
 /// What the activity list is ordered by. Display only: the wallet's own
@@ -334,6 +341,9 @@ pub struct HistoryRow {
     pub fee: Option<u64>,
     /// The signed transaction, hex, for a send this wallet built.
     pub raw: Option<String>,
+    /// The per-transaction secret key, hex, for a send this wallet built.
+    /// It is what a proof is made of, and only the sender can show it.
+    pub tx_key: Option<String>,
     /// What the person wrote about this transaction.
     pub note: Option<String>,
 }
@@ -558,6 +568,9 @@ pub enum Pane {
     Receive,
     Swap,
     Node,
+    /// The Cuprate child this binary can run: state, height and where its
+    /// chain and log live, on one screen instead of a table row.
+    Local,
     Outputs,
     Debug,
 }
@@ -635,6 +648,58 @@ pub struct FiatPicker {
     /// `s`: the same rows in a different order. False is the ordered list
     /// the section describes (dollar, pins, table); true is code A–Z.
     alpha: bool,
+}
+
+/// The proxy behind the `.onion` rows, as the Node pane reports it.
+///
+/// Up or down is not the whole story: a Tor that answers on its SOCKS port
+/// but has not finished bootstrapping will accept a connection and then
+/// stall while it builds a circuit, which is exactly the first dial after
+/// a start. The progress line is what tells those apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TorState {
+    /// `None` until the first probe has answered.
+    pub up: Option<bool>,
+    /// A start or stop is in flight, so the endpoint is about to change.
+    pub starting: bool,
+    /// The last `Bootstrapped NN%` line of the Tor this app started.
+    pub bootstrap: Option<tor::Bootstrap>,
+}
+
+impl TorState {
+    /// What the Node pane says about Tor, given the mode and endpoint.
+    ///
+    /// The order is by how much each answer explains: progress beats a
+    /// start in flight, which beats a bare up/down, because the first
+    /// dial is slow for a reason the number names.
+    pub fn line(&self, mode: tor::Mode, socks: &str) -> String {
+        let base = match mode {
+            tor::Mode::Off => return "tor off — .onion nodes need /set tor on".to_string(),
+            tor::Mode::On => format!("tor on · socks {socks}"),
+            tor::Mode::Only => {
+                format!("tor only · socks {socks} · clearnet daemons refused")
+            }
+        };
+        if self.starting {
+            return format!("{base} · starting tor…");
+        }
+        if self.up == Some(false) {
+            return format!("{} — nothing listening on socks {socks}", tor::NOT_RUNNING);
+        }
+        // A bootstrap line belongs to a proxy that is answering: one from
+        // a previous run must not claim progress for a dead one.
+        if let Some(b) = self.bootstrap.as_ref().filter(|b| !b.done()) {
+            return if b.phase.is_empty() {
+                format!("{base} · bootstrapping {}%", b.percent)
+            } else {
+                format!("{base} · bootstrapping {}% ({})", b.percent, b.phase)
+            };
+        }
+        if self.bootstrap.as_ref().is_some_and(|b| b.done()) {
+            return format!("{base} · bootstrapped");
+        }
+        base
+    }
 }
 
 /// One row's answer from the Node pane's `r` re-test.
@@ -968,6 +1033,10 @@ pub struct App {
     /// saves and esc leaves the name as it was — no `/name` prefix to
     /// type and no command line in the way.
     pub naming: Option<u32>,
+    /// The coin being named on `/outputs`, while `prompt` holds the text.
+    /// Kept apart from `naming` because a coin is identified by key image
+    /// and a subaddress by index.
+    pub out_naming: Option<[u8; 32]>,
     pub menu_sel: usize,
     pub hist_sel: usize,
     /// Activity ordering (display only) and whether it runs largest or
@@ -995,6 +1064,10 @@ pub struct App {
     pub recv_amount: Option<u64>,
     pub quote_sel: usize,
     pub node_sel: usize,
+    /// The node list's network filter: `None` shows every network,
+    /// `Some(idx)` only that one. A view of the catalogue rather than a
+    /// claim about the open network, so it starts showing all of them.
+    pub node_net: Option<usize>,
     /// Open `/themes` list, if any. Takes the arrows and Enter.
     pub theme_picker: Option<ThemePicker>,
     /// Open `/fiat` list, if any. Takes the arrows and Enter.
@@ -1099,6 +1172,20 @@ pub struct App {
     /// in step by the command, so the chrome does not stat a file every
     /// frame.
     pub tor: tor::Mode,
+    /// Whether the proxy is up and how far its bootstrap has got. Polled
+    /// off the event loop; a draw only reads it.
+    pub tor_state: TorState,
+    /// A Cuprate child is running from this binary, and the height its own
+    /// RPC last reported. Kept apart from `daemon.height` because that one
+    /// belongs to whichever node the wallet is dialled to — which, while a
+    /// started node catches up, is deliberately still the remote.
+    pub local_running: bool,
+    pub local_tip: Option<u64>,
+    /// Why the child's RPC last gave no height, and how long it has been up.
+    /// A running node that has not answered is not "starting" for ever: the
+    /// pane quotes the error and the age instead.
+    pub local_error: Option<String>,
+    pub local_up: Option<Duration>,
     /// Dashboard mark. None = ASCII block art.
     pub logo: Option<Protocol>,
     /// Form side mark.
@@ -1156,6 +1243,7 @@ impl App {
             focus: None,
             prompt: String::new(),
             naming: None,
+            out_naming: None,
             menu_sel: 0,
             hist_sel: 0,
             hist_sort: HistSort::Date,
@@ -1167,6 +1255,7 @@ impl App {
             recv_amount: None,
             quote_sel: 0,
             node_sel: 0,
+            node_net: None,
             theme_picker: None,
             fiat_picker: None,
             contacts: Vec::new(),
@@ -1213,6 +1302,11 @@ impl App {
             node_health: Vec::new(),
             node_testing: false,
             tor: tor::mode(),
+            tor_state: TorState::default(),
+            local_running: false,
+            local_tip: None,
+            local_error: None,
+            local_up: None,
             logo: None,
             logo_sm: None,
             last_input: Instant::now(),
@@ -1307,6 +1401,35 @@ impl App {
 
     pub fn network_name(&self) -> &'static str {
         ["Mainnet", "Stagenet", "Testnet"][self.network_idx.min(2)]
+    }
+
+    /// The rows the node list shows: the whole catalogue, or the one
+    /// network `node_net` names.
+    pub fn node_rows(&self) -> Vec<(usize, &'static nodes::Remote)> {
+        nodes::all(self.network_idx, self.node_net).collect()
+    }
+
+    /// The local child runs on the open network only, so a filter for
+    /// another one leaves its row out rather than offer a node for a chain
+    /// the list is not showing.
+    pub fn local_row_shown(&self) -> bool {
+        match self.node_net {
+            Some(net) => net.min(2) == self.network_idx.min(2),
+            None => true,
+        }
+    }
+
+    /// `n` in the node list: all → mainnet → stagenet → testnet → all. The
+    /// highlight returns to the top because the rows under it are different
+    /// rows now.
+    pub fn cycle_node_net(&mut self) {
+        self.node_net = match self.node_net {
+            None => Some(0),
+            Some(0) => Some(1),
+            Some(1) => Some(2),
+            _ => None,
+        };
+        self.node_sel = 0;
     }
 
     // -- messages --------------------------------------------------------
@@ -1456,6 +1579,7 @@ impl App {
         }
         self.clear_note();
         self.naming = None;
+        self.out_naming = None;
         self.prompt.clear();
         self.menu_sel = 0;
     }
@@ -1502,6 +1626,7 @@ impl App {
         self.form_open = true;
         self.focus = Some(Focus::UPassword);
         self.naming = None;
+        self.out_naming = None;
         self.prompt.clear();
         self.menu_sel = 0;
         self.clear_note();
@@ -1816,7 +1941,10 @@ impl App {
         }
         match self.pane {
             Pane::Send => vec![Focus::SAddr, Focus::SAmount],
-            Pane::Swap => vec![Focus::SwFrom, Focus::SwTo, Focus::SwAmount, Focus::SwPayout],
+            // The amount comes last: Enter is how a quote is fetched, so
+            // the field Tab lands on at the end has to be the one that
+            // submits, not the payout, whose Enter opens a list.
+            Pane::Swap => vec![Focus::SwFrom, Focus::SwTo, Focus::SwPayout, Focus::SwAmount],
             _ => vec![],
         }
     }
@@ -1968,7 +2096,9 @@ impl App {
         }
         match self.lock_pane {
             Some(Pane::Node) => {
-                let n = nodes::for_network_idx(self.network_idx).len();
+                // The filtered curated remotes, plus the local row when
+                // it belongs to what is shown.
+                let n = self.node_rows().len() + usize::from(self.local_row_shown());
                 self.node_sel = clamp(self.node_sel as i32 + delta, n);
             }
             _ if !self.unlocked => {
@@ -2038,7 +2168,7 @@ impl App {
                 // after `/open` draws the rows but ↑↓ never move the highlight,
                 // so Enter can only dial the first row (localhost).
                 Pane::Node => {
-                    let n = nodes::for_network_idx(self.network_idx).len();
+                    let n = self.node_rows().len() + usize::from(self.local_row_shown());
                     self.node_sel = clamp(self.node_sel as i32 + delta, n);
                 }
                 Pane::Outputs => {
@@ -2483,7 +2613,10 @@ impl App {
     // -- palette ---------------------------------------------------------
 
     pub fn menu_open(&self) -> bool {
-        self.lock_pane.is_none() && self.naming.is_none() && self.prompt.starts_with('/')
+        self.lock_pane.is_none()
+            && self.naming.is_none()
+            && self.out_naming.is_none()
+            && self.prompt.starts_with('/')
     }
 
     // -- naming ----------------------------------------------------------
@@ -2512,6 +2645,29 @@ impl App {
         let text = std::mem::take(&mut self.prompt);
         self.menu_sel = 0;
         Some((index, text))
+    }
+
+    /// `r` on `/outputs`: edit the coin's name in place, prefilled so a
+    /// typo is corrected rather than retyped. Same buffer discipline as
+    /// the subaddress label: Enter is the save, esc throws the text away.
+    pub fn begin_output_name(&mut self, key_image: [u8; 32], current: Option<&str>) {
+        self.out_naming = Some(key_image);
+        self.prompt = current.unwrap_or("").to_string();
+        self.focus = None;
+        self.menu_sel = 0;
+    }
+
+    pub fn cancel_output_name(&mut self) {
+        self.out_naming = None;
+        self.prompt.clear();
+        self.menu_sel = 0;
+    }
+
+    pub fn take_output_name(&mut self) -> Option<([u8; 32], String)> {
+        let key_image = self.out_naming.take()?;
+        let text = std::mem::take(&mut self.prompt);
+        self.menu_sel = 0;
+        Some((key_image, text))
     }
 
     pub fn menu_matches(&self) -> Vec<&cmd::MenuItem> {
@@ -3148,6 +3304,7 @@ impl App {
                 Pane::Receive => self.draw_receive(f, body),
                 Pane::Swap => self.draw_swap(f, body),
                 Pane::Node => self.draw_node(f, body),
+                Pane::Local => self.draw_local(f, body),
                 Pane::Outputs => self.draw_outputs(f, body),
                 Pane::Debug => self.draw_debug(f, body),
             };
@@ -3337,11 +3494,14 @@ impl App {
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        let typing = !self.prompt.is_empty() || self.naming.is_some();
-        let prefix = self
-            .naming
-            .map(|i| format!(" name sub {i}: "))
-            .unwrap_or_else(|| " ".to_string());
+        let typing = !self.prompt.is_empty() || self.naming.is_some() || self.out_naming.is_some();
+        let prefix = if self.naming.is_some() {
+            format!(" name sub {}: ", self.naming.unwrap_or(0))
+        } else if self.out_naming.is_some() {
+            " name coin: ".to_string()
+        } else {
+            " ".to_string()
+        };
         let left = if typing {
             Line::from(vec![
                 Span::styled(prefix.clone(), theme::muted()),
@@ -3397,7 +3557,7 @@ impl App {
             return "↑↓ pick  enter take  ·  esc";
         }
         if self.lock_pane == Some(Pane::Node) {
-            return "↑↓ pick  enter connect  r re-test  tab custom  esc back";
+            return "↑↓ pick  enter  n net  r re-test  tab custom  esc back";
         }
         if self.pw_change.is_some() {
             return "tab field  enter change  esc cancel";
@@ -3442,8 +3602,9 @@ impl App {
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
-            Pane::Node => "↑↓ pick  enter connect  r re-test  tab custom  esc back",
-            Pane::Outputs => "↑↓ row  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
+            Pane::Node => "↑↓ pick  enter  n net  r re-test  tab custom  esc back",
+            Pane::Local => "enter start/connect  ·  esc back",
+            Pane::Outputs => "↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
     }
@@ -4983,6 +5144,17 @@ impl App {
         for chunk in h.tx_hash.as_bytes().chunks(40) {
             form.raw(&String::from_utf8_lossy(chunk), theme::text());
         }
+        // The tx key is the half of a proof nobody else has: it is only
+        // shown for a payment this wallet built, and only it can make the
+        // recipient's check succeed.
+        if let Some(key) = &h.tx_key {
+            form.blank();
+            form.heading("tx key");
+            for chunk in key.as_bytes().chunks(64) {
+                form.value(&String::from_utf8_lossy(chunk), theme::text());
+            }
+            form.dim("p copies txid, key and address as a proof");
+        }
         let copy = if h.raw.is_some() { "raw tx" } else { "hash" };
         if let Some(raw) = &h.raw {
             form.blank();
@@ -4994,14 +5166,21 @@ impl App {
             );
         }
         form.blank();
+        let proof = if h.tx_key.is_some() {
+            "  ·  p proof"
+        } else {
+            ""
+        };
         // Only offered when a link exists: the hint is a promise, and a
         // testnet hash has nowhere honest to go.
         if explorer_url(self.network_idx, &h.tx_hash).is_some() {
             form.hint(&format!(
-                "c copy {copy}  ·  o opens the explorer  ·  enter / esc back"
+                "c copy {copy}{proof}  ·  o opens the explorer  ·  enter / esc back"
             ));
         } else {
-            form.hint(&format!("c copy {copy}  ·  enter / esc back to activity"));
+            form.hint(&format!(
+                "c copy {copy}{proof}  ·  enter / esc back to activity"
+            ));
         }
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
@@ -5323,12 +5502,13 @@ impl App {
         let widths = [
             Constraint::Length(19),
             Constraint::Length(10),
+            Constraint::Length(12),
             Constraint::Length(14),
             Constraint::Length(8),
             Constraint::Length(6),
         ];
-        let header =
-            Row::new(vec!["amount", "height", "address", "state", "pick"]).style(theme::muted());
+        let header = Row::new(vec!["amount", "height", "name", "address", "state", "pick"])
+            .style(theme::muted());
         let items: Vec<Row> = self
             .view
             .outputs
@@ -5343,6 +5523,14 @@ impl App {
                 Row::new(vec![
                     Cell::from(Span::styled(format!("{} XMR", self.xmr(o.amount)), base)),
                     Cell::from(Span::styled(theme::num(o.height), theme::muted())),
+                    Cell::from(Span::styled(
+                        o.label.clone(),
+                        if o.label.is_empty() {
+                            theme::muted()
+                        } else {
+                            theme::text()
+                        },
+                    )),
                     Cell::from(Span::styled(
                         wallet::sub_label_named(
                             o.subaddress,
@@ -5421,7 +5609,7 @@ impl App {
                 theme::muted(),
             );
         }
-        form.hint("↑↓ row  ·  f freeze/thaw  ·  s pick for send  ·  esc back");
+        form.hint("↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back");
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), rows[1]);
         None
@@ -5629,23 +5817,51 @@ impl App {
         }
     }
 
+    /// `≈ $12.34` for a whole-XMR amount, or nothing when no quote is on
+    /// screen. Only the XMR side can be priced: a cross-rate between two
+    /// other coins would need a second feed, and a guessed rate is worse
+    /// than a blank.
+    fn xmr_fiat(&self, xmr: Option<f64>) -> Option<String> {
+        let xmr = xmr.filter(|v| v.is_finite() && *v > 0.0)?;
+        let price = self.view.xmr_price.as_ref()?;
+        Some(format!("≈ {}", price.xmr_value(xmr)))
+    }
+
     fn draw_swap(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let s = &self.swap;
         let n_quotes = s.rate.as_ref().map(|r| r.quotes.len().min(6)).unwrap_or(0);
-        // form (pair + amount + address) · quotes · trade
+        // form (pair + chain + address + amount) · quotes · trade
         let table_rows = if n_quotes > 0 { 1 + n_quotes } else { 0 };
         let mid = 1 + 1 + table_rows + 1;
         let inner = card(f, area, "swap");
-        let rows = Layout::vertical([
-            // pair · chains · amount · receive to
-            Constraint::Length(4),
-            Constraint::Length(mid as u16),
-            Constraint::Min(0),
-        ])
-        .split(inner);
+        if inner.height == 0 || inner.width == 0 {
+            return None;
+        }
+        // Three bands, each clipped to what the card actually holds: a
+        // window smaller than the form must not push the quotes, or the
+        // hairline that closes them, past the bottom of the buffer.
+        let form_h = 4.min(inner.height);
+        let mid_h = (mid as u16).min(inner.height - form_h);
+        let tail_h = inner.height - form_h - mid_h;
+        let rows = [
+            // pair · chains · receive to · amount
+            Rect::new(inner.x, inner.y, inner.width, form_h),
+            Rect::new(inner.x, inner.y + form_h, inner.width, mid_h),
+            Rect::new(inner.x, inner.y + form_h + mid_h, inner.width, tail_h),
+        ];
 
         let mut form = Form::new(rows[0]);
         form.set_focus(self.focus);
+        // The quote is XMR-only, so a leg is priced only when it is the
+        // XMR one: `xmr → btc` prices what leaves, `btc → xmr` prices
+        // each quote's payout.
+        let sell_xmr = if s.from.eq_ignore_ascii_case("xmr") {
+            s.amount.trim().parse::<f64>().ok()
+        } else {
+            None
+        };
+        let sell_fiat = self.xmr_fiat(sell_xmr);
+        let buy_xmr = s.to.eq_ignore_ascii_case("xmr");
         form.field_pair(
             ("sell", Focus::SwFrom, &s.from),
             "→  ",
@@ -5697,7 +5913,6 @@ impl App {
             chain_row.push(Span::styled(format!("    {pair_hint}"), theme::muted()));
         }
         form.rows(chain_row);
-        form.field("sell amount", Focus::SwAmount, &s.amount, false);
         // An empty payout is the wallet's own address, so show which one
         // the swap will pay instead of an empty line that reads as "no
         // address". Picking a subaddress is ↑↓ on this field; ^A switches
@@ -5727,46 +5942,67 @@ impl App {
             (payout.as_str(), theme::text(), None)
         };
         form.field_end_tint("receive to", Focus::SwPayout, shown, false, style, end);
+        // The amount is the last line of the form by design: Enter is how
+        // a quote is fetched, so the field a Tab walk ends on is the one
+        // that submits rather than the one that opens a list.
+        form.field_end(
+            "sell amount",
+            Focus::SwAmount,
+            &s.amount,
+            false,
+            sell_fiat.map(|f| (f, theme::muted())),
+        );
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), rows[0]);
 
         // Mid section, row by row: hairline · best-or-prompt · table ·
         // hairline. Built from explicit rows so the empty state and the
-        // populated state share one shape.
+        // populated state share one shape, and each row is drawn only when
+        // the band is tall enough to hold it.
         let mid_area = rows[1];
-        let mut y = mid_area.y;
         let row = |y: u16, h: u16| Rect::new(mid_area.x, y, mid_area.width, h);
-        f.render_widget(self.hairline(row(y, 1)), row(y, 1));
-        y += 1;
-
-        let mut best = Form::new(row(y, 1));
-        match &s.rate {
-            Some(r) => best.raw(
-                &format!(
-                    "best · you get {:.4} {} via {}",
-                    r.amount_to,
-                    s.to.to_uppercase(),
-                    r.provider
-                ),
-                theme::ok().add_modifier(Modifier::BOLD),
-            ),
-            None => best.dim("no quotes yet — [enter] to fetch"),
+        if mid_area.height > 0 {
+            f.render_widget(self.hairline(row(mid_area.y, 1)), row(mid_area.y, 1));
         }
-        let (best_lines, _) = best.finish();
-        f.render_widget(Paragraph::new(best_lines), row(y, 1));
-        y += 1;
 
-        if n_quotes > 0 {
-            let table_h = 1 + n_quotes as u16;
+        if mid_area.height > 1 {
+            let mut best = Form::new(row(mid_area.y + 1, 1));
+            match &s.rate {
+                Some(r) => {
+                    let mut text = format!(
+                        "best · you get {:.4} {} via {}",
+                        r.amount_to,
+                        s.to.to_uppercase(),
+                        r.provider
+                    );
+                    if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(r.amount_to)) {
+                        text.push_str(&format!("  {fiat}"));
+                    }
+                    best.raw(&text, theme::ok().add_modifier(Modifier::BOLD));
+                }
+                None => best.dim("no quotes yet — [enter] to fetch"),
+            }
+            let (best_lines, _) = best.finish();
+            f.render_widget(Paragraph::new(best_lines), row(mid_area.y + 1, 1));
+        }
+
+        if n_quotes > 0 && mid_area.height > 2 {
+            // Header plus the quotes, but never more rows than the band has:
+            // the table clips its own rows, the area must not leave it.
+            let table_h = (1 + n_quotes as u16).min(mid_area.height - 2);
             let table_area = Rect::new(
                 mid_area.x + theme::GUTTER,
-                y,
+                mid_area.y + 2,
                 mid_area.width.saturating_sub(theme::GUTTER),
                 table_h,
             );
             let widths = [
                 Constraint::Length(16),
-                Constraint::Length(12),
+                Constraint::Length(if buy_xmr && self.view.xmr_price.is_some() {
+                    30
+                } else {
+                    12
+                }),
                 Constraint::Min(6),
             ];
             let header = Row::new(vec![
@@ -5788,12 +6024,13 @@ impl App {
                                 1 => theme::text(),
                                 _ => theme::err(),
                             };
+                            let mut got = format!("{:.4} {}", q.amount_to, s.to.to_uppercase());
+                            if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(q.amount_to)) {
+                                got.push_str(&format!("  {fiat}"));
+                            }
                             Row::new(vec![
                                 Cell::from(theme::clip(&q.provider, 15)),
-                                Cell::from(format!(
-                                    "{:>12}",
-                                    format!("{:.4} {}", q.amount_to, s.to.to_uppercase())
-                                )),
+                                Cell::from(format!("{got:>12}")),
                                 Cell::from(Span::styled(
                                     format!("{} · {}", q.kyc_level, q.kyc_label()),
                                     kyc_st,
@@ -5820,43 +6057,120 @@ impl App {
             state.select(Some(self.quote_sel.min(n_quotes - 1)));
             f.render_stateful_widget(table, table_area, &mut state);
         }
-        let close = Rect::new(
-            mid_area.x,
-            mid_area.y + mid_area.height - 1,
-            mid_area.width,
-            1,
-        );
-        f.render_widget(self.hairline(close), close);
+        // The closing rule goes on the band's last row, but only when that
+        // row is not the best line already drawn.
+        if mid_area.height > 2 {
+            let close = row(mid_area.y + mid_area.height - 1, 1);
+            f.render_widget(self.hairline(close), close);
+        }
 
-        let mut tail = Form::new(rows[2]);
+        // The deposit QR sits beside the trade, never under it: a code
+        // that pushes the address off the card is worse than no code.
+        // `qr_rows_fitted` trims the quiet zone before it trims the code.
+        let tail_area = rows[2];
+        let payload = s
+            .trade
+            .as_ref()
+            .map(|t| swap::deposit_uri(&t.ticker_from, &t.deposit_addr, t.amount_from));
+        let qr = payload
+            .as_deref()
+            .and_then(|p| qr_rows_fitted(p, tail_area.height));
+        let qr_cols = qr.as_ref().map(|r| qr_width(r)).unwrap_or(0);
+        // Both dimensions, not just the width: `qr_rows_fitted` hands back
+        // the trimmed code even when it is still too tall, and drawing it
+        // past the bottom of the buffer panics inside ratatui.
+        let qr_fits = qr_cols > 0
+            && tail_area.width >= qr_cols + 24
+            && qr
+                .as_ref()
+                .is_some_and(|r| r.len() <= tail_area.height as usize);
+        let (text_area, qr_area) = if qr_fits {
+            let c = Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(2),
+                Constraint::Length(qr_cols + 2),
+            ])
+            .split(tail_area);
+            (c[0], Some(c[2]))
+        } else {
+            (tail_area, None)
+        };
+        let mut tail = Form::new(text_area);
+        // With no room for the code the trade is text-only, and on a short
+        // tail the decorative rows go first: the amount, the address to pay
+        // and the keys that act on it are what has to stay on screen.
+        let compact = qr_area.is_none() && tail_area.height < 10;
         if let Some(t) = &s.trade {
-            tail.blank();
-            tail.raw(
-                &format!(
-                    "trade {} [{}]",
-                    theme::clip(&t.trade_id, 18),
-                    t.status.label()
-                ),
-                theme::accent_bold(),
+            if !compact {
+                tail.blank();
+            }
+            if !compact || tail_area.height >= 8 {
+                tail.raw(
+                    &format!(
+                        "trade {} [{}]",
+                        theme::clip(&t.trade_id, 18),
+                        t.status.label()
+                    ),
+                    theme::accent_bold(),
+                );
+            }
+            let send_fiat = self.xmr_fiat(
+                t.ticker_from
+                    .eq_ignore_ascii_case("xmr")
+                    .then_some(t.amount_from),
             );
             tail.kv(
                 "send exactly",
-                &format!("{} {}", t.amount_from, t.ticker_from.to_uppercase()),
+                &format!(
+                    "{} {}{}",
+                    t.amount_from,
+                    t.ticker_from.to_uppercase(),
+                    send_fiat.map(|f| format!("  {f}")).unwrap_or_default()
+                ),
                 theme::text(),
             );
+            // The trade parsed from CypherGoat's reply carries the
+            // payout estimate too; showing it is what makes the fiat
+            // suffix on this side mean something.
+            let got_fiat = self.xmr_fiat(
+                t.ticker_to
+                    .eq_ignore_ascii_case("xmr")
+                    .then_some(t.amount_to),
+            );
+            if t.amount_to > 0.0 && !t.ticker_to.is_empty() {
+                tail.kv(
+                    "you get",
+                    &format!(
+                        "{} {}{}",
+                        t.amount_to,
+                        t.ticker_to.to_uppercase(),
+                        got_fiat.map(|f| format!("  {f}")).unwrap_or_default()
+                    ),
+                    theme::text(),
+                );
+            }
             let deposit = self.addr(&t.deposit_addr);
-            for chunk in deposit.as_bytes().chunks(40) {
+            // The address is chunked to the card's width, not a fixed 40:
+            // a wide window spends one row on it rather than three.
+            let chunk_w =
+                ((text_area.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 60);
+            for chunk in deposit.as_bytes().chunks(chunk_w) {
                 tail.raw(&String::from_utf8_lossy(chunk), theme::text());
             }
-            if !t.deposit_memo.is_empty() {
+            if !t.deposit_memo.is_empty() && !compact {
                 tail.kv("memo", &theme::clip(&t.deposit_memo, 50), theme::text());
             }
-            tail.blank();
+            if !compact {
+                tail.blank();
+            }
             tail.hint(if t.ticker_from == "xmr" {
                 "c copy address  ·  2 send — the deposit is already filled in"
             } else {
                 "c copy address  ·  enter refresh status"
             });
+            if qr_area.is_none() {
+                tail.dim("no room for the QR here");
+            }
         } else if !s.message.is_empty() {
             tail.blank();
             tail.note(Severity::Err, &s.message);
@@ -5897,26 +6211,44 @@ impl App {
             tail.dim("rates by CypherGoat — no fee of its own, no custody");
         }
         let (tail_lines, _) = tail.finish();
-        f.render_widget(Paragraph::new(tail_lines), rows[2]);
+        f.render_widget(Paragraph::new(tail_lines), text_area);
+        if let (Some(qa), Some(rows)) = (qr_area, qr.as_ref()) {
+            self.draw_qr(f, rows, qa);
+        }
         cursor
     }
 
     fn draw_node(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let d = &self.daemon;
-        let remotes = nodes::for_network_idx(self.network_idx);
-        let inner = card(f, area, "nodes");
+        // Every network's nodes, the open one first: the tag says which
+        // network a host belongs to, because a stagenet host on mainnet
+        // would otherwise look like a node that simply is not answering.
+        let remotes = self.node_rows();
+        let local_shown = self.local_row_shown();
+        // The title carries the filter: a one-network list that does not
+        // say it is one reads as a catalogue that lost its rows.
+        let title = match self.node_net {
+            Some(idx) => format!("nodes · {} only", nodes::name(idx)),
+            None => "nodes · every network".to_string(),
+        };
+        let inner = card(f, area, &title);
         // Six rows is what the card fits at 24 lines: the field, the
         // hairline and the four hint rows. One more and the `r` hint
         // disappears off the bottom on exactly the terminals that need it.
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(6)]).split(inner);
         let widths = [
             Constraint::Length(15),
+            Constraint::Length(7),
             Constraint::Min(10),
             Constraint::Length(12),
             Constraint::Length(18),
         ];
         let header = Row::new(vec![
             Cell::from("node"),
+            // Like `probe · r`, the column names the key that narrows the
+            // list to one network: the filter is invisible otherwise until
+            // someone happens to press `n`.
+            Cell::from("net · n"),
             Cell::from("host"),
             Cell::from("state"),
             // The column names its own key: the values are empty until
@@ -5925,9 +6257,9 @@ impl App {
             Cell::from("probe · r"),
         ])
         .style(theme::muted());
-        let items: Vec<Row> = remotes
+        let mut items: Vec<Row> = remotes
             .iter()
-            .map(|r| {
+            .map(|(net, r)| {
                 let connected =
                     !d.url.is_empty() && d.url == r.url() && d.status != ConnStatus::Failed;
                 let (state, st) = if connected {
@@ -5951,8 +6283,16 @@ impl App {
                     None if self.node_testing => ("…".to_string(), theme::muted()),
                     None => (String::new(), theme::muted()),
                 };
+                // This network's rows were the whole list before; the
+                // tag says which ones are still a plain connect.
+                let (net_text, net_st) = if *net == self.network_idx {
+                    (nodes::short_name(*net), theme::muted())
+                } else {
+                    (nodes::short_name(*net), theme::accent_soft())
+                };
                 Row::new(vec![
                     Cell::from(r.label),
+                    Cell::from(Span::styled(net_text, net_st)),
                     Cell::from(Span::styled(host_text(r.host), theme::muted())),
                     Cell::from(Span::styled(state, st)),
                     Cell::from(Span::styled(probe_text, probe_st)),
@@ -5960,6 +6300,81 @@ impl App {
                 .style(theme::text())
             })
             .collect();
+        // The local node is the last row, after every network's remotes: it
+        // runs on this network only. It is a piece of this binary,
+        // not a remote host, so instead of a probe it reports how far its
+        // own chain has got: the wallet's tip describes whichever node it
+        // is dialled to, and a child that is still catching up is not
+        // that node yet.
+        let local_url = local::default_rpc_url(self.network_name());
+        let local_connected =
+            !d.url.is_empty() && d.url == local_url && d.status != ConnStatus::Failed;
+        let (local_state, local_st, local_detail, local_detail_st) = match self.local_tip {
+            Some(tip) if self.local_running => {
+                // While the wallet is still on a remote, that remote's
+                // height is the target the local tip is measured against.
+                // Once dialled, both numbers are the same reading.
+                if !local_connected && d.height > tip {
+                    (
+                        "syncing",
+                        theme::accent_soft(),
+                        format!(
+                            "{}% · {}",
+                            (tip.saturating_mul(100) / d.height).min(100),
+                            theme::num(tip)
+                        ),
+                        theme::text(),
+                    )
+                } else {
+                    (
+                        if local_connected { "● connected" } else { "ready" },
+                        theme::ok(),
+                        format!("tip {}", theme::num(tip)),
+                        theme::text(),
+                    )
+                }
+            }
+            // The child is up but its RPC has not answered yet, so there
+            // is no height to quote — not even a stale one. A read that came
+            // back with an error is quoted from here to `/local`, because a
+            // row stuck on "starting" says nothing about what is wrong.
+            _ if self.local_running => {
+                let (detail, detail_st) = match &self.local_error {
+                    Some(e) => (theme::clip(e, 17), theme::err()),
+                    None => ("cuprate".to_string(), theme::muted()),
+                };
+                let (state, st) = if local_connected {
+                    ("● connected", theme::ok())
+                } else {
+                    ("starting", theme::accent_soft())
+                };
+                (state, st, detail, detail_st)
+            }
+            _ => (
+                "on demand",
+                theme::accent_soft(),
+                "cuprate".to_string(),
+                theme::muted(),
+            ),
+        };
+        if local_shown {
+            items.push(
+                Row::new(vec![
+                    Cell::from("local"),
+                    Cell::from(Span::styled(
+                        nodes::short_name(self.network_idx),
+                        theme::muted(),
+                    )),
+                    Cell::from(Span::styled(
+                        local_url.trim_start_matches("http://"),
+                        theme::muted(),
+                    )),
+                    Cell::from(Span::styled(local_state, local_st)),
+                    Cell::from(Span::styled(local_detail, local_detail_st)),
+                ])
+                .style(theme::text()),
+            );
+        }
         let table = Table::new(items, widths)
             .header(header)
             .column_spacing(1)
@@ -5973,7 +6388,8 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             );
         let mut state = TableState::default();
-        state.select(Some(self.node_sel.min(remotes.len().saturating_sub(1))));
+        let choices = remotes.len() + usize::from(local_shown);
+        state.select(Some(self.node_sel.min(choices.saturating_sub(1))));
         let table_area = Rect::new(
             rows[0].x + theme::GUTTER,
             rows[0].y,
@@ -5987,7 +6403,7 @@ impl App {
         let visible = table_area.height.saturating_sub(1) as usize;
         for r in 0..visible {
             let i = offset + r;
-            if i >= remotes.len() {
+            if i >= choices {
                 break;
             }
             self.hit(
@@ -6050,27 +6466,107 @@ impl App {
                 theme::err(),
             );
         } else {
-            form.dim(&match self.tor {
-                tor::Mode::Off => "tor off — .onion nodes need /set tor on".to_string(),
-                tor::Mode::On => format!("tor on · socks {}", tor::socks_addr()),
-                tor::Mode::Only => format!(
-                    "tor only · socks {} · clearnet daemons refused",
-                    tor::socks_addr()
-                ),
-            });
+            form.dim(&self.tor_state.line(self.tor, &tor::socks_addr()));
         }
         form.dim(if self.node_testing {
             "testing every listed node…"
         } else {
-            "r re-tests the list · enter connects to the highlight"
+            "n nets · r re-tests · enter connects · other nets switch when locked"
         });
-        #[cfg(feature = "local-node")]
-        form.dim("or /connect local — embedded cuprate (~200GB mainnet, stagenet first)");
-        #[cfg(not(feature = "local-node"))]
-        form.dim("embedded node needs a `--features local-node` (AGPL) build");
+        form.dim("or pick local — run cuprate here (stagenet first, mainnet is ~200GB)");
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), rows[1]);
         cursor
+    }
+
+    /// `/local`: the Cuprate child this binary runs, on its own screen.
+    ///
+    /// The Node pane gives it one row, which is enough to pick it and not
+    /// enough to watch it. A first mainnet sync is days of blocks, so the
+    /// height, the target, the paths and — when nothing answers — the reason
+    /// all have somewhere to go here instead of a 18-column probe cell.
+    fn draw_local(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let inner = card(f, area, "local node");
+        let mut form = Form::new(inner);
+        let url = local::default_rpc_url(self.network_name());
+        let connected = self.daemon.url == url && self.daemon.status != ConnStatus::Failed;
+        let target = self.daemon.height;
+        form.kv("rpc", &url, theme::text());
+        form.kv("network", self.network_name(), theme::accent_bold());
+        if self.local_running {
+            // The wallet's tip is the target while the child is still being
+            // caught up on a remote; once dialled, the two are one reading.
+            let (state, st) = match self.local_tip {
+                Some(tip) if target > tip && !connected => ("syncing", theme::accent_soft()),
+                Some(_) if connected => ("connected", theme::ok()),
+                Some(_) => ("ready", theme::ok()),
+                None if connected => ("connected", theme::ok()),
+                None => ("starting", theme::accent_soft()),
+            };
+            form.kv("state", state, st);
+            if let Some(tip) = self.local_tip {
+                let pct = if target > 0 {
+                    (tip.saturating_mul(100) / target).min(100)
+                } else {
+                    100
+                };
+                self.local_bar(&mut form, pct, inner);
+                form.kv(
+                    "height",
+                    &format!("{} of {}", theme::num(tip), theme::num(target)),
+                    theme::text(),
+                );
+            } else if let Some(err) = &self.local_error {
+                // A node whose RPC answers nothing is not still starting: say
+                // what came back, because that is what is being fixed.
+                form.note(Severity::Err, &format!("rpc: {err}"));
+            } else {
+                form.dim("its rpc has not given a height yet");
+            }
+            if let Some(up) = self.local_up {
+                form.kv("up", &eta_text(up), theme::muted());
+            }
+            form.kv(
+                "wallet",
+                if connected {
+                    "on this node"
+                } else {
+                    "elsewhere — this one is catching up"
+                },
+                if connected { theme::ok() } else { theme::muted() },
+            );
+        } else {
+            form.kv("state", "stopped", theme::muted());
+            form.dim("enter starts cuprate here, as a child of this process");
+            form.dim("the wallet keeps its node until this one catches up (stagenet first)");
+        }
+        form.hairline();
+        form.kv("data", &local::data_dir().display().to_string(), theme::muted());
+        form.kv(
+            "log",
+            &local::log_path(&self.network_name().to_lowercase())
+                .display()
+                .to_string(),
+            theme::muted(),
+        );
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cursor
+    }
+
+    /// One bar row for `/local`: the child's height against the target, so a
+    /// percentage is seen as distance travelled rather than a number.
+    fn local_bar(&self, form: &mut Form, pct: u64, inner: Rect) {
+        let room = (inner.width as usize)
+            .saturating_sub(theme::GUTTER as usize + 2 + theme::LABEL_W as usize);
+        let bar_w = room.saturating_sub(12).clamp(8, 32);
+        let filled = (pct as usize * bar_w / 100).min(bar_w);
+        let mut spans = form.lead();
+        spans.push(form.label("chain"));
+        spans.push(Span::styled("█".repeat(filled), theme::accent()));
+        spans.push(Span::styled("░".repeat(bar_w - filled), theme::rule()));
+        spans.push(Span::styled(format!(" {pct}%"), theme::text()));
+        form.rows(spans);
     }
 
     /// The `/themes` list. It sits centred over the pane rather than in
@@ -6081,7 +6577,9 @@ impl App {
             return;
         };
         let names: Vec<&str> = theme::names().collect();
-        let w = area.width.saturating_sub(4).clamp(24, 48);
+        // Never wider than the body it is drawn over: a card that starts
+        // past the last column panics inside ratatui when it writes a row.
+        let w = area.width.saturating_sub(4).clamp(24, 48).min(area.width);
         // Two rows of chrome (title + hint) plus the names, capped so the
         // card always fits the body it is drawn over.
         let h = (names.len() as u16 + 4).min(area.height);
@@ -6168,7 +6666,9 @@ impl App {
             SwapSide::Buy => "buy",
         };
         let w = area.width.saturating_sub(4).clamp(30, 60);
-        let h = (rows.len() as u16 + 5).clamp(8, area.height);
+        // A window shorter than the card's minimum gets the window: a
+        // clamp whose floor is above the area panics outright.
+        let h = (rows.len() as u16 + 5).clamp(8.min(area.height), area.height);
         let rect = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
             area.y + area.height.saturating_sub(h) / 2,
@@ -6272,7 +6772,7 @@ impl App {
             return;
         }
         let w = area.width.saturating_sub(4).clamp(30, 60);
-        let h = (rows.len() as u16 + 4).clamp(6, area.height);
+        let h = (rows.len() as u16 + 4).clamp(6.min(area.height), area.height);
         let rect = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
             area.y + area.height.saturating_sub(h) / 2,
@@ -7233,6 +7733,7 @@ mod tests {
             time: 0,
             fee: None,
             raw: None,
+            tx_key: None,
             note: note.map(str::to_string),
             fiat: None,
         }

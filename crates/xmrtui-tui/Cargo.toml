@@ -26,5 +26,4 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [features]
 default = []
-local-node = ["xmrtui-core/local-node"]
 seed-passphrase = ["xmrtui-core/seed-passphrase"]

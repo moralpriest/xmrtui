@@ -61,6 +61,13 @@ impl Price {
         let xmr = pico as f64 / PICO as f64;
         format!("{}{}", symbol(&self.currency), money(self.per_xmr * xmr))
     }
+
+    /// What a whole number of XMR is worth, bare: `$144.32`. Swap
+    /// amounts arrive as `f64` coin units rather than piconero, so they
+    /// cannot go through [`Price::value`].
+    pub fn xmr_value(&self, xmr: f64) -> String {
+        format!("{}{}", symbol(&self.currency), money(self.per_xmr * xmr))
+    }
 }
 
 /// Two decimals, grouped by thousands. `{:.2}` alone turns a five-figure

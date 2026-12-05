@@ -13,6 +13,7 @@
 //! without exporting anything by hand.
 
 use serde_json::Value;
+use std::time::Duration;
 
 /// Where swaps are quoted and created. Shared by the TUI and the MCP
 /// server so the two can never disagree about the aggregator.
@@ -118,6 +119,57 @@ pub fn ticker_net(t: &str) -> String {
         "usdc" => "eth".to_string(),
         other => other.to_string(),
     }
+}
+
+/// The wallet URI for a deposit address, or the bare address when the
+/// chain has no scheme this build can promise.
+///
+/// Every native coin here has a scanned URI with an amount in its own
+/// unit. Tokens do not: a token transfer needs the contract and the
+/// token's decimals, and guessing either can send the wrong thing to
+/// the right address. For those the QR is the address alone, with the
+/// amount printed next to it.
+pub fn deposit_uri(ticker: &str, address: &str, amount: f64) -> String {
+    let addr = address.trim();
+    if addr.is_empty() {
+        return String::new();
+    }
+    match ticker.trim().to_lowercase().as_str() {
+        "xmr" => format!("monero:{addr}?tx_amount={}", uri_amount(amount)),
+        "eth" => format!("ethereum:{addr}?value={}", wei(amount)),
+        "btc" => format!("bitcoin:{addr}?amount={}", uri_amount(amount)),
+        "ltc" => format!("litecoin:{addr}?amount={}", uri_amount(amount)),
+        "doge" => format!("dogecoin:{addr}?amount={}", uri_amount(amount)),
+        "dash" => format!("dash:{addr}?amount={}", uri_amount(amount)),
+        "bch" => format!("bitcoincash:{addr}?amount={}", uri_amount(amount)),
+        // Stablecoins and every other token, plus chains no scanner here
+        // knows: the address is still exactly what the trade says to pay.
+        _ => addr.to_string(),
+    }
+}
+
+/// A coin amount for a URI: 12 decimals covers XMR and leaves every
+/// other chain exact, and trailing zeros are dropped so `0.5` does not
+/// become `0.500000000000`.
+fn uri_amount(amount: f64) -> String {
+    if !amount.is_finite() || amount <= 0.0 {
+        return "0".to_string();
+    }
+    let s = format!("{amount:.12}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Ethereum's amount is wei, an integer, not a decimal coin amount.
+fn wei(amount: f64) -> String {
+    if !amount.is_finite() || amount <= 0.0 {
+        return "0".to_string();
+    }
+    format!("{:.0}", amount * 1e18)
 }
 
 /// One thing CypherGoat can trade, on one chain.
@@ -447,15 +499,47 @@ pub struct CypherGoat {
     pub api_key: String,
 }
 
+/// Why a request did not produce a JSON body.
+///
+/// The split exists so one caller can retry the case worth retrying: a
+/// request that never reached the service. A status the service answered
+/// with, or a timeout it was already given 20s to answer, would only
+/// repeat itself.
+enum Fetch {
+    /// The connection was never made.
+    Transient(String),
+    /// The service answered, or the request used up its time.
+    Final(String),
+}
+
+impl Fetch {
+    fn message(self) -> String {
+        match self {
+            Fetch::Transient(m) | Fetch::Final(m) => m,
+        }
+    }
+}
+
 impl CypherGoat {
     pub fn new(api_key: String) -> Self {
         Self {
-            client: crate::tor::proxy_builder(reqwest::Client::builder())
-                .build()
-                .unwrap_or_default(),
+            // Without a timeout reqwest waits indefinitely, which leaves
+            // the pane on "quoting…" instead of saying the rate is late.
+            client: crate::tor::proxy_builder(
+                reqwest::Client::builder().timeout(Duration::from_secs(20)),
+            )
+            .build()
+            .unwrap_or_default(),
             base: API_BASE.to_string(),
             api_key: api_key.trim().to_string(),
         }
+    }
+
+    /// Fail before a swap request when Tor is the route and its SOCKS port
+    /// is not up. reqwest reports that as a bare connection error after the
+    /// request times out; the probe names the process that is missing.
+    pub async fn preflight(&self) -> Result<(), String> {
+        crate::tor::reachable().await
     }
 
     /// The catalogue of assets and chains.
@@ -469,7 +553,7 @@ impl CypherGoat {
             .get(COINS_URL)
             .send()
             .await
-            .map_err(|e| format!("http: {e}"))?;
+            .map_err(|e| unreachable(e, COINS_URL))?;
         let status = res.status();
         if !status.is_success() {
             return Err(format!("coins: HTTP {}", status.as_u16()));
@@ -482,7 +566,7 @@ impl CypherGoat {
         Ok(list)
     }
 
-    async fn get(&self, path: &str, params: Vec<(String, String)>) -> Result<Value, String> {
+    async fn get(&self, path: &str, params: Vec<(String, String)>) -> Result<Value, Fetch> {
         let url = format!("{}{}", self.base, path);
         let res = self
             .client
@@ -491,7 +575,18 @@ impl CypherGoat {
             .query(&params)
             .send()
             .await
-            .map_err(|e| format!("http: {e}"))?;
+            .map_err(|e| {
+                // Classified before `unreachable` takes the error: a
+                // connection that was never made can be asked again, while
+                // a timeout has already spent the client's 20s on it.
+                let transient = !e.is_timeout() && (e.is_connect() || e.is_request());
+                let why = unreachable(e, &url);
+                if transient {
+                    Fetch::Transient(why)
+                } else {
+                    Fetch::Final(why)
+                }
+            })?;
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -502,9 +597,9 @@ impl CypherGoat {
                 .ok()
                 .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_else(|| format!("HTTP {} {body}", status.as_u16()));
-            return Err(format!("cyphergoat: {}", why.trim()));
+            return Err(Fetch::Final(format!("cyphergoat: {}", why.trim())));
         }
-        serde_json::from_str(&body).map_err(|e| format!("json: {e}"))
+        serde_json::from_str(&body).map_err(|e| Fetch::Final(format!("json: {e}")))
     }
 
     /// Best-rate quote + the full partner list, best first.
@@ -516,19 +611,27 @@ impl CypherGoat {
         network_to: &str,
         amount_from: f64,
     ) -> Result<Rate, String> {
-        let v = self
-            .get(
-                "/estimate",
-                vec![
-                    ("coin1".into(), ticker_from.into()),
-                    ("coin2".into(), ticker_to.into()),
-                    ("network1".into(), network_from.into()),
-                    ("network2".into(), network_to.into()),
-                    ("amount".into(), amount_from.to_string()),
-                    ("best".into(), "false".into()),
-                ],
-            )
-            .await?;
+        let params: Vec<(String, String)> = vec![
+            ("coin1".into(), ticker_from.into()),
+            ("coin2".into(), ticker_to.into()),
+            ("network1".into(), network_from.into()),
+            ("network2".into(), network_to.into()),
+            ("amount".into(), amount_from.to_string()),
+            ("best".into(), "false".into()),
+        ];
+        let v = match self.get("/estimate", params.clone()).await {
+            Ok(v) => v,
+            Err(Fetch::Final(why)) => return Err(why),
+            // Nothing was sent, so nothing was quoted and asking again is
+            // free: a dropped socket or a service that is restarting
+            // usually clears on the second try. One retry only.
+            Err(Fetch::Transient(_)) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                self.get("/estimate", params)
+                    .await
+                    .map_err(Fetch::message)?
+            }
+        };
         // `rates` is an object holding `Results`; the older flat array is
         // still accepted so an API that trims the wrapper keeps working.
         let results = v
@@ -591,7 +694,9 @@ impl CypherGoat {
         if !estimate_id.is_empty() {
             extra.push(("estimateid".to_string(), estimate_id.to_string()));
         }
-        let v = self.get("/swap", extra).await?;
+        // Never retried: a swap that was created despite a lost answer
+        // must not be created a second time.
+        let v = self.get("/swap", extra).await.map_err(Fetch::message)?;
         if v.get("error").is_some() {
             return Err(format!(
                 "cyphergoat: {}",
@@ -609,8 +714,41 @@ impl CypherGoat {
     pub async fn status(&self, id: &str) -> Result<Trade, String> {
         let v = self
             .get("/transaction", vec![("id".to_string(), id.to_string())])
-            .await?;
+            .await
+            .map_err(Fetch::message)?;
         Ok(parse_trade(&v))
+    }
+}
+
+/// A failed send arrives as reqwest's own Display: the whole URL, query
+/// string and all. That puts the amount (and, on `/swap`, the payout
+/// address) on screen for no reason and says nothing a user can act on, so
+/// name the host and the route the request took instead. A quote that
+/// worked before usually fails because Tor is the route and it is not up.
+fn unreachable(e: reqwest::Error, url: &str) -> String {
+    // A request this build could not even construct is our bug, not a
+    // network symptom; its own text is the useful part.
+    if e.is_builder() {
+        return format!("cyphergoat: {e}");
+    }
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url);
+    let what = if e.is_timeout() {
+        "no answer from"
+    } else {
+        "could not reach"
+    };
+    match crate::tor::mode() {
+        crate::tor::Mode::Off => format!("cyphergoat: {what} {host} — check the network"),
+        _ => format!(
+            "cyphergoat: {what} {host} via tor socks {} — is tor running?",
+            crate::tor::socks_addr()
+        ),
     }
 }
 
@@ -806,6 +944,107 @@ mod tests {
         assert!(line.starts_with("GET /swap?"), "{line}");
         assert!(line.contains("affiliate=CGE4907244"), "{line}");
         assert!(line.contains("source=xmrtui"), "{line}");
+    }
+
+    /// A dead host used to reach the pane as `http: error sending request
+    /// for url (…?amount=0.11&…)`. The message names the host and route
+    /// now, and keeps the query (amount, payout address) out of the log.
+    #[tokio::test]
+    async fn an_unreachable_host_says_which_route_failed() {
+        // Bind then drop, so the port is almost certainly closed.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let cg = CypherGoat {
+            client: reqwest::Client::new(),
+            base: format!("http://{addr}"),
+            api_key: "test".to_string(),
+        };
+        let err = match cg.quote("eth", "xmr", "eth", "xmr", 0.11).await {
+            Ok(r) => panic!(
+                "nothing is listening, yet {} rates came back",
+                r.quotes.len()
+            ),
+            Err(e) => e,
+        };
+        assert!(err.starts_with("cyphergoat: "), "{err}");
+        assert!(!err.contains("http: "), "reqwest's own text leaked: {err}");
+        assert!(!err.contains("amount"), "the query is not a message: {err}");
+        assert!(err.contains(&addr.to_string()), "{err}");
+    }
+
+    /// A connection dropped without an answer is retried exactly once, so
+    /// a quote survives a proxy restart instead of costing the user a key
+    /// press. The second attempt is the one that answers here.
+    #[tokio::test]
+    async fn a_quote_retries_once_after_a_dropped_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // First attempt: accept and hang up, like a proxy that died.
+            let (first, _) = listener.accept().await.unwrap();
+            drop(first);
+            // Second attempt: answer normally.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let res = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                ESTIMATE.len(),
+                ESTIMATE
+            );
+            sock.write_all(res.as_bytes()).await.unwrap();
+        });
+
+        let cg = CypherGoat {
+            client: reqwest::Client::new(),
+            base: format!("http://{addr}"),
+            api_key: "test".to_string(),
+        };
+        let rate = match cg.quote("eth", "xmr", "eth", "xmr", 0.11).await {
+            Ok(r) => r,
+            Err(e) => panic!("the retry did not happen: {e}"),
+        };
+        assert_eq!(rate.provider, "Bitania");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn a_deposit_qr_names_the_chain_when_it_can() {
+        // Native coins carry the amount in their own unit.
+        assert_eq!(
+            deposit_uri("btc", "bc1qexample", 0.00353161),
+            "bitcoin:bc1qexample?amount=0.00353161"
+        );
+        assert_eq!(
+            deposit_uri("xmr", "4addr", 0.5),
+            "monero:4addr?tx_amount=0.5"
+        );
+        // Ethereum's URI counts wei, so the same half coin is not 0.5.
+        assert_eq!(
+            deposit_uri("eth", "0xabc", 0.5),
+            "ethereum:0xabc?value=500000000000000000"
+        );
+        // A token has no safe transfer URI without its contract and
+        // decimals: the address alone is the honest payload.
+        assert_eq!(deposit_uri("usdt", "Taddr", 12.5), "Taddr");
+        assert_eq!(deposit_uri("usdc", "0xabc", 1.0), "0xabc");
+        assert_eq!(deposit_uri("btc", "  ", 1.0), "", "no address, no payload");
+    }
+
+    #[test]
+    fn a_uri_amount_drops_trailing_zeros() {
+        assert_eq!(uri_amount(0.5), "0.5");
+        assert_eq!(uri_amount(1.0), "1");
+        assert_eq!(uri_amount(0.00000001), "0.00000001");
+        assert_eq!(uri_amount(-1.0), "0", "a payout is never negative");
+        assert_eq!(uri_amount(f64::NAN), "0");
     }
 
     #[test]

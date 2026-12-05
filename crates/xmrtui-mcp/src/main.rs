@@ -202,6 +202,11 @@ impl XmrForAgents {
         if !p.amount.is_finite() || p.amount <= 0.0 {
             return failed("amount must be a positive number");
         }
+        // Fail in milliseconds when Tor is the route and is not running,
+        // instead of spending the request timeout on a bare connect error.
+        if let Err(e) = st.cyphergoat.preflight().await {
+            return failed(e);
+        }
 
         let rate = match st
             .cyphergoat
@@ -264,6 +269,11 @@ impl XmrForAgents {
         // otherwise reach the aggregator as a nonsense quote request.
         if !p.amount.is_finite() || p.amount <= 0.0 {
             return failed("amount must be a positive number");
+        }
+        // Fail in milliseconds when Tor is the route and is not running,
+        // instead of spending the request timeout on a bare connect error.
+        if let Err(e) = st.cyphergoat.preflight().await {
+            return failed(e);
         }
 
         // Payout defaults to this wallet. The refund address is always

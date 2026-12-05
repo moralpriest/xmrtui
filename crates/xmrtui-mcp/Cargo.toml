@@ -20,4 +20,3 @@ rmcp = { version = "3.5", features = ["transport-io"] }
 
 [features]
 default = []
-local-node = ["xmrtui-core/local-node"]

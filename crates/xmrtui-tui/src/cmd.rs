@@ -77,6 +77,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: true,
     },
     MenuItem {
+        name: "local",
+        desc: "the node this app can run itself — /local (state, height, log)",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "network",
         desc: "show / switch network — /network [mainnet|stagenet|testnet]",
         locked_ok: true,
@@ -90,6 +95,11 @@ pub const COMMANDS: &[MenuItem] = &[
         name: "set",
         desc: "settings — /set theme|fiat|lock|sound|tor <value>",
         locked_ok: false,
+    },
+    MenuItem {
+        name: "tor",
+        desc: "route daemons and swaps through tor — /tor [on|off|only]",
+        locked_ok: true,
     },
     MenuItem {
         name: "fiat",
@@ -129,6 +139,11 @@ pub const COMMANDS: &[MenuItem] = &[
     MenuItem {
         name: "fee",
         desc: "fee priority — /fee [low|normal|elevated|priority]",
+        locked_ok: true,
+    },
+    MenuItem {
+        name: "check",
+        desc: "check a tx key — /check <txid> <tx key> <address>",
         locked_ok: true,
     },
     MenuItem {
@@ -202,6 +217,8 @@ pub enum Parsed {
     SweepUsage,
     /// `/outputs`: the coin-control pane.
     Outputs,
+    /// `/local`: the Cuprate node this binary can run, on its own screen.
+    Local,
     /// `/donate [xmr]`: a tip, sent through the normal review.
     Donate {
         amount: Option<String>,
@@ -240,6 +257,13 @@ pub enum Parsed {
         key: String,
         value: String,
     },
+    /// `/tor [on|off|only]`: the same setting as `/set tor <value>`, under
+    /// the name people reach for first. The value is optional because a
+    /// bare `/tor` reports the mode rather than switching it — `only`
+    /// refuses clearnet daemons, and a privacy switch is not a toggle.
+    Tor {
+        arg: Option<String>,
+    },
     /// `/sort [column] [direction]`. Both optional: a bare `/sort` steps
     /// through the columns, which is the keyboard path to what clicking a
     /// header does.
@@ -252,6 +276,16 @@ pub enum Parsed {
     Fee {
         arg: Option<String>,
     },
+    /// `/check <txid> <tx key> <address>`: verify a proof someone handed
+    /// over. The triple is what `p` copies from a send.
+    Check {
+        txid: String,
+        tx_key: String,
+        address: String,
+    },
+    /// A `/check` line missing one of the three. Named rather than `None`
+    /// so the handler can show the usage instead of "unknown command".
+    CheckUsage,
     /// `/note [text]`. The whole rest of the line is the note, spaces
     /// included: prose is not an argument list.
     Note {
@@ -363,6 +397,15 @@ pub fn parse(input: &str) -> Option<Parsed> {
             _ => Some(Parsed::SweepUsage),
         },
         "outputs" | "coins" => Some(Parsed::Outputs),
+        "local" | "cuprate" => Some(Parsed::Local),
+        "check" => match args.as_slice() {
+            [txid, tx_key, address] => Some(Parsed::Check {
+                txid: txid.to_string(),
+                tx_key: tx_key.to_string(),
+                address: address.to_string(),
+            }),
+            _ => Some(Parsed::CheckUsage),
+        },
         "donate" | "tip" => Some(Parsed::Donate { amount: arg(0) }),
         "receive" => Some(Parsed::Receive { arg: arg(0) }),
         "request" => Some(Parsed::Request { amount: arg(0) }),
@@ -384,6 +427,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
             (Some(k), Some(v)) => Some(Parsed::Set { key: k, value: v }),
             _ => None,
         },
+        "tor" => Some(Parsed::Tor { arg: arg(0) }),
         "sort" => match (arg(0), arg(1)) {
             // `/sort asc` — a direction on its own keeps the column.
             (Some(d), None) if matches!(d.as_str(), "asc" | "desc") => Some(Parsed::Sort {
@@ -439,6 +483,24 @@ mod tests {
         // Both spellings open the same coin-control pane.
         assert!(matches!(parse("/outputs"), Some(Parsed::Outputs)));
         assert!(matches!(parse("/coins"), Some(Parsed::Outputs)));
+        // A proof check takes the exact triple `p` copies; a partial line
+        // is a usage message, not a check missing an argument.
+        match parse("/check deadbeef 11 4AdUnd").unwrap() {
+            Parsed::Check {
+                txid,
+                tx_key,
+                address,
+            } => {
+                assert_eq!(txid, "deadbeef");
+                assert_eq!(tx_key, "11");
+                assert_eq!(address, "4AdUnd");
+            }
+            _ => panic!("/check"),
+        }
+        assert!(matches!(
+            parse("/check deadbeef 11"),
+            Some(Parsed::CheckUsage)
+        ));
         // A donation is reachable before a wallet exists, from the palette
         // and by name, and takes the amount it is asked for.
         assert!(filter_menu("don", false).iter().any(|m| m.name == "donate"));
@@ -450,6 +512,17 @@ mod tests {
             Parsed::Donate { amount } => assert_eq!(amount.as_deref(), Some("0.05")),
             _ => panic!("a tip with an amount"),
         }
+        // `/tor` is the short spelling of `/set tor`, offered on the
+        // welcome screen too: choosing an onion node there is pointless
+        // if Tor can only be turned on after the wallet opens.
+        assert!(filter_menu("tor", false).iter().any(|m| m.name == "tor"));
+        assert!(matches!(parse("/tor"), Some(Parsed::Tor { arg: None })));
+        match parse("/tor off").unwrap() {
+            Parsed::Tor { arg } => assert_eq!(arg.as_deref(), Some("off")),
+            _ => panic!("/tor off"),
+        }
+        // The old spelling stays a setting, not a second command.
+        assert!(matches!(parse("/set tor on"), Some(Parsed::Set { .. })));
         // The unlock form's node row names `/nodes`, so the command the
         // hint offers has to exist.
         assert!(matches!(

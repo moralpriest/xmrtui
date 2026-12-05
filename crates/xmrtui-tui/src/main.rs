@@ -8,9 +8,7 @@ mod tui;
 // The wallet, daemon transport, curated node list and swap client are
 // UI-free and live in `xmrtui-core`, so the MCP server shares them
 // rather than a second copy.
-#[cfg(feature = "local-node")]
-use xmrtui_core::local;
-use xmrtui_core::{contacts, nodes, price, swap, tor, wallet};
+use xmrtui_core::{contacts, local, nodes, price, swap, tor, wallet};
 
 use crossterm::{
     event::{
@@ -64,6 +62,16 @@ const TIP_POLL: Duration = Duration::from_secs(30);
 /// and a read that never returns freezes the height every "synced" claim
 /// is measured against.
 const TIP_WAIT: Duration = Duration::from_secs(20);
+
+/// How often the local node's own height is re-read for the Node pane.
+/// Faster than `TIP_POLL` because the number only matters while it is
+/// moving: a catching-up node adds blocks every second, not every minute.
+const LOCAL_TIP_POLL: Duration = Duration::from_secs(5);
+
+/// How often the Node pane's Tor line is refreshed. Tor steps its
+/// bootstrap every few seconds, so a faster poll would only re-read the
+/// same line.
+const TOR_POLL: Duration = Duration::from_secs(2);
 
 /// One clearnet node gets this long to answer the re-test. A dead node
 /// takes the full timeout, and fourteen of those serially would make `r`
@@ -136,8 +144,27 @@ pub struct Shared {
     /// were the answer.
     pub node_health: Vec<tui::NodeHealth>,
     pub node_testing: bool,
-    #[cfg(feature = "local-node")]
+    /// Whether the Tor proxy answers and how far its bootstrap has got.
+    /// Measured by `spawn_tor_poll`, not by a draw.
+    pub tor_state: tui::TorState,
     pub local: Option<local::LocalNode>,
+    /// The height the local child's own RPC last reported. `None` while no
+    /// child runs or none answers: the wallet's tip belongs to whichever
+    /// node it is dialled to, which during catch-up is still a remote.
+    pub local_tip: Option<u64>,
+    /// Why the child's RPC did not give a height, as last measured. A node
+    /// that runs but answers nothing is not "still starting" for ever: the
+    /// pane has to be able to say what came back instead.
+    pub local_error: Option<String>,
+    /// A child is coming up; a second `/connect local` must wait for it
+    /// rather than spawn one that fights for the same RPC port.
+    pub local_starting: bool,
+    /// The user dialled a remote while that child was starting: stop it when
+    /// it finishes instead of leaving a node nobody asked for.
+    pub local_cancel: bool,
+    /// `/connect local` arrived while the child was starting: dial it as
+    /// soon as the RPC answers instead of waiting to catch up.
+    pub local_connect_now: bool,
 }
 
 impl Shared {
@@ -189,8 +216,13 @@ impl Default for Shared {
             price: None,
             node_health: Vec::new(),
             node_testing: false,
-            #[cfg(feature = "local-node")]
+            tor_state: tui::TorState::default(),
             local: None,
+            local_tip: None,
+            local_error: None,
+            local_starting: false,
+            local_cancel: false,
+            local_connect_now: false,
         }
     }
 }
@@ -199,6 +231,9 @@ struct Ctx {
     rt: Runtime,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<Stop>,
+    /// `--local-node` was passed: start the local node once a wallet is open,
+    /// then switch to it after it catches up. Consumed on the first unlock.
+    local_on_open: AtomicBool,
 }
 
 /// A one-way "stop now" that a signal can set and the event loop, or an
@@ -292,6 +327,13 @@ fn log_crash(info: &std::panic::PanicHookInfo<'_>) {
 }
 
 fn main() -> io::Result<()> {
+    // The node child is this same binary. Handle it before the terminal,
+    // theme or wallet state are touched: it has no screen and must not take
+    // the TUI's raw-mode path.
+    if let Some(code) = local::child_entry() {
+        std::process::exit(code);
+    }
+    let local_on_open = std::env::args_os().skip(1).any(|a| a == "--local-node");
     // Before the runtime: scanning allocates a batch inside whichever
     // worker thread fetched it, and an uncapped glibc keeps that memory in
     // a per-thread arena forever.
@@ -317,6 +359,7 @@ fn main() -> io::Result<()> {
         rt,
         shared: Arc::new(Mutex::new(Shared::default())),
         stop: Stop::new(),
+        local_on_open: AtomicBool::new(local_on_open),
     };
     let mut app = App::new();
     // The wallets already on this machine are the welcome screen's list,
@@ -358,6 +401,13 @@ fn main() -> io::Result<()> {
 
     spawn_signal_watch(&ctx);
     spawn_price_poll(&ctx);
+    spawn_tor_poll(&ctx);
+    // A saved Tor mode is a standing choice, so the proxy it needs is
+    // brought up at launch rather than on the first onion dial that fails.
+    // One that already answers is left alone, quietly.
+    if app.tor != tor::Mode::Off {
+        start_tor(&ctx, true);
+    }
 
     loop {
         refresh_view(&ctx.shared, &mut app);
@@ -437,13 +487,18 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     app.daemon.stats = sh.scan_stats.clone();
     app.node_testing = sh.node_testing;
     app.node_health = sh.node_health.clone();
-    // The embedded node is the only "local" mode, and `Shared` is what
-    // actually knows whether one is running. Without the feature there
-    // can never be one, so the flag simply stays false.
-    #[cfg(feature = "local-node")]
-    {
-        app.daemon.local = sh.local.is_some();
-    }
+    app.tor_state = sh.tor_state.clone();
+    app.local_running = sh.local.is_some();
+    app.local_tip = sh.local_tip;
+    app.local_error = sh.local_error.clone();
+    app.local_up = sh.local.as_ref().map(|node| node.started.elapsed());
+    // "Local" describes the connection in use, not merely a running child:
+    // while a started node syncs in the background the wallet may still be
+    // on a remote daemon, and the pane should say so.
+    app.daemon.local = sh
+        .local
+        .as_ref()
+        .is_some_and(|node| node.rpc_url == sh.daemon_url);
     // A quoted fee belongs on the confirm screen, not in the footer, and
     // only if the form still says what was quoted: an amount edited while
     // the worker was building makes the draft describe a different send.
@@ -468,10 +523,20 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     // currency is, and a quote's age is only meaningful at draw time.
     let price = sh.price.clone();
     app.view.fiat = price.as_ref().map(|p| p.label(unix_now()));
+    app.view.xmr_price = price.clone();
     let tip_fresh = app.tip_fresh();
     app.daemon.tip_stale = app.view.tip > 0 && !tip_fresh;
     app.swap.rate = sh.swap_rate.clone();
+    // A new trade makes the deposit card the subject. Leaving the amount
+    // field focused would send `c` into it instead of copying the
+    // address the card tells the user to copy.
+    let old_trade = app.swap.trade.as_ref().map(|t| t.trade_id.clone());
     app.swap.trade = sh.swap_trade.clone();
+    if let Some(t) = &app.swap.trade {
+        if old_trade.as_deref() != Some(t.trade_id.as_str()) {
+            app.focus = None;
+        }
+    }
     app.swap.message = sh.swap_msg.clone();
     // The catalogue replaces the built-in copy only when it arrived: an
     // empty or failed read leaves the list the picker already draws
@@ -569,6 +634,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     time: h.time,
                     fee: h.fee,
                     raw: h.hex.clone(),
+                    tx_key: w.tx_key_hex(&h.tx_hash),
                     note: h.note.clone(),
                 })
                 .collect();
@@ -596,6 +662,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     height: o.seen_height,
                     subaddress: o.subaddress_tag(),
                     frozen: w.is_frozen(&o.key_image),
+                    label: w.output_label(&o.key_image).unwrap_or("").to_string(),
                 })
                 .collect();
             // Newest first: a restored wallet has years of coins, and the
@@ -764,7 +831,11 @@ fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
 /// no field focused and no command being written. Otherwise `c` and `1`
 /// have to reach the buffer they belong to.
 fn idle(app: &App) -> bool {
-    app.focus.is_none() && app.prompt.is_empty() && app.naming.is_none() && !app.menu_open()
+    app.focus.is_none()
+        && app.prompt.is_empty()
+        && app.naming.is_none()
+        && app.out_naming.is_none()
+        && !app.menu_open()
 }
 
 /// The welcome card with nothing over it: the shelf owns the keyboard, so
@@ -777,6 +848,21 @@ fn welcome_idle(app: &App) -> bool {
         && app.lock_pane.is_none()
         && app.pane == Pane::Balance
         && idle(app)
+}
+
+/// Whether a typed character opens the swap amount rather than landing
+/// in the field the cursor was on. The pair, chain and receive-to all
+/// take their values from lists, so a digit typed on the form can only
+/// be the amount. A command being written keeps its digits.
+fn swap_amount_digit(app: &App, c: char) -> bool {
+    if app.pane != Pane::Swap || !(c.is_ascii_digit() || c == '.') {
+        return false;
+    }
+    match app.focus {
+        Some(tui::Focus::SwFrom | tui::Focus::SwTo | tui::Focus::SwPayout) => true,
+        None => app.prompt.is_empty(),
+        _ => false,
+    }
 }
 
 /// Prompt owns the keyboard unless a field is focused.
@@ -904,9 +990,12 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     // Naming an address is typing, not commanding: the buffer is the
     // label, so no shortcut may fire and Enter is the save. esc leaves
     // the stored name untouched.
-    if app.naming.is_some() {
+    if app.naming.is_some() || app.out_naming.is_some() {
         match code {
-            KeyCode::Esc => app.cancel_name(),
+            KeyCode::Esc => {
+                app.cancel_name();
+                app.cancel_output_name();
+            }
             KeyCode::Enter => commit_name(ctx, app),
             KeyCode::Backspace => {
                 app.prompt.pop();
@@ -1097,6 +1186,28 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             open_explorer(ctx, app);
             false
         }
+        // `p` copies the proof a recipient can check, in the order
+        // `check_tx_key` takes it: txid, key, address.
+        KeyCode::Char('p') if idle(app) && app.pane == Pane::Balance && app.show_tx => {
+            copy_tx_proof(ctx, app);
+            false
+        }
+        // The swap card advertises `c copy address` while its fields keep
+        // the keyboard, so `c` cannot wait for `idle`. Paying the deposit
+        // is the whole point of the card; the one place the letter must
+        // still type is the payout address, where `c` is part of an
+        // address rather than an action.
+        KeyCode::Char('c')
+            if app.pane == Pane::Swap
+                && app.swap.trade.is_some()
+                && app.prompt.is_empty()
+                && app.naming.is_none()
+                && app.out_naming.is_none()
+                && app.focus != Some(tui::Focus::SwPayout) =>
+        {
+            copy_key(ctx, app);
+            false
+        }
         // One key each for the three things the shelf is for. The
         // highlighted file is already the subject, so none of them asks
         // for a name to be typed first.
@@ -1135,6 +1246,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             nodes_test(ctx, app);
             false
         }
+        // `n` in the Node pane filters the list to one network. It works
+        // locked too, like `r`: the network a pick would move to is the
+        // reason the picker is open.
+        KeyCode::Char('n')
+            if idle(app)
+                && (app.lock_pane == Some(Pane::Node)
+                    || (app.unlocked && app.pane == Pane::Node)) =>
+        {
+            app.cycle_node_net();
+            false
+        }
         // `r` names the address on screen, the same as the shelf's rename
         // key. Only on the receive pane: elsewhere `r` is a letter.
         KeyCode::Char('r') if idle(app) && app.pane == Pane::Receive => {
@@ -1156,6 +1278,10 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         KeyCode::Char('s') if idle(app) && app.pane == Pane::Outputs => {
             pick_output(ctx, app);
+            false
+        }
+        KeyCode::Char('r') if idle(app) && app.pane == Pane::Outputs => {
+            rename_output(ctx, app);
             false
         }
         // The two display toggles get a key each. They change what the
@@ -1224,11 +1350,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         KeyCode::Enter => action_enter(ctx, app),
         KeyCode::Char(c) => {
+            // A digit on the swap form is the amount, whatever the cursor
+            // was on: the pair and receive-to are picked from lists, so
+            // there is nothing else a number typed there could mean.
+            if swap_amount_digit(app, c) {
+                app.focus = Some(tui::Focus::SwAmount);
+                app.type_char(c);
             // `esc` closes the unlock form, so a `/` typed into an empty
             // field is the only way to reach `/nodes`, `/theme` and
             // `/network` from the card. A field with text in it keeps the
             // character: a password may contain a slash.
-            if c == '/' && !app.unlocked && app.prompt.is_empty() && app.field_empty() {
+            } else if c == '/' && !app.unlocked && app.prompt.is_empty() && app.field_empty() {
                 app.focus = None;
                 app.prompt.push(c);
                 app.menu_sel = 0;
@@ -1347,6 +1479,85 @@ fn open_explorer(ctx: &Ctx, app: &App) {
             "no browser launcher — c copies the hash for xmrchain.net",
         );
     }
+}
+
+/// `p` in the transaction detail: the sender's proof. A single-recipient
+/// send carries its destination in the label, so the triple can be copied
+/// whole; a batch can only supply the txid and key, one address per line
+/// belongs to the person sending it.
+fn copy_tx_proof(ctx: &Ctx, app: &App) {
+    let Some(h) = app.selected_tx() else {
+        toast_err(ctx, "no transaction selected");
+        return;
+    };
+    let Some(key) = h.tx_key.as_deref() else {
+        toast_err(ctx, "no tx key — only a send this wallet built has one");
+        return;
+    };
+    let net = nodes::network_of(app.network_idx);
+    let dest = h
+        .label
+        .strip_prefix("sent to ")
+        .map(str::trim)
+        .filter(|addr| wallet::addr_valid(net, addr));
+    match dest {
+        Some(addr) => {
+            copy_osc52(&format!("{} {key} {addr}", h.tx_hash));
+            toast(
+                ctx,
+                "copied txid, tx key and address — check it with /check",
+            );
+        }
+        None => {
+            copy_osc52(&format!("{} {key}", h.tx_hash));
+            toast(
+                ctx,
+                "copied txid and key — add the recipient's address on each proof line",
+            );
+        }
+    }
+}
+
+/// `/check <txid> <tx key> <address>`: verify a proof without the sender's
+/// wallet. The chain has to answer, so this runs off the UI thread; the
+/// answer is a normal notice, because the check has no state to keep.
+fn check_tx_proof(ctx: &Ctx, app: &mut App, txid: String, tx_key: String, address: String) {
+    let (daemon, daemon_url, network) = {
+        let sh = ctx.shared.lock().unwrap();
+        (sh.daemon.clone(), sh.daemon_url.clone(), sh.network)
+    };
+    let Some(daemon) = daemon else {
+        app.note(
+            Severity::Err,
+            "connect a node first — checking a tx key asks the chain",
+        );
+        return;
+    };
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        let result =
+            wallet::check_tx_key(&daemon, &daemon_url, &txid, &tx_key, &address, network).await;
+        let mut sh = shared.lock().unwrap();
+        match result {
+            Ok(check) => {
+                let when = match check.height {
+                    Some(h) if check.confirmations == 1 => {
+                        format!("block {h}, 1 confirmation")
+                    }
+                    Some(h) => format!("block {h}, {} confirmations", check.confirmations),
+                    None => "still in the mempool".to_string(),
+                };
+                sh.say(
+                    Severity::Ok,
+                    format!(
+                        "proof: {} XMR to that address · {when}",
+                        wallet::format_xmr_short(check.amount)
+                    ),
+                );
+            }
+            Err(e) => sh.say(Severity::Err, format!("proof: {e}")),
+        }
+    });
 }
 
 /// `c` copies whatever the current surface is actually showing: the tx
@@ -1514,7 +1725,9 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
         Pane::Receive => copy_key(ctx, app),
         // Enter on the pair or on receive-to opens the list for that
         // field: the form is a set of choices, and only the amount is
-        // typed. Anywhere else Enter still quotes, then creates.
+        // typed. Anywhere else Enter still quotes, then creates — and the
+        // amount is the form's last line, so the Enter that fetches the
+        // quote is also where a Tab walk ends.
         Pane::Swap if app.asset_picker.is_none() && app.payout_picker.is_none() => {
             match app.focus {
                 Some(tui::Focus::SwFrom) => {
@@ -1542,6 +1755,9 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
         },
         Pane::Node => {
             node_enter(ctx, app);
+        }
+        Pane::Local => {
+            local_enter(ctx, app);
         }
         // Enter picks the highlighted coin, the same action `s` takes:
         // the two keys a list normally answers to should agree.
@@ -1581,25 +1797,71 @@ fn debug_line(app: &mut App) {
     app.prompt.clear();
 }
 
-/// Which URL Enter connects to. The highlighted pick wins unless the
-/// custom field is focused with text in it — otherwise a non-empty
-/// default would shadow every list selection (and every pick would dial
-/// localhost while looking like seth).
-fn pick_node_url(app: &App) -> Option<String> {
+/// The menu index as the word `/network` takes.
+fn net_name(idx: usize) -> &'static str {
+    ["mainnet", "stagenet", "testnet"][idx.min(2)]
+}
+
+/// Which network and URL Enter connects to. The highlighted pick wins
+/// unless the custom field is focused with text in it — otherwise a
+/// non-empty default would shadow every list selection (and every pick
+/// would dial localhost while looking like seth).
+///
+/// The list spans every network, so a pick carries its own network: a
+/// stagenet host is not a mainnet node, and dialling it as one would only
+/// earn a refusal.
+fn pick_node(app: &App) -> Option<(usize, String)> {
     if app.focus == Some(tui::Focus::NodeUrl) && !app.node_url.trim().is_empty() {
-        return Some(app.node_url.trim().to_string());
+        return Some((app.network_idx, app.node_url.trim().to_string()));
     }
-    let list = nodes::for_network_idx(app.network_idx);
-    let i = app.node_sel.min(list.len().saturating_sub(1));
-    list.get(i).map(|r| r.url())
+    let rows = app.node_rows();
+    if let Some((net, r)) = rows.get(app.node_sel) {
+        return Some((*net, r.url()));
+    }
+    // The local node is the row after every curated remote on this
+    // network; a filter for another one leaves the row out entirely.
+    app.local_row_shown()
+        .then(|| (app.network_idx, "local".to_string()))
 }
 
 fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
-    let url = pick_node_url(app);
-    let Some(url) = url else {
+    let picked = pick_node(app);
+    let Some((net, url)) = picked else {
         app.note(Severity::Err, "no node selected");
         return false;
     };
+    // `local` is a keyword, not a URL: it starts this binary's own node.
+    if url == "local" {
+        if !app.unlocked {
+            app.note(
+                Severity::Err,
+                "open a wallet first — the node needs its network",
+            );
+            return false;
+        }
+        app.lock_pane = None;
+        app.focus = None;
+        launch_local(ctx, app.network_name().to_string(), true);
+        return false;
+    }
+    // A row from another network is a switch as well as a connect. The
+    // wallet keys are per network, so an open wallet stays where it is
+    // and the pick says why instead of quietly dialling the wrong chain.
+    if net != app.network_idx {
+        if app.unlocked {
+            app.note(
+                Severity::Err,
+                format!(
+                    "on {} — lock the wallet to switch to {}",
+                    app.network_name(),
+                    net_name(net)
+                ),
+            );
+            return false;
+        }
+        app.network_idx = net;
+        app.note(Severity::Info, format!("network: {}", net_name(net)));
+    }
     app.u_daemon = url.clone();
     app.node_url = url.clone();
     if !app.unlocked {
@@ -1608,6 +1870,22 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
     }
     connect_daemon(ctx, app, url);
     false
+}
+
+/// Enter on `/local`: start the child, or dial it once it is already up.
+/// The one thing it must not do is start a second process, so a running
+/// child is a connect — which is what `launch_local` already does.
+fn local_enter(ctx: &Ctx, app: &mut App) {
+    app.focus = None;
+    let url = local::default_rpc_url(app.network_name());
+    let connected = app.local_running
+        && app.daemon.url == url
+        && app.daemon.status != daemon::ConnStatus::Failed;
+    if connected {
+        toast(ctx, "already on the local node");
+        return;
+    }
+    launch_local(ctx, app.network_name().to_string(), true);
 }
 
 /// `r` in the Node pane: ask every listed node for its height and keep the
@@ -1621,11 +1899,11 @@ fn nodes_test(ctx: &Ctx, app: &App) {
         toast_err(ctx, "a node test is already running");
         return;
     }
-    let urls: Vec<String> = nodes::for_network_idx(app.network_idx)
-        .iter()
-        .map(|r| r.url())
-        .collect();
+    // Every row on screen is tested: a filter that hides a network means
+    // those probes would be paid for and never seen.
+    let urls: Vec<String> = app.node_rows().iter().map(|(_, r)| r.url()).collect();
     let total = urls.len();
+    let asked: Vec<String> = urls.clone();
     let shared = ctx.shared.clone();
     {
         let mut sh = shared.lock().unwrap();
@@ -1648,7 +1926,10 @@ fn nodes_test(ctx: &Ctx, app: &App) {
         let up = results.iter().filter(|h| h.error.is_empty()).count();
         let mut sh = shared.lock().unwrap();
         sh.node_testing = false;
-        sh.node_health = results;
+        // Only the rows just measured are replaced: changing the filter
+        // must not throw away the answers for the networks it hid.
+        sh.node_health.retain(|h| !asked.contains(&h.url));
+        sh.node_health.extend(results);
         sh.say(
             if up == 0 { Severity::Err } else { Severity::Ok },
             format!("{up} of {total} nodes answered — enter connects"),
@@ -1744,6 +2025,15 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             });
         }
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
+        cmd::Parsed::Check {
+            txid,
+            tx_key,
+            address,
+        } => check_tx_proof(ctx, app, txid, tx_key, address),
+        cmd::Parsed::CheckUsage => toast_err(
+            ctx,
+            "usage: /check <txid> <tx key> <address> — p in a send copies all three",
+        ),
         // A tip is a public address, so it needs no keys: the card opens
         // on the lock screen too, where a new user is most likely to look
         // for it.
@@ -1760,13 +2050,9 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         // A display toggle, so it works before a wallet is open as well.
         cmd::Parsed::Stealth { arg } => stealth_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
-            #[cfg(feature = "local-node")]
+            // The network comes from the wallet, so there is nothing to
+            // start before one is open.
             Some("local") => app.note(Severity::Err, "open a wallet first — then 5 Node → local"),
-            #[cfg(not(feature = "local-node"))]
-            Some("local") => app.note(
-                Severity::Err,
-                "embedded node needs `--features local-node` build",
-            ),
             Some(a) => {
                 let url = nodes::resolve(app.network_idx, a);
                 app.u_daemon = url.clone();
@@ -1779,6 +2065,9 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         // Settings are preferences, not wallet state: the welcome screen is
         // exactly where someone decides what the app should quote.
         cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
+        // A route is not wallet state: choosing Tor before opening a file
+        // is the normal order when the node is a `.onion`.
+        cmd::Parsed::Tor { arg } => set_tor(ctx, app, arg.as_deref()),
         cmd::Parsed::Quit => return true,
         _ => app.note(Severity::Err, "that needs an open wallet"),
     }
@@ -1828,34 +2117,159 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             }
             Err(_) => toast_err(ctx, "usage: /set lock <seconds, 0 = off>"),
         },
-        // Applies to the next dial: an open connection is not moved under
-        // the user, and a `.onion` URL that was refused a moment ago works
-        // on the next `/connect`.
-        "tor" => match tor::Mode::parse(value) {
-            Some(m) => match tor::set_mode(m) {
-                Ok(()) => {
-                    app.tor = m;
-                    toast(
-                        ctx,
-                        match m {
-                            tor::Mode::Off => "tor off — onion daemons refused".to_string(),
-                            tor::Mode::On => format!(
-                                "tor via {} — onion daemons through it, clearnet direct",
-                                tor::socks_addr()
-                            ),
-                            tor::Mode::Only => format!(
-                                "tor only via {} — clearnet daemons refused",
-                                tor::socks_addr()
-                            ),
-                        },
-                    );
-                }
-                Err(e) => toast_err(ctx, &e),
-            },
-            None => toast_err(ctx, "usage: /set tor on|off|only"),
-        },
+        "tor" => set_tor(ctx, app, Some(value)),
         _ => toast_err(ctx, "usage: /set theme|fiat|lock|sound|tor <value>"),
     }
+}
+
+/// `/tor [on|off|only]`, also spelled `/set tor <value>`.
+///
+/// The setting applies to the next dial: an open connection is not moved
+/// under the user, and a `.onion` URL refused a moment ago works on the
+/// next `/connect`.
+///
+/// A bare `/tor` reports rather than switching. The mode alone is a claim
+/// about the machine, so the report also probes the SOCKS port: `/set tor
+/// on` on a box with no Tor used to look successful, and the next daemon
+/// dial or swap was where that turned out not to be true.
+///
+/// Turning Tor on starts a proxy when none is answering — the mode is
+/// useless without one, and the app that just asked for Tor is the right
+/// place to supply it. See [`tor::start_local`] for what it tries.
+fn set_tor(ctx: &Ctx, app: &mut App, value: Option<&str>) {
+    let socks = tor::socks_addr();
+    let Some(value) = value else {
+        let mode = match app.tor {
+            tor::Mode::Off => "tor off — daemons dial direct".to_string(),
+            tor::Mode::On => {
+                format!("tor on via {socks} — onion daemons through it, clearnet direct")
+            }
+            tor::Mode::Only => format!("tor only via {socks} — clearnet daemons refused"),
+        };
+        toast(ctx, format!("{mode} — /tor on|off|only"));
+        if app.tor != tor::Mode::Off {
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let started = Instant::now();
+                let (level, msg) = match tor::reachable().await {
+                    Ok(()) => (
+                        Severity::Ok,
+                        format!(
+                            "tor socks {socks}: accepting connections ({} ms)",
+                            started.elapsed().as_millis()
+                        ),
+                    ),
+                    // The report is also where a missing proxy is fixed.
+                    Err(_) => {
+                        shared.lock().unwrap().tor_state.starting = true;
+                        let start = tor::start_local().await;
+                        shared.lock().unwrap().tor_state.starting = false;
+                        match start {
+                            Ok(msg) => (Severity::Ok, msg),
+                            Err(e) => (Severity::Err, e),
+                        }
+                    }
+                };
+                shared.lock().unwrap().say(level, msg);
+            });
+        }
+        return;
+    };
+    match tor::Mode::parse(value) {
+        Some(m) => match tor::set_mode(m) {
+            Ok(()) => {
+                app.tor = m;
+                toast(
+                    ctx,
+                    match m {
+                        tor::Mode::Off => "tor off — onion daemons refused".to_string(),
+                        tor::Mode::On => {
+                            format!("tor via {socks} — onion daemons through it, clearnet direct")
+                        }
+                        tor::Mode::Only => {
+                            format!("tor only via {socks} — clearnet daemons refused")
+                        }
+                    },
+                );
+                if m == tor::Mode::Off {
+                    // Only a proxy this app spawned is recorded, so a
+                    // system Tor or one the user runs stays up.
+                    let shared = ctx.shared.clone();
+                    ctx.rt.spawn(async move {
+                        let (level, msg) = match tor::stop_local().await {
+                            Ok(Some(pid)) => (
+                                Severity::Info,
+                                format!("stopped tor (pid {pid}) — this app started it"),
+                            ),
+                            Ok(None) => (
+                                Severity::Info,
+                                format!("tor left running — this app did not start the proxy at {socks}"),
+                            ),
+                            Err(e) => (Severity::Err, e),
+                        };
+                        shared.lock().unwrap().say(level, msg);
+                    });
+                } else {
+                    // The saved mode is only half the switch: a proxy has to
+                    // be there for it to mean anything.
+                    start_tor(ctx, false);
+                }
+            }
+            Err(e) => toast_err(ctx, &e),
+        },
+        None => toast_err(ctx, "usage: /tor on|off|only"),
+    }
+}
+
+/// Bring a local Tor up off the event loop and report how it went.
+///
+/// `quiet_if_up` is the launch case: a proxy that already answers — the
+/// system service, Tor Browser, another terminal — is the expected state,
+/// so it needs no notice. From `/tor on` the answer is worth saying either
+/// way, because it is the reply to the command. [`tor::start_local`] is
+/// what actually tries, and a proxy that already answers is left alone.
+fn start_tor(ctx: &Ctx, quiet_if_up: bool) {
+    ctx.shared.lock().unwrap().tor_state.starting = true;
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        if quiet_if_up && tor::reachable().await.is_ok() {
+            shared.lock().unwrap().tor_state.starting = false;
+            return;
+        }
+        let (level, msg) = match tor::start_local().await {
+            Ok(msg) => (Severity::Ok, msg),
+            Err(e) => (Severity::Err, e),
+        };
+        let mut sh = shared.lock().unwrap();
+        sh.tor_state.starting = false;
+        sh.say(level, msg);
+    });
+}
+
+/// Keep the Node pane's Tor line current.
+///
+/// The state is measured off the event loop: a draw only reads it, and a
+/// SOCKS probe per frame would be a connect every 100ms for a line that
+/// changes every few seconds.
+fn spawn_tor_poll(ctx: &Ctx) {
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        loop {
+            let mode = tor::mode();
+            let (up, bootstrap) = if mode == tor::Mode::Off {
+                (None, None)
+            } else {
+                let up = tor::reachable().await.is_ok();
+                (Some(up), tor::bootstrap())
+            };
+            {
+                let mut sh = shared.lock().unwrap();
+                sh.tor_state.up = up;
+                sh.tor_state.bootstrap = bootstrap;
+            }
+            tokio::time::sleep(TOR_POLL).await;
+        }
+    });
 }
 
 /// `/fee [level]`: the priority the next quote and send are built at. It
@@ -1927,6 +2341,16 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             "usage: /sweep <address> [below <xmr>] — empties the wallet",
         ),
         cmd::Parsed::Outputs => app.set_pane(Pane::Outputs),
+        cmd::Parsed::Local => app.set_pane(Pane::Local),
+        cmd::Parsed::Check {
+            txid,
+            tx_key,
+            address,
+        } => check_tx_proof(ctx, app, txid, tx_key, address),
+        cmd::Parsed::CheckUsage => toast_err(
+            ctx,
+            "usage: /check <txid> <tx key> <address> — p in a send copies all three",
+        ),
         cmd::Parsed::Donate { amount } => app.open_donate_card(amount.as_deref()),
         cmd::Parsed::Sweep { dest, below } => {
             // The bound is parsed here, where the network is known and a
@@ -1999,19 +2423,14 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Request { amount } => app.open_request_card(amount.as_deref()),
         cmd::Parsed::Swap => {
             app.set_pane(Pane::Swap);
-            // The amount is the only thing that has to be typed, so it is
-            // where the cursor starts; Enter on the pair opens its list.
-            app.focus = Some(tui::Focus::SwAmount);
+            // The pair is what the rest of the pane hangs on, and Enter on
+            // a side opens its list, so the cursor starts there; the
+            // amount is reached by Tab and is where Enter quotes.
+            app.focus = Some(tui::Focus::SwFrom);
             swap_load_assets(ctx, app);
         }
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
-            #[cfg(feature = "local-node")]
-            Some("local") => launch_local(ctx, app.network_name().to_string()),
-            #[cfg(not(feature = "local-node"))]
-            Some("local") => toast_err(
-                ctx,
-                "embedded node needs `--features local-node` (AGPL) build",
-            ),
+            Some("local") => launch_local(ctx, app.network_name().to_string(), true),
             Some(a) => {
                 let url = nodes::resolve(app.network_idx, a);
                 app.node_url = url.clone();
@@ -2028,6 +2447,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Stealth { arg } => stealth_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
+        cmd::Parsed::Tor { arg } => set_tor(ctx, app, arg.as_deref()),
         cmd::Parsed::Sort { key, dir } => {
             let key = match key.as_deref() {
                 Some(k) => match tui::HistSort::from_arg(k) {
@@ -2753,6 +3173,12 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             if !url.is_empty() {
                 connect_daemon(ctx, app, url);
             }
+            // `--local-node` waited for a wallet so the network is known.
+            // Start it now and switch once it has caught up, so a fresh
+            // mainnet node does not replace a working remote connection.
+            if ctx.local_on_open.swap(false, Ordering::SeqCst) {
+                launch_local(ctx, app.network_name().to_string(), false);
+            }
         }
         Err(e) => app.note(Severity::Err, e),
     }
@@ -2969,6 +3395,17 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
     let network = app.network_name().to_lowercase();
     {
         let mut sh = shared.lock().unwrap();
+        // Dialling a different daemon is also a request to stop the local
+        // node: leaving a full chain syncing in the background after the
+        // user moved on is not what "connect" means.
+        if sh.local.as_ref().is_some_and(|node| node.rpc_url != url) {
+            sh.local = None;
+            sh.local_tip = None;
+            sh.local_error = None;
+        }
+        if sh.local_starting && url != local::default_rpc_url(&network) {
+            sh.local_cancel = true;
+        }
         sh.daemon_url = url.clone();
         sh.daemon_net = network.clone();
         sh.daemon_status = daemon::ConnStatus::Connecting;
@@ -4326,6 +4763,57 @@ fn name_address(ctx: &Ctx, app: &mut App, text: &str) {
 fn commit_name(ctx: &Ctx, app: &mut App) {
     if let Some((index, text)) = app.take_name() {
         name_subaddress(ctx, app, index, &text);
+    } else if let Some((key_image, text)) = app.take_output_name() {
+        name_output(ctx, app, key_image, &text);
+    }
+}
+
+/// `r` on `/outputs`: name the highlighted coin in place. The buffer is
+/// the name, so the table row is what is being edited.
+fn rename_output(ctx: &Ctx, app: &mut App) {
+    let Some(row) = app.view.outputs.get(app.out_sel).cloned() else {
+        toast_err(ctx, "no output selected");
+        return;
+    };
+    app.begin_output_name(row.key_image, Some(&row.label));
+}
+
+/// Enter after `r` on `/outputs`: write the name and save, the same way a
+/// freeze is saved. Clearing the text removes the name.
+fn name_output(ctx: &Ctx, app: &mut App, key_image: [u8; 32], text: &str) {
+    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(mut w) = wallet.try_lock() else {
+        toast_err(ctx, "wallet busy scanning — try again");
+        return;
+    };
+    if let Err(e) = w.set_output_label(key_image, text) {
+        toast_err(ctx, e);
+        return;
+    }
+    let name = w.output_label(&key_image).map(str::to_string);
+    let msg = match &name {
+        Some(n) => format!("coin named {n}"),
+        None => "coin name cleared".to_string(),
+    };
+    match save(&w) {
+        Ok(()) => {
+            // The next refresh rebuilds from the wallet; the row is shown
+            // as saved before that, so the name does not blink away.
+            if let Some(row) = app
+                .view
+                .outputs
+                .iter_mut()
+                .find(|o| o.key_image == key_image)
+            {
+                row.label = name.unwrap_or_default();
+            }
+            toast(ctx, msg)
+        }
+        Err(e) => toast_err(ctx, format!("name set, but save failed: {e}")),
     }
 }
 
@@ -4579,8 +5067,8 @@ fn cyphergoat_client() -> swap::CypherGoat {
 }
 
 /// Read the asset catalogue once per run. The list already on screen is
-/// the built-in one, so a failed read costs nothing but the freshest
-/// chains — and the next `/swap` tries again.
+/// the built-in one, so a failed read costs only the freshest chains — but
+/// it is said out loud rather than left to look like a fresh list.
 fn swap_load_assets(ctx: &Ctx, app: &mut App) {
     if app.swap_assets_fetched {
         return;
@@ -4589,8 +5077,15 @@ fn swap_load_assets(ctx: &Ctx, app: &mut App) {
     let shared = ctx.shared.clone();
     let t = cyphergoat_client();
     ctx.rt.spawn(async move {
-        if let Ok(list) = t.assets().await {
-            shared.lock().unwrap().swap_assets = Some(list);
+        match t.assets().await {
+            Ok(list) => shared.lock().unwrap().swap_assets = Some(list),
+            // Trading still works on the built-in list, so this is a note
+            // rather than a failure: say why the newest chains did not
+            // arrive instead of pretending the list is current.
+            Err(e) => shared.lock().unwrap().say(
+                Severity::Info,
+                format!("asset list: {e} — using the built-in list"),
+            ),
         }
     });
 }
@@ -4662,7 +5157,14 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
         sh.swap_msg = "quoting…".to_string();
     }
     ctx.rt.spawn(async move {
-        let msg = match t.quote(&from, &to, &from_net, &to_net, amount).await {
+        // Ask about Tor first: a stopped proxy is the usual reason a quote
+        // never starts, and a local connect says so in milliseconds
+        // instead of a request timeout.
+        let quoted = async {
+            t.preflight().await?;
+            t.quote(&from, &to, &from_net, &to_net, amount).await
+        };
+        let msg = match quoted.await {
             Ok(rate) => {
                 let mut sh = shared.lock().unwrap();
                 sh.swap_rate = Some(rate);
@@ -4718,8 +5220,12 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     let shared = ctx.shared.clone();
     shared.lock().unwrap().swap_msg = "creating swap…".to_string();
     ctx.rt.spawn(async move {
-        let msg = match t
-            .create(
+        // A swap is not repeated (it is not idempotent), so the proxy is
+        // checked rather than retried: a stopped Tor fails here in
+        // milliseconds with its own name.
+        let created = async {
+            t.preflight().await?;
+            t.create(
                 &rate.trade_id,
                 &from,
                 &to,
@@ -4730,7 +5236,8 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
                 &provider,
             )
             .await
-        {
+        };
+        let msg = match created.await {
             Ok(trade) => {
                 let mut sh = shared.lock().unwrap();
                 sh.swap_trade = Some(trade);
@@ -4758,7 +5265,11 @@ fn swap_refresh(ctx: &Ctx) {
         (swap::CypherGoat::new(swap::api_key()), id)
     };
     ctx.rt.spawn(async move {
-        match t.status(&id).await {
+        let read = async {
+            t.preflight().await?;
+            t.status(&id).await
+        };
+        match read.await {
             Ok(trade) => {
                 let mut sh = shared.lock().unwrap();
                 sh.swap_trade = Some(trade);
@@ -4771,50 +5282,254 @@ fn swap_refresh(ctx: &Ctx) {
     });
 }
 
-// --- local node (phase 3) -------------------------------------------------
+// --- local node ----------------------------------------------------------
 
-#[cfg(feature = "local-node")]
-fn launch_local(ctx: &Ctx, network: String) {
-    // Cuprate's launch future is not Send (preview wart), so it runs on a
-    // dedicated OS thread driving block_on instead of a tokio task.
-    let handle = ctx.rt.handle().clone();
+/// Start (or reuse) the local Cuprate node.
+///
+/// `connect_now` dials its RPC as soon as it answers. Otherwise the wallet
+/// stays on whatever node it is using and [`local_catch_up`] switches once
+/// the local tip matches: a fresh mainnet node is syncing for days, and it
+/// must not replace a working connection before it can serve blocks.
+fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
     let shared = ctx.shared.clone();
     let stop = Arc::clone(&ctx.stop);
+    // A second start while the child is alive is a reconnect, not another
+    // process: its RPC port can only be bound once.
+    let (existing, starting) = {
+        let sh = shared.lock().unwrap();
+        (
+            sh.local.as_ref().map(|node| node.rpc_url.clone()),
+            sh.local_starting,
+        )
+    };
+    if starting {
+        let mut sh = shared.lock().unwrap();
+        if connect_now {
+            sh.local_connect_now = true;
+        }
+        sh.say(Severity::Info, "local node is still starting…");
+        return;
+    }
+    if let Some(url) = existing {
+        if connect_now {
+            ctx.rt
+                .spawn(connect_daemon_inner(shared, url, network, stop));
+        } else {
+            ctx.rt.spawn(local_catch_up(shared, url, network, stop));
+        }
+        return;
+    }
+    let url = local::default_rpc_url(&network);
     {
         let mut sh = shared.lock().unwrap();
-        sh.daemon_url = local::default_rpc_url(&network);
-        sh.daemon_status = daemon::ConnStatus::Connecting;
         sh.daemon_error.clear();
+        sh.local_starting = true;
+        sh.local_cancel = false;
+        sh.local_connect_now = connect_now;
         sh.say(
             Severity::Info,
-            format!("launching embedded cuprate ({network}, ~200GB mainnet)…"),
+            format!("starting local cuprate ({network}, ~200GB mainnet)…"),
         );
+        if connect_now {
+            sh.daemon_url = url.clone();
+            sh.daemon_status = daemon::ConnStatus::Connecting;
+        }
     }
-    std::thread::spawn(move || {
-        handle.block_on(async {
-            match local::launch(&network).await {
-                Ok(node) => {
-                    let url = node.rpc_url.clone();
-                    {
-                        let mut sh = shared.lock().unwrap();
-                        sh.local = Some(node);
-                        sh.daemon_url = url.clone();
-                    }
-                    connect_daemon_inner(shared.clone(), url, stop).await;
-                }
-                Err(e) => {
+    ctx.rt.spawn(async move {
+        match local::launch(&network).await {
+            Ok(node) => {
+                let url = node.rpc_url.clone();
+                let (cancelled, immediate) = {
                     let mut sh = shared.lock().unwrap();
-                    sh.daemon_status = daemon::ConnStatus::Failed;
-                    sh.daemon_error = short_error(&e.to_string());
-                    sh.say(Severity::Err, format!("local launch: {e}"));
+                    sh.local_starting = false;
+                    let immediate = sh.local_connect_now;
+                    sh.local_connect_now = false;
+                    if sh.local_cancel {
+                        (true, immediate)
+                    } else {
+                        // A new child starts with no height and no error of
+                        // its own: whatever the last one said is not about
+                        // this process.
+                        sh.local_tip = None;
+                        sh.local_error = None;
+                        sh.local = Some(node);
+                        (false, immediate)
+                    }
+                };
+                if cancelled {
+                    let mut sh = shared.lock().unwrap();
+                    sh.local_cancel = false;
+                    sh.say(
+                        Severity::Info,
+                        "local node stopped — another node was chosen",
+                    );
+                    return;
+                }
+                // The pane's local row reports the child's own height on
+                // its own clock; the wallet's tip cannot stand in for it
+                // while the wallet is still on a remote.
+                tokio::spawn(local_tip_poll(shared.clone(), url.clone(), stop.clone()));
+                if immediate {
+                    connect_daemon_inner(shared, url, network, stop).await;
+                } else {
+                    local_catch_up(shared, url, network, stop).await;
                 }
             }
-        });
+            Err(e) => {
+                let short = short_error(&e);
+                let mut sh = shared.lock().unwrap();
+                sh.local_starting = false;
+                if connect_now {
+                    sh.daemon_status = daemon::ConnStatus::Failed;
+                    sh.daemon_error = short.clone();
+                }
+                sh.say(Severity::Err, format!("local node: {short}"));
+            }
+        }
     });
 }
 
-#[cfg(feature = "local-node")]
-async fn connect_daemon_inner(shared: Arc<Mutex<Shared>>, url: String, stop: Arc<Stop>) {
+/// Re-read the local child's height on its own clock, for the Node pane.
+///
+/// `daemon.height` is the tip of whichever node the wallet has dialled,
+/// and a node that was started to catch up is deliberately not that node
+/// until it has. Without this the pane could say a child is running but
+/// nothing about how far its sync has got. A failed read clears the
+/// number instead of leaving a height no answering node stands behind,
+/// and the loop ends once the child it was measuring is gone.
+async fn local_tip_poll(shared: Arc<Mutex<Shared>>, url: String, stop: Arc<Stop>) {
+    loop {
+        let running = {
+            let sh = shared.lock().unwrap();
+            !stop.requested() && sh.local.as_ref().is_some_and(|node| node.rpc_url == url)
+        };
+        if !running {
+            break;
+        }
+        let read = tokio::time::timeout(TIP_WAIT, async {
+            let daemon = SimpleRequestTransport::new(url.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            use monero_wallet::interface::ProvidesBlockchainMeta as _;
+            daemon
+                .latest_block_number()
+                .await
+                .map(|tip| tip as u64)
+                .map_err(|e| e.to_string())
+        })
+        .await;
+        {
+            let mut sh = shared.lock().unwrap();
+            if sh.local.as_ref().is_some_and(|node| node.rpc_url == url) {
+                match read {
+                    Ok(Ok(tip)) => {
+                        sh.local_tip = Some(tip);
+                        sh.local_error = None;
+                    }
+                    Ok(Err(e)) => {
+                        sh.local_tip = None;
+                        sh.local_error = Some(short_error(&e));
+                    }
+                    Err(_) => {
+                        sh.local_tip = None;
+                        sh.local_error = Some(format!("no answer in {}s", TIP_WAIT.as_secs()));
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(LOCAL_TIP_POLL) => {}
+            _ = stop.wait() => break,
+        }
+    }
+    // Leave no height behind for a child that is no longer running, unless
+    // a newer one has already taken the field.
+    let mut sh = shared.lock().unwrap();
+    if !sh.local.as_ref().is_some_and(|node| node.rpc_url != url) {
+        sh.local_tip = None;
+        sh.local_error = None;
+    }
+}
+
+/// Keep the current daemon while the local node syncs, and switch when its
+/// tip reaches the one the wallet is already using. A cancelled switch, a
+/// stopped child or a manual `/connect` ends the loop instead of fighting it.
+async fn local_catch_up(shared: Arc<Mutex<Shared>>, url: String, network: String, stop: Arc<Stop>) {
+    let mut failures = 0u32;
+    loop {
+        if stop.requested() {
+            return;
+        }
+        let (running, remote_tip, connected) = {
+            let sh = shared.lock().unwrap();
+            (
+                sh.local.as_ref().is_some_and(|node| node.rpc_url == url),
+                sh.tip,
+                sh.daemon_url == url && sh.daemon_status != daemon::ConnStatus::Failed,
+            )
+        };
+        // The child was stopped or replaced, or the user already dialled it.
+        if !running || connected {
+            return;
+        }
+        let height = match SimpleRequestTransport::new(url.clone()).await {
+            Ok(daemon) => {
+                use monero_wallet::interface::ProvidesBlockchainMeta;
+                match daemon.latest_block_number().await {
+                    Ok(tip) => Some(tip as u64),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        };
+        match height {
+            Some(local_tip) => {
+                failures = 0;
+                if local_tip >= remote_tip {
+                    {
+                        let mut sh = shared.lock().unwrap();
+                        sh.say(Severity::Ok, "local node caught up — switching to it");
+                    }
+                    connect_daemon_inner(shared, url, network, stop).await;
+                    return;
+                }
+                let mut sh = shared.lock().unwrap();
+                sh.say(
+                    Severity::Info,
+                    format!("local node syncing {local_tip}/{remote_tip}…"),
+                );
+            }
+            None => {
+                failures += 1;
+                if failures >= 3 {
+                    let mut sh = shared.lock().unwrap();
+                    sh.say(
+                        Severity::Err,
+                        "local node stopped answering — it may have died",
+                    );
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+
+async fn connect_daemon_inner(
+    shared: Arc<Mutex<Shared>>,
+    url: String,
+    network: String,
+    stop: Arc<Stop>,
+) {
+    {
+        let mut sh = shared.lock().unwrap();
+        // This is the connection the rest of the app measures against;
+        // catch-up switches here too, not just in `connect_daemon`.
+        sh.daemon_url = url.clone();
+        sh.daemon_net = network.to_lowercase();
+        sh.daemon_status = daemon::ConnStatus::Connecting;
+        sh.daemon_error.clear();
+    }
     let dial = match tor::dial(&url).await {
         Ok(dial) => dial,
         Err(e) => {
@@ -4860,10 +5575,6 @@ async fn connect_daemon_inner(shared: Arc<Mutex<Shared>>, url: String, stop: Arc
         }
     }
 }
-
-#[cfg(not(feature = "local-node"))]
-#[allow(dead_code)]
-fn launch_local(_ctx: &Ctx, _network: String) {}
 
 // --- receive copy ---------------------------------------------------------
 

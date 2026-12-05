@@ -193,15 +193,7 @@ async fn dial_with(url: &str, mode: Mode, proxy: &str) -> Result<String, String>
     // A stopped proxy is the common failure, and it would otherwise show
     // up later as a closed connection with no hint that Tor is the
     // missing piece. The probe is a plain local TCP connect.
-    match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(proxy)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => return Err(format!("tor socks {proxy}: {e} (is tor running?)")),
-        Err(_) => {
-            return Err(format!(
-                "tor socks {proxy}: not answering (is tor running?)"
-            ))
-        }
-    }
+    probe(proxy, Duration::from_secs(5)).await?;
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| format!("tor bridge: {e}"))?;
@@ -221,6 +213,356 @@ async fn dial_with(url: &str, mode: Mode, proxy: &str) -> Result<String, String>
     let proxy = proxy.to_string();
     tokio::spawn(serve(listener, key, proxy));
     Ok(base)
+}
+
+/// The configured proxy, when there is one, is accepting connections.
+///
+/// A request routed through a stopped Tor fails as a generic connection
+/// error once the client gives up; a plain local connect names the process
+/// that is missing and costs milliseconds. Callers use this before a
+/// request they cannot cheaply repeat (a swap, not a price poll).
+pub async fn reachable() -> Result<(), String> {
+    reachable_with(mode(), &socks_addr()).await
+}
+
+/// The gate itself, with the mode and endpoint passed in so it can be
+/// tested without a `~/.xmrtui/tor` (the same reason `dial_with` exists).
+async fn reachable_with(mode: Mode, proxy: &str) -> Result<(), String> {
+    match mode {
+        Mode::Off => Ok(()),
+        _ => probe(proxy, Duration::from_secs(3)).await,
+    }
+}
+
+/// Bring a local Tor up for a mode that needs one.
+///
+/// Switching Tor on is only useful with a proxy to talk to, so starting
+/// one belongs to the switch rather than to a separate manual step. The
+/// order is the one a desktop would try: the system service first (it may
+/// already be enabled, and polkit may allow the start), then the `tor`
+/// binary in a private data directory under the user's home when no
+/// service is installed. A proxy that already answers is left alone,
+/// whatever started it, and an endpoint that is not on this machine is
+/// never second-guessed.
+///
+/// The spawned Tor runs in its own session, so closing the terminal that
+/// started it does not take the proxy — and every dial through it — down.
+pub async fn start_local() -> Result<String, String> {
+    let socks = socks_addr();
+    // Two switches in a row must not race two Tor processes onto one port.
+    let _serial = start_lock().lock().await;
+    if reachable().await.is_ok() {
+        return Ok(format!("tor socks {socks} is already up"));
+    }
+    let mut why: Vec<String> = Vec::new();
+    for args in [&["--user", "start", "tor"][..], &["start", "tor"][..]] {
+        match service("systemctl", args).await {
+            Ok(()) => {
+                if reachable().await.is_ok() {
+                    return Ok(format!("started the tor service — socks {socks} is up"));
+                }
+                why.push(format!(
+                    "systemctl {} started, but nothing answered",
+                    args.join(" ")
+                ));
+            }
+            Err(e) => why.push(e),
+        }
+    }
+    let Some(port) = local_port(&socks) else {
+        return Err(format!(
+            "tor socks {socks} is not on this machine — start tor there"
+        ));
+    };
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("tor data dir {}: {e}", dir.display()))?;
+    let log = log_path();
+    if let Some(parent) = log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file =
+        std::fs::File::create(&log).map_err(|e| format!("tor log {}: {e}", log.display()))?;
+    let copy = file
+        .try_clone()
+        .map_err(|e| format!("tor log {}: {e}", log.display()))?;
+    // The system torrc belongs to the system service: it may ask Tor to
+    // drop to another user (only root can) and it points at the system
+    // data directory. An unprivileged Tor reads an empty config of its
+    // own instead, next to the state it is about to create.
+    let torrc = dir.join("torrc");
+    if !torrc.exists() {
+        std::fs::write(&torrc, "").map_err(|e| format!("tor config {}: {e}", torrc.display()))?;
+    }
+    let mut cmd = std::process::Command::new("tor");
+    cmd.arg("-f").arg(&torrc);
+    cmd.arg("--SocksPort")
+        .arg(port.to_string())
+        .arg("--DataDirectory")
+        .arg(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(file))
+        .stderr(std::process::Stdio::from(copy));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and touches no state the
+        // parent relies on; it only detaches the child into a new session.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let mut child = tokio::process::Command::from(cmd).spawn().map_err(|e| {
+        if why.is_empty() {
+            format!("could not start tor ({e}) — start it yourself")
+        } else {
+            format!(
+                "could not start tor ({e}; {}) — start it yourself",
+                why.join("; ")
+            )
+        }
+    })?;
+    let pid = child.id().unwrap_or_default();
+    // Remembered so `/tor off` can end this proxy and only this one.
+    remember_pid(pid);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if reachable().await.is_ok() {
+            return Ok(format!(
+                "started tor (pid {pid}) — socks {socks} is up; dials may need a few seconds to bootstrap"
+            ));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            forget_pid();
+            return Err(format!("tor exited ({status}) — see {}", log.display()));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "tor started, but socks {socks} did not answer — see {}",
+                log.display()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn start_lock() -> &'static tokio::sync::Mutex<()> {
+    static START: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    START.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Run a starter command to completion and keep its first error line, so a
+/// refused `systemctl` can be reported without the whole invocation.
+async fn service(program: &str, args: &[&str]) -> Result<(), String> {
+    let out = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("{program} {}: {e}", args.join(" ")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("failed");
+    Err(format!("{program} {}: {line}", args.join(" ")))
+}
+
+/// The port to start a local Tor on, when the SOCKS endpoint is loopback.
+fn local_port(addr: &str) -> Option<u16> {
+    let (host, port) = addr.rsplit_once(':')?;
+    if !is_loopback(host) {
+        return None;
+    }
+    port.parse().ok()
+}
+
+/// Where a Tor this app starts keeps its state, next to the other XDG data
+/// so a system Tor's `/var/lib/tor` is never touched.
+fn data_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let base = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{home}/.local/share"));
+    PathBuf::from(base).join("xmrtui").join("tor")
+}
+
+/// How much of the log tail is read for a bootstrap line. Tor writes its
+/// progress every few seconds while starting, so the answer is at the end;
+/// a long-running proxy would otherwise hand back megabytes for one line.
+const LOG_TAIL: u64 = 16 * 1024;
+
+/// One reading of Tor's bootstrap progress.
+///
+/// Tor reports this only to its own log (`Bootstrapped 45%
+/// (loading_descriptors)`), which is enough to tell a proxy that answers
+/// but has no circuits yet from one that is ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bootstrap {
+    pub percent: u8,
+    /// Tor's own name for the step, e.g. `loading_descriptors`. Empty when
+    /// the log line did not carry one.
+    pub phase: String,
+}
+
+impl Bootstrap {
+    pub fn done(&self) -> bool {
+        self.percent >= 100
+    }
+}
+
+/// The latest bootstrap line in the log of the Tor this app started.
+///
+/// A system Tor logs to the journal and a Tor Browser to its own files;
+/// neither is this app's to read out, so they stay at up/down.
+pub fn bootstrap() -> Option<Bootstrap> {
+    log_tail(&log_path())?.lines().rev().find_map(parse_bootstrap)
+}
+
+fn parse_bootstrap(line: &str) -> Option<Bootstrap> {
+    let (_, rest) = line.split_once("Bootstrapped ")?;
+    let (pct, tail) = rest.split_once('%')?;
+    let percent: u8 = pct.trim().parse().ok()?;
+    if percent > 100 {
+        return None;
+    }
+    let phase = tail
+        .trim_start()
+        .strip_prefix('(')
+        .and_then(|t| t.split_once(')'))
+        .map(|(p, _)| p.to_string())
+        .unwrap_or_default();
+    Some(Bootstrap { percent, phase })
+}
+
+fn log_tail(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// End the Tor this app started, and only that one.
+///
+/// The pid is written when the child is spawned, so a proxy a system
+/// service, Tor Browser or another terminal brought up has no record here
+/// and is left running. The pid is checked against our own data directory
+/// before it is signalled: after a reboot the number may belong to
+/// something else entirely, and killing that would be worse than leaving a
+/// stray proxy.
+///
+/// `None` means there was nothing of ours to stop.
+pub async fn stop_local() -> Result<Option<u32>, String> {
+    let Some(pid) = remembered_pid() else {
+        return Ok(None);
+    };
+    if owns(pid) != Some(true) {
+        forget_pid();
+        return Ok(None);
+    }
+    if !terminate(pid) {
+        forget_pid();
+        return Ok(None);
+    }
+    // Tor closes its listeners promptly; waiting for the endpoint to go
+    // means a `/tor on` straight after does not race a dying proxy for
+    // the port. The process may linger as a zombie until reaped, so the
+    // port is the signal that matters.
+    let socks = socks_addr();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if !alive(pid) || probe(&socks, Duration::from_millis(250)).await.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    forget_pid();
+    // `owns` returning `Some(true)` guarantees the pid was positive.
+    Ok(Some(pid as u32))
+}
+
+fn pid_path() -> PathBuf {
+    path().with_file_name("tor.pid")
+}
+
+fn log_path() -> PathBuf {
+    path().with_file_name("tor.log")
+}
+
+fn remembered_pid() -> Option<i32> {
+    std::fs::read_to_string(pid_path()).ok()?.trim().parse().ok()
+}
+
+fn remember_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Some(dir) = pid_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // Best effort: failing here only costs `/tor off` the ability to stop
+    // the proxy, which the user can still do themselves.
+    let _ = std::fs::write(pid_path(), format!("{pid}\n"));
+}
+
+fn forget_pid() {
+    let _ = std::fs::remove_file(pid_path());
+}
+
+/// Whether `pid` is the Tor this app spawns, judged by its command line:
+/// `None` when that cannot be read (the process is gone, or there is no
+/// `/proc` to ask).
+fn owns(pid: i32) -> Option<bool> {
+    if pid <= 0 {
+        return None;
+    }
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let cmd = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+    Some(cmd.contains("tor") && cmd.contains(data_dir().to_string_lossy().as_ref()))
+}
+
+#[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 performs the permission and existence check only.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn alive(_pid: i32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn terminate(pid: i32) -> bool {
+    // SAFETY: SIGTERM has the default action for a process this app owns.
+    unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+}
+
+#[cfg(not(unix))]
+fn terminate(_pid: i32) -> bool {
+    false
+}
+
+/// A plain TCP connect: the cheapest proof the proxy is listening.
+async fn probe(proxy: &str, wait: Duration) -> Result<(), String> {
+    match tokio::time::timeout(wait, TcpStream::connect(proxy)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(format!("tor socks {proxy}: {e} (is tor running?)")),
+        Err(_) => Err(format!(
+            "tor socks {proxy}: not answering (is tor running?)"
+        )),
+    }
 }
 
 fn bridges() -> &'static Mutex<HashMap<String, String>> {
@@ -416,6 +758,47 @@ mod tests {
         assert!(!is_onion("http://abc.onion.example:18081"));
     }
 
+    /// Tor writes its progress as a log line; the pane reads the last one
+    /// so a bootstrapping proxy is not mistaken for a ready one.
+    #[test]
+    fn bootstrap_reads_tors_own_progress_line() {
+        assert_eq!(
+            parse_bootstrap(
+                "Dec 04 12:00:00.000 [notice] Bootstrapped 45% (loading_descriptors): Loading relays"
+            ),
+            Some(Bootstrap {
+                percent: 45,
+                phase: "loading_descriptors".to_string()
+            })
+        );
+        let done = parse_bootstrap("Bootstrapped 100% (done): Done").expect("a reading");
+        assert!(done.done());
+        assert_eq!(parse_bootstrap("Opened Socks listener on 127.0.0.1:9050"), None);
+        assert_eq!(parse_bootstrap("Bootstrapped 150% (nonsense): ?"), None);
+    }
+
+    /// `/tor off` may only end a process this app spawned: a pid that is
+    /// not a tor on our data directory is somebody else's.
+    #[test]
+    fn only_tors_process_is_ours_to_stop() {
+        // The test binary's command line names neither tor nor our dir.
+        assert_eq!(owns(std::process::id() as i32), Some(false));
+        assert_eq!(owns(0), None);
+        assert_eq!(owns(i32::MAX), None);
+    }
+
+    /// Only a proxy on this machine is the app's to start; a SOCKS
+    /// endpoint on another host is that host's business.
+    #[test]
+    fn only_a_loopback_socks_is_started_here() {
+        assert_eq!(local_port("127.0.0.1:9050"), Some(9050));
+        assert_eq!(local_port("localhost:9150"), Some(9150));
+        assert_eq!(local_port("[::1]:9050"), Some(9050));
+        assert_eq!(local_port("10.0.0.5:9050"), None);
+        assert_eq!(local_port("127.0.0.1:http"), None);
+        assert_eq!(local_port("9050"), None);
+    }
+
     #[tokio::test]
     async fn off_refuses_onion_only_refuses_clearnet() {
         let err = dial_with("http://abc.onion:18081", Mode::Off, "127.0.0.1:1")
@@ -441,6 +824,27 @@ mod tests {
                 .unwrap(),
             "http://node.example:18081"
         );
+    }
+
+    /// With Tor off no proxy exists to check, so a swap must not be held
+    /// up looking for one.
+    #[tokio::test]
+    async fn a_swap_needs_no_proxy_when_tor_is_off() {
+        assert!(reachable_with(Mode::Off, "127.0.0.1:1").await.is_ok());
+    }
+
+    /// The preflight a swap runs before its request names the stopped
+    /// proxy, so the user does not wait out the client's timeout for it.
+    #[tokio::test]
+    async fn a_stopped_proxy_is_named_before_a_swap() {
+        // Bind then drop, so the port is almost certainly closed.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let err = reachable_with(Mode::On, &format!("127.0.0.1:{}", addr.port()))
+            .await
+            .expect_err("closed port");
+        assert!(err.contains("(is tor running?)"), "{err}");
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! TUI-side daemon connection state (remote URL or embedded Cuprate).
+//! TUI-side daemon connection state (remote URL or local Cuprate).
 //!
 //! The actual RPC client is `wallet::Daemon` (`MoneroDaemon`), shared with
 //! the background worker in main.rs.
@@ -42,7 +42,7 @@ pub struct DaemonState {
 impl DaemonState {
     pub fn mode_label(&self) -> &str {
         if self.local {
-            "local cuprate (embedded)"
+            "local cuprate"
         } else {
             "remote"
         }

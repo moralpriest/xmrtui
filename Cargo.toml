@@ -11,6 +11,5 @@ default-members = [
     "crates/xmrtui-tui",
 ]
 
-# Note: `--features local-node` is no longer a root-level flag. A virtual
-# manifest has no features of its own, so name the package:
-#   cargo build -p xmrtui-tui --features local-node
+# The local Cuprate node is runtime opt-in, not a feature:
+#   cargo run -p xmrtui-tui -- --local-node

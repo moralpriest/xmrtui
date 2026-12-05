@@ -127,6 +127,47 @@ pub fn for_network_idx(idx: usize) -> &'static [Remote] {
     }
 }
 
+/// A short column tag for a network. The list is grouped by network and
+/// the pane has one screen for all of them, so the tag has to fit beside
+/// a host without taking the room `stormycloud-tor` needs.
+pub fn short_name(idx: usize) -> &'static str {
+    match idx {
+        1 => "stage",
+        2 => "test",
+        _ => "main",
+    }
+}
+
+/// The network's name as the pane's title says it.
+pub fn name(idx: usize) -> &'static str {
+    match idx {
+        1 => "stagenet",
+        2 => "testnet",
+        _ => "mainnet",
+    }
+}
+
+/// Every curated node, paired with the network it belongs to, the open
+/// network's rows first — or one network's rows alone when `only` names
+/// it.
+///
+/// A stagenet host is meaningless on mainnet, but the catalogue is worth
+/// seeing whole: a pick that is not offered on this network should say so
+/// rather than look like it does not exist. Keeping the current list at
+/// the top means the highlight still starts on the node it started on
+/// before the other networks were listed.
+pub fn all(current: usize, only: Option<usize>) -> impl Iterator<Item = (usize, &'static Remote)> {
+    let cur = if current > 2 { 0 } else { current };
+    let nets: Vec<usize> = match only {
+        Some(idx) => vec![if idx > 2 { 0 } else { idx }],
+        None => std::iter::once(cur)
+            .chain((0..3).filter(move |i| *i != cur))
+            .collect(),
+    };
+    nets.into_iter()
+        .flat_map(|idx| for_network_idx(idx).iter().map(move |r| (idx, r)))
+}
+
 /// Resolve `/node` input: operator label, hostname fragment, or URL.
 /// Bare `host[:port]` gets `http://` (default port :18081).
 pub fn resolve(network_idx: usize, s: &str) -> String {
@@ -163,6 +204,45 @@ mod tests {
         assert!(onion.iter().all(|r| r.url().starts_with("http://")));
         assert!(onion.iter().all(|r| r.url().ends_with(".onion:18089")));
         assert!(!for_network_idx(0)[0].onion(), "localhost is clearnet");
+    }
+
+    #[test]
+    fn every_network_is_listed_current_first() {
+        let nets: Vec<usize> = all(1, None).map(|(idx, _)| idx).collect();
+        assert_eq!(nets[0..3], [1, 1, 1], "stagenet rows come first");
+        assert_eq!(nets.len(), STAGENET.len() + MAINNET.len() + TESTNET.len());
+        assert!(all(1, None).any(|(idx, r)| idx == 0 && r.label == "stormycloud-tor"));
+        assert!(all(2, None).any(|(idx, r)| idx == 1 && r.host.contains("38081")));
+        // An out-of-range current network lists mainnet first, like
+        // `for_network_idx` does.
+        assert_eq!(all(9, None).next().map(|(idx, _)| idx), Some(0));
+    }
+
+    #[test]
+    fn a_filter_leaves_one_network_alone() {
+        for idx in 0..3 {
+            let rows: Vec<(usize, &'static Remote)> = all(0, Some(idx)).collect();
+            assert!(rows.iter().all(|(net, _)| *net == idx), "{idx} only");
+            assert_eq!(rows.len(), for_network_idx(idx).len());
+        }
+        // The filter does not depend on which network is open, and an
+        // out-of-range one reads mainnet rather than nothing.
+        assert_eq!(all(0, Some(2)).count(), TESTNET.len());
+        assert_eq!(all(1, Some(9)).next().map(|(idx, _)| idx), Some(0));
+    }
+
+    #[test]
+    fn short_names_fit_the_column() {
+        assert_eq!(
+            (0..3).map(short_name).collect::<Vec<_>>(),
+            ["main", "stage", "test"]
+        );
+        assert_eq!(short_name(9), "main", "an unknown index reads mainnet");
+        assert_eq!(
+            (0..3).map(name).collect::<Vec<_>>(),
+            ["mainnet", "stagenet", "testnet"]
+        );
+        assert_eq!(name(9), "mainnet");
     }
 
     #[test]

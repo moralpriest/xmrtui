@@ -23,13 +23,13 @@ monero-address = "0.1"
 monero-daemon-rpc = "0.2"
 monero-simple-request-rpc = "0.1"
 curve25519-dalek = "4"
-# Phase 3: in-process Cuprate node. AGPL-3.0 applies when enabled.
-cuprated = { git = "https://github.com/Cuprate/cuprate", tag = "cuprated-0.1.0-preview", package = "cuprated", optional = true }
+# Local Cuprate node, run as a re-exec'd child process. AGPL-3.0 applies
+# to every build that ships this binary.
+cuprated = { git = "https://github.com/Cuprate/cuprate", tag = "cuprated-0.1.0-preview", package = "cuprated" }
 # Seed-offset passphrases need CryptoNight v0, which is only available as
 # Monero's own C. Optional so the default build stays Rust-only.
 cryptonight-rs = { version = "0.2", optional = true }
 
 [features]
 default = []
-local-node = ["dep:cuprated"]
 seed-passphrase = ["dep:cryptonight-rs"]

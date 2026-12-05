@@ -84,7 +84,7 @@ Notes:
 | Custom fee (multiplier / absolute) | partial | yes | **no** | good | P2 |
 | Freeze / thaw outputs | yes | yes | yes (`/outputs`, `f`) | good | — |
 | Pick which outputs fund a send | `unspent_outputs`+manual | yes (coin control) | yes (`/outputs`, `s`) | good | — |
-| Label an output | no | yes | **no** (notes are per tx) | good | P1 |
+| Label an output | no | yes | yes (`/outputs`, `r`) | good | — |
 | Send from a chosen subaddress | yes | no | **no** (aggregate only) | good | P2 |
 | Locked transfer (`unlock` height) | yes | no | **no** | awkward | P2 |
 | Payment ID / integrated address | yes | no | **no** | good | P2 |
@@ -103,6 +103,11 @@ Notes:
   by automatic selection and by sweeps, and `/outputs` lists every
   unspent coin with `f` to freeze/thaw and `s` to pick. Picks are
   session state, freezes are saved.
+- ~~**Output labels**~~ — shipped: append-only section 16 holds
+  `key image -> name`, `r` on `/outputs` edits the highlighted coin in
+  place (empty clears), and the pane has a `name` column. Keyed by key
+  image for the same reason a freeze is: a rescan renumbers the outputs,
+  not the coin. It is decoration only — nothing about spending reads it.
 - **Subaddress labels** (shipped) are one more append-only map
   `(account, minor) -> String`, a `/name <text>` command, and
   `sub_label_named` keeping the index in front of the name
@@ -171,7 +176,7 @@ Notes:
 | Automatic node failover | no | partial | **no** | good | P2 |
 | Tor / SOCKS5 proxy | yes (`set proxy`) | yes | yes (`/set tor`) | good | — |
 | `.onion` nodes | no (needs Tor) | yes | yes (4 mainnet + typed) | good | — |
-| Embedded node | no | no | yes (`local-node`) | good | — |
+| Local node | no | no | yes (`--local-node`, Node pane) | good | — |
 | Multiple networks | yes | yes | yes | good | — |
 | OpenAlias | yes | yes | **no** | good | P1 |
 
@@ -190,7 +195,13 @@ Notes:
   refuses clearnet (loopback exempt), so an outage fails closed. Four
   mainnet onion operators were checked through Tor before being added
   (`stormycloud-tor`, `unredacted-tor`, `monero.one-us`, `monero.one-eu`);
-  the Node pane marks them and shows the mode and SOCKS endpoint.
+  the Node pane marks them and shows the mode, SOCKS endpoint and, for a
+  Tor this app started, its bootstrap percentage. Turning the mode on —
+  or launching with it saved on — also starts a local Tor when the SOCKS
+  port is silent: the system service first, then an unprivileged `tor`
+  under `~/.local/share/xmrtui/tor`; a proxy already listening is left
+  alone. The pid of that spawned `tor` is kept in `~/.xmrtui/tor.pid`, so
+  `/tor off` stops it and only it.
 - ~~**Node health**~~ — shipped: `r` in the Node pane probes every
   curated node concurrently through the same Tor routing a connect uses,
   and a `probe` column holds each answer's latency and height (or the
@@ -201,9 +212,9 @@ Notes:
 
 | Feature | CLI | Cake | xmrtui | TUI fit | Pri |
 | --- | --- | --- | --- | --- | --- |
-| Tx key (`get_tx_key` / `check_tx_key`) | yes | no | **no** | good | P1 |
-| Tx proof (`get_tx_proof` / `check_tx_proof`) | yes | no | **no** | good | P2 |
-| Reserve proof | yes | no | **no** | good | P2 |
+| Tx key (`get_tx_key` / `check_tx_key`) | yes | no | yes (`p`, `/check`) | good | — |
+| Tx proof (`get_tx_proof` / `check_tx_proof`) | yes | no | **won't** (`monero-wallet` has no API) | good | — |
+| Reserve proof | yes | no | **won't** (`monero-wallet` has no API) | good | — |
 | Message sign / verify | yes | no | **no** | good | P2 |
 | Export / import key images | yes | no | **no** | good | P2 |
 | Export / import outputs | yes | no | **no** | awkward | won't |
@@ -213,10 +224,13 @@ Notes:
 | Local cache of ring data (`save_known_rings`) | yes | no | **no** | no | won't |
 
 Notes: tx keys are the one proof feature a normal person needs ("I paid
-you, here is the proof"). Store the tx key with the history entry at
-build time — it cannot be recovered later, so this is also a file-format
-change (append-only section 16, after labels and freezes). `check_tx_key`
-needs only the txid, the key and the address.
+you, here is the proof"). The key is stored with the history entry at
+build time (append-only section 17, after labels, freezes and coin
+names); `p` copies `<txid> <tx key> <address>` and `/check` verifies the
+triple against the chain, decrypting and commitment-checking the outputs
+that belong to the address. Transaction proofs and reserve proofs are a
+documented `won't`: `monero-wallet` exposes no API, and reimplementing
+the cryptosystem for a second proof format is not worth the audit.
 
 ## 6. Swaps and money movement
 
@@ -316,7 +330,10 @@ have to undo earlier file-format decisions.
    closed. Tests use a local SOCKS listener that records destinations.
    Verified against public onion daemons over a real Tor, and four of
    them are now curated mainnet rows; the Node pane shows the mode in
-   force, the SOCKS endpoint and `via tor` on an onion connection.
+   force, the SOCKS endpoint, bootstrap progress and `via tor` on an
+   onion connection. `/tor on` (and a launch with the mode saved) starts a
+   local Tor when none answers; `/tor off` stops a proxy this app started
+   and leaves a system one alone.
 2. ~~**Coin control**~~ — shipped: freeze flags keyed by key image
    (append-only section 15); `/outputs` pane listing amount, height,
    address, frozen and picked; `f` freezes, `s` selects; `draft_send`
@@ -354,12 +371,14 @@ have to undo earlier file-format decisions.
 
 ### M3 — Proofs and auditing (`M`)
 
-1. **Tx key at build time** — append-only section 16; show it in the
+1. **Tx key at build time** — append-only section 17; show it in the
    transaction detail; `p` copies `<txid> <txkey> <address>` for a
-   recipient to check.
+   recipient to check. **Shipped.**
 2. **Check a tx key** — paste the triple, report confirmed/amount.
-3. **Tx proof / reserve proof** — only if `monero-wallet` exposes them;
-   otherwise a documented `won't` rather than a half-proof.
+   **Shipped as `/check`, including local re-derivation of the
+   outputs and the chain commitment check.**
+3. **Tx proof / reserve proof** — `won't`: `monero-wallet` exposes no
+   API, and a second proof cryptosystem is not worth a half-proof.
 4. **Key images export/import** — for watch-only style accounting from a
    second machine.
 
@@ -405,12 +424,12 @@ chart, seed language on create.
 | M0 | paper cuts — all shipped | S–M | — |
 | M1 | Tor, coin control, OpenAlias, node health | M–L | — |
 | M2 | accounts, receive-with-amount, fiat entry | M–L | — |
-| M3 | tx keys, proofs, key images | M | — |
+| M3 | tx keys (shipped) + key images; tx/reserve proofs `won't` | M | — |
 | M4 | MCP read tools, spend caps, swap status | M | — |
 | M5 | long tail, picked by demand | — | — |
 
-Section 14 is taken (subaddress names); the remaining file-format
-decisions are worth making early, because they are append-only
-additions that are painful to retrofit: **section 15 — frozen key
-images**, and **section 16 — tx keys**. Everything else above is UI or
-transport.
+Section 14 is taken (subaddress names). The file-format decisions worth
+making early, because they are append-only additions that are painful
+to retrofit, are all shipped: **section 15 — frozen key images**,
+**section 16 — coin names** and **section 17 — tx keys**. Everything
+else above is UI or transport.

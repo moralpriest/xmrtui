@@ -146,6 +146,9 @@ In order:
 14. subaddress names, `(account, minor)` plus the text, sorted by index
 15. frozen key images, sorted — the coins `/outputs` keeps out of every
     automatic spend
+16. coin names, key image plus the text, sorted by key image
+17. tx keys, transaction hash plus the per-transaction secret key,
+    sorted by hash — only sends this wallet built have one
 
 Notes are keyed by txid rather than row on purpose: a rescan rebuilds the
 history, and a note must follow its payment, not whatever now sits at
@@ -168,7 +171,7 @@ text.
 | `theme` | chosen palette |
 | `contacts` | address book, one `<network>\t<name>\t<address>` row per contact, `0600` |
 | `exports/` | CSV exports |
-| `cuprate/<network>` | embedded node data, `--features local-node` only |
+| `cuprate/` | local Cuprate node data (configuration is in `~/.config/xmrtui/cuprate.toml`) |
 
 ## Creating, restoring, opening
 
@@ -341,7 +344,8 @@ the wallet.
 ### Coin control
 
 `/outputs` lists every unspent output: amount, the block it landed in,
-which address it sits on, and whether it is frozen or picked.
+its name if it has one, which address it sits on, and whether it is
+frozen or picked.
 
 - `f` freezes or thaws the highlighted output. A frozen output is left
   out of automatic sends **and** sweeps until it is thawed. The flag is
@@ -355,6 +359,11 @@ which address it sits on, and whether it is frozen or picked.
 - With nothing picked, sends select automatically as before, skipping
   frozen coins. If every unlocked output is frozen, the quote says so
   and names `f` rather than claiming there are no coins.
+- `r` names the highlighted output, or clears its name with Enter on
+  an empty line; esc leaves the stored name alone. The name is kept
+  against the key image — like a freeze, it follows the coin through a
+  rescan — and is written to the wallet file, so it is there after a
+  restart. It is only a note-to-self: nothing about spending reads it.
 - A freeze survives `/rescan` and a reopen; a pick does not survive a
   restart. Freezing a picked coin unpicks it, because a frozen coin
   cannot fund the send it was picked for.
@@ -508,6 +517,32 @@ funding-hash repair can name the transaction that spent it.
   height is an empty field, not a zero — a pending send has none of the
   three.
 
+### Proofs
+
+A transaction this wallet built keeps its per-transaction secret key,
+keyed by txid in the wallet file. The detail screen shows it, and `p`
+copies what a recipient needs to check the payment: `<txid> <tx key>
+<address>` for a single-recipient send, or the first two for a batch,
+where each recipient's address belongs on its own line. The key is only
+ever the sender's: an incoming payment has none, and a wallet restored
+from seed cannot recover keys for sends it did not build here.
+
+`/check <txid> <tx key> <address>` is the other side. It asks the node
+for the transaction, derives each output's shared secret from the key
+and the address, recognizes the outputs the address can spend, decrypts
+their amounts and checks each one against the chain's Pedersen
+commitment. The answer is the amount that address was paid and its
+confirmation count; a key that does not open any output to that address
+is refused rather than reported as zero. A transaction still in the
+mempool checks as unconfirmed. The address may be a subaddress; a
+paid-to-main-address proof and a paid-to-subaddress proof are different
+checks even when the same wallet owns both.
+
+Transaction proofs (`get_tx_proof`) and reserve proofs are not
+implemented: `monero-wallet` exposes no API for them, and a reimplementation
+would be a second cryptosystem to audit. The tx key is the proof this app
+makes and checks.
+
 ## Price display
 
 `/fiat <code>` (or `/set fiat <code>`) puts `1 XMR ≈ $123.40` in the
@@ -614,7 +649,8 @@ The flow is:
 3. **Fund** — pay the deposit address. For an XMR-funded swap the TUI
    fills the deposit address and amount into the send form, so the money
    still leaves through a normal send review; for any other ticker the
-   address is paid from wherever that coin lives.
+   address is paid from wherever that coin lives, and the trade card
+   shows a QR of it for a phone wallet to scan.
 
 Ticker networks are the chain ids CypherGoat uses: `btc`, `xmr`, `eth`,
 `trx` and the rest of the long tail ride their own ticker, while the two
@@ -647,7 +683,22 @@ stays empty there and the swap refuses to start without one.
 
 After a swap is created the pane tracks it: `enter` refetches the status
 from CypherGoat and the trade line follows it until the exchange is
-done.
+done. The trade card shows the deposit address in full, a `you get` line
+with the quoted payout, and a QR of the deposit — the chain's own URI
+with the amount where the chain has one (`bitcoin:…?amount=`,
+`monero:…?tx_amount=`, `ethereum:…?value=` in wei), and the bare address
+where it does not: a token transfer needs the contract and the token's
+decimals, and a guessed URI sends the wrong thing to the right address.
+`c` copies the deposit address; on a live trade it works even while a
+form field has the cursor (the payout field keeps the letter, because `c`
+is part of an address), and a newly created trade takes the cursor out of
+the form until Tab takes it back.
+
+Fiat figures on the swap pane come from the same XMR quote as the title
+bar, so only the XMR leg is priced — what leaves on an XMR-funded swap,
+the payout (best rate and every provider row) when XMR is bought. A pair
+with no XMR on either side shows no fiat rather than a cross-rate nobody
+quoted; with `/fiat off` or no quote, no `≈` appears anywhere.
 
 ## Daemons and networks
 
@@ -664,6 +715,16 @@ scan and build.
   (`stormycloud-tor`, `unredacted-tor`, `monero.one-us`, `monero.one-eu`)
   and need `/set tor on` or `only`; the Node pane marks them `tor`.
   Any other onion is typed (`/connect <name>.onion:18081`). No i2p.
+  The pane lists every network at once: the open network's rows first,
+  then the others under a `net` tag (`main`, `stage`, `test`). Enter on
+  a row from another network switches to it and dials, because its port
+  and keys belong to that chain; with a wallet open the pick is refused
+  (`lock the wallet to switch`) rather than quietly connecting the wrong
+  network. `n` filters the list to one network at a time (`every
+  network`, `mainnet`, `stagenet`, `testnet`, and round again); the card
+  title says which one is showing, and the `local` row disappears while
+  the filter is on another network than the open one, because that child
+  only runs on the open network.
 - `/connect <label|url|local>` (alias `/node`) picks one, or takes any
   `http://host:port`. Connecting runs `get_info`, which is the latency
   test. A node that answers is remembered in `~/.xmrtui/node` under the
@@ -673,24 +734,37 @@ scan and build.
   a public node behind the person's back.
 - `/network mainnet|stagenet|testnet` switches; the address encoding and
   the node list follow.
-- **Tor**: `/set tor off|on|only` (persisted in `~/.xmrtui/tor`). A
-  `.onion` daemon is reachable with `on` or `only`: the client cannot
+- **Tor**: `/tor off|on|only` (`/set tor ...` still works; persisted in
+  `~/.xmrtui/tor`). A bare `/tor` names the mode and checks that the
+  SOCKS port answers. A `.onion` daemon is reachable with `on` or `only`: the client cannot
   speak SOCKS itself, so a loopback bridge is opened for that daemon's
   `host:port` and every request is tunnelled through the proxy at
   `XMRTUI_TOR_SOCKS` (default `127.0.0.1:9050`). `only` also refuses a
   clearnet daemon, because dialling one directly is the leak Tor was
   turned on to avoid; loopback is exempt since a local node never leaves
   the machine. Quotes and swaps take the same proxy, so `only` does not
-  leak them either. Tor is not embedded: run `tor` (or Tor Browser's
-  `9150`) yourself. A proxy that is not listening is reported as `tor
-  not running` in the Node pane and on the rows it broke, rather than as
-  a `connection refused` that looks like the node's fault. Onion daemons
-  are plain `http`; `https://…onion` is refused.
-  The Node pane always shows the mode in force and the SOCKS endpoint,
-  and an onion connection is labelled `via tor` there and in the balance
-  header.
-- **Node health**: `r` in the Node pane asks every listed node for its
-  height, all at once, and fills a `probe` column with the time it took
+  leak them either. Tor is not embedded, but turning the mode on starts
+  one when nothing answers on the SOCKS port: `systemctl --user start
+  tor`, then `systemctl start tor`, then a private `tor` with its state
+  under `~/.local/share/xmrtui/tor` (empty config, log at
+  `~/.xmrtui/tor.log`). A saved mode does the same at launch, so an onion
+  daemon that worked last session is not dead for the first seconds of
+  this one; a proxy that already answers makes that launch silent. The
+  pid of a proxy this app spawned is written to `~/.xmrtui/tor.pid`, so
+  `/tor off` can end exactly that process (checked against the app's data
+  directory first) while a system Tor or Tor Browser's `9150` — left
+  listening through `XMRTUI_TOR_SOCKS` — is left alone. A proxy that is
+  not listening is reported as `tor not running` in the Node pane and on
+  the rows it broke, rather than as a `connection refused` that looks
+  like the node's fault. Onion daemons are plain `http`;
+  `https://…onion` is refused.
+  The Node pane shows the mode in force, the SOCKS endpoint, and — for a
+  Tor this app started — the bootstrap reading from its log
+  (`bootstrapping 45% (loading_descriptors)`), which is the difference
+  between a proxy that is up and one that has circuits; an onion
+  connection is labelled `via tor` there and in the balance header.
+- **Node health**: `r` in the Node pane asks every listed node — every
+  network's included — for its height, all at once, and fills a `probe` column with the time it took
   and the height it reported (`842ms · 3,817,846`); a refusal or timeout
   is shown in the row instead of a number. An onion row waits longer
   (30s, against 8s for clearnet) because the first dial after Tor starts
@@ -699,10 +773,17 @@ scan and build.
   URL, so switching network leaves stale answers unused rather than
   pairing them with the wrong host. It works while locked too — picking
   a fast node is a reason to open the picker before a wallet exists.
-- **Embedded node**: `--features local-node` links Cuprate in-process and
-  adds a `local` target. That binary is AGPL-3.0 and needs the chain on
-  disk; default builds are remote-only and MIT. Use a sidecar process if
-  you want Cuprate without the licence change.
+- **Local node**: the `local` row runs Cuprate from the same binary. The
+  TUI re-executes itself as the node child; `/connect local` dials it
+  immediately, while `--local-node` starts it at unlock and switches when
+  its tip catches up. `cuprated` is linked in, so every build is AGPL-3.0.
+  `/local` is the pane for it: state, a bar and the child's height against
+  the wallet's tip, how long it has been up, where its chain and log live,
+  and the RPC error when a read gives no height — a row cannot hold that,
+  and a start that never answers has to say why rather than keep saying
+  `starting`. `enter` there starts it (or dials it if it is already up).
+  Use `--local-node` on stagenet first: mainnet is ~200-300 GB, with no
+  pruning or monerod import in the current Cuprate preview.
 
 All daemon I/O runs on the shared Tokio runtime; no await is ever held
 under the wallet lock, so a slow node cannot wedge the UI.
@@ -710,8 +791,9 @@ under the wallet lock, so a slow node cannot wedge the UI.
 ## Terminal UI
 
 Panes: **Balance**, **Send**, **Receive**, **Swap**, **Node**,
-**Outputs**. A pane is opened by its command (`/send`, `/receive`,
-`/swap`, `/connect`, `/outputs`) or by picking it in the palette: `/`
+**Local**, **Outputs**. A pane is opened by its command (`/send`,
+`/receive`, `/swap`, `/connect`, `/local`, `/outputs`) or by picking it
+in the palette: `/`
 opens it, typing filters it, and `esc` returns to the balance. The debug
 console (`/debug`) is another screen, not part of that cycle.
 
@@ -749,12 +831,14 @@ session only: locking clears it, because every line may name an address.
 | `/rename <old> <new>` | rename a wallet file |
 | `/send [amount] [address]` | one payment; `/send +` for several |
 | `/sweep <address> [below <xmr>]` | empty the wallet, or its small outputs |
-| `/outputs` | coins: freeze one, pick the ones a send spends (alias `/coins`) |
+| `/outputs` | coins: name one, freeze one, pick the ones a send spends (alias `/coins`) |
+| `/check <txid> <tx key> <address>` | verify a payment proof against the chain |
 | `/receive [new\|main\|N]` | show or mint an address |
 | `/request [xmr]` | request card: amount + address + QR (`a`; empty clears) |
 | `/swap` | instant exchange |
 | `/donate [xmr]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
 | `/connect [label\|url\|local]` | pick a daemon (alias `/node`) |
+| `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths |
 | `/network [mainnet\|stagenet\|testnet]` | show or switch network |
 | `/theme [name]` | pick or set the palette |
 | `/fee [low\|normal\|elevated\|priority]` | next send's priority |
@@ -884,11 +968,11 @@ cargo test -p xmrtui-tui shot -- --nocapture --ignored   # every screen as text
 
 | Feature | Package | Effect |
 | --- | --- | --- |
-| `local-node` | `xmrtui-core`, `xmrtui-tui`, `xmrtui-mcp` | in-process Cuprate node; makes the binary AGPL-3.0 |
 | `seed-passphrase` | `xmrtui-core`, `xmrtui-tui` | seed offset support; needs a C compiler and AES-NI |
 
-Both are off by default. Default builds are remote-only, Rust-only, and
-MIT.
+`seed-passphrase` is off by default. The Cuprate node is always linked and
+started at runtime (`--local-node`, `/connect local`, or the Node pane), so
+the binary is AGPL-3.0. The default build is otherwise Rust-only.
 
 Tests worth knowing about: a wallet2-compatible mnemonic vector
 (spend/view/address checked against monero-seed's suite), a seed-offset

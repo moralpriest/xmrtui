@@ -30,20 +30,22 @@ use zeroize::{Zeroize, Zeroizing};
 use monero_address::Network;
 use monero_daemon_rpc::MoneroDaemon;
 use monero_oxide::{
-    ringct::RctType,
-    transaction::{Input, Transaction},
+    io::VarInt,
+    primitives::keccak256,
+    ringct::{EncryptedAmount, RctBase, RctType},
+    transaction::{Input, Transaction, TransactionPrefix},
 };
 use monero_simple_request_rpc::SimpleRequestTransport;
 use monero_wallet::{
     address::{MoneroAddress, SubaddressIndex},
-    ed25519::{Point, Scalar},
+    ed25519::{Commitment, Point, Scalar},
     interface::{
-        FeePriority, FeeRate, ProvidesBlockchain, ProvidesTransactions,
+        FeePriority, FeeRate, ProvidesBlockchain, ProvidesBlockchainMeta, ProvidesTransactions,
         ProvidesUnvalidatedBlockchain, ProvidesUnvalidatedFeeRates, ProvidesUnvalidatedOutputs,
         ProvidesUnvalidatedScannableBlocks, ProvidesUnvalidatedTransactions, PublishTransaction,
         ScannableBlock,
     },
-    send::{Change, SignableTransaction},
+    send::{Change, SignableTransaction, TransactionKeys},
     OutputWithDecoys, Scanner, ViewPair, WalletOutput,
 };
 
@@ -991,6 +993,15 @@ pub struct OpenWallet {
     /// renumbers the outputs, while a key image is derived from the
     /// output itself and therefore stable.
     pub frozen: HashSet<[u8; 32]>,
+    /// Names given to individual coins, keyed by key image for the same
+    /// reason freezes are: a rescan renumbers the output list, while the
+    /// coin a name belongs to does not move. A name is a note-to-self
+    /// and never affects what an output is or how it is spent.
+    pub output_labels: HashMap<[u8; 32], String>,
+    /// Per-transaction secret keys, keyed by txid. Only a transaction this
+    /// wallet built has one: it is what turns "I paid you" into a proof
+    /// someone else can check without seeing the wallet.
+    pub tx_keys: HashMap<[u8; 32], [u8; 32]>,
     pub file: PathBuf,
     pub password: Zeroizing<String>,
     /// Exclusive lock on `<file>.lock`, held by [`open_locked`] for as
@@ -1023,6 +1034,8 @@ impl OpenWallet {
             history: vec![],
             labels: HashMap::new(),
             frozen: HashSet::new(),
+            output_labels: HashMap::new(),
+            tx_keys: HashMap::new(),
             file: PathBuf::new(),
             password: Zeroizing::new(String::new()),
             lock: None,
@@ -1128,6 +1141,37 @@ impl OpenWallet {
         } else {
             self.frozen.remove(&key_image)
         }
+    }
+
+    /// The tx key for a transaction this wallet built, hex, for the detail
+    /// screen and the proof line. `None` for incoming payments: only the
+    /// sender knows the key.
+    pub fn tx_key_hex(&self, tx_hash: &[u8; 32]) -> Option<String> {
+        self.tx_keys.get(tx_hash).map(hex::encode)
+    }
+
+    /// The name this wallet has for one coin, if any.
+    pub fn output_label(&self, key_image: &[u8; 32]) -> Option<&str> {
+        self.output_labels.get(key_image).map(String::as_str)
+    }
+
+    /// Name one coin, or clear its name with an empty string. The same
+    /// rules as a subaddress name: the text is painted into a table row,
+    /// so it is trimmed, must fit, and may not contain control characters.
+    pub fn set_output_label(&mut self, key_image: [u8; 32], name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            self.output_labels.remove(&key_image);
+            return Ok(());
+        }
+        if name.chars().any(char::is_control) {
+            return Err("a name cannot contain control characters".to_string());
+        }
+        if name.chars().count() > LABEL_MAX {
+            return Err(format!("a name is at most {LABEL_MAX} characters"));
+        }
+        self.output_labels.insert(key_image, name.to_string());
+        Ok(())
     }
 
     /// What the frozen outputs are worth in total, unspent only.
@@ -3379,6 +3423,212 @@ pub async fn build_and_send(
     send_draft(daemon, wallet, draft, payments).await
 }
 
+/// The per-transaction secret key behind a proof.
+///
+/// monero-wallet derives the key from the outgoing view key and the exact
+/// inputs, so it is not state this wallet forgot to keep: the same key
+/// can be re-derived here and attached to the history row. Index order
+/// does not matter — the key iterator sorts the inputs itself.
+fn proof_key(wallet: &OpenWallet, idxs: &[usize]) -> Option<[u8; 32]> {
+    let view = Zeroizing::new(wallet.keys.view.to_bytes());
+    let inputs = idxs
+        .iter()
+        .map(|&i| {
+            let out = &wallet.outputs[i].output;
+            (out.key(), out.commitment().commit())
+        })
+        .collect();
+    let key = TransactionKeys::new(&view, inputs).next()?;
+    let mut bytes = Vec::with_capacity(32);
+    key.write(&mut bytes).ok()?;
+    bytes.try_into().ok()
+}
+
+/// What a checked tx key proves: the amount paid to one address in one
+/// transaction, and how settled the chain says it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TxKeyCheck {
+    pub amount: u64,
+    /// `None` while the transaction is still in the mempool.
+    pub height: Option<u64>,
+    pub confirmations: u64,
+}
+
+/// Check `<txid> <tx key> <address>` against the chain.
+///
+/// This is the recipient's side of a tx key, without their wallet: the
+/// key and the address together are enough to re-derive each output's
+/// shared secret, recognize the outputs that belong to the address, and
+/// decrypt their amounts. The commitment check means a forged key can
+/// not make an amount up — the chain's commitment has to open to the
+/// same value.
+pub async fn check_tx_key(
+    daemon: &Daemon,
+    daemon_url: &str,
+    txid: &str,
+    tx_key: &str,
+    address: &str,
+    network: Network,
+) -> Result<TxKeyCheck, String> {
+    let mut txid_bytes = [0u8; 32];
+    hex::decode_to_slice(txid.trim(), &mut txid_bytes)
+        .map_err(|_| "the transaction id must be 32 bytes of hex".to_string())?;
+    let mut key_bytes = [0u8; 32];
+    hex::decode_to_slice(tx_key.trim(), &mut key_bytes)
+        .map_err(|_| "the tx key must be 32 bytes of hex".to_string())?;
+    let tx_key = Scalar::read(&mut key_bytes.as_slice())
+        .map_err(|_| "the tx key is not a valid scalar".to_string())?;
+    let address =
+        MoneroAddress::from_str(network, address.trim()).map_err(|e| format!("address: {e}"))?;
+
+    let tx = ProvidesTransactions::transaction(daemon, txid_bytes)
+        .await
+        .map_err(|e| format!("transaction {}: {e}", hex::encode(txid_bytes)))?;
+    let base = match &tx {
+        Transaction::V2 {
+            proofs: Some(proofs),
+            ..
+        } => Some(&proofs.base),
+        _ => None,
+    };
+    let (amount, matched) = check_tx_outputs(tx.prefix(), base, &address, tx_key);
+    if matched == 0 {
+        return Err("the key and address do not match any output in this transaction".to_string());
+    }
+
+    let height = transaction_chain_height(daemon_url, &hex::encode(txid_bytes)).await?;
+    let tip = ProvidesBlockchainMeta::latest_block_number(daemon)
+        .await
+        .map_err(|e| format!("chain height: {e}"))? as u64;
+    let confirmations = height
+        .map(|h| tip.saturating_sub(h).saturating_add(1))
+        .unwrap_or(0);
+    Ok(TxKeyCheck {
+        amount,
+        height,
+        confirmations,
+    })
+}
+
+/// The shared secret for output `o`, the same derivation a scanner does
+/// for every output of a transaction. A guaranteed address prepends the
+/// transaction's input uniqueness, which is why it is passed in.
+fn tx_shared_key(
+    ecdh: &curve25519_dalek::EdwardsPoint,
+    o: usize,
+    uniqueness: Option<[u8; 32]>,
+) -> Scalar {
+    // 8Ra
+    let mut data = Vec::with_capacity(40);
+    data.extend_from_slice(&ecdh.mul_by_cofactor().compress().to_bytes());
+    VarInt::write(&o, &mut data).expect("a Vec never fails to write");
+    // Hs(uniqueness || 8Ra || o)
+    let data = match uniqueness {
+        Some(u) => [u.as_slice(), data.as_slice()].concat(),
+        None => data,
+    };
+    Scalar::hash(data)
+}
+
+/// `Hs("uniqueness" || inputs)` for guaranteed addresses.
+fn tx_uniqueness(inputs: &[Input]) -> [u8; 32] {
+    let mut data = b"uniqueness".to_vec();
+    for input in inputs {
+        match input {
+            Input::Gen(height) => {
+                VarInt::write(height, &mut data).expect("a Vec never fails to write");
+            }
+            Input::ToKey { key_image, .. } => data.extend_from_slice(&key_image.to_bytes()),
+        }
+    }
+    keccak256(data)
+}
+
+/// The amount committed to by one RingCT amount, opening the mask the
+/// same way a scanner does.
+fn tx_output_commitment(shared: Scalar, amount: &EncryptedAmount) -> Commitment {
+    let shared_bytes = <[u8; 32]>::from(shared);
+    match amount {
+        EncryptedAmount::Original { mask, amount } => {
+            let mask_shared = <[u8; 32]>::from(Scalar::hash(shared_bytes));
+            let mask_shared = curve25519_dalek::Scalar::from_bytes_mod_order(mask_shared);
+            let amount_shared = curve25519_dalek::Scalar::from_bytes_mod_order(<[u8; 32]>::from(
+                Scalar::hash(mask_shared.to_bytes()),
+            ));
+            let mask = curve25519_dalek::Scalar::from_bytes_mod_order(*mask) - mask_shared;
+            let amount = curve25519_dalek::Scalar::from_bytes_mod_order(*amount) - amount_shared;
+            Commitment::new(
+                Scalar::from(mask),
+                u64::from_le_bytes(amount.to_bytes()[..8].try_into().expect("8 bytes")),
+            )
+        }
+        EncryptedAmount::Compact { amount } => {
+            let mut mask_preimage = b"commitment_mask".to_vec();
+            mask_preimage.extend_from_slice(&shared_bytes);
+            let mask = Scalar::from(curve25519_dalek::Scalar::from_bytes_mod_order(keccak256(
+                mask_preimage,
+            )));
+            let mut amount_preimage = b"amount".to_vec();
+            amount_preimage.extend_from_slice(&shared_bytes);
+            let amount_mask = keccak256(amount_preimage);
+            let amount = u64::from_le_bytes(*amount)
+                ^ u64::from_le_bytes(amount_mask[..8].try_into().expect("8 bytes"));
+            Commitment::new(mask, amount)
+        }
+    }
+}
+
+/// Sum the outputs an address can spend under one tx key, checking each
+/// commitment so a bad key cannot invent an amount.
+fn check_tx_outputs(
+    prefix: &TransactionPrefix,
+    base: Option<&RctBase>,
+    address: &MoneroAddress,
+    tx_key: Scalar,
+) -> (u64, usize) {
+    let ecdh = address.view().into() * tx_key.into();
+    let uniqueness = address
+        .kind()
+        .is_guaranteed()
+        .then(|| tx_uniqueness(&prefix.inputs));
+    let spend = address.spend().into();
+    let mut total = 0u64;
+    let mut matched = 0usize;
+    for (o, output) in prefix.outputs.iter().enumerate() {
+        let Some(key) = output.key.decompress() else {
+            continue;
+        };
+        let shared = tx_shared_key(&ecdh, o, uniqueness);
+        // P = Hs(8Ra || o)G + B
+        let expected = curve25519_dalek::constants::ED25519_BASEPOINT_POINT * shared.into() + spend;
+        if expected.compress().to_bytes() != key.compress().to_bytes() {
+            continue;
+        }
+        let amount = match (output.amount, base) {
+            // A pre-RingCT transaction states its amount in the clear.
+            (Some(amount), _) => amount,
+            (None, Some(base)) => {
+                let Some(encrypted) = base.encrypted_amounts.get(o) else {
+                    continue;
+                };
+                let commitment = tx_output_commitment(shared, encrypted);
+                // The chain committed to this amount; a key that opens
+                // the commitment is the one that can spend the output.
+                if base.commitments.get(o).map(|c| c.to_bytes())
+                    != Some(commitment.commit().compress().to_bytes())
+                {
+                    continue;
+                }
+                commitment.amount
+            }
+            (None, None) => continue,
+        };
+        total = total.saturating_add(amount);
+        matched += 1;
+    }
+    (total, matched)
+}
+
 /// Sign a built transaction, publish it, and record it. Shared by the
 /// headless path and the review screen so both sign the same bytes.
 async fn sign_and_publish(
@@ -3393,6 +3643,7 @@ async fn sign_and_publish(
         signable,
     } = draft;
     let fee = estimate.fee;
+    let tx_key = proof_key(wallet, &idxs);
     let spend_scalar = Zeroizing::new(Scalar::from(*wallet.keys.spend));
     let mut rng = OsRng;
 
@@ -3444,6 +3695,9 @@ async fn sign_and_publish(
         hex: Some(hex::encode(tx.serialize())),
         note: None,
     });
+    if let Some(key) = tx_key {
+        wallet.tx_keys.insert(hash, key);
+    }
     Ok(SendResult {
         tx_hash: hash,
         inputs_sum,
@@ -3631,6 +3885,35 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     put_u64(&mut p, frozen.len() as u64);
     for key_image in frozen {
         p.extend_from_slice(&key_image);
+    }
+    // Then the coin names, keyed by key image and sorted for the same
+    // reproducible-file reason. A file that ends at the frozen set is
+    // simply older and opens with every coin unnamed.
+    let mut coin_names: Vec<([u8; 32], &String)> = wallet
+        .output_labels
+        .iter()
+        .map(|(&key_image, name)| (key_image, name))
+        .collect();
+    coin_names.sort_by_key(|&(key_image, _)| key_image);
+    put_u64(&mut p, coin_names.len() as u64);
+    for (key_image, name) in coin_names {
+        p.extend_from_slice(&key_image);
+        put_u64(&mut p, name.len() as u64);
+        p.extend_from_slice(name.as_bytes());
+    }
+    // Then the proof keys, keyed by txid and sorted for the same
+    // reproducible-file reason. A file that ends at the coin names is
+    // simply older and opens with no proofs to offer.
+    let mut tx_keys: Vec<([u8; 32], [u8; 32])> = wallet
+        .tx_keys
+        .iter()
+        .map(|(&txid, &key)| (txid, key))
+        .collect();
+    tx_keys.sort_by_key(|&(txid, _)| txid);
+    put_u64(&mut p, tx_keys.len() as u64);
+    for (txid, key) in tx_keys {
+        p.extend_from_slice(&txid);
+        p.extend_from_slice(&key);
     }
 
     let mut rng = OsRng;
@@ -3973,6 +4256,51 @@ pub fn open(
             frozen.insert(key_image);
         }
     }
+    // Coin names ride last: `key image, length, name`. A file that ends
+    // before them opens with every coin unnamed, the same rule every
+    // optional tail follows. A name whose coin the scan has not seen yet
+    // is kept: it belongs to the key image, not to the current list.
+    let mut output_labels = HashMap::new();
+    let mut coin_at = frozen_at;
+    if tail_ok && coin_at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut coin_at).unwrap_or(0) as usize;
+        for _ in 0..n {
+            if coin_at + 40 > pt.len() {
+                break;
+            }
+            let mut key_image = [0u8; 32];
+            key_image.copy_from_slice(&pt[coin_at..coin_at + 32]);
+            coin_at += 32;
+            let len = get_u64(&pt, &mut coin_at).unwrap_or(0) as usize;
+            if coin_at + len > pt.len() {
+                break;
+            }
+            let name = String::from_utf8_lossy(&pt[coin_at..coin_at + len]).into_owned();
+            coin_at += len;
+            if !name.trim().is_empty() {
+                output_labels.insert(key_image, name);
+            }
+        }
+    }
+    // Proof keys ride last: `txid, tx key`. Same rule again — a file that
+    // ends before them opens with nothing to prove, and a key whose
+    // transaction the scan has not re-found is kept anyway.
+    let mut tx_keys = HashMap::new();
+    let mut proof_at = coin_at;
+    if tail_ok && proof_at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut proof_at).unwrap_or(0) as usize;
+        for _ in 0..n {
+            if proof_at + 64 > pt.len() {
+                break;
+            }
+            let mut txid = [0u8; 32];
+            txid.copy_from_slice(&pt[proof_at..proof_at + 32]);
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&pt[proof_at + 32..proof_at + 64]);
+            proof_at += 64;
+            tx_keys.insert(txid, key);
+        }
+    }
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
     wallet.scanned = scanned;
@@ -3986,6 +4314,8 @@ pub fn open(
     wallet.history = history;
     wallet.labels = labels;
     wallet.frozen = frozen;
+    wallet.output_labels = output_labels;
+    wallet.tx_keys = tx_keys;
     wallet.start_hint = start_hint;
     wallet.start_at_tip = start_at_tip;
     wallet.fast = fast;
@@ -4582,6 +4912,135 @@ mod tests {
         let opened = open(&w.file, "pw", None).expect("open thawed");
         assert!(!opened.is_frozen(&coin), "a thaw survives the file too");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A coin's name follows the coin, not the row it sat in: keyed by
+    /// key image like a freeze, it survives a save and a rescan that
+    /// renumbers the list.
+    #[test]
+    fn coin_names_survive_a_reopen_and_clear_cleanly() {
+        let dir = tmp_dir("coin-names");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("c.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        let coin = [0xAA; 32];
+        assert_eq!(w.output_label(&coin), None);
+        w.set_output_label(coin, "  rent  ").expect("name");
+        assert_eq!(w.output_label(&coin), Some("rent"), "trimmed");
+        w.set_output_label([0xBB; 32], "savings").expect("name");
+        save(&w).expect("save");
+
+        let mut opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.output_label(&coin), Some("rent"));
+        assert_eq!(opened.output_label(&[0xBB; 32]), Some("savings"));
+        assert_eq!(opened.output_label(&[0xCC; 32]), None);
+        assert!(opened.set_output_label(coin, "line\nbreak").is_err());
+        assert!(opened
+            .set_output_label(coin, &"x".repeat(LABEL_MAX + 1))
+            .is_err());
+        opened.set_output_label(coin, "").expect("clear");
+        save(&opened).expect("save cleared");
+        let opened = open(&w.file, "pw", None).expect("open cleared");
+        assert_eq!(
+            opened.output_label(&coin),
+            None,
+            "a clear survives the file"
+        );
+        assert_eq!(
+            opened.output_label(&[0xBB; 32]),
+            Some("savings"),
+            "clearing one coin leaves the others named"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A proof is only useful after a restart, when the payment is old and
+    /// the sender needs to prove it: the key has to be in the file, not
+    /// only in memory.
+    #[test]
+    fn tx_keys_survive_a_reopen() {
+        let dir = tmp_dir("tx-keys");
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000_000);
+        w.file = dir.join("t.xmrw");
+        w.password = Zeroizing::new("pw".to_string());
+        let txid = [0x11; 32];
+        w.tx_keys.insert(txid, [0x22; 32]);
+        save(&w).expect("save");
+
+        let opened = open(&w.file, "pw", None).expect("open");
+        assert_eq!(opened.tx_keys.get(&txid), Some(&[0x22; 32]));
+        assert_eq!(
+            opened.tx_key_hex(&txid).as_deref(),
+            Some(&"22".repeat(32)[..])
+        );
+        assert_eq!(opened.tx_key_hex(&[0x33; 32]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tx key proves one address's outputs and nothing else. The
+    /// amount comes out of the encrypted amount and is only accepted if
+    /// the chain's commitment opens to it, so a wrong key cannot invent
+    /// a payment.
+    #[test]
+    fn a_tx_key_opens_only_the_outputs_of_its_address() {
+        use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+        use monero_oxide::transaction::{Output, Timelock};
+
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let address = OpenWallet::new(keys, Network::Stagenet, 0).address();
+        let address = MoneroAddress::from_str(Network::Stagenet, &address).unwrap();
+        let tx_key = Scalar::from(curve25519_dalek::Scalar::from_bytes_mod_order([0x11; 32]));
+        let amount = 1_234_567_890_123u64;
+
+        let ecdh = address.view().into() * tx_key.into();
+        let shared = tx_shared_key(&ecdh, 0, None);
+        let shared_bytes = <[u8; 32]>::from(shared);
+        let mut mask_preimage = b"commitment_mask".to_vec();
+        mask_preimage.extend_from_slice(&shared_bytes);
+        let mask = Scalar::from(curve25519_dalek::Scalar::from_bytes_mod_order(keccak256(
+            mask_preimage,
+        )));
+        let commitment = Commitment::new(mask, amount);
+        let spend: curve25519_dalek::EdwardsPoint = address.spend().into();
+        let shared_scalar: curve25519_dalek::Scalar = shared.into();
+        let output_key = ED25519_BASEPOINT_POINT * shared_scalar + spend;
+        let output_key =
+            monero_oxide::ed25519::CompressedPoint::from(output_key.compress().to_bytes());
+
+        let mut amount_preimage = b"amount".to_vec();
+        amount_preimage.extend_from_slice(&shared_bytes);
+        let amount_mask = keccak256(amount_preimage);
+        let encrypted = amount ^ u64::from_le_bytes(amount_mask[..8].try_into().unwrap());
+        let prefix = TransactionPrefix {
+            additional_timelock: Timelock::None,
+            inputs: vec![Input::Gen(7)],
+            outputs: vec![Output {
+                amount: None,
+                key: output_key,
+                view_tag: None,
+            }],
+            extra: vec![],
+        };
+        let base = RctBase {
+            fee: 0,
+            pseudo_outs: vec![],
+            encrypted_amounts: vec![EncryptedAmount::Compact {
+                amount: encrypted.to_le_bytes(),
+            }],
+            commitments: vec![commitment.commit().compress()],
+        };
+        assert_eq!(
+            check_tx_outputs(&prefix, Some(&base), &address, tx_key),
+            (amount, 1)
+        );
+
+        let wrong = Scalar::from(curve25519_dalek::Scalar::from_bytes_mod_order([0x22; 32]));
+        assert_eq!(
+            check_tx_outputs(&prefix, Some(&base), &address, wrong),
+            (0, 0)
+        );
     }
 
     /// A picked set is exact: an empty pick and a key image this wallet

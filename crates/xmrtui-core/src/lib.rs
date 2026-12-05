@@ -16,7 +16,6 @@ pub mod time;
 pub mod tor;
 pub mod wallet;
 
-#[cfg(feature = "local-node")]
 pub mod local;
 
 /// Cap glibc's per-thread malloc arenas.
