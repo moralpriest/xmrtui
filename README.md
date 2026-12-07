@@ -31,7 +31,7 @@ already on it. Three environment variables matter:
 | --- | --- |
 | `XMRTUI_INSTALL_DIR` | install somewhere other than `~/.local/bin` |
 | `XMRTUI_VERSION` | a tag (`v0.1.0`), or `latest` (the default) |
-| `GITHUB_TOKEN` | sent as a bearer token; needed while the repository is private |
+| `GITHUB_TOKEN` | optional bearer token; raises the GitHub API rate limit |
 
 Everywhere else, or from a checkout, build the same binary with Cargo:
 

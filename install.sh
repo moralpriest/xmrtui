@@ -6,7 +6,7 @@
 # Environment:
 #   XMRTUI_INSTALL_DIR  where the binaries go       (default: ~/.local/bin)
 #   XMRTUI_VERSION      release tag, or "latest"    (default: latest)
-#   GITHUB_TOKEN        read token, for a private repository
+#   GITHUB_TOKEN        read token, for a private fork (also raises the API limit)
 #
 # The release tarball's SHA-256 is checked before anything is installed.
 set -eu

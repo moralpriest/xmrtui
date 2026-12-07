@@ -1014,7 +1014,7 @@ cargo test -p xmrtui-tui shot -- --nocapture --ignored   # every screen as text
 The first line is the prebuilt Linux x86_64 release, fetched by
 `install.sh`: it checks the published SHA-256, installs `xmrtui` and
 `xmrtui-mcp` into `~/.local/bin` (or `XMRTUI_INSTALL_DIR`) and pins a
-tag with `XMRTUI_VERSION`; a private repository also wants `GITHUB_TOKEN`.
+tag with `XMRTUI_VERSION`; `GITHUB_TOKEN` is only needed for a private fork.
 Every other platform uses the Cargo lines, from a checkout or with
 `cargo install --git … --locked -p xmrtui-tui`. The release workflow
 (.github/workflows/release.yml) runs only on a `v*` tag, because cuprated
