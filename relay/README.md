@@ -75,10 +75,10 @@ Terminate TLS in front of it and bind the container to loopback. On the
 `cypher-punks-server` NixOS host it is deployed as
 `podman-swap-relay.service`, pinned to digest
 `sha256:ce93b515c9b0ee4acc2cc8da965d50f2eea69f16b107f9497701eca6eb528d77`,
-reading its key from `/run/secrets/rendered/swap-relay.env` (mode 0400). It
-is reachable on `127.0.0.1:8099` only: the Caddy vhost at the end of this
-section is still to be added, because it needs the hostname to resolve
-first.
+reading its key from `/run/secrets/rendered/swap-relay.env` (mode 0400).
+The container itself is reachable on `127.0.0.1:8099` only; Caddy terminates
+TLS in front of it, so the relay answers publicly at
+`https://swap.cypher-punks.com` (`/healthz` → `ok`, `/estimate` → quotes).
 
 ```nix
 # nixos/containers.nix — digest, not `latest`
@@ -110,7 +110,8 @@ swap.cypher-punks.com {
 }
 ```
 
-Plus an A record for the hostname. No `log` directive.
+Plus an A record for the hostname. No `log` directive. Caddy obtains and
+renews the certificate once the record resolves.
 
 Do not add a Caddy `log` directive to that vhost and do not add request
 logging to the relay. A request names a caller, a pair, an amount and a
