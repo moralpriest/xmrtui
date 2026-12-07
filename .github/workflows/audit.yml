@@ -11,8 +11,13 @@ on:
     - cron: "17 6 * * 1"
   workflow_dispatch:
 
+# `checks: write` is what lets the action publish its own check run;
+# without it the run fails with "Resource not accessible by integration"
+# no matter what the audit itself found. `issues: write` is for the weekly
+# scheduled run, which files an issue instead of failing a commit.
 permissions:
   contents: read
+  checks: write
   issues: write
 
 jobs:
