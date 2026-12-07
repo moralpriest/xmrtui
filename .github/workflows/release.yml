@@ -3,6 +3,9 @@ name: release
 # Pushing a v* tag builds the prebuilt binaries install.sh downloads and
 # publishes them as a GitHub release. Nothing else in the repository builds
 # here: CI would spend most of its time compiling cuprated.
+#
+# Every action is pinned to a commit, not a tag: a tag can be moved under a
+# repository that is otherwise unchanged. Dependabot bumps the pins.
 on:
   push:
     tags:
@@ -10,6 +13,9 @@ on:
 
 permissions:
   contents: write
+  # Mint the SLSA provenance attestation and store it on the repository.
+  id-token: write
+  attestations: write
 
 jobs:
   linux-x86_64:
@@ -17,11 +23,11 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
 
       # openssl-sys and the Monero C in seed-passphrase builds; the default
       # build needs only a C compiler, but this keeps both paths working.
@@ -42,6 +48,16 @@ jobs:
           tar -C dist -czf "dist/${asset}.tar.gz" "${asset}"
           ( cd dist && sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256" )
           ls -lh dist
+
+      # The tarball is published from a workflow anyone can read. The
+      # attestation is what proves it: it binds this repository, commit and
+      # workflow run to the digest, and `gh attestation verify` checks it.
+      - name: Attest provenance
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
 
       - name: Publish
         env:

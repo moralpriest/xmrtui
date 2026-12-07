@@ -1,0 +1,32 @@
+version: 2
+
+# Every action is pinned to a commit, so updates arrive as pull requests
+# that rewrite the pin and its version comment together.
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci"
+
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "deps"
+
+  - package-ecosystem: cargo
+    directory: "/relay"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "deps(relay)"
+
+  - package-ecosystem: docker
+    directory: "/relay"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "deps(relay)"
