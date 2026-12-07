@@ -72,7 +72,13 @@ not `latest`.
 ## Deploy
 
 Terminate TLS in front of it and bind the container to loopback. On the
-`cypher-punks-server` NixOS host that is four pieces:
+`cypher-punks-server` NixOS host it is deployed as
+`podman-swap-relay.service`, pinned to digest
+`sha256:ce93b515c9b0ee4acc2cc8da965d50f2eea69f16b107f9497701eca6eb528d77`,
+reading its key from `/run/secrets/rendered/swap-relay.env` (mode 0400). It
+is reachable on `127.0.0.1:8099` only: the Caddy vhost at the end of this
+section is still to be added, because it needs the hostname to resolve
+first.
 
 ```nix
 # nixos/containers.nix — digest, not `latest`
