@@ -921,7 +921,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xmrtui-node-logs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, len) in [("2026-12-05", 64u64), ("2026-12-06", 32), ("2026-12-07", 16)] {
+        for (name, len) in [
+            ("2026-12-05", 64u64),
+            ("2026-12-06", 32),
+            ("2026-12-07", 16),
+        ] {
             std::fs::write(dir.join(name), vec![b'x'; len as usize]).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

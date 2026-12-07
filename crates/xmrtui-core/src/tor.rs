@@ -423,7 +423,10 @@ impl Bootstrap {
 /// A system Tor logs to the journal and a Tor Browser to its own files;
 /// neither is this app's to read out, so they stay at up/down.
 pub fn bootstrap() -> Option<Bootstrap> {
-    log_tail(&log_path())?.lines().rev().find_map(parse_bootstrap)
+    log_tail(&log_path())?
+        .lines()
+        .rev()
+        .find_map(parse_bootstrap)
 }
 
 fn parse_bootstrap(line: &str) -> Option<Bootstrap> {
@@ -501,7 +504,11 @@ fn log_path() -> PathBuf {
 }
 
 fn remembered_pid() -> Option<i32> {
-    std::fs::read_to_string(pid_path()).ok()?.trim().parse().ok()
+    std::fs::read_to_string(pid_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn remember_pid(pid: u32) {
@@ -773,7 +780,10 @@ mod tests {
         );
         let done = parse_bootstrap("Bootstrapped 100% (done): Done").expect("a reading");
         assert!(done.done());
-        assert_eq!(parse_bootstrap("Opened Socks listener on 127.0.0.1:9050"), None);
+        assert_eq!(
+            parse_bootstrap("Opened Socks listener on 127.0.0.1:9050"),
+            None
+        );
         assert_eq!(parse_bootstrap("Bootstrapped 150% (nonsense): ?"), None);
     }
 

@@ -683,7 +683,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                 .collect();
             // Newest first: a restored wallet has years of coins, and the
             // one just received is the one being looked for.
-            outputs.sort_by(|a, b| b.height.cmp(&a.height));
+            outputs.sort_by_key(|o| std::cmp::Reverse(o.height));
             app.view.outputs = outputs;
             app.view.frozen_balance = w.frozen_balance();
             if !app.view.outputs.is_empty() {

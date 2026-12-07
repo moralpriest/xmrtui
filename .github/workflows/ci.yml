@@ -1,0 +1,78 @@
+name: ci
+
+# The client workspace and the relay are separate workspaces (the relay has
+# its own lockfile), so they get a job each: a broken lockfile or a relay-only
+# change should not be able to hide behind a green client build.
+#
+# Every action is pinned to a commit, not a tag. Dependabot bumps the pins.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to the same branch makes the previous run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  client:
+    name: client
+    runs-on: ubuntu-22.04
+    # cuprated is the bulk of the compile and it is not cheap; the release
+    # build gets 120 minutes, so this is the smaller sibling of that.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      # openssl-sys (and the Monero C under it) needs pkg-config and the
+      # headers; the release workflow installs the same set.
+      - name: System dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  relay:
+    name: relay
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          # The relay is its own workspace; without this the cache key would
+          # be the root lockfile, which does not describe its dependencies.
+          workspaces: relay -> relay/target
+
+      - name: Format
+        run: cargo fmt --check
+        working-directory: relay
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: relay
+
+      - name: Test
+        run: cargo test --locked
+        working-directory: relay

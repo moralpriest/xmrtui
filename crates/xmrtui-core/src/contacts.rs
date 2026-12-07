@@ -3,7 +3,7 @@
 //! One row per contact in `~/.xmrtui/contacts`, tab separated:
 //!
 //! ```text
-//! mainnet	rent	44AFFq5…
+//! mainnet<TAB>rent<TAB>44AFFq5…
 //! ```
 //!
 //! The network is part of the row because the same name on another chain
