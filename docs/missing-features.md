@@ -176,7 +176,9 @@ Notes:
 | Automatic node failover | no | partial | **no** | good | P2 |
 | Tor / SOCKS5 proxy | yes (`set proxy`) | yes | yes (`/set tor`) | good | — |
 | `.onion` nodes | no (needs Tor) | yes | yes (4 mainnet + typed) | good | — |
-| Local node | no | no | yes (`--local-node`, Node pane) | good | — |
+| Local node | no | no | yes (`--local-node`, `/local`) | good | — |
+| Node settings in the TUI | no | no | yes (`o` on `/local`, every key in `cuprate.toml`) | good | — |
+| Node log / live steps | no | no | yes (`/local`) | good | — |
 | Multiple networks | yes | yes | yes | good | — |
 | OpenAlias | yes | yes | **no** | good | P1 |
 
@@ -202,6 +204,23 @@ Notes:
   under `~/.local/share/xmrtui/tor`; a proxy already listening is left
   alone. The pid of that spawned `tor` is kept in `~/.xmrtui/tor.pid`, so
   `/tor off` stops it and only it.
+- **Local node** — the child is independent of the wallet connection: a
+  lock, an unlock, or a `/connect` to a remote leaves it syncing. Only `x`
+  on `/local`, a `/network` switch to another chain, or quitting the TUI
+  stops it, and the chain on disk makes the next start continue from the
+  last block instead of bootstrapping again. The pane reads `get_info` for
+  height, target, peers, chain size, tx pool and version, derives a sync
+  rate, and calls it stalled only when the measured rate is zero; it also
+  tails the child's log for the steps that are only ever text. `o` edits
+  any key in `cuprate.toml` in place, comments intact, and applies on the
+  next start. Logs are bounded at launch (8 MiB rotated child log, 256 MiB
+  cuprated log directory). The daemon transport is the released
+  `monero-simple-request-rpc` 0.1.0 with one vendored patch, because
+  cuprated rejects JSON-RPC batch probes (400) and requests without
+  `Content-Type: application/json` (415) — the stock client reported both
+  as an invalid node. A full mainnet sync and a wallet backfill through it
+  were verified end to end; sending and ring lookups through cuprated are
+  not yet exercised.
 - ~~**Node health**~~ — shipped: `r` in the Node pane probes every
   curated node concurrently through the same Tor routing a connect uses,
   and a `probe` column holds each answer's latency and height (or the

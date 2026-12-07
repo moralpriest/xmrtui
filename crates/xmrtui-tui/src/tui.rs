@@ -152,6 +152,10 @@ pub struct WalletView {
     /// Measured scan speed in blocks per second; 0 until two readings
     /// have shown the chain move. Smoothed, so it does not flicker.
     pub rate: f64,
+    /// Whether `rate == 0` has been measured, as opposed to not measured
+    /// yet: the first second of a scan must not be called stalled, and a
+    /// scan that really has stopped must be.
+    pub rate_known: bool,
     /// Time left in the region being scanned, derived from `rate`. None
     /// while the speed is unknown or the wallet is caught up.
     pub eta: Option<Duration>,
@@ -473,6 +477,9 @@ struct ScanRate {
     done: u64,
     at: Instant,
     per_sec: f64,
+    /// A sample wide enough to mean something has landed. Before it, a
+    /// rate of 0 is "not measured", not "stalled".
+    measured: bool,
 }
 
 impl Default for ScanRate {
@@ -482,6 +489,7 @@ impl Default for ScanRate {
             done: 0,
             at: Instant::now(),
             per_sec: 0.0,
+            measured: false,
         }
     }
 }
@@ -498,6 +506,7 @@ impl ScanRate {
             self.done = done;
             self.at = now;
             self.per_sec = 0.0;
+            self.measured = false;
             return;
         }
         // No movement is a reading too: it is how a stall pulls the
@@ -509,6 +518,11 @@ impl ScanRate {
         };
         self.done = done;
         self.at = now;
+        // A second is enough to tell slow from stopped; a frame's worth of
+        // samples is not, and calling that stalled was the false alarm.
+        if dt >= 1.0 {
+            self.measured = true;
+        }
         if dt <= 0.0 {
             return;
         }
@@ -537,6 +551,20 @@ pub fn rate_text(rate: f64) -> String {
 
 /// `45s`, `4m 20s`, `1h 12m`, `3d 4h`. Whole units only: a scan is not
 /// read to the second, and a trailing `0s` on an hour is noise.
+/// A byte count in the units a chain database is actually read in.
+pub fn size_text(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0} MiB", b / MIB)
+    } else {
+        format!("{} KiB", bytes / 1024)
+    }
+}
+
 pub fn eta_text(d: Duration) -> String {
     let s = d.as_secs();
     if s < 60 {
@@ -627,6 +655,21 @@ pub struct ThemePicker {
     pub sel: usize,
     /// Palette in use when the picker opened; esc puts it back.
     origin: usize,
+}
+
+/// `/local` → `o`: the node's config file as an editable list.
+///
+/// The rows are read from disk when the card opens and rewritten one value
+/// at a time, so the file stays the single source of truth for the node and
+/// every option in it — not only the ones this screen knows by name — is
+/// reachable.
+pub struct NodeOpts {
+    pub rows: Vec<local::Setting>,
+    pub sel: usize,
+    /// The value being typed, while a row is in edit mode.
+    pub edit: Option<String>,
+    /// Why the last edit was refused: text that is not a TOML value.
+    pub error: Option<String>,
 }
 
 /// `/fiat` with no currency: the list to choose one from.
@@ -1186,6 +1229,18 @@ pub struct App {
     /// pane quotes the error and the age instead.
     pub local_error: Option<String>,
     pub local_up: Option<Duration>,
+    /// The child's own answer to `get_info`: peers, sync state, database
+    /// size and version. `None` until its RPC says something; a running
+    /// node with no answer shows the error and the age instead.
+    pub local_info: Option<local::LocalInfo>,
+    /// Blocks per second over the last height measurement, for the pane.
+    pub local_rate: f64,
+    /// The tail of the child's log, newest last: the only place its steps
+    /// (peers, block download, cache init, a failed launch) are visible.
+    pub local_log: Vec<String>,
+    /// `/local` → `o`: every setting in the node's config file, editable in
+    /// place. `None` while the card is closed.
+    pub node_opts: Option<NodeOpts>,
     /// Dashboard mark. None = ASCII block art.
     pub logo: Option<Protocol>,
     /// Form side mark.
@@ -1307,6 +1362,10 @@ impl App {
             local_tip: None,
             local_error: None,
             local_up: None,
+            local_info: None,
+            local_rate: 0.0,
+            local_log: Vec::new(),
+            node_opts: None,
             logo: None,
             logo_sm: None,
             last_input: Instant::now(),
@@ -1341,6 +1400,7 @@ impl App {
         self.scan_rate.sample(Instant::now(), phase, done);
         let rate = self.scan_rate.per_sec;
         self.view.rate = if rate > RATE_FLOOR { rate } else { 0.0 };
+        self.view.rate_known = self.scan_rate.measured;
         let left = total.saturating_sub(done);
         self.view.eta = if self.view.rate > 0.0 && left > 0 {
             Some(Duration::from_secs((left as f64 / rate).ceil() as u64))
@@ -1359,6 +1419,11 @@ impl App {
             return None;
         }
         if !v.partial && v.scanned > v.tip {
+            return None;
+        }
+        // No measurement yet is not a stall: the first second of a restore
+        // used to be labelled as one, which read as a broken sync.
+        if v.rate <= 0.0 && !v.rate_known {
             return None;
         }
         let mut s = if v.rate > 0.0 {
@@ -3275,6 +3340,8 @@ impl App {
             self.draw_asset_picker(f, body);
         } else if self.payout_picker.is_some() {
             self.draw_payout_picker(f, body);
+        } else if self.node_opts.is_some() {
+            self.draw_node_opts(f, body);
         } else if self.donate_card.is_some() {
             cursor = self.draw_donate(f, body);
         } else if self.seed_card.is_some() {
@@ -3400,11 +3467,13 @@ impl App {
         let mut right: Vec<String> = Vec::new();
         if v.tip > 0 && self.unlocked {
             // Only while there is work left: a caught-up wallet has no
-            // time to count down, whatever the last measurement said.
+            // time to count down, whatever the last measurement said. And
+            // only once a rate has been measured — a scan that has not been
+            // sampled yet is not a stalled one.
             if v.partial || v.scanned <= v.tip {
                 if v.rate > 0.0 {
                     right.push(rate_text(v.rate));
-                } else {
+                } else if v.rate_known {
                     right.push("stalled".to_string());
                 }
                 if let Some(eta) = v.eta {
@@ -3423,16 +3492,10 @@ impl App {
         } else {
             right.push("waiting for a daemon".to_string());
         }
-        // Last, so a narrow terminal sacrifices the price before the
-        // chain it is no longer caught up with.
+        // Truly last, so a narrow terminal sacrifices the price before the
+        // chain: rows are trimmed from the end of this list.
         if let Some(fiat) = &v.fiat {
-            // Before `scanned`: a price is what a person reads the title
-            // for, and the progress counter is already in the hero.
-            let at = right
-                .iter()
-                .position(|s| s.starts_with("scanned "))
-                .unwrap_or(right.len());
-            right.insert(at, fiat.clone());
+            right.push(fiat.clone());
         }
         let left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
         let mut right_text = right.join(" · ");
@@ -3603,7 +3666,7 @@ impl App {
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
             Pane::Node => "↑↓ pick  enter  n net  r re-test  tab custom  esc back",
-            Pane::Local => "enter start/connect  ·  esc back",
+            Pane::Local => "enter start/connect  ·  x stop  ·  o settings  ·  esc back",
             Pane::Outputs => "↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
@@ -6306,30 +6369,48 @@ impl App {
         // own chain has got: the wallet's tip describes whichever node it
         // is dialled to, and a child that is still catching up is not
         // that node yet.
-        let local_url = local::default_rpc_url(self.network_name());
+        let local_url = local::rpc_url(self.network_name());
         let local_connected =
             !d.url.is_empty() && d.url == local_url && d.status != ConnStatus::Failed;
+        // The child's own target wins when it names one: a node that says
+        // what it is syncing towards is a better ruler than a wallet tip that
+        // may belong to a remote.
+        let target = self
+            .local_info
+            .as_ref()
+            .map(|i| i.target)
+            .filter(|t| *t > 0)
+            .unwrap_or(d.height);
+        let peers = self
+            .local_info
+            .as_ref()
+            .map(|i| i.peers_out + i.peers_in)
+            .unwrap_or(0);
         let (local_state, local_st, local_detail, local_detail_st) = match self.local_tip {
             Some(tip) if self.local_running => {
                 // While the wallet is still on a remote, that remote's
                 // height is the target the local tip is measured against.
                 // Once dialled, both numbers are the same reading.
-                if !local_connected && d.height > tip {
+                if !local_connected && target > tip {
                     (
                         "syncing",
                         theme::accent_soft(),
                         format!(
                             "{}% · {}",
-                            (tip.saturating_mul(100) / d.height).min(100),
+                            (tip.saturating_mul(100) / target).min(100),
                             theme::num(tip)
                         ),
                         theme::text(),
                     )
                 } else {
                     (
-                        if local_connected { "● connected" } else { "ready" },
+                        if local_connected {
+                            "● connected"
+                        } else {
+                            "ready"
+                        },
                         theme::ok(),
-                        format!("tip {}", theme::num(tip)),
+                        format!("{} · {peers}p", theme::num(tip)),
                         theme::text(),
                     )
                 }
@@ -6479,49 +6560,198 @@ impl App {
         cursor
     }
 
+    // --- node settings ----------------------------------------------------
+
+    /// Open the config file as a list. A file that cannot be parsed is
+    /// reported instead of shown as an empty card: an edit has to be based
+    /// on what the node will actually read.
+    pub fn open_node_opts(&mut self) {
+        match local::settings() {
+            Ok(rows) => {
+                self.node_opts = Some(NodeOpts {
+                    rows,
+                    sel: 0,
+                    edit: None,
+                    error: None,
+                });
+            }
+            Err(e) => self.note(Severity::Err, format!("node settings: {e}")),
+        }
+    }
+
+    pub fn close_node_opts(&mut self) {
+        self.node_opts = None;
+    }
+
+    /// Arrows move the highlight; an edit in progress is abandoned rather
+    /// than carried to a different key.
+    pub fn opts_move(&mut self, delta: i32) {
+        let Some(opts) = &mut self.node_opts else {
+            return;
+        };
+        if opts.rows.is_empty() || opts.edit.is_some() {
+            return;
+        }
+        let last = opts.rows.len() - 1;
+        opts.sel = (opts.sel as i32 + delta).clamp(0, last as i32) as usize;
+        opts.error = None;
+    }
+
+    /// Enter on a row starts editing its value. The buffer begins as the
+    /// current value so a small change does not mean retyping it.
+    pub fn opts_start_edit(&mut self) {
+        let Some(opts) = &mut self.node_opts else {
+            return;
+        };
+        let Some(row) = opts.rows.get(opts.sel) else {
+            return;
+        };
+        opts.edit = Some(row.value.clone());
+        opts.error = None;
+    }
+
+    pub fn opts_cancel_edit(&mut self) {
+        if let Some(opts) = &mut self.node_opts {
+            opts.edit = None;
+            opts.error = None;
+        }
+    }
+
+    pub fn opts_type(&mut self, c: char) {
+        if let Some(opts) = &mut self.node_opts {
+            if let Some(buf) = &mut opts.edit {
+                if buf.chars().count() < 256 {
+                    buf.push(c);
+                }
+            }
+        }
+    }
+
+    pub fn opts_backspace(&mut self) {
+        if let Some(opts) = &mut self.node_opts {
+            if let Some(buf) = &mut opts.edit {
+                buf.pop();
+            }
+        }
+    }
+
+    /// Write the typed value into the file. `toml_edit` keeps the comments
+    /// and the rest of the file byte-for-byte, which matters here: the file
+    /// ships documented, and an edit must not shred the docs around it.
+    pub fn opts_commit(&mut self) {
+        let Some(opts) = &mut self.node_opts else {
+            return;
+        };
+        let Some(buf) = opts.edit.clone() else {
+            return;
+        };
+        let Some(key) = opts.rows.get(opts.sel).map(|r| r.key.clone()) else {
+            return;
+        };
+        let outcome = local::set_setting(&key, &buf);
+        match outcome {
+            Ok(()) => {
+                // Reload so the row shows what was actually written (TOML
+                // normalises some values) and keep the cursor where it was.
+                let keep = opts.sel;
+                if let Ok(rows) = local::settings() {
+                    if !rows.is_empty() {
+                        opts.sel = keep.min(rows.len() - 1);
+                    }
+                    opts.rows = rows;
+                }
+                opts.edit = None;
+                opts.error = None;
+                self.note(
+                    Severity::Ok,
+                    format!("{key} saved — start the node to apply it"),
+                );
+            }
+            Err(e) => opts.error = Some(e),
+        }
+    }
+
     /// `/local`: the Cuprate child this binary runs, on its own screen.
     ///
     /// The Node pane gives it one row, which is enough to pick it and not
     /// enough to watch it. A first mainnet sync is days of blocks, so the
-    /// height, the target, the paths and — when nothing answers — the reason
-    /// all have somewhere to go here instead of a 18-column probe cell.
+    /// height, the target, the peers, the paths, the steps from its log and —
+    /// when nothing answers — the reason all have somewhere to go here
+    /// instead of an 18-column probe cell.
     fn draw_local(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let inner = card(f, area, "local node");
         let mut form = Form::new(inner);
-        let url = local::default_rpc_url(self.network_name());
+        let url = local::rpc_url(self.network_name());
         let connected = self.daemon.url == url && self.daemon.status != ConnStatus::Failed;
-        let target = self.daemon.height;
+        let info = self.local_info.as_ref();
+        // The wallet's tip is the target while the child is still being
+        // caught up on a remote; once dialled, the two are one reading. A
+        // node that says what it is syncing towards wins when it says it.
+        let target = info
+            .map(|i| i.target)
+            .filter(|t| *t > 0)
+            .unwrap_or(self.daemon.height);
         form.kv("rpc", &url, theme::text());
         form.kv("network", self.network_name(), theme::accent_bold());
         if self.local_running {
-            // The wallet's tip is the target while the child is still being
-            // caught up on a remote; once dialled, the two are one reading.
-            let (state, st) = match self.local_tip {
-                Some(tip) if target > tip && !connected => ("syncing", theme::accent_soft()),
-                Some(_) if connected => ("connected", theme::ok()),
-                Some(_) => ("ready", theme::ok()),
-                None if connected => ("connected", theme::ok()),
-                None => ("starting", theme::accent_soft()),
+            let (state, st) = match (info, self.local_tip) {
+                (Some(i), _) if i.busy || i.height < target => ("syncing", theme::accent_soft()),
+                (Some(i), _) if i.synced => ("synced", theme::ok()),
+                (Some(_), _) => ("up", theme::ok()),
+                (None, Some(_)) if connected => ("connected", theme::ok()),
+                (None, Some(_)) => ("ready", theme::ok()),
+                (None, None) if connected => ("connected", theme::ok()),
+                (None, None) => ("starting", theme::accent_soft()),
             };
-            form.kv("state", state, st);
+            // Peers are the difference between "working" and "waiting for a
+            // peer": a node with a height but nothing connected is stuck.
+            let peers = info.map(|i| i.peers_out + i.peers_in).unwrap_or(0);
+            form.kv(
+                "state",
+                &format!(
+                    "{state} · {peers} peer{}",
+                    if peers == 1 { "" } else { "s" }
+                ),
+                st,
+            );
             if let Some(tip) = self.local_tip {
-                let pct = if target > 0 {
-                    (tip.saturating_mul(100) / target).min(100)
-                } else {
-                    100
-                };
-                self.local_bar(&mut form, pct, inner);
-                form.kv(
-                    "height",
-                    &format!("{} of {}", theme::num(tip), theme::num(target)),
-                    theme::text(),
-                );
+                match tip.checked_mul(100).and_then(|p| p.checked_div(target)) {
+                    Some(pct) => {
+                        self.local_bar(&mut form, pct.min(100), inner);
+                        form.kv(
+                            "height",
+                            &format!("{} of {}", theme::num(tip), theme::num(target)),
+                            theme::text(),
+                        );
+                    }
+                    // No target known: a height on its own is still worth
+                    // saying, but a percentage of nothing is not.
+                    None => form.kv("height", &theme::num(tip), theme::text()),
+                }
             } else if let Some(err) = &self.local_error {
                 // A node whose RPC answers nothing is not still starting: say
                 // what came back, because that is what is being fixed.
                 form.note(Severity::Err, &format!("rpc: {err}"));
             } else {
                 form.dim("its rpc has not given a height yet");
+            }
+            if self.local_rate > 0.0 {
+                form.kv(
+                    "rate",
+                    &format!("{:.1} blocks/s", self.local_rate),
+                    theme::text(),
+                );
+            }
+            if let Some(i) = info {
+                if i.db_bytes > 0 {
+                    form.kv("disk", &size_text(i.db_bytes), theme::muted());
+                }
+                if i.tx_pool > 0 {
+                    form.kv("tx pool", &theme::num(i.tx_pool), theme::muted());
+                }
+                if !i.version.is_empty() {
+                    form.kv("version", &i.version, theme::muted());
+                }
             }
             if let Some(up) = self.local_up {
                 form.kv("up", &eta_text(up), theme::muted());
@@ -6531,17 +6761,53 @@ impl App {
                 if connected {
                     "on this node"
                 } else {
-                    "elsewhere — this one is catching up"
+                    "elsewhere — this one syncs anyway"
                 },
-                if connected { theme::ok() } else { theme::muted() },
+                if connected {
+                    theme::ok()
+                } else {
+                    theme::muted()
+                },
             );
+            // What it is doing, step by step, from its own log. The pane is
+            // the only place a running child is visible, so the steps that
+            // only exist as log lines belong here too.
+            // Two rows of heading, then the data and log paths below: the
+            // tail has to leave room for both or the paths fall off the card.
+            let used = form.lines.len() as u16;
+            let room = inner.height.saturating_sub(used + 5) as usize;
+            if room > 0 {
+                form.hairline();
+                form.heading("steps");
+                let show = room.min(self.local_log.len());
+                for line in &self.local_log[self.local_log.len() - show..] {
+                    let style = if line.starts_with("ERROR") || line.contains("ERROR") {
+                        theme::err()
+                    } else if line.starts_with("WARN") {
+                        theme::accent_soft()
+                    } else {
+                        theme::muted()
+                    };
+                    form.raw(
+                        &theme::clip(line, inner.width.saturating_sub(4) as usize),
+                        style,
+                    );
+                }
+                if show == 0 {
+                    form.dim("nothing logged yet");
+                }
+            }
         } else {
             form.kv("state", "stopped", theme::muted());
             form.dim("enter starts cuprate here, as a child of this process");
             form.dim("the wallet keeps its node until this one catches up (stagenet first)");
         }
         form.hairline();
-        form.kv("data", &local::data_dir().display().to_string(), theme::muted());
+        form.kv(
+            "data",
+            &local::data_dir().display().to_string(),
+            theme::muted(),
+        );
         form.kv(
             "log",
             &local::log_path(&self.network_name().to_lowercase())
@@ -6552,6 +6818,96 @@ impl App {
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor
+    }
+
+    /// `/local` → `o`: the node's config file, one setting per row.
+    ///
+    /// Every leaf in `cuprate.toml` is here, not a curated handful: an option
+    /// this UI has never heard of is still a row, because the node reads the
+    /// file. Enter edits the value in place; the file keeps its comments.
+    fn draw_node_opts(&self, f: &mut Frame, area: Rect) {
+        let Some(opts) = &self.node_opts else {
+            return;
+        };
+        let w = area.width.saturating_sub(4).clamp(40, 96).min(area.width);
+        let h = area.height.saturating_sub(2).clamp(7, 22).min(area.height);
+        if area.width < 30 || area.height < 7 {
+            return;
+        }
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, "node settings");
+        let mut form = Form::new(inner);
+        // Below the list: a blank, the hint (or the edit line and its
+        // error), a hairline, the file path and the apply note. The list
+        // gets what is left, so none of those is pushed off the card.
+        let edit_rows = u16::from(opts.edit.is_some());
+        let list_rows = inner.height.saturating_sub(5 + edit_rows) as usize;
+        let mut top = opts.sel.saturating_sub(list_rows.saturating_sub(1));
+        if opts.sel < top {
+            top = opts.sel;
+        }
+        let key_w = ((inner.width as usize) * 45 / 100).clamp(18, 42);
+        let shown = opts.rows.iter().enumerate().skip(top).take(list_rows);
+        for (i, row) in shown {
+            let mut spans = form.lead();
+            let mut key = theme::clip(&row.key, key_w);
+            key.push_str(&" ".repeat(key_w.saturating_sub(key.chars().count())));
+            let style = if i == opts.sel {
+                theme::accent_bold()
+            } else {
+                theme::muted()
+            };
+            spans.push(Span::styled(key, style));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                theme::clip(
+                    &row.value,
+                    inner.width.saturating_sub(key_w as u16 + 6) as usize,
+                ),
+                if i == opts.sel {
+                    theme::text()
+                } else {
+                    theme::rule()
+                },
+            ));
+            form.rows(spans);
+        }
+        if opts.rows.is_empty() {
+            form.dim("the config file has no settings to show");
+        }
+        form.blank();
+        if let Some(buf) = &opts.edit {
+            let label = opts
+                .rows
+                .get(opts.sel)
+                .map(|r| theme::clip(&r.key, 24))
+                .unwrap_or_default();
+            form.kv(&label, buf, theme::text());
+        }
+        match &opts.error {
+            Some(err) => form.note(Severity::Err, err),
+            None if opts.edit.is_some() => form.dim("enter saves the value · esc cancels"),
+            None => form.keys(&[("↑↓", "pick"), ("enter", "edit"), ("esc", "close")]),
+        }
+        form.hairline();
+        form.kv(
+            "file",
+            &local::config_path().display().to_string(),
+            theme::muted(),
+        );
+        form.dim(if self.local_running {
+            "stop the node (x) and start it again to apply a change"
+        } else {
+            "enter on /local starts it with these values"
+        });
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        let _ = cursor;
     }
 
     /// One bar row for `/local`: the child's height against the target, so a

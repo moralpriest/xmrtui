@@ -6032,6 +6032,129 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A node that only accepts single JSON-RPC objects (Cuprate answers a
+    /// batch with a plain-text 400) must still be connectable. `MoneroDaemon
+    /// ::new` probes `/json_rpc` with a batch and fails the whole connection
+    /// when the reply isn't JSON; the vendored transport answers that probe as
+    /// "batches unsupported" instead. This is the difference between `/local`
+    /// being usable and every connect ending in "invalid node".
+    #[tokio::test]
+    async fn a_node_that_rejects_batch_requests_still_connects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "Failed to deserialize the JSON body into the target type: \
+                                invalid type: sequence, expected struct Request";
+                    let _ = sock
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let daemon = SimpleRequestTransport::new(format!("http://{addr}")).await;
+        assert!(
+            daemon.is_ok(),
+            "a batch-only failure must not refuse the node: {:?}",
+            daemon.err()
+        );
+    }
+
+    /// Cuprate's axum JSON extractor rejects a body without a JSON
+    /// `Content-Type` (415), which broke block 0 and every fallback route
+    /// while monerod accepted the same headerless request.
+    #[tokio::test]
+    async fn json_rpc_requests_declare_their_content_type() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, mut headers) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    // Keep-alive: the client may put both calls on this
+                    // connection, so read requests until it goes away.
+                    let mut pending: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let (end, len) = loop {
+                            if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head =
+                                    String::from_utf8_lossy(&pending[..end]).to_ascii_lowercase();
+                                let len = head
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if pending.len() >= end + 4 + len {
+                                    break (end, len);
+                                }
+                            }
+                            let n = sock.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            pending.extend_from_slice(&chunk[..n]);
+                        };
+                        let request: Vec<u8> = pending.drain(..end + 4 + len).collect();
+                        let head = String::from_utf8_lossy(&request).to_string();
+                        let is_batch = head
+                            .split_once("\r\n\r\n")
+                            .is_some_and(|(_, body)| body.trim_start().starts_with('['));
+                        let json = head
+                            .to_ascii_lowercase()
+                            .contains("content-type: application/json");
+                        let _ = seen.send(json);
+                        let body = if is_batch {
+                            // What the vendored transport answers for a node
+                            // that refuses the batch probe.
+                            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":"Parse error"}}"#
+                        } else {
+                            r#"{"jsonrpc":"2.0","id":0,"result":"418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3"}"#
+                        };
+                        let _ = sock
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                                     content-length: {}\r\n\r\n{body}",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let daemon = SimpleRequestTransport::new(format!("http://{addr}"))
+            .await
+            .unwrap();
+        daemon
+            .json_rpc_call("on_get_block_hash", Some("[0]".to_owned()), 0)
+            .await
+            .unwrap();
+
+        // The batch probe and the single call both carry the header.
+        assert_eq!(headers.recv().await, Some(true), "batch probe");
+        assert_eq!(headers.recv().await, Some(true), "single call");
+    }
+
     /// The timestamp search is where a silently-late answer would hide
     /// funds, so pin it against a synthetic 120s-block chain.
     #[tokio::test]

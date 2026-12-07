@@ -10,6 +10,20 @@ members = [
 default-members = [
     "crates/xmrtui-tui",
 ]
+# Vendored third-party code, patched in place (see the patch note there).
+# Kept out of the workspace so its lints and editions stay its own.
+exclude = [
+    "vendor/monero-simple-request-rpc",
+]
+
+# `monero-daemon-rpc` can only be reached through this transport, and its
+# `MoneroDaemon::new` probe asks `/json_rpc` with a batch request that a
+# Cuprate node rejects with a plain-text 400. The only published version
+# hard-fails on that, so the local node could never be connected to. The
+# vendored copy answers that one probe as "batches unsupported" and is
+# otherwise the 0.1.0 release, unchanged.
+[patch.crates-io]
+monero-simple-request-rpc = { path = "vendor/monero-simple-request-rpc" }
 
 # The local Cuprate node is runtime opt-in, not a feature:
 #   cargo run -p xmrtui-tui -- --local-node

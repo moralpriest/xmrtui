@@ -156,11 +156,21 @@ pub struct Shared {
     /// that runs but answers nothing is not "still starting" for ever: the
     /// pane has to be able to say what came back instead.
     pub local_error: Option<String>,
+    /// Everything the child's own `get_info` reports. Read on its own clock,
+    /// independent of the wallet, because a node keeps syncing while the
+    /// wallet is locked or dialled somewhere else.
+    pub local_info: Option<local::LocalInfo>,
+    /// Blocks per second since the previous height measurement.
+    pub local_rate: f64,
+    /// The child's log tail, newest last: its bootstrapping steps, which no
+    /// RPC answers until they are done.
+    pub local_log: Vec<String>,
     /// A child is coming up; a second `/connect local` must wait for it
     /// rather than spawn one that fights for the same RPC port.
     pub local_starting: bool,
-    /// The user dialled a remote while that child was starting: stop it when
-    /// it finishes instead of leaving a node nobody asked for.
+    /// Stop was pressed while that child was still starting: end it as soon
+    /// as there is a process to end. Nothing else sets this, because nothing
+    /// else may stop a node.
     pub local_cancel: bool,
     /// `/connect local` arrived while the child was starting: dial it as
     /// soon as the RPC answers instead of waiting to catch up.
@@ -220,6 +230,9 @@ impl Default for Shared {
             local: None,
             local_tip: None,
             local_error: None,
+            local_info: None,
+            local_rate: 0.0,
+            local_log: Vec::new(),
             local_starting: false,
             local_cancel: false,
             local_connect_now: false,
@@ -491,6 +504,9 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     app.local_running = sh.local.is_some();
     app.local_tip = sh.local_tip;
     app.local_error = sh.local_error.clone();
+    app.local_info = sh.local_info.clone();
+    app.local_rate = sh.local_rate;
+    app.local_log = sh.local_log.clone();
     app.local_up = sh.local.as_ref().map(|node| node.started.elapsed());
     // "Local" describes the connection in use, not merely a running child:
     // while a started node syncs in the background the wallet may still be
@@ -1009,6 +1025,40 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // `/local` → `o`: the node's config file. A modal because every key is
+    // either a row to walk or a character of the value being typed — `q`
+    // must not quit while an address is half-entered.
+    if app.node_opts.is_some() {
+        let editing = app.node_opts.as_ref().is_some_and(|o| o.edit.is_some());
+        match code {
+            KeyCode::Esc => {
+                if editing {
+                    app.opts_cancel_edit();
+                } else {
+                    app.close_node_opts();
+                }
+            }
+            KeyCode::Enter => {
+                if editing {
+                    app.opts_commit();
+                } else {
+                    app.opts_start_edit();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') if !editing => app.opts_move(-1),
+            KeyCode::Down | KeyCode::Char('j') if !editing => app.opts_move(1),
+            KeyCode::Home if !editing => app.opts_move(-(i32::MAX / 2)),
+            KeyCode::End if !editing => app.opts_move(i32::MAX / 2),
+            KeyCode::Backspace if editing => app.opts_backspace(),
+            KeyCode::Char(c)
+                if editing && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.opts_type(c)
+            }
+            _ => {}
+        }
+        return false;
+    }
     // The password card is a modal too, and stricter than the rest: the
     // buffer holds the file password, so no shortcut may fire while it
     // is open. Enter is the only key that writes.
@@ -1259,6 +1309,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         // `r` names the address on screen, the same as the shelf's rename
         // key. Only on the receive pane: elsewhere `r` is a letter.
+        // `/local` has two keys of its own: `o` for the node's settings and
+        // `x` to stop the child. Stopping is explicit on purpose — no other
+        // action (a connect, a lock, leaving the pane) may end a sync.
+        KeyCode::Char('o') if idle(app) && app.pane == Pane::Local => {
+            app.open_node_opts();
+            false
+        }
+        KeyCode::Char('x') if idle(app) && app.pane == Pane::Local => {
+            local_stop(ctx);
+            false
+        }
         KeyCode::Char('r') if idle(app) && app.pane == Pane::Receive => {
             name_subaddress_prompt(ctx, app);
             false
@@ -1872,12 +1933,59 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
     false
 }
 
+/// `x` on `/local`: stop the child, and only the child.
+///
+/// The chain on disk is untouched, so the next start resumes from the last
+/// block it had instead of bootstrapping again. A start that is still in
+/// flight has no handle to terminate yet, so it is told to stop as soon as it
+/// has one rather than being forgotten.
+fn local_stop(ctx: &Ctx) {
+    let mut sh = ctx.shared.lock().unwrap();
+    if sh.local_starting {
+        sh.local_cancel = true;
+        sh.say(
+            Severity::Info,
+            "local node stops when it finishes starting…",
+        );
+        return;
+    }
+    if sh.local.is_none() {
+        sh.say(Severity::Info, "no local node is running");
+        return;
+    }
+    let was_dialled = sh
+        .local
+        .as_ref()
+        .is_some_and(|node| node.rpc_url == sh.daemon_url);
+    // Dropping the handle SIGTERMs the child; `Drop` reaps it off-thread, so
+    // the event loop does not wait for the database to flush.
+    sh.local = None;
+    sh.local_tip = None;
+    sh.local_info = None;
+    sh.local_rate = 0.0;
+    sh.local_log.clear();
+    sh.local_error = None;
+    if was_dialled {
+        // The wallet was pointed at that node: it is not reachable now, and
+        // pretending the connection is still up would hide the real cause
+        // behind "connection refused" on the next tip check.
+        sh.daemon_status = daemon::ConnStatus::Failed;
+        sh.daemon_error = "local node stopped".to_string();
+        sh.say(
+            Severity::Info,
+            "local node stopped — its chain is kept; pick a node in /connect",
+        );
+    } else {
+        sh.say(Severity::Info, "local node stopped — its chain is kept");
+    }
+}
+
 /// Enter on `/local`: start the child, or dial it once it is already up.
 /// The one thing it must not do is start a second process, so a running
 /// child is a connect — which is what `launch_local` already does.
 fn local_enter(ctx: &Ctx, app: &mut App) {
     app.focus = None;
-    let url = local::default_rpc_url(app.network_name());
+    let url = local::rpc_url(app.network_name());
     let connected = app.local_running
         && app.daemon.url == url
         && app.daemon.status != daemon::ConnStatus::Failed;
@@ -2509,6 +2617,7 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
         app.prompt.clear();
         return;
     }
+    let before = app.network_idx;
     match arg.as_deref().map(|s| s.to_lowercase()).as_deref() {
         Some("mainnet") | Some("main") => app.network_idx = 0,
         Some("stagenet") | Some("stage") => app.network_idx = 1,
@@ -2518,6 +2627,27 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
         }
         None => {
             app.note(Severity::Info, format!("network: {}", app.network_name()));
+        }
+    }
+    // A local node runs one chain, so a network change is the one case where
+    // a running child cannot follow: stop it instead of leaving a mainnet
+    // node under a stagenet screen. Its data stays, so switching back and
+    // starting again resumes where it left off.
+    if app.network_idx != before {
+        let mut sh = ctx.shared.lock().unwrap();
+        let was = sh.local.is_some();
+        sh.local = None;
+        sh.local_cancel = sh.local_starting;
+        sh.local_tip = None;
+        sh.local_info = None;
+        sh.local_rate = 0.0;
+        sh.local_log.clear();
+        sh.local_error = None;
+        if was {
+            sh.say(
+                Severity::Info,
+                "local node stopped — it synced another network; its chain is kept",
+            );
         }
     }
     app.prompt.clear();
@@ -3395,17 +3525,11 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
     let network = app.network_name().to_lowercase();
     {
         let mut sh = shared.lock().unwrap();
-        // Dialling a different daemon is also a request to stop the local
-        // node: leaving a full chain syncing in the background after the
-        // user moved on is not what "connect" means.
-        if sh.local.as_ref().is_some_and(|node| node.rpc_url != url) {
-            sh.local = None;
-            sh.local_tip = None;
-            sh.local_error = None;
-        }
-        if sh.local_starting && url != local::default_rpc_url(&network) {
-            sh.local_cancel = true;
-        }
+        // Dialling a remote does not stop a local node. A node is a process
+        // with its own chain to sync, not a property of the wallet's
+        // connection: locking the wallet, reopening it, or pointing it at a
+        // remote must not throw away hours of bootstrapping. Stopping it is
+        // its own action (`x` on /local).
         sh.daemon_url = url.clone();
         sh.daemon_net = network.clone();
         sh.daemon_status = daemon::ConnStatus::Connecting;
@@ -5310,21 +5434,29 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
         sh.say(Severity::Info, "local node is still starting…");
         return;
     }
-    if let Some(url) = existing {
+    let url = local::rpc_url(&network);
+    if let Some(running) = existing {
+        // One child at a time: a second one would fight for the same RPC
+        // port, and a node for another network has to be stopped first.
+        if running != url {
+            ctx.shared.lock().unwrap().say(
+                Severity::Err,
+                format!("a node is already running on {running} — stop it first (x on /local)"),
+            );
+            return;
+        }
         if connect_now {
             ctx.rt
-                .spawn(connect_daemon_inner(shared, url, network, stop));
+                .spawn(connect_daemon_inner(shared, running, network, stop));
         } else {
-            ctx.rt.spawn(local_catch_up(shared, url, network, stop));
+            ctx.rt.spawn(local_catch_up(shared, running, network, stop));
         }
         return;
     }
-    let url = local::default_rpc_url(&network);
     {
         let mut sh = shared.lock().unwrap();
         sh.daemon_error.clear();
         sh.local_starting = true;
-        sh.local_cancel = false;
         sh.local_connect_now = connect_now;
         sh.say(
             Severity::Info,
@@ -5339,36 +5471,43 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
         match local::launch(&network).await {
             Ok(node) => {
                 let url = node.rpc_url.clone();
-                let (cancelled, immediate) = {
+                let (immediate, cancelled) = {
                     let mut sh = shared.lock().unwrap();
                     sh.local_starting = false;
                     let immediate = sh.local_connect_now;
                     sh.local_connect_now = false;
-                    if sh.local_cancel {
-                        (true, immediate)
-                    } else {
+                    let cancelled = std::mem::take(&mut sh.local_cancel);
+                    if !cancelled {
                         // A new child starts with no height and no error of
-                        // its own: whatever the last one said is not about
-                        // this process.
+                        // its own: the last one's numbers are not about it.
                         sh.local_tip = None;
                         sh.local_error = None;
+                        sh.local_info = None;
+                        sh.local_rate = 0.0;
+                        sh.local_log.clear();
                         sh.local = Some(node);
-                        (false, immediate)
                     }
+                    (immediate, cancelled)
                 };
                 if cancelled {
+                    // `node` was dropped above, which SIGTERMs it: a stop
+                    // pressed during the startup wait still stops it.
                     let mut sh = shared.lock().unwrap();
-                    sh.local_cancel = false;
-                    sh.say(
-                        Severity::Info,
-                        "local node stopped — another node was chosen",
-                    );
+                    if immediate {
+                        sh.daemon_status = daemon::ConnStatus::Failed;
+                        sh.daemon_error = "local node stopped".to_string();
+                    }
+                    sh.say(Severity::Info, "local node stopped — its chain is kept");
                     return;
                 }
-                // The pane's local row reports the child's own height on
-                // its own clock; the wallet's tip cannot stand in for it
-                // while the wallet is still on a remote.
-                tokio::spawn(local_tip_poll(shared.clone(), url.clone(), stop.clone()));
+                // The pane reports the child on its own clock; the wallet's
+                // tip cannot stand in for it while the wallet is elsewhere.
+                tokio::spawn(local_poll(
+                    shared.clone(),
+                    url.clone(),
+                    network.clone(),
+                    stop.clone(),
+                ));
                 if immediate {
                     connect_daemon_inner(shared, url, network, stop).await;
                 } else {
@@ -5389,15 +5528,17 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
     });
 }
 
-/// Re-read the local child's height on its own clock, for the Node pane.
+/// Re-read the local child's own status on its own clock, for `/local`.
 ///
-/// `daemon.height` is the tip of whichever node the wallet has dialled,
-/// and a node that was started to catch up is deliberately not that node
-/// until it has. Without this the pane could say a child is running but
-/// nothing about how far its sync has got. A failed read clears the
-/// number instead of leaving a height no answering node stands behind,
-/// and the loop ends once the child it was measuring is gone.
-async fn local_tip_poll(shared: Arc<Mutex<Shared>>, url: String, stop: Arc<Stop>) {
+/// `daemon.height` is the tip of whichever node the wallet has dialled, and a
+/// node that was started to catch up is deliberately not that node until it
+/// has. This loop talks to the child directly, so it keeps reporting while the
+/// wallet is locked, while the wallet is on a remote, and while nobody is
+/// looking at the pane — the node does not stop for any of those. A failed
+/// read clears the number instead of leaving a height no answering node stands
+/// behind, and the loop ends only when that child is gone.
+async fn local_poll(shared: Arc<Mutex<Shared>>, url: String, network: String, stop: Arc<Stop>) {
+    let mut prev: Option<(u64, Instant)> = None;
     loop {
         let running = {
             let sh = shared.lock().unwrap();
@@ -5406,35 +5547,48 @@ async fn local_tip_poll(shared: Arc<Mutex<Shared>>, url: String, stop: Arc<Stop>
         if !running {
             break;
         }
-        let read = tokio::time::timeout(TIP_WAIT, async {
-            let daemon = SimpleRequestTransport::new(url.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            use monero_wallet::interface::ProvidesBlockchainMeta as _;
-            daemon
-                .latest_block_number()
-                .await
-                .map(|tip| tip as u64)
-                .map_err(|e| e.to_string())
-        })
-        .await;
+        let read = tokio::time::timeout(TIP_WAIT, local::info(&url)).await;
+        let log = local::log_lines(&network, 8);
+        // The guard is scoped to the update: it must not live across the
+        // sleep below, which the spawn requires to be a Send future.
         {
             let mut sh = shared.lock().unwrap();
             if sh.local.as_ref().is_some_and(|node| node.rpc_url == url) {
                 match read {
-                    Ok(Ok(tip)) => {
-                        sh.local_tip = Some(tip);
+                    Ok(Ok(info)) => {
+                        // Rate only from a measurement that moved, and only from
+                        // a pair taken while the node was up: a restart would
+                        // otherwise read as one enormous burst.
+                        let now = Instant::now();
+                        if let Some((h, at)) = prev {
+                            let dt = now.duration_since(at).as_secs_f64();
+                            let moved = info.height.saturating_sub(h);
+                            if dt > 0.5 && info.height >= h && moved > 0 {
+                                sh.local_rate = moved as f64 / dt;
+                            } else if moved == 0 {
+                                sh.local_rate = 0.0;
+                            }
+                        }
+                        prev = Some((info.height, now));
+                        sh.local_tip = Some(info.height);
+                        sh.local_info = Some(info);
                         sh.local_error = None;
                     }
                     Ok(Err(e)) => {
-                        sh.local_tip = None;
+                        // The port answers but not the RPC (a half-open server, a
+                        // disabled RPC): keep the last height out of the pane and
+                        // quote what came back.
                         sh.local_error = Some(short_error(&e));
+                        sh.local_rate = 0.0;
+                        prev = None;
                     }
                     Err(_) => {
-                        sh.local_tip = None;
                         sh.local_error = Some(format!("no answer in {}s", TIP_WAIT.as_secs()));
+                        sh.local_rate = 0.0;
+                        prev = None;
                     }
                 }
+                sh.local_log = log;
             }
         }
         tokio::select! {
@@ -5442,12 +5596,15 @@ async fn local_tip_poll(shared: Arc<Mutex<Shared>>, url: String, stop: Arc<Stop>
             _ = stop.wait() => break,
         }
     }
-    // Leave no height behind for a child that is no longer running, unless
+    // Leave no status behind for a child that is no longer running, unless
     // a newer one has already taken the field.
     let mut sh = shared.lock().unwrap();
     if !sh.local.as_ref().is_some_and(|node| node.rpc_url != url) {
         sh.local_tip = None;
         sh.local_error = None;
+        sh.local_info = None;
+        sh.local_rate = 0.0;
+        sh.local_log.clear();
     }
 }
 

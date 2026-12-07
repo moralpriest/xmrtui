@@ -778,12 +778,54 @@ scan and build.
   immediately, while `--local-node` starts it at unlock and switches when
   its tip catches up. `cuprated` is linked in, so every build is AGPL-3.0.
   `/local` is the pane for it: state, a bar and the child's height against
-  the wallet's tip, how long it has been up, where its chain and log live,
-  and the RPC error when a read gives no height — a row cannot hold that,
-  and a start that never answers has to say why rather than keep saying
-  `starting`. `enter` there starts it (or dials it if it is already up).
+  the wallet's tip, peer count, sync rate, database size, tx pool,
+  version, how long it has been up, where its chain and log live, and the
+  RPC error when a read gives no height — a row cannot hold that, and a
+  start that never answers has to say why rather than keep saying
+  `starting`. `enter` there starts it (or dials it if it is already up),
+  `x` stops it, and `o` opens its settings.
+  The node belongs to the app, not to the wallet: locking, unlocking, or
+  connecting this wallet to a remote daemon leaves it syncing, and only
+  `x`, a `/network` switch to another chain, or leaving the TUI stops it.
+  That is why a restart resumes from the chain on disk instead of
+  bootstrapping again: the child is never killed as a side effect of
+  wallet state.
+  Below the numbers the pane tails the child's own log, because
+  cuprated reports the interesting steps — peers, the syncer, cache
+  initialisation, block downloads, a failed launch — only as text. The
+  pane reads `get_info` from the child's own REST RPC (`GET {url}/get_info`,
+  where `height` is the tip plus one and `target_height` is 0 at the
+  head), and calls it `stalled` only when a measured scan rate says the
+  height has not moved for at least a second, not merely because the tip
+  did not advance between two polls.
+  `o` lists **every** key in `~/.config/xmrtui/cuprate.toml` (dotted
+  paths like `storage.fast_sync`; `network` and the data directories are
+  managed by xmrtui and are not offered). It edits the value in place
+  through `toml_edit`, so the documented comments around it survive, and
+  the file itself is created from cuprated's own documented config, so an
+  option this UI does not know is still one line away. Values apply on
+  the next start.
+  The transport is patched, not reimplemented: cuprated answers a
+  JSON-RPC *batch* with a plain-text 400, and `monero-daemon-rpc`'s
+  connect probe sends exactly that, so the stock client called a working
+  node invalid. `vendor/monero-simple-request-rpc` (0.1.0, MIT, patched
+  through `[patch.crates-io]`) answers that one probe as "batches
+  unsupported" and otherwise behaves as released. A second quirk is
+  patched there too: cuprated's JSON routes require
+  `Content-Type: application/json` and return 415 without it, which broke
+  block 0 (fetched by JSON before the bulk path) and the per-block
+  fallback. The header is now set on every non-`.bin` request; the
+  binary epee routes are untouched.
+  Logs are bounded at launch: the child's stdout log in
+  `~/.local/state/xmrtui/` rotates to a single `.1` at 8 MiB, and
+  cuprated's own log directory is pruned oldest-first to 256 MiB (a
+  debug-level fast sync once wrote 3.9 GB in a day).
   Use `--local-node` on stagenet first: mainnet is ~200-300 GB, with no
-  pruning or monerod import in the current Cuprate preview.
+  pruning or monerod import in the current Cuprate preview. A full
+  mainnet sync was verified end to end on disk at the chain tip (headers
+  from genesis, full block bodies present, `synchronized: true`), and the
+  wallet backfills through the node at ~300-2,300 blocks/s depending on
+  height, so a from-zero mainnet rescan is hours, not days.
 
 All daemon I/O runs on the shared Tokio runtime; no await is ever held
 under the wallet lock, so a slow node cannot wedge the UI.

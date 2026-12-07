@@ -3858,8 +3858,6 @@ dependencies = [
 [[package]]
 name = "monero-simple-request-rpc"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4828c91fa4e44d7417ecb8bb00b50b5cd5af4caf75d11c8d4134464bcd24d735"
 dependencies = [
  "digest_auth",
  "hex",
@@ -8380,13 +8378,14 @@ dependencies = [
  "monero-daemon-rpc 0.2.0",
  "monero-oxide 0.1.0",
  "monero-seed",
- "monero-simple-request-rpc 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "monero-simple-request-rpc 0.1.0",
  "monero-wallet",
  "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "toml_edit 0.25.15+spec-1.1.0",
  "zeroize",
 ]
 
@@ -8412,7 +8411,7 @@ dependencies = [
  "hex",
  "image 0.25.10",
  "monero-address 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "monero-simple-request-rpc 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "monero-simple-request-rpc 0.1.0",
  "monero-wallet",
  "qrcode",
  "ratatui",

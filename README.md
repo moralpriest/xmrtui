@@ -21,6 +21,8 @@ crates/xmrtui-core   keys, encrypted store, scanning, sends, daemon
                      Session. No UI dependencies at all.
 crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
 crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, four tools
+vendor/monero-simple-request-rpc   the 0.1.0 daemon transport, patched
+                     for Cuprate's JSON-RPC quirks (`[patch.crates-io]`)
 ```
 
 The rule that keeps this useful: **anything needing a screen lives in
@@ -52,8 +54,31 @@ Node pane, `/connect local`, or `--local-node` at launch. The flag starts the
 node on the open wallet's network and keeps the current daemon until the local
 tip catches up, so a fresh mainnet node does not replace a working connection
 while it syncs. `/local` opens the node's own pane — state, height against the
-tip, how long it has been up, its chain and log paths, and the RPC error when
-it answers nothing — and `enter` there starts or dials it.
+tip, peer count, sync rate, database size, tx pool, how long it has been up,
+its chain and log paths, and the RPC error when it answers nothing — and
+`enter` there starts or dials it.
+
+The node is a process, not a setting of the wallet: locking the wallet,
+reopening it, or pointing the wallet at a remote node leaves it syncing. It
+stops only when you say so (`x` on `/local`) or when the TUI exits. Below the
+numbers the pane shows the last lines of the child's own log, so the steps a
+node only reports in text — peer connections, the syncer, cache
+initialisation, block downloads, a failed launch — are visible while they
+happen.
+
+`o` on `/local` lists **every** setting in `cuprate.toml`, not a curated
+subset, and edits the value in place while leaving the file's comments alone.
+The file is created with cuprated's full documented config, so an option this
+UI has never heard of is one line away. Changes apply on the next start.
+
+The wallet syncs through the node as through any daemon, bulk block downloads
+included. cuprated answers a JSON-RPC *batch* with a plain-text error, which
+`monero-daemon-rpc` treats as an unreachable node; the transport is patched in
+`vendor/monero-simple-request-rpc` to report batches as unsupported over that
+one probe, so nothing else about the connection changes. Cuprated's JSON
+routes also require `Content-Type: application/json` (415 without it), which
+the same patch now sends; without that, block 0 and the per-block fallback
+failed even though the bulk path worked.
 
 It is one binary. The TUI re-executes itself as the node child, with the node
 in its own process for crash isolation and a clean SIGTERM shutdown; there is
@@ -64,8 +89,22 @@ Starting the node is opt-in at runtime, but the licence applies either way.
 
 Mainnet is a ~200-300 GB, multi-day sync; cuprated 0.1.0-preview has no pruning
 and cannot import a monerod database. Test on stagenet first. Settings live in
-`~/.config/xmrtui/cuprate.toml` (created once, never rewritten), chain data in
-`~/.xmrtui/cuprate/`, and the child's log in `~/.local/state/xmrtui/`.
+`~/.config/xmrtui/cuprate.toml` (created once with cuprated's documented
+config, never rewritten except by your own edits), chain data in
+`~/.xmrtui/cuprate/`, and the child's log in `~/.local/state/xmrtui/`. The
+network and data directories in that file are set by xmrtui from the open
+wallet; everything else is read as written. The child's log rotates to a
+single `.1` file at 8 MiB on start, and cuprated's own log directory is
+capped at 256 MiB at launch (a debug-level fast sync once wrote 3.9 GB in a
+day).
+
+This has been run, not just built: a full mainnet chain was synced to the tip
+on disk and checked block-for-block at the start, middle and end (headers from
+genesis, full bodies present, hash matching another explorer), `/local` was
+read live against that node, and a wallet backfilled through it from block 0
+with no transport errors — roughly 2,300 blocks/s near genesis, ~300 near the
+2.2M mark. Sending through a Cuprate node and its ring lookups are the parts
+not yet exercised end to end.
 
 ## Seed passphrases
 

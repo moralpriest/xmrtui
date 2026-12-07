@@ -80,40 +80,326 @@ pub fn log_path(network: &str) -> PathBuf {
     state_log_path(network)
 }
 
-/// Minimal settings; everything else stays at Cuprate defaults (unrestricted
-/// RPC on 127.0.0.1, default ports per network).
+/// Every setting cuprated understands, with its documentation, written once.
+///
+/// Writing the full file rather than a hand-picked handful is the point: an
+/// option nobody surfaced in this UI is still one line in a documented file,
+/// and the `/local` cards edit those same lines in place.
 fn write_config_if_missing() -> Result<PathBuf, String> {
     let path = config_path();
     if path.exists() {
+        upgrade_legacy_config(&path)?;
         return Ok(path);
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     }
-    let toml = "\
-# Cuprate node settings for xmrtui.
-# The network and data directories are set by xmrtui at launch; edit the
-# values below, not the paths.
-#
-# Fast sync checks old blocks against built-in hashes instead of fully
-# verifying them. Turning it off makes the initial sync much slower with no
-# extra security for the history it covers.
-fast_sync = true
-
-[rpc.unrestricted]
-address = \"127.0.0.1\"
-enable = true
-
-[tracing.stdout]
-level = \"info\"
-";
+    // cuprated generates its own documented config; the two values xmrtui
+    // overrides at launch get a note here so editing them is not a mystery.
+    let toml = format!("{}{}", config_header(), Config::documented_config());
     std::fs::write(&path, toml).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
+}
+
+fn config_header() -> &'static str {
+    "# Cuprate node settings for xmrtui.\n\
+# The network and the data directories are set by xmrtui at launch, so\n\
+# those lines here are ignored; every other option below is read as written.\n\
+# Stop and start the node (`x`, then `enter` on /local) to apply a change.\n\n"
+}
+
+/// The first config xmrtui wrote was four lines; cuprated's own documents
+/// every option. A file that carries xmrtui's header is ours to upgrade, so
+/// its values are carried into the full config once. A file a person wrote is
+/// never touched — it has no header, and it may be exactly what they want.
+fn upgrade_legacy_config(path: &Path) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let ours = text.starts_with("# Cuprate node settings for xmrtui");
+    // cuprated's documented file starts with its own ASCII header.
+    if !ours || text.contains("##     ____") {
+        return Ok(());
+    }
+    let Ok(old) = text.parse::<toml_edit::DocumentMut>() else {
+        return Ok(());
+    };
+    let documented = Config::documented_config();
+    let mut doc = documented
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("cuprated documented config: {e}"))?;
+    let mut leaves = Vec::new();
+    walk(old.as_table(), "", &mut leaves);
+    for setting in leaves {
+        if let Ok(value) = value_item(&setting.value) {
+            // A key cuprated no longer has is dropped rather than added: the
+            // file must parse, and an unknown key is a hard error for it.
+            let _ = put(&mut doc, &setting.key, value);
+        }
+    }
+    let toml = format!("{}{doc}", config_header());
+    std::fs::write(path, toml).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Parse one typed value (`true`, `18081`, `"host"`) into a TOML item.
+fn value_item(raw: &str) -> Result<toml_edit::Item, String> {
+    let probe = format!("v = {}", raw.trim());
+    let parsed = probe
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("not a toml value: {e}"))?;
+    Ok(parsed["v"].clone())
+}
+
+/// Set a dotted key, creating the tables it needs.
+fn put(doc: &mut toml_edit::DocumentMut, key: &str, value: toml_edit::Item) -> Result<(), String> {
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut table = doc.as_table_mut();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        let entry = table
+            .entry(part)
+            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        table = entry
+            .as_table_mut()
+            .ok_or_else(|| format!("{part} is not a table"))?;
+    }
+    if let Some(last) = parts.last() {
+        table[last] = value;
+    }
+    Ok(())
+}
+
+/// One editable line of the config file, as a dotted key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Setting {
+    pub key: String,
+    pub value: String,
+}
+
+/// Read the config file, keeping its text so an edit writes back only the one
+/// value and leaves the documentation around it alone.
+fn read_doc() -> Result<toml_edit::DocumentMut, String> {
+    read_doc_at(&config_path())
+}
+
+fn read_doc_at(path: &Path) -> Result<toml_edit::DocumentMut, String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+/// Every leaf setting in the file. `network` and `fs.*` are left out because
+/// xmrtui sets them from the open wallet at launch, so editing them here would
+/// be a line that can never take effect.
+fn is_overridden(key: &str) -> bool {
+    key == "network" || key == "fs" || key.starts_with("fs.")
+}
+
+fn walk(table: &dyn toml_edit::TableLike, prefix: &str, out: &mut Vec<Setting>) {
+    for (name, item) in table.iter() {
+        let key = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        if is_overridden(&key) {
+            continue;
+        }
+        if let Some(value) = item.as_value() {
+            out.push(Setting {
+                key,
+                value: value.to_string().trim().to_string(),
+            });
+        } else if let Some(child) = item.as_table_like() {
+            walk(child, &key, out);
+        }
+    }
+}
+
+/// The settings the `/local` options card lists, in file order.
+///
+/// The file is created here if it has never been written: configuring a node
+/// before its first start is the point of the card, and an empty list would
+/// make the first launch the only one you cannot configure.
+pub fn settings() -> Result<Vec<Setting>, String> {
+    let path = write_config_if_missing()?;
+    settings_at(&path)
+}
+
+fn settings_at(path: &Path) -> Result<Vec<Setting>, String> {
+    let doc = read_doc_at(path)?;
+    let mut out = Vec::new();
+    walk(doc.as_table(), "", &mut out);
+    Ok(out)
+}
+
+/// Write one setting back into the config file.
+///
+/// The typed text is parsed as a TOML value, so `true`, `18081`, `"0.0.0.0"`
+/// and `{ secs = 30, nanos = 0 }` all work; a bare word that is not a value is
+/// refused instead of being stored as a string the node would reject.
+pub fn set_setting(key: &str, raw: &str) -> Result<(), String> {
+    set_setting_at(&config_path(), key, raw)
+}
+
+fn set_setting_at(path: &Path, key: &str, raw: &str) -> Result<(), String> {
+    if is_overridden(key) {
+        return Err(format!("{key} is set by xmrtui from the open wallet"));
+    }
+    let value = value_item(raw)?;
+    let mut doc = read_doc_at(path)?;
+    put(&mut doc, key, value)?;
+    std::fs::write(path, doc.to_string()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// The unrestricted RPC URL the config file describes, per network.
+///
+/// The parent needs the same address the child will bind to; reading it from
+/// the file keeps a custom port from looking like a node that never came up.
+pub fn rpc_url(network: &str) -> String {
+    url_from_doc(read_doc().ok().as_ref(), network)
+}
+
+fn url_from_doc(doc: Option<&toml_edit::DocumentMut>, network: &str) -> String {
+    let host = doc
+        .as_ref()
+        .and_then(|doc| lookup(doc, &["rpc", "unrestricted", "address"]))
+        .and_then(|item| item.as_value())
+        .and_then(|v| v.as_str())
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let custom = doc
+        .as_ref()
+        .and_then(|doc| lookup(doc, &["rpc", "unrestricted", "port"]))
+        .and_then(|item| item.as_value())
+        .and_then(|v| v.as_integer())
+        .filter(|p| *p > 0 && *p < u16::MAX as i64);
+    let port = custom
+        .map(|p| p as u16)
+        .unwrap_or_else(|| rpc_port(network));
+    format!("http://{host}:{port}")
+}
+
+/// A dotted lookup that reports a missing key instead of panicking: a config
+/// file that never set one of these is the normal case.
+fn lookup<'a>(doc: &'a toml_edit::DocumentMut, parts: &[&str]) -> Option<&'a toml_edit::Item> {
+    let mut table = doc.as_table();
+    for (i, part) in parts.iter().enumerate() {
+        let item = table.get(part)?;
+        if i + 1 == parts.len() {
+            return Some(item);
+        }
+        table = item.as_table()?;
+    }
+    None
+}
+
+/// What the child's own RPC says about itself, read from `get_info`.
+#[derive(Clone, Debug, Default)]
+pub struct LocalInfo {
+    pub height: u64,
+    /// The height the node is syncing towards, or 0 when it is at the head.
+    pub target: u64,
+    pub synced: bool,
+    pub busy: bool,
+    pub peers_out: u64,
+    pub peers_in: u64,
+    pub db_bytes: u64,
+    pub tx_pool: u64,
+    pub version: String,
+    pub uptime: u64,
+}
+
+/// Ask the child's unrestricted RPC how far it has got and who it is talking
+/// to. `get_info` is what makes the pane able to say *what* it is doing
+/// (`synced`, `busy`) rather than only a height.
+pub async fn info(url: &str) -> Result<LocalInfo, String> {
+    let body = reqwest::Client::new()
+        .get(format!("{url}/get_info"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| format!("get_info: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("get_info: {e}"))?;
+    parse_info(&body)
+}
+
+/// Read one `get_info` answer. Kept apart from the request so the shape of
+/// the reply is testable without a node running.
+fn parse_info(body: &str) -> Result<LocalInfo, String> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("get_info: {e}"))?;
+    if v["status"].as_str() != Some("OK") {
+        return Err(format!("get_info: {}", v["status"].as_str().unwrap_or("?")));
+    }
+    let num = |key: &str| v[key].as_u64().unwrap_or(0);
+    Ok(LocalInfo {
+        height: num("height"),
+        target: num("target_height"),
+        synced: v["synchronized"].as_bool().unwrap_or(false),
+        busy: v["busy_syncing"].as_bool().unwrap_or(false),
+        peers_out: num("outgoing_connections_count"),
+        peers_in: num("incoming_connections_count"),
+        db_bytes: num("database_size"),
+        tx_pool: num("tx_pool_size"),
+        version: v["version"].as_str().unwrap_or("").to_string(),
+        uptime: v["start_time"].as_u64().unwrap_or(0),
+    })
+}
+
+/// The last `want` lines of the child's log, with the tracing timestamp cut
+/// off. This is the only place the node's own steps are visible: peer
+/// handshakes, block downloads, cache initialisation and the reason a start
+/// failed all appear here before any RPC answers.
+pub fn log_lines(network: &str, want: usize) -> Vec<String> {
+    log_lines_at(&state_log_path(network), want)
+}
+
+fn log_lines_at(path: &Path, want: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024)));
+    let mut bytes = Vec::new();
+    let _ = file.read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(strip_stamp)
+        .collect();
+    if lines.len() > want {
+        lines.drain(..lines.len() - want);
+    }
+    lines
+}
+
+/// `2026-12-05T20:29:56.358772Z  INFO msg` → `INFO msg`.
+fn strip_stamp(line: &str) -> String {
+    let mut rest = line;
+    if let Some((stamp, tail)) = line.split_once(' ') {
+        let looks_like_stamp = stamp.len() > 20
+            && stamp.ends_with('Z')
+            && stamp[..4].chars().all(|c| c.is_ascii_digit());
+        if looks_like_stamp {
+            rest = tail;
+        }
+    }
+    rest.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Cuprate's default unrestricted RPC port per network.
 pub fn default_rpc_url(network: &str) -> String {
     format!("http://127.0.0.1:{}", rpc_port(network))
+}
+
+/// The URL the child will answer on, honouring a custom port in the config.
+pub fn local_rpc_url(network: &str) -> String {
+    rpc_url(network)
 }
 
 fn rpc_port(network: &str) -> u16 {
@@ -239,6 +525,8 @@ pub async fn launch(network: &str) -> Result<LocalNode, String> {
     if let Some(dir) = log_path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     }
+    rotate_log(&log_path, LOG_MAX_BYTES);
+    prune_log_dir(&node_log_dir(network), NODE_LOGS_MAX_BYTES);
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -273,8 +561,14 @@ pub async fn launch(network: &str) -> Result<LocalNode, String> {
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn node: {e}"))?;
 
-    let url = default_rpc_url(network);
-    let addr = (std::net::Ipv4Addr::LOCALHOST, rpc_port(network));
+    let url = rpc_url(network);
+    // The probe has to use the address the child will bind, not the default:
+    // a custom port in the config file would otherwise look like a start that
+    // never came up.
+    let addr = url
+        .trim_start_matches("http://")
+        .parse::<std::net::SocketAddr>()
+        .unwrap_or_else(|_| (std::net::Ipv4Addr::LOCALHOST, rpc_port(network)).into());
     let deadline = tokio::time::Instant::now() + START_WAIT;
     loop {
         // A child that died (bad config, port taken, corrupt DB) must be
@@ -307,6 +601,78 @@ pub async fn launch(network: &str) -> Result<LocalNode, String> {
             ));
         }
         tokio::time::sleep(START_POLL).await;
+    }
+}
+
+/// The child's stdout log is appended to across runs, so it needs a cap of
+/// its own: a node left running for months would otherwise grow it without
+/// bound. Rotating at launch is enough — that is the only time this file is
+/// opened for writing, and the pane reads the tail of the new file.
+const LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+/// Keep one previous log next to the current one once it passes `max` bytes.
+/// A failed rename is not fatal: the node still starts, the file just keeps
+/// growing until the next launch.
+fn rotate_log(path: &Path, max: u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max {
+        return;
+    }
+    let backup = rotated_log_path(path);
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::rename(path, &backup);
+}
+
+/// Cuprated's own tracing files, next to the chain data it was given. A
+/// fast sync logs every batch at debug and can write gigabytes in a day, so
+/// the count limit in its config is not enough on its own.
+fn node_log_dir(network: &str) -> PathBuf {
+    if network.eq_ignore_ascii_case("mainnet") {
+        data_root().join("logs")
+    } else {
+        data_root().join(network.to_lowercase()).join("logs")
+    }
+}
+
+const NODE_LOGS_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Delete the oldest tracing files once the directory as a whole passes
+/// `max_total`. Called only at launch, while no node is writing to them.
+fn prune_log_dir(dir: &Path, max_total: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let at = meta.modified().ok()?;
+            Some((at, meta.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    if total <= max_total {
+        return;
+    }
+    files.sort_by_key(|(at, _, _)| *at);
+    for (_, len, path) in files {
+        if total <= max_total {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
     }
 }
 
@@ -370,5 +736,217 @@ mod tests {
         assert_eq!(default_rpc_url("Mainnet"), "http://127.0.0.1:18081");
         assert_eq!(default_rpc_url("Stagenet"), "http://127.0.0.1:38081");
         assert_eq!(default_rpc_url("Testnet"), "http://127.0.0.1:28081");
+    }
+
+    fn scratch(name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xmrtui-local-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cuprate.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn every_setting_is_listed_with_its_value() {
+        let path = scratch(
+            "list",
+            "fast_sync = true\n\n[rpc.unrestricted]\naddress = \"127.0.0.1\"\nport = 18081\n",
+        );
+        let list = settings_at(&path).unwrap();
+        let find = |key: &str| list.iter().find(|s| s.key == key).map(|s| s.value.clone());
+        assert_eq!(find("fast_sync").as_deref(), Some("true"));
+        assert_eq!(
+            find("rpc.unrestricted.address").as_deref(),
+            Some("\"127.0.0.1\"")
+        );
+        assert_eq!(find("rpc.unrestricted.port").as_deref(), Some("18081"));
+    }
+
+    #[test]
+    fn network_and_data_dirs_are_not_offered() {
+        let path = scratch(
+            "hide",
+            "network = \"Mainnet\"\n\n[fs]\nfast_data_directory = \"/tmp/x\"\n",
+        );
+        let keys: Vec<String> = settings_at(&path)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.key)
+            .collect();
+        assert!(!keys.iter().any(|k| k == "network" || k.starts_with("fs.")));
+    }
+
+    #[test]
+    fn editing_a_setting_keeps_the_comments_around_it() {
+        let path = scratch(
+            "edit",
+            "# keep me\nfast_sync = true\n\n[p2p.clear_net]\n# and me\np2p_port = \"Default\"\n",
+        );
+        set_setting_at(&path, "p2p.clear_net.p2p_port", "18080").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep me") && text.contains("# and me"));
+        let list = settings_at(&path).unwrap();
+        assert_eq!(
+            list.iter()
+                .find(|s| s.key == "p2p.clear_net.p2p_port")
+                .map(|s| s.value.as_str()),
+            Some("18080")
+        );
+    }
+
+    /// The old four-line file is upgraded to the documented one, keeping the
+    /// values it set; a file without our header is left exactly as it is.
+    #[test]
+    fn a_legacy_config_is_upgraded_and_a_hand_written_one_is_not() {
+        let legacy = format!(
+            "{}fast_sync = false\n\n[rpc.unrestricted]\naddress = \"127.0.0.1\"\nenable = true\n",
+            config_header()
+        );
+        let path = scratch("legacy", &legacy);
+        upgrade_legacy_config(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("##     ____"), "documented header:\n{text}");
+        let list = settings_at(&path).unwrap();
+        let value = |key: &str| list.iter().find(|s| s.key == key).map(|s| s.value.clone());
+        assert_eq!(value("fast_sync").as_deref(), Some("false"));
+        // A value the old file never set comes from cuprated's documented
+        // defaults, so it is there to be seen and edited.
+        assert_eq!(
+            value("p2p.clear_net.enable_inbound").as_deref(),
+            Some("true")
+        );
+        assert!(list.len() > 10, "every option is listed: {}", list.len());
+
+        let mine = "# mine\nfast_sync = false\n";
+        let path = scratch("mine", mine);
+        upgrade_legacy_config(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+    }
+
+    #[test]
+    fn a_value_that_is_not_toml_is_refused() {
+        let path = scratch("bad", "fast_sync = true\n");
+        assert!(set_setting_at(&path, "fast_sync", "yes please").is_err());
+        // A quoted string is a value, and a boolean key must reject it later
+        // when cuprated reads the file, not here.
+        assert!(set_setting_at(&path, "fast_sync", "\"yes\"").is_ok());
+    }
+
+    #[test]
+    fn overridden_keys_cannot_be_edited_into_the_file() {
+        let path = scratch("lock", "network = \"Mainnet\"\n");
+        assert!(set_setting_at(&path, "network", "\"Stagenet\"").is_err());
+    }
+
+    #[test]
+    fn a_custom_rpc_port_moves_the_url_the_parent_probes() {
+        let path = scratch(
+            "port",
+            "[rpc.unrestricted]\naddress = \"127.0.0.1\"\nport = 18099\n",
+        );
+        let doc = read_doc_at(&path).unwrap();
+        assert_eq!(
+            url_from_doc(Some(&doc), "Stagenet"),
+            "http://127.0.0.1:18099"
+        );
+        // An empty file is the default: localhost, the network's own port.
+        let empty = scratch("empty", "");
+        let doc = read_doc_at(&empty).unwrap();
+        assert_eq!(
+            url_from_doc(Some(&doc), "Testnet"),
+            "http://127.0.0.1:28081"
+        );
+        assert_eq!(url_from_doc(None, "Mainnet"), "http://127.0.0.1:18081");
+    }
+
+    /// A real `get_info` answer from a synced mainnet node, trimmed to the
+    /// fields the pane reads.
+    #[test]
+    fn a_get_info_answer_becomes_the_panes_numbers() {
+        let body = r#"{"status":"OK","busy_syncing":false,"database_size":238719635663,
+            "height":3821507,"incoming_connections_count":1,
+            "outgoing_connections_count":11,"synchronized":true,
+            "target_height":0,"tx_pool_size":20,
+            "version":"0.1.0-preview-release"}"#;
+        let info = parse_info(body).unwrap();
+        assert_eq!(info.height, 3_821_507);
+        assert_eq!(info.target, 0);
+        assert!(info.synced && !info.busy);
+        assert_eq!(info.peers_out + info.peers_in, 12);
+        assert_eq!(info.db_bytes, 238_719_635_663);
+        assert_eq!(info.tx_pool, 20);
+        assert_eq!(info.version, "0.1.0-preview-release");
+
+        // A node that refuses is an error with the status, not a zero.
+        assert!(parse_info(r#"{"status":"BUSY"}"#).is_err());
+        assert!(parse_info("not json").is_err());
+    }
+
+    #[test]
+    fn the_tracing_stamp_is_cut_before_the_level() {
+        assert_eq!(
+            strip_stamp("2026-12-05T20:29:56.358772Z  INFO incoming_block{height=7}: added"),
+            "INFO incoming_block{height=7}: added"
+        );
+        assert_eq!(strip_stamp("plain line"), "plain line");
+    }
+
+    /// The append-only child log is capped at launch, keeping one previous
+    /// copy: an old day's 3.9 GB log must not accumulate run after run.
+    #[test]
+    fn a_log_past_the_limit_is_rotated_once() {
+        let path = scratch("rotate", "").with_file_name("cuprated-mainnet.log");
+        let backup = rotated_log_path(&path);
+        std::fs::write(&path, vec![b'x'; 64]).unwrap();
+
+        // Below the limit nothing moves.
+        rotate_log(&path, 64);
+        assert!(path.exists() && !backup.exists());
+
+        rotate_log(&path, 16);
+        assert!(!path.exists(), "the grown log is moved aside");
+        assert_eq!(std::fs::read(&backup).unwrap().len(), 64);
+
+        // A second rotation replaces the old copy instead of stacking more.
+        std::fs::write(&path, vec![b'y'; 32]).unwrap();
+        rotate_log(&path, 16);
+        assert_eq!(std::fs::read(&backup).unwrap(), vec![b'y'; 32]);
+    }
+
+    /// Cuprate's own tracing directory is capped by total size, because a
+    /// debug-level fast sync wrote 3.9 GB in one day despite the file count
+    /// limit in its config.
+    #[test]
+    fn the_node_log_directory_is_capped_by_size() {
+        let dir = std::env::temp_dir().join(format!("xmrtui-node-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, len) in [("2026-12-05", 64u64), ("2026-12-06", 32), ("2026-12-07", 16)] {
+            std::fs::write(dir.join(name), vec![b'x'; len as usize]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // 64 + 32 + 16 = 112 bytes; 60 leaves the two newest once the
+        // oldest is gone.
+        prune_log_dir(&dir, 60);
+        assert!(!dir.join("2026-12-05").exists(), "oldest goes first");
+        assert!(dir.join("2026-12-06").exists() && dir.join("2026-12-07").exists());
+
+        // Already under the cap: nothing more is touched.
+        prune_log_dir(&dir, 1024);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn log_lines_are_the_last_ones_in_order() {
+        let path = scratch("log", "");
+        let text = (0..20)
+            .map(|i| format!("2026-12-05T20:29:56.358772Z  INFO step {i}\n"))
+            .collect::<String>();
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(
+            log_lines_at(&path, 3),
+            vec!["INFO step 17", "INFO step 18", "INFO step 19"]
+        );
     }
 }

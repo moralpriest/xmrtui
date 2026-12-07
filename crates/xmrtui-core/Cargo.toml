@@ -8,6 +8,8 @@ description = "Monero wallet, daemon transport and swap logic behind xmrtui — 
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Edits one line of the node's config without touching the docs around it.
+toml_edit = "0.25"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
 hex = "0.4"
 rand = "0.8"

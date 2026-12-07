@@ -83,6 +83,7 @@ fn unlocked() -> App {
         // connection, not a frozen one.
         tip_seen: Some(Instant::now()),
         rate: 0.0,
+        rate_known: false,
         eta: None,
         history: vec![
             HistoryRow {
@@ -270,7 +271,10 @@ fn node_pane_says_how_daemons_are_reached() {
     // The net column names its own key, so the filter is findable from
     // the table alone — the dim lines under it can fall off a short
     // terminal.
-    assert!(out.contains("net · n"), "the column says how to filter:\n{out}");
+    assert!(
+        out.contains("net · n"),
+        "the column says how to filter:\n{out}"
+    );
 
     // A probe answer sits on the row it was measured for, and a refused
     // node says so instead of showing a phantom height.
@@ -350,10 +354,12 @@ fn local_node_row_shows_its_sync_progress() {
 
     // Caught up and dialled, the height stands on its own.
     app.local_tip = Some(5_000_000);
-    app.daemon.url = xmrtui_core::local::default_rpc_url(app.network_name());
+    app.daemon.url = xmrtui_core::local::rpc_url(app.network_name());
     app.daemon.status = crate::daemon::ConnStatus::Ready;
     let out = draw(&app, 100, 40);
-    assert!(out.contains("tip 5,000,000"), "tip:\n{out}");
+    // Height and peer count, so a caught-up node with no peers is told
+    // apart from one that is simply waiting.
+    assert!(out.contains("5,000,000 · 0p"), "tip:\n{out}");
     assert!(out.contains("● connected"), "connected:\n{out}");
 }
 
@@ -395,6 +401,118 @@ fn local_pane_shows_state_height_and_where_the_chain_lives() {
     app.local_error = Some("timed out".to_string());
     let out = draw(&app, 100, 40);
     assert!(out.contains("rpc: timed out"), "why no height:\n{out}");
+}
+
+/// A caught-up wallet has nothing left to measure, and the first moment of
+/// a scan has nothing measured *yet*. Neither is a stall, which is what the
+/// word is for.
+#[test]
+fn a_finished_or_unmeasured_wallet_never_reads_as_stalled() {
+    let mut app = unlocked();
+    app.view.tip = 3_000_000;
+    app.view.scanned = 3_000_001;
+    app.view.partial = false;
+    app.view.rate = 0.0;
+    app.view.rate_known = true;
+    let out = draw(&app, 100, 30);
+    assert!(!out.contains("stalled"), "no false stall:\n{out}");
+    assert!(out.contains("● synced"), "still synced:\n{out}");
+
+    // A wallet that is behind but has not been sampled yet says nothing
+    // about speed rather than claiming a stall.
+    app.view.scanned = 2_999_000;
+    app.view.rate_known = false;
+    let out = draw(&app, 100, 30);
+    assert!(!out.contains("stalled"), "unmeasured:\n{out}");
+
+    // Measured zero while behind is a real stall, and says so.
+    app.view.rate_known = true;
+    let out = draw(&app, 100, 30);
+    assert!(out.contains("stalled"), "a real stall says so:\n{out}");
+}
+
+/// `/local` reports what the child itself says — peers, chain size, pool —
+/// and the steps from its log, not only a height.
+#[test]
+fn the_local_pane_reports_peers_chain_size_and_steps() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Local);
+    app.local_running = true;
+    app.local_tip = Some(3_000_000);
+    app.local_info = Some(xmrtui_core::local::LocalInfo {
+        height: 3_000_000,
+        target: 0,
+        synced: true,
+        busy: false,
+        peers_out: 8,
+        peers_in: 4,
+        db_bytes: 3 * 1024 * 1024 * 1024,
+        tx_pool: 7,
+        version: "0.1.0-preview".to_string(),
+        uptime: 0,
+    });
+    app.local_log = vec![
+        "INFO Starting blockchain syncer".to_string(),
+        "INFO Successfully added block height=3821500".to_string(),
+    ];
+    let out = draw(&app, 110, 40);
+    assert!(out.contains("synced · 12 peers"), "state:\n{out}");
+    assert!(out.contains("3.0 GiB"), "chain size:\n{out}");
+    assert!(out.contains("0.1.0-preview"), "version:\n{out}");
+    assert!(out.contains("steps"), "steps heading:\n{out}");
+    assert!(
+        out.contains("Successfully added block height=3821500"),
+        "log tail:\n{out}"
+    );
+}
+
+/// The node settings card is the config file, row by row. A value that is
+/// not TOML is refused with the reason instead of written, and esc in edit
+/// mode cancels the field rather than the card.
+#[test]
+fn node_settings_are_edited_in_place_and_bad_values_are_refused() {
+    use crate::tui::NodeOpts;
+    use xmrtui_core::local::Setting;
+    let mut app = unlocked();
+    app.set_pane(Pane::Local);
+    app.node_opts = Some(NodeOpts {
+        rows: vec![
+            Setting {
+                key: "fast_sync".to_string(),
+                value: "true".to_string(),
+            },
+            Setting {
+                key: "p2p.clear_net.p2p_port".to_string(),
+                value: "\"Default\"".to_string(),
+            },
+        ],
+        sel: 1,
+        edit: None,
+        error: None,
+    });
+    let out = draw(&app, 110, 34);
+    assert!(out.contains("node settings"), "card:\n{out}");
+    assert!(out.contains("p2p.clear_net.p2p_port"), "rows:\n{out}");
+    assert!(out.contains("enter edit"), "hint:\n{out}");
+
+    // Enter starts on the current value, so a small change is a small edit.
+    app.opts_start_edit();
+    assert_eq!(
+        app.node_opts.as_ref().unwrap().edit.as_deref(),
+        Some("\"Default\"")
+    );
+    app.opts_backspace();
+    app.opts_type('1');
+    assert!(app.node_opts.as_ref().unwrap().edit.is_some());
+    // esc cancels the field, not the card.
+    app.opts_cancel_edit();
+    let opts = app.node_opts.as_ref().unwrap();
+    assert!(opts.edit.is_none() && opts.sel == 1);
+
+    // A value that is not TOML never reaches the file.
+    app.node_opts.as_mut().unwrap().edit = Some("not a value".to_string());
+    app.opts_commit();
+    assert!(app.node_opts.as_ref().unwrap().error.is_some());
 }
 
 #[test]
@@ -1558,9 +1676,18 @@ fn no_eta_without_a_measurement_or_work_left() {
     let out = draw(&app, 100, 30);
     assert!(!out.contains("eta "), "no invented eta:\n{out}");
     assert!(!out.contains("blk/s"), "no invented rate:\n{out}");
+    // The first frames of a scan have no measurement, and that is not the
+    // same thing as a scan that has stopped: only a measured zero says
+    // `stalled`.
+    assert!(
+        !out.contains("stalled"),
+        "unmeasured is not stalled:\n{out}"
+    );
+    app.view.rate_known = true;
+    let out = draw(&app, 100, 30);
     assert!(
         out.contains("stalled"),
-        "a scan that is not moving says so:\n{out}"
+        "a measured scan that is not moving says so:\n{out}"
     );
 
     // Caught up (the cursor sits one past the tip block), with a stale
@@ -2735,7 +2862,67 @@ fn shot() {
     app.local_tip = Some(1_250_000);
     app.local_up = Some(Duration::from_secs(3_725));
     app.daemon.height = 5_000_000;
-    println!("\n=== LOCAL ===\n{}", draw(&app, 100, 24));
+    app.local_info = Some(xmrtui_core::local::LocalInfo {
+        height: 1_250_000,
+        target: 5_000_000,
+        synced: false,
+        busy: true,
+        peers_out: 32,
+        peers_in: 2,
+        db_bytes: 64 * 1024 * 1024 * 1024,
+        tx_pool: 12,
+        version: "0.1.0-preview-release".to_string(),
+        uptime: 0,
+    });
+    app.local_rate = 34.2;
+    app.local_log = vec![
+        "INFO net{zone=\"ClearNet\"}: Starting outbound connection maintainer".to_string(),
+        "INFO Starting blockchain syncer".to_string(),
+        "INFO Synchronised with the network".to_string(),
+        "INFO incoming_block{height=3821500 txs=121}: Successfully added block".to_string(),
+    ];
+    println!("\n=== LOCAL ===\n{}", draw(&app, 100, 30));
+    app.node_opts = Some(crate::tui::NodeOpts {
+        rows: vec![
+            xmrtui_core::local::Setting {
+                key: "fast_sync".to_string(),
+                value: "true".to_string(),
+            },
+            xmrtui_core::local::Setting {
+                key: "offline".to_string(),
+                value: "false".to_string(),
+            },
+            xmrtui_core::local::Setting {
+                key: "p2p.clear_net.enable_inbound".to_string(),
+                value: "true".to_string(),
+            },
+            xmrtui_core::local::Setting {
+                key: "p2p.clear_net.max_inbound_connections".to_string(),
+                value: "128".to_string(),
+            },
+            xmrtui_core::local::Setting {
+                key: "p2p.clear_net.p2p_port".to_string(),
+                value: "\"Default\"".to_string(),
+            },
+            xmrtui_core::local::Setting {
+                key: "rpc.unrestricted.address".to_string(),
+                value: "\"127.0.0.1\"".to_string(),
+            },
+            xmrtui_core::local::Setting {
+                key: "rpc.unrestricted.enable".to_string(),
+                value: "true".to_string(),
+            },
+            xmrtui_core::local::Setting {
+                key: "storage.fjall_cache_size".to_string(),
+                value: "\"Default\"".to_string(),
+            },
+        ],
+        sel: 3,
+        edit: None,
+        error: None,
+    });
+    println!("\n=== LOCAL SETTINGS ===\n{}", draw(&app, 100, 30));
+    app.node_opts = None;
     app.set_pane(Pane::Send);
     app.focus = Some(Focus::SAddr);
     let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
