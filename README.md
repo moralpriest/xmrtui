@@ -13,6 +13,41 @@ security model — is in [`docs/wallet.md`](docs/wallet.md). What is still
 missing beside `monero-wallet-cli` and Cake Wallet, and the plan for it,
 is in [`docs/missing-features.md`](docs/missing-features.md).
 
+## Install
+
+Linux x86_64, as a release binary — no toolchain, no build:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/moralpriest/xmrtui/main/install.sh | sh
+```
+
+[`install.sh`](install.sh) reads the latest release from the GitHub API,
+downloads `xmrtui-<tag>-x86_64-unknown-linux-gnu.tar.gz` next to its
+`sha256`, checks the digest, and installs `xmrtui` and `xmrtui-mcp` into
+`~/.local/bin`. It prints the `PATH` line when that directory is not
+already on it. Three environment variables matter:
+
+| Variable | Meaning |
+| --- | --- |
+| `XMRTUI_INSTALL_DIR` | install somewhere other than `~/.local/bin` |
+| `XMRTUI_VERSION` | a tag (`v0.1.0`), or `latest` (the default) |
+| `GITHUB_TOKEN` | sent as a bearer token; needed while the repository is private |
+
+Everywhere else, or from a checkout, build the same binary with Cargo:
+
+```bash
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-tui
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-mcp
+```
+
+A release is built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
+on a `v*` tag; it runs one job, because the binary links cuprated and a full
+build is measured in tens of minutes. That is also why prebuilt releases cover
+Linux x86_64 only — other platforms use the `cargo install` lines above.
+
+Then run `xmrtui`. Wallets go to `~/.xmrtui/wallets/`, and the app starts on
+the welcome screen even with no wallet and no node yet.
+
 ## Layout
 
 ```
@@ -41,6 +76,8 @@ cargo build -p xmrtui-mcp && ./target/debug/xmrtui-mcp
 # tests
 cargo test --workspace
 ```
+
+For a one-line install instead of a checkout, see [Install](#install).
 
 Anything past a smoke test wants `--release`: scanning is CPU work in
 monero's curve arithmetic, and an unoptimised build measured about 14×

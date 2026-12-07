@@ -1002,11 +1002,23 @@ What it does not protect against:
 ## Build, features, tests
 
 ```bash
+# release binary, no checkout
+curl -fsSL https://raw.githubusercontent.com/moralpriest/xmrtui/main/install.sh | sh
+
 cargo run --release -p xmrtui-tui        # TUI (release: scanning is CPU work)
 cargo build -p xmrtui-mcp                # agent server
 cargo test --workspace                   # unit + render + key-routing tests
 cargo test -p xmrtui-tui shot -- --nocapture --ignored   # every screen as text
 ```
+
+The first line is the prebuilt Linux x86_64 release, fetched by
+`install.sh`: it checks the published SHA-256, installs `xmrtui` and
+`xmrtui-mcp` into `~/.local/bin` (or `XMRTUI_INSTALL_DIR`) and pins a
+tag with `XMRTUI_VERSION`; a private repository also wants `GITHUB_TOKEN`.
+Every other platform uses the Cargo lines, from a checkout or with
+`cargo install --git … --locked -p xmrtui-tui`. The release workflow
+(.github/workflows/release.yml) runs only on a `v*` tag, because cuprated
+makes a cold build much too slow to run on every push.
 
 | Feature | Package | Effect |
 | --- | --- | --- |

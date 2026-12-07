@@ -1,0 +1,58 @@
+name: release
+
+# Pushing a v* tag builds the prebuilt binaries install.sh downloads and
+# publishes them as a GitHub release. Nothing else in the repository builds
+# here: CI would spend most of its time compiling cuprated.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    name: x86_64-unknown-linux-gnu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # openssl-sys and the Monero C in seed-passphrase builds; the default
+      # build needs only a C compiler, but this keeps both paths working.
+      - name: System dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+
+      - name: Build
+        run: cargo build --release --locked -p xmrtui-tui -p xmrtui-mcp
+
+      - name: Package
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          asset="xmrtui-${tag}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${asset}"
+          cp target/release/xmrtui target/release/xmrtui-mcp "dist/${asset}/"
+          cp README.md "dist/${asset}/"
+          tar -C dist -czf "dist/${asset}.tar.gz" "${asset}"
+          ( cd dist && sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256" )
+          ls -lh dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/*.tar.gz dist/*.tar.gz.sha256 \
+            --clobber
