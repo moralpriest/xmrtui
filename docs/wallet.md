@@ -678,8 +678,9 @@ set `XMRTUI_RELAY` to its base URL. On that path the client has no key and
 sends no affiliate or source — the relay owns both and sets the referral
 on the swap it creates. `XMRTUI_RELAY=direct` (or `off`) forces a direct
 connection, which is how a build with a relay compiled in
-(`RELAY_DEFAULT`) is overridden. Both routes take the same Tor proxy and
-the same payout handling; only the host and the credential change.
+(`RELAY_DEFAULT`, as released builds have) is overridden. Both routes take
+the same Tor proxy and the same payout handling; only the host and the
+credential change.
 
 The `receive to` field pays the wallet's own address when it is left
 empty on an XMR payout. It borrows the receive pane's selection, so `↑↓`

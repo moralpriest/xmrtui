@@ -53,10 +53,10 @@ pub const RELAY_ENV: &str = "XMRTUI_RELAY";
 
 /// The relay compiled into this build, or empty for none.
 ///
-/// Empty in a checkout, so a build from source talks to the API with its own
-/// key. A published build that should route through the project relay sets
-/// this to its URL.
-pub const RELAY_DEFAULT: &str = "";
+/// Set so a released wallet swaps out of the box: the relay holds the key
+/// and the referral, and the user needs neither. `XMRTUI_RELAY=direct` still
+/// bypasses it for anyone with their own key.
+pub const RELAY_DEFAULT: &str = "https://swap.cypher-punks.com";
 
 /// The relay to use, if any: [`RELAY_ENV`] when set, else [`RELAY_DEFAULT`].
 ///
@@ -1192,8 +1192,8 @@ mod tests {
     }
 
     /// The choice is made from the environment, with `direct` able to
-    /// override whatever a build compiled in. `RELAY_DEFAULT` is empty here,
-    /// so unset and blank both mean no relay.
+    /// override whatever a build compiled in: unset and blank fall back to
+    /// [`builtin_relay`], and `direct` turns even that off.
     #[test]
     fn a_relay_is_chosen_by_the_environment_or_the_build() {
         assert_eq!(relay_choice(None), builtin_relay());

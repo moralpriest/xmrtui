@@ -385,7 +385,7 @@ impl XmrForAgents {
 
 #[tool_handler(
     name = "xmrtui",
-    version = "0.1.0",
+    version = "0.1.1",
     instructions = "A private Monero wallet and a non-custodial swap rail. get_balance and quote_swap are safe to call freely; create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone."
 )]
 impl ServerHandler for XmrForAgents {}

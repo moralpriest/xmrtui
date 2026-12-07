@@ -28,9 +28,9 @@ Everything else returns 404, so it cannot be used as an open proxy.
 | a base URL         | This relay. No key, no `affiliate`, no `source`.      |
 | `direct` / `off`   | The API with a user key, even if a default is built in. |
 
-`RELAY_DEFAULT` is empty in the repository, so a build from source behaves
-exactly as before. Setting it to the deployed URL is what makes a release
-need no configuration; do that once the relay answers, not before, or a
+`RELAY_DEFAULT` is `https://swap.cypher-punks.com`, so a released build
+swaps with no key and no configuration. Keep it in step with wherever this
+relay actually answers, not with a hostname that has no record yet, or a
 shipped client points at nothing.
 
 ## Environment
