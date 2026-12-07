@@ -122,7 +122,8 @@ in its own process for crash isolation and a clean SIGTERM shutdown; there is
 nothing extra to install or download.
 
 `cuprated` is linked into the binary, so every build is **AGPL-3.0**, not MIT.
-Starting the node is opt-in at runtime, but the licence applies either way.
+Starting the node is opt-in at runtime, but the licence applies either way. The
+full text is in [`LICENSE`](LICENSE), and each release tarball ships a copy.
 
 Mainnet is a ~200-300 GB, multi-day sync; cuprated 0.1.0-preview has no pruning
 and cannot import a monerod database. Test on stagenet first. Settings live in

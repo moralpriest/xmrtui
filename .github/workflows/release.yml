@@ -38,7 +38,7 @@ jobs:
           asset="xmrtui-${tag}-x86_64-unknown-linux-gnu"
           mkdir -p "dist/${asset}"
           cp target/release/xmrtui target/release/xmrtui-mcp "dist/${asset}/"
-          cp README.md "dist/${asset}/"
+          cp README.md LICENSE "dist/${asset}/"
           tar -C dist -czf "dist/${asset}.tar.gz" "${asset}"
           ( cd dist && sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256" )
           ls -lh dist
