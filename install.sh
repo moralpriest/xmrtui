@@ -29,6 +29,29 @@ fetch() {
   fi
 }
 
+# Release assets are served through the API, not their browser URL: a
+# private repository answers that URL with 404 even when the token is valid.
+# The API redirects to storage, and the accept header asks for the bytes.
+fetch_asset() {
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    curl --proto '=https' --tlsv1.2 -fsSL \
+      -H "Authorization: Bearer $GITHUB_TOKEN" \
+      -H "Accept: application/octet-stream" -o "$2" "$1"
+  else
+    curl --proto '=https' --tlsv1.2 -fsSL \
+      -H "Accept: application/octet-stream" -o "$2" "$1"
+  fi
+}
+
+# The asset's API id, found by matching its name in the release JSON. The
+# "url" carrying the id comes before the name in GitHub's object layout.
+asset_id() {
+  printf '%s\n' "$json" | awk -v want="\"name\": \"$1\"" '
+    /releases\/assets\// { if (match($0, /assets\/[0-9]+/)) id = substr($0, RSTART + 7, RLENGTH - 7) }
+    index($0, want) { print id; exit }
+  '
+}
+
 case "$(uname -s)" in
   Linux) ;;
   *) fail "no prebuilt binary for $(uname -s); build from source:
@@ -63,13 +86,21 @@ url=$(printf '%s\n' "$json" |
 asset=${url##*/}
 asset=${asset%.tar.gz}
 
+tarball_id=$(asset_id "$asset.tar.gz")
+sha_id=$(asset_id "$asset.tar.gz.sha256")
+[ -n "$tarball_id" ] && [ -n "$sha_id" ] ||
+  fail "release $tag is missing the archive or its checksum"
+
+api_assets="https://api.github.com/repos/$REPO/releases/assets"
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
 say "downloading $tag ($target)"
-fetch -o "$tmp/$asset.tar.gz" "$url" || fail "download failed: $url"
-fetch -o "$tmp/$asset.tar.gz.sha256" "$url.sha256" ||
-  fail "download failed: $url.sha256"
+fetch_asset "$api_assets/$tarball_id" "$tmp/$asset.tar.gz" ||
+  fail "download failed: $asset.tar.gz"
+fetch_asset "$api_assets/$sha_id" "$tmp/$asset.tar.gz.sha256" ||
+  fail "download failed: $asset.tar.gz.sha256"
 
 if command -v sha256sum >/dev/null 2>&1; then
   ( cd "$tmp" && sha256sum -c "$asset.tar.gz.sha256" ) >/dev/null ||
