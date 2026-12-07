@@ -12,8 +12,11 @@ default-members = [
 ]
 # Vendored third-party code, patched in place (see the patch note there).
 # Kept out of the workspace so its lints and editions stay its own.
+# The relay is a separate workspace too: its image build must not pull in
+# the client's crates or the cuprated git dependency.
 exclude = [
     "vendor/monero-simple-request-rpc",
+    "relay",
 ]
 
 # `monero-daemon-rpc` can only be reached through this transport, and its

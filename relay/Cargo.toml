@@ -1,0 +1,20 @@
+[package]
+name = "xmrtui-relay"
+version = "0.1.0"
+edition = "2021"
+description = "Stateless relay that adds the xmrtui CypherGoat key and affiliate code server-side."
+license = "AGPL-3.0-only"
+
+# Its own workspace: the image build must not drag in the client's crates or
+# the cuprated git dependency, and the relay shares no code with them.
+[workspace]
+
+[dependencies]
+axum = "0.8"
+bytes = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
