@@ -124,7 +124,8 @@ impl XmrForAgents {
         // The swap client works with no wallet at all, so build it first
         // and let a wallet failure stay contained.
         swap::load_key_from_dotenv();
-        let cyphergoat = CypherGoat::new(swap::api_key());
+        // A relay needs no key; a direct client needs the one just loaded.
+        let cyphergoat = CypherGoat::from_env();
         let session = Session::from_env().await;
         Self {
             state: Arc::new(Mutex::new(State {
@@ -189,7 +190,7 @@ impl XmrForAgents {
         Parameters(p): Parameters<QuoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().await;
-        if st.cyphergoat.api_key.is_empty() {
+        if !st.cyphergoat.ready() {
             return failed(swap::NO_KEY);
         }
         let from = p.from.trim().to_lowercase();
@@ -257,7 +258,7 @@ impl XmrForAgents {
         Parameters(p): Parameters<CreateSwapParams>,
     ) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().await;
-        if st.cyphergoat.api_key.is_empty() {
+        if !st.cyphergoat.ready() {
             return failed(swap::NO_KEY);
         }
         let from = p.from.trim().to_lowercase();

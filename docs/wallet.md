@@ -673,6 +673,14 @@ environment cannot shadow the key a checkout is configured with.
 one, the pane says so instead of quoting. The MCP server reads the same
 variable, so both surfaces are configured once.
 
+A build can also route swaps through a relay instead of holding a key:
+set `XMRTUI_RELAY` to its base URL. On that path the client has no key and
+sends no affiliate or source — the relay owns both and sets the referral
+on the swap it creates. `XMRTUI_RELAY=direct` (or `off`) forces a direct
+connection, which is how a build with a relay compiled in
+(`RELAY_DEFAULT`) is overridden. Both routes take the same Tor proxy and
+the same payout handling; only the host and the credential change.
+
 The `receive to` field pays the wallet's own address when it is left
 empty on an XMR payout. It borrows the receive pane's selection, so `↑↓`
 walks main and the subaddresses, `^N` issues a new one without leaving the
@@ -906,8 +914,8 @@ session only: locking clears it, because every line may name an address.
 `/set` keys: `theme`, `fiat` (any quoted code, or `off`), `lock` (seconds
 idle, 0 = off), `sound` (`on`/`off`, the bell that rings when a payment
 lands), `tor` (`off`, `on` or `only`; see Daemons). There is no `key`: the CypherGoat key comes from
-`CYPHERGOAT_API_KEY` or the `.env` (see Swaps), and `/set key` explains
-that instead of accepting one.
+`CYPHERGOAT_API_KEY` or the `.env`, or from `XMRTUI_RELAY` pointing at a
+relay (see Swaps), and `/set key` explains that instead of accepting one.
 
 ## Donations
 
@@ -944,6 +952,7 @@ sees a command line anyone typed.
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
 | `CYPHERGOAT_API_KEY` | CypherGoat key; a `.env` in the launch directory wins |
+| `XMRTUI_RELAY` | relay base URL instead of a key (see Swaps); `direct` turns one off |
 
 A missing wallet is not fatal: the server starts and each tool explains
 why it cannot work.

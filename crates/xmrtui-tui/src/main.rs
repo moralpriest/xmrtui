@@ -2191,10 +2191,10 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
         // value typed here would sit in the clear in a settings file, and
         // a swap routed by a typo is worse than a restart.
         "key" => {
-            let why = if swap::api_key().is_empty() {
-                "no cyphergoat key — set CYPHERGOAT_API_KEY (or .env), then restart"
-            } else {
+            let why = if swap::CypherGoat::from_env().ready() {
                 "the cyphergoat key comes from CYPHERGOAT_API_KEY, not from here"
+            } else {
+                "no swap access — set CYPHERGOAT_API_KEY (or .env), or XMRTUI_RELAY, then restart"
             };
             toast_err(ctx, why);
         }
@@ -5187,7 +5187,9 @@ fn save_now(ctx: &Ctx) {
 // --- swap ---------------------------------------------------------------
 
 fn cyphergoat_client() -> swap::CypherGoat {
-    swap::CypherGoat::new(swap::api_key())
+    // One place decides relay versus direct, so the quote, the create and
+    // the status call can never reach different services.
+    swap::CypherGoat::from_env()
 }
 
 /// Read the asset catalogue once per run. The list already on screen is
@@ -5254,7 +5256,7 @@ fn payout_enter(ctx: &Ctx, app: &mut App) {
 
 fn swap_quote(ctx: &Ctx, app: &mut App) {
     let t = cyphergoat_client();
-    if t.api_key.is_empty() {
+    if !t.ready() {
         app.swap.message = swap::NO_KEY.to_string();
         return;
     }
@@ -5317,7 +5319,7 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         .map(|q| q.provider.clone())
         .unwrap_or_else(|| rate.provider.clone());
     let t = cyphergoat_client();
-    if t.api_key.is_empty() {
+    if !t.ready() {
         app.swap.message = swap::NO_KEY.to_string();
         return;
     }
@@ -5386,7 +5388,7 @@ fn swap_refresh(ctx: &Ctx) {
         if id.is_empty() {
             return;
         }
-        (swap::CypherGoat::new(swap::api_key()), id)
+        (cyphergoat_client(), id)
     };
     ctx.rt.spawn(async move {
         let read = async {

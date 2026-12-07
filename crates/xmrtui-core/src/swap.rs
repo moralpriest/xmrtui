@@ -11,6 +11,10 @@
 //! time rather than baked into the binary. The repo's `.env` is picked
 //! up at startup (see [`load_key_from_dotenv`]) so `cargo run` works
 //! without exporting anything by hand.
+//!
+//! A build can instead point at a relay (see [`RELAY_ENV`]): the relay holds
+//! the key and sets the referral, so the client sends neither. The choice is
+//! made once, in [`CypherGoat::from_env`].
 
 use serde_json::Value;
 use std::time::Duration;
@@ -25,8 +29,8 @@ pub const KEY_ENV: &str = "CYPHERGOAT_API_KEY";
 /// The name this repository's `.env` has used for the same key.
 pub const KEY_ENV_ALT: &str = "CypherGoat_API";
 
-/// What the swap screen says when no key is configured.
-pub const NO_KEY: &str = "no cyphergoat key — set CYPHERGOAT_API_KEY";
+/// What the swap screen says when nothing can reach the aggregator.
+pub const NO_KEY: &str = "no swap access — set CYPHERGOAT_API_KEY, or XMRTUI_RELAY for a relay";
 
 /// What the caller is told about who takes a cut.
 pub const NOTE: &str = "Rates from CypherGoat, a non-custodial aggregator: it adds no fee of its own and holds no funds. The exchange named in the quote handles the swap.";
@@ -38,6 +42,46 @@ pub const AFFILIATE: &str = "CGE4907244";
 
 /// Overrides [`AFFILIATE`] for a fork or a second deployment.
 pub const AFFILIATE_ENV: &str = "CYPHERGOAT_AFFILIATE";
+
+/// A relay in front of the aggregator, as a base URL. When set, requests go
+/// there instead of to [`API_BASE`], and this client sends no key and no
+/// affiliate: the relay owns both.
+///
+/// `direct` (or `off`) forces a direct connection, which is what bypasses
+/// [`RELAY_DEFAULT`].
+pub const RELAY_ENV: &str = "XMRTUI_RELAY";
+
+/// The relay compiled into this build, or empty for none.
+///
+/// Empty in a checkout, so a build from source talks to the API with its own
+/// key. A published build that should route through the project relay sets
+/// this to its URL.
+pub const RELAY_DEFAULT: &str = "";
+
+/// The relay to use, if any: [`RELAY_ENV`] when set, else [`RELAY_DEFAULT`].
+///
+/// A blank value counts as unset, and `direct`/`off`/`none` means no relay
+/// even when the build has a default — an escape hatch has to survive being
+/// compiled against.
+pub fn relay_choice(env: Option<&str>) -> Option<String> {
+    let set = env.map(str::trim).unwrap_or("");
+    if set.is_empty() {
+        return builtin_relay();
+    }
+    if matches!(set.to_ascii_lowercase().as_str(), "direct" | "off" | "none") {
+        return None;
+    }
+    Some(set.trim_end_matches('/').to_string())
+}
+
+fn builtin_relay() -> Option<String> {
+    let base = RELAY_DEFAULT.trim().trim_end_matches('/');
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
 
 /// The affiliate code for a new swap: the environment's when it is set,
 /// else the built-in referral.
@@ -497,6 +541,9 @@ pub struct CypherGoat {
     client: reqwest::Client,
     pub base: String,
     pub api_key: String,
+    /// Talking to a relay, which means no key of our own and no referral to
+    /// set: both belong to the relay.
+    pub relay: bool,
 }
 
 /// Why a request did not produce a JSON body.
@@ -521,7 +568,26 @@ impl Fetch {
 }
 
 impl CypherGoat {
+    /// A direct client: [`API_BASE`] plus a key of our own.
     pub fn new(api_key: String) -> Self {
+        Self::build(API_BASE.to_string(), api_key.trim().to_string(), false)
+    }
+
+    /// A relay client: its base URL, and no key or referral here.
+    pub fn via_relay(base: String) -> Self {
+        Self::build(base.trim_end_matches('/').to_string(), String::new(), true)
+    }
+
+    /// The client the configuration asks for: a relay when one is set, else
+    /// a direct client with whatever key the environment holds.
+    pub fn from_env() -> Self {
+        match relay_choice(std::env::var(RELAY_ENV).ok().as_deref()) {
+            Some(base) => Self::via_relay(base),
+            None => Self::new(api_key()),
+        }
+    }
+
+    fn build(base: String, api_key: String, relay: bool) -> Self {
         Self {
             // Without a timeout reqwest waits indefinitely, which leaves
             // the pane on "quoting…" instead of saying the rate is late.
@@ -530,9 +596,16 @@ impl CypherGoat {
             )
             .build()
             .unwrap_or_default(),
-            base: API_BASE.to_string(),
-            api_key: api_key.trim().to_string(),
+            base,
+            api_key,
+            relay,
         }
+    }
+
+    /// Whether a quote or a swap can be attempted: a relay needs nothing
+    /// from this machine, a direct client needs its key.
+    pub fn ready(&self) -> bool {
+        self.relay || !self.api_key.is_empty()
     }
 
     /// Fail before a swap request when Tor is the route and its SOCKS port
@@ -568,25 +641,24 @@ impl CypherGoat {
 
     async fn get(&self, path: &str, params: Vec<(String, String)>) -> Result<Value, Fetch> {
         let url = format!("{}{}", self.base, path);
-        let res = self
-            .client
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .query(&params)
-            .send()
-            .await
-            .map_err(|e| {
-                // Classified before `unreachable` takes the error: a
-                // connection that was never made can be asked again, while
-                // a timeout has already spent the client's 20s on it.
-                let transient = !e.is_timeout() && (e.is_connect() || e.is_request());
-                let why = unreachable(e, &url);
-                if transient {
-                    Fetch::Transient(why)
-                } else {
-                    Fetch::Final(why)
-                }
-            })?;
+        let mut req = self.client.get(&url).query(&params);
+        // A relay is not given the key: it has its own, and sending ours
+        // would put a credential in a third party's request log.
+        if !self.relay {
+            req = req.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+        let res = req.send().await.map_err(|e| {
+            // Classified before `unreachable` takes the error: a
+            // connection that was never made can be asked again, while
+            // a timeout has already spent the client's 20s on it.
+            let transient = !e.is_timeout() && (e.is_connect() || e.is_request());
+            let why = unreachable(e, &url);
+            if transient {
+                Fetch::Transient(why)
+            } else {
+                Fetch::Final(why)
+            }
+        })?;
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -687,10 +759,13 @@ impl CypherGoat {
             ("amount".to_string(), amount_from.to_string()),
             ("address".to_string(), address.to_string()),
             ("partner".to_string(), provider.to_string()),
-            // Who gets the commission, and which client sent the swap.
-            ("affiliate".to_string(), affiliate()),
-            ("source".to_string(), "xmrtui".to_string()),
         ];
+        // Who gets the commission, and which client sent the swap. Through a
+        // relay these are the relay's to set, and it overwrites them anyway.
+        if !self.relay {
+            extra.push(("affiliate".to_string(), affiliate()));
+            extra.push(("source".to_string(), "xmrtui".to_string()));
+        }
         if !estimate_id.is_empty() {
             extra.push(("estimateid".to_string(), estimate_id.to_string()));
         }
@@ -934,6 +1009,7 @@ mod tests {
             client: reqwest::Client::new(),
             base: format!("http://{addr}"),
             api_key: "test".to_string(),
+            relay: false,
         };
         cg.create("", "xmr", "btc", "xmr", "btc", 1.0, "4addr", "fixedfloat")
             .await
@@ -961,6 +1037,7 @@ mod tests {
             client: reqwest::Client::new(),
             base: format!("http://{addr}"),
             api_key: "test".to_string(),
+            relay: false,
         };
         let err = match cg.quote("eth", "xmr", "eth", "xmr", 0.11).await {
             Ok(r) => panic!(
@@ -1006,6 +1083,7 @@ mod tests {
             client: reqwest::Client::new(),
             base: format!("http://{addr}"),
             api_key: "test".to_string(),
+            relay: false,
         };
         let rate = match cg.quote("eth", "xmr", "eth", "xmr", 0.11).await {
             Ok(r) => r,
@@ -1111,6 +1189,102 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.net_of(false, &assets), "doge", "doge is not on eth");
+    }
+
+    /// The choice is made from the environment, with `direct` able to
+    /// override whatever a build compiled in. `RELAY_DEFAULT` is empty here,
+    /// so unset and blank both mean no relay.
+    #[test]
+    fn a_relay_is_chosen_by_the_environment_or_the_build() {
+        assert_eq!(relay_choice(None), builtin_relay());
+        assert_eq!(relay_choice(Some("  ")), builtin_relay(), "blank is unset");
+        assert_eq!(
+            relay_choice(Some(" https://swap.example.org/ ")),
+            Some("https://swap.example.org".to_string()),
+            "the trailing slash would double up the route"
+        );
+        assert_eq!(relay_choice(Some("direct")), None);
+        assert_eq!(
+            relay_choice(Some("OFF")),
+            None,
+            "an escape hatch is not case-sensitive"
+        );
+        assert_eq!(relay_choice(Some("none")), None);
+        if RELAY_DEFAULT.trim().is_empty() {
+            assert_eq!(builtin_relay(), None, "a checkout talks to the API");
+        }
+    }
+
+    #[test]
+    fn a_relay_client_holds_no_key_and_needs_none() {
+        let relay = CypherGoat::via_relay("https://swap.example.org/".to_string());
+        assert!(relay.relay);
+        assert!(relay.ready(), "a relay needs nothing from this machine");
+        assert!(relay.api_key.is_empty());
+        assert_eq!(relay.base, "https://swap.example.org");
+
+        let direct = CypherGoat::new(" k ".to_string());
+        assert!(!direct.relay);
+        assert!(direct.ready());
+        assert_eq!(direct.api_key, "k");
+        assert_eq!(direct.base, API_BASE);
+        assert!(!CypherGoat::new(String::new()).ready(), "no key, no swaps");
+    }
+
+    /// Through a relay the request carries no credential and no referral:
+    /// the relay owns both and sets the affiliate on its side.
+    #[tokio::test]
+    async fn a_relay_request_carries_neither_the_key_nor_the_affiliate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut seen = String::new();
+            let mut buf = [0u8; 1024];
+            while !seen.contains("\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            let body = r#"{"transaction":{"CGID":"CG-test","Address":"4addr","Status":"waiting"}}"#;
+            let res = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(res.as_bytes()).await.unwrap();
+            seen
+        });
+
+        let cg = CypherGoat {
+            client: reqwest::Client::new(),
+            base: format!("http://{addr}"),
+            api_key: String::new(),
+            relay: true,
+        };
+        cg.create("", "xmr", "btc", "xmr", "btc", 1.0, "4addr", "fixedfloat")
+            .await
+            .unwrap();
+
+        let request = server.await.unwrap();
+        assert!(request
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .starts_with("GET /swap?"));
+        let lower = request.to_lowercase();
+        assert!(
+            !lower.contains("authorization"),
+            "the relay's key is its own: {request}"
+        );
+        assert!(!lower.contains("affiliate="), "{request}");
+        assert!(!lower.contains("source="), "{request}");
     }
 
     #[test]

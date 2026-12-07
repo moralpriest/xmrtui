@@ -33,6 +33,20 @@ already on it. Three environment variables matter:
 | `XMRTUI_VERSION` | a tag (`v0.1.0`), or `latest` (the default) |
 | `GITHUB_TOKEN` | optional bearer token; raises the GitHub API rate limit |
 
+The published checksum proves the tarball is the one that release serves; it
+does not prove who built it, because the checksum sits beside the archive.
+The release job also attests build provenance, which does. With the GitHub
+CLI installed, check the file you downloaded:
+
+```bash
+gh attestation verify xmrtui-<tag>-x86_64-unknown-linux-gnu.tar.gz \
+  --repo moralpriest/xmrtui
+```
+
+Actions in `.github/workflows/` are pinned to commits, both lockfiles are
+audited against RustSec advisories weekly, and Dependabot keeps the pins and
+dependencies current.
+
 Everywhere else, or from a checkout, build the same binary with Cargo:
 
 ```bash
@@ -58,6 +72,8 @@ crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
 crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, four tools
 vendor/monero-simple-request-rpc   the 0.1.0 daemon transport, patched
                      for Cuprate's JSON-RPC quirks (`[patch.crates-io]`)
+relay/               xmrtui-relay — standalone swap relay, built and
+                     deployed separately from the client workspace
 ```
 
 The rule that keeps this useful: **anything needing a screen lives in
@@ -183,6 +199,7 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
 | `CYPHERGOAT_API_KEY` | CypherGoat swap key; a `.env` in the launch directory wins |
+| `XMRTUI_RELAY` | swap relay base URL instead of a key; `direct` turns one off |
 
 A missing wallet is not fatal. The server still starts and every tool
 says why it cannot work, which an agent can read and act on — better
