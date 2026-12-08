@@ -107,9 +107,12 @@ Node pane, `/connect local`, or `--local-node` at launch. The flag starts the
 node on the open wallet's network and keeps the current daemon until the local
 tip catches up, so a fresh mainnet node does not replace a working connection
 while it syncs. `/local` opens the node's own pane — state, height against the
-tip, peer count, sync rate, database size, tx pool, how long it has been up,
-its chain and log paths, and the RPC error when it answers nothing — and
-`enter` there starts or dials it.
+tip, sync rate, database size, tx pool, how long it has been up, its chain and
+log paths, and the RPC error when it answers nothing — and `enter` there
+starts or dials it. The peer count reads `peers unknown`: cuprated's `get_info`
+fills the connection counters with placeholders for now, so the pane says it
+did not measure them instead of showing a zero; its `status` command and the
+log below still report the connections it actually has.
 
 The node is a process, not a setting of the wallet: locking the wallet,
 reopening it, or pointing the wallet at a remote node leaves it syncing. It

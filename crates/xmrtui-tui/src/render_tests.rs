@@ -416,11 +416,31 @@ fn local_node_row_shows_its_sync_progress() {
     app.local_tip = Some(5_000_000);
     app.daemon.url = xmrtui_core::local::rpc_url(app.network_name());
     app.daemon.status = crate::daemon::ConnStatus::Ready;
-    let out = draw(&app, 100, 40);
     // Height and peer count, so a caught-up node with no peers is told
     // apart from one that is simply waiting.
-    assert!(out.contains("5,000,000 · 0p"), "tip:\n{out}");
+    app.local_info = Some(xmrtui_core::local::LocalInfo {
+        height: 5_000_000,
+        target: 0,
+        synced: true,
+        busy: false,
+        peers_out: 0,
+        peers_in: 0,
+        peers_reported: true,
+        db_bytes: 0,
+        tx_pool: 0,
+        version: "0.18.4.3-release".to_string(),
+        uptime: 0,
+    });
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("5,000,000 · 0p"), "a real zero is shown:\n{out}");
     assert!(out.contains("● connected"), "connected:\n{out}");
+
+    // A daemon that does not count its peers has not measured zero, so the
+    // row says nothing about peers rather than inventing one.
+    app.local_info.as_mut().unwrap().peers_reported = false;
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("5,000,000"), "tip still shown:\n{out}");
+    assert!(!out.contains("0p"), "no made-up zero:\n{out}");
 }
 
 /// `/local`: the one row's worth of status, with room for the numbers and
@@ -506,6 +526,7 @@ fn the_local_pane_reports_peers_chain_size_and_steps() {
         busy: false,
         peers_out: 8,
         peers_in: 4,
+        peers_reported: true,
         db_bytes: 3 * 1024 * 1024 * 1024,
         tx_pool: 7,
         version: "0.1.0-preview".to_string(),
@@ -517,6 +538,16 @@ fn the_local_pane_reports_peers_chain_size_and_steps() {
     ];
     let out = draw(&app, 110, 40);
     assert!(out.contains("synced · 12 peers"), "state:\n{out}");
+
+    // cuprated reports the counters as placeholders, not as zero peers.
+    app.local_info.as_mut().unwrap().peers_reported = false;
+    let out = draw(&app, 110, 40);
+    assert!(out.contains("synced · peers unknown"), "placeholder:\n{out}");
+    assert!(
+        out.contains("does not count peers yet"),
+        "the unknown is explained:\n{out}"
+    );
+    app.local_info.as_mut().unwrap().peers_reported = true;
     assert!(out.contains("3.0 GiB"), "chain size:\n{out}");
     assert!(out.contains("0.1.0-preview"), "version:\n{out}");
     assert!(out.contains("steps"), "steps heading:\n{out}");
@@ -3113,6 +3144,7 @@ fn shot() {
         busy: true,
         peers_out: 32,
         peers_in: 2,
+        peers_reported: true,
         db_bytes: 64 * 1024 * 1024 * 1024,
         tx_pool: 12,
         version: "0.1.0-preview-release".to_string(),

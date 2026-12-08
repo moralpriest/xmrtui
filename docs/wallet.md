@@ -815,11 +815,14 @@ scan and build.
   has the full host and probe. `cuprated` is linked in, so every build is
   AGPL-3.0.
   `/local` is the pane for it: state, a bar and the child's height against
-  the wallet's tip, peer count, sync rate, database size, tx pool,
-  version, how long it has been up, where its chain and log live, and the
-  RPC error when a read gives no height — a row cannot hold that, and a
-  start that never answers has to say why rather than keep saying
-  `starting`. `enter` there starts it (or dials it if it is already up),
+  the wallet's tip, sync rate, database size, tx pool, version, how long
+  it has been up, where its chain and log live, and the RPC error when a
+  read gives no height — a row cannot hold that, and a start that never
+  answers has to say why rather than keep saying `starting`. The peer
+  count reads `peers unknown`: cuprated's `get_info` returns placeholder
+  connection counters, and a zero it did not measure would read as a node
+  with no peers. Its `status` command and the log tail have the real
+  connections. `enter` there starts it (or dials it if it is already up),
   `x` stops it, and `o` opens its settings.
   The node belongs to the app, not to the wallet: locking, unlocking, or
   connecting this wallet to a remote daemon leaves it syncing, and only

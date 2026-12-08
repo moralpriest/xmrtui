@@ -324,10 +324,21 @@ pub struct LocalInfo {
     pub busy: bool,
     pub peers_out: u64,
     pub peers_in: u64,
+    /// Whether the daemon actually counts its connections. cuprated fills the
+    /// counters with 0 for now, so a 0 from it means "not reported" rather
+    /// than "no peers".
+    pub peers_reported: bool,
     pub db_bytes: u64,
     pub tx_pool: u64,
     pub version: String,
     pub uptime: u64,
+}
+
+impl LocalInfo {
+    /// Peers connected, or `None` when the daemon does not measure them.
+    pub fn peers(&self) -> Option<u64> {
+        self.peers_reported.then_some(self.peers_out + self.peers_in)
+    }
 }
 
 /// Ask the child's unrestricted RPC how far it has got and who it is talking
@@ -354,6 +365,12 @@ fn parse_info(body: &str) -> Result<LocalInfo, String> {
         return Err(format!("get_info: {}", v["status"].as_str().unwrap_or("?")));
     }
     let num = |key: &str| v[key].as_u64().unwrap_or(0);
+    // cuprated 0.1.0-preview leaves every connection counter at 0 — its own
+    // source says `TODO: implement a connection counter in axum/RPC`. A
+    // daemon that is not counting RPC connections is not counting peers
+    // either, so its 0s are placeholders, not a measurement. monerod always
+    // counts the request it is answering, so it reports at least 1.
+    let peers_reported = v["rpc_connections_count"].as_u64().is_some_and(|n| n > 0);
     Ok(LocalInfo {
         height: num("height"),
         target: num("target_height"),
@@ -361,6 +378,7 @@ fn parse_info(body: &str) -> Result<LocalInfo, String> {
         busy: v["busy_syncing"].as_bool().unwrap_or(false),
         peers_out: num("outgoing_connections_count"),
         peers_in: num("incoming_connections_count"),
+        peers_reported,
         db_bytes: num("database_size"),
         tx_pool: num("tx_pool_size"),
         version: v["version"].as_str().unwrap_or("").to_string(),
@@ -909,17 +927,28 @@ mod tests {
     fn a_get_info_answer_becomes_the_panes_numbers() {
         let body = r#"{"status":"OK","busy_syncing":false,"database_size":238719635663,
             "height":3821507,"incoming_connections_count":1,
-            "outgoing_connections_count":11,"synchronized":true,
-            "target_height":0,"tx_pool_size":20,
+            "outgoing_connections_count":11,"rpc_connections_count":1,
+            "synchronized":true,"target_height":0,"tx_pool_size":20,
             "version":"0.1.0-preview-release"}"#;
         let info = parse_info(body).unwrap();
         assert_eq!(info.height, 3_821_507);
         assert_eq!(info.target, 0);
         assert!(info.synced && !info.busy);
-        assert_eq!(info.peers_out + info.peers_in, 12);
+        assert_eq!(info.peers(), Some(12));
         assert_eq!(info.db_bytes, 238_719_635_663);
         assert_eq!(info.tx_pool, 20);
         assert_eq!(info.version, "0.1.0-preview-release");
+
+        // cuprated 0.1.0-preview reports the connection counters as
+        // placeholders, so its 0s must not read as "no peers".
+        let placeholder = r#"{"status":"OK","busy_syncing":false,
+            "height":3821507,"incoming_connections_count":0,
+            "outgoing_connections_count":0,"rpc_connections_count":0,
+            "synchronized":true,"target_height":0,
+            "version":"0.1.0-preview-release"}"#;
+        let info = parse_info(placeholder).unwrap();
+        assert!(info.synced, "still a real sync state");
+        assert_eq!(info.peers(), None, "a placeholder is not zero peers");
 
         // A node that refuses is an error with the status, not a zero.
         assert!(parse_info(r#"{"status":"BUSY"}"#).is_err());

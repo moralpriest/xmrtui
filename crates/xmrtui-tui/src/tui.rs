@@ -6571,11 +6571,7 @@ impl App {
             .map(|i| i.target)
             .filter(|t| *t > 0)
             .unwrap_or(d.height);
-        let peers = self
-            .local_info
-            .as_ref()
-            .map(|i| i.peers_out + i.peers_in)
-            .unwrap_or(0);
+        let peers = self.local_info.as_ref().and_then(|i| i.peers());
         let (local_state, local_st, local_detail, local_detail_st) = match self.local_tip {
             Some(tip) if self.local_running => {
                 // While the wallet is still on a remote, that remote's
@@ -6600,7 +6596,12 @@ impl App {
                             "ready"
                         },
                         theme::ok(),
-                        format!("{} · {peers}p", theme::num(tip)),
+                        match peers {
+                            Some(peers) => format!("{} · {peers}p", theme::num(tip)),
+                            // cuprated does not report connections yet; a
+                            // height alone beats inventing a peer count.
+                            None => theme::num(tip),
+                        },
                         theme::text(),
                     )
                 }
@@ -6895,15 +6896,18 @@ impl App {
             };
             // Peers are the difference between "working" and "waiting for a
             // peer": a node with a height but nothing connected is stuck.
-            let peers = info.map(|i| i.peers_out + i.peers_in).unwrap_or(0);
-            form.kv(
-                "state",
-                &format!(
-                    "{state} · {peers} peer{}",
-                    if peers == 1 { "" } else { "s" }
-                ),
-                st,
-            );
+            // cuprated reports them as placeholders for now, and a number it
+            // did not measure is worse than saying so.
+            let peers = info.and_then(|i| i.peers());
+            let peer_text = match peers {
+                Some(1) => "1 peer".to_string(),
+                Some(peers) => format!("{peers} peers"),
+                None => "peers unknown".to_string(),
+            };
+            form.kv("state", &format!("{state} · {peer_text}"), st);
+            if info.is_some_and(|i| i.peers().is_none()) {
+                form.dim("cuprated does not count peers yet — see the log below");
+            }
             if let Some(tip) = self.local_tip {
                 match tip.checked_mul(100).and_then(|p| p.checked_div(target)) {
                     Some(pct) => {

@@ -209,8 +209,10 @@ Notes:
   on `/local`, a `/network` switch to another chain, or quitting the TUI
   stops it, and the chain on disk makes the next start continue from the
   last block instead of bootstrapping again. The pane reads `get_info` for
-  height, target, peers, chain size, tx pool and version, derives a sync
-  rate, and calls it stalled only when the measured rate is zero; it also
+  height, target, chain size, tx pool and version, derives a sync rate,
+  and calls it stalled only when the measured rate is zero; peers show as
+  unknown because cuprated still returns placeholder connection counters
+  (a zero it did not measure must not read as "no peers"); it also
   tails the child's log for the steps that are only ever text. `o` edits
   any key in `cuprate.toml` in place, comments intact, and applies on the
   next start. Logs are bounded at launch (8 MiB rotated child log, 256 MiB
