@@ -253,6 +253,25 @@ fn set_setting_at(path: &Path, key: &str, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a chain for `network` has already been started on this machine.
+///
+/// Cuprate keeps mainnet at the data root and the other networks in a
+/// subdirectory of it, with its database in `fjall`. A config or a cache
+/// left by a launch that never synced has no `fjall`, so this separates
+/// "local has been used here" from "local was almost started" — which is
+/// what makes a later unlock prefer it without a preference file.
+pub fn has_chain(network: &str) -> bool {
+    has_chain_at(&data_root(), network)
+}
+
+fn has_chain_at(root: &Path, network: &str) -> bool {
+    let dir = match network.to_ascii_lowercase().as_str() {
+        "mainnet" | "" => root.to_path_buf(),
+        other => root.join(other),
+    };
+    dir.join("fjall").is_dir()
+}
+
 /// The unrestricted RPC URL the config file describes, per network.
 ///
 /// The parent needs the same address the child will bind to; reading it from
@@ -736,6 +755,31 @@ mod tests {
         assert_eq!(default_rpc_url("Mainnet"), "http://127.0.0.1:18081");
         assert_eq!(default_rpc_url("Stagenet"), "http://127.0.0.1:38081");
         assert_eq!(default_rpc_url("Testnet"), "http://127.0.0.1:28081");
+    }
+
+    /// Cuprate puts mainnet at the data root and other networks in a
+    /// subdirectory, so a stagenet chain must not read as a mainnet one.
+    /// A cache alone is not a chain: it is what an aborted launch leaves.
+    #[test]
+    fn a_chain_on_disk_is_detected_per_network() {
+        let root = std::env::temp_dir().join(format!("xmrtui-local-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("fjall")).unwrap();
+        std::fs::create_dir_all(root.join("stagenet")).unwrap();
+        assert!(has_chain_at(&root, "mainnet"));
+        assert!(has_chain_at(&root, "Mainnet"));
+        assert!(
+            !has_chain_at(&root, "stagenet"),
+            "a directory without fjall is not a synced chain"
+        );
+        std::fs::create_dir_all(root.join("stagenet").join("fjall")).unwrap();
+        assert!(has_chain_at(&root, "stagenet"));
+        assert!(!has_chain_at(&root, "testnet"));
+
+        let unsynced = root.join("unsynced");
+        std::fs::create_dir_all(unsynced.join("cache")).unwrap();
+        assert!(!has_chain_at(&unsynced, "mainnet"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn scratch(name: &str, text: &str) -> PathBuf {

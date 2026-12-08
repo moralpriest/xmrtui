@@ -33,7 +33,19 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # This caches the compiled dependency tree in `target/`, which is where
+      # the expensive part of this job lives: cuprated and its ~740 transitive
+      # crates. On a hit only the workspace crates are rebuilt.
+      #
+      # Only main saves. A cache written on a branch is readable by that branch
+      # alone, so a save per PR would only duplicate the same ~900 MiB entry
+      # (a lockfile bump restores the main entry, then re-saves it under the
+      # PR's key). With a dozen Dependabot branches open that fills the 10 GB
+      # repository cache quota and evicts main's entry, and every PR then pays
+      # the two-minute cold cuprated build. PRs read main's entry instead.
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # openssl-sys (and the Monero C under it) needs pkg-config and the
       # headers; the release workflow installs the same set.

@@ -175,6 +175,10 @@ pub struct Shared {
     /// `/connect local` arrived while the child was starting: dial it as
     /// soon as the RPC answers instead of waiting to catch up.
     pub local_connect_now: bool,
+    /// `x` on `/local` this session: the auto-start is not undone at the
+    /// next unlock. Only a restart, `/set local on`, or an explicit start
+    /// brings it back, so a stop means stopped.
+    pub local_declined: bool,
 }
 
 impl Shared {
@@ -234,6 +238,7 @@ impl Default for Shared {
             local_rate: 0.0,
             local_log: Vec::new(),
             local_starting: false,
+            local_declined: false,
             local_cancel: false,
             local_connect_now: false,
         }
@@ -247,6 +252,9 @@ struct Ctx {
     /// `--local-node` was passed: start the local node once a wallet is open,
     /// then switch to it after it catches up. Consumed on the first unlock.
     local_on_open: AtomicBool,
+    /// `--no-local-node` was passed: do not start the local node this run,
+    /// not even from a saved preference or an existing chain.
+    local_off: bool,
 }
 
 /// A one-way "stop now" that a signal can set and the event loop, or an
@@ -347,6 +355,7 @@ fn main() -> io::Result<()> {
         std::process::exit(code);
     }
     let local_on_open = std::env::args_os().skip(1).any(|a| a == "--local-node");
+    let local_off = std::env::args_os().skip(1).any(|a| a == "--no-local-node");
     // Before the runtime: scanning allocates a batch inside whichever
     // worker thread fetched it, and an uncapped glibc keeps that memory in
     // a per-thread arena forever.
@@ -373,6 +382,7 @@ fn main() -> io::Result<()> {
         shared: Arc::new(Mutex::new(Shared::default())),
         stop: Stop::new(),
         local_on_open: AtomicBool::new(local_on_open),
+        local_off,
     };
     let mut app = App::new();
     // The wallets already on this machine are the welcome screen's list,
@@ -380,6 +390,10 @@ fn main() -> io::Result<()> {
     app.refresh_wallets();
     // A priority picked last session is the one this one starts at.
     app.fee_level = load_fee_level();
+    // The local node is preferred at unlock when this machine has chosen
+    // it, or has a chain for the network already. `--no-local-node` is
+    // carried by the context so it can override both for this run only.
+    app.local_auto = local_auto_on();
     // Currencies pinned to the top of `/fiat` last session.
     app.fiat_favorites = load_fiat_favorites();
     // The title bar quotes in USD unless a saved choice says otherwise.
@@ -542,6 +556,23 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     app.view.xmr_price = price.clone();
     let tip_fresh = app.tip_fresh();
     app.daemon.tip_stale = app.view.tip > 0 && !tip_fresh;
+    // A re-quote re-ranks the partner list, so an index picked against
+    // the old order would silently order the swap with a different
+    // exchange. The picked exchange stays picked while it is still
+    // quoted; one that dropped out hands the choice back to the best
+    // row. An untouched selection keeps following the best: zero never
+    // chases an exchange that is no longer at the top.
+    if let (Some(old), Some(new)) = (&app.swap.rate, &sh.swap_rate) {
+        if old.trade_id != new.trade_id && app.quote_sel != 0 {
+            let picked = old
+                .quotes
+                .get(app.quote_sel.min(old.quotes.len().saturating_sub(1)))
+                .map(|q| q.provider.clone());
+            app.quote_sel = picked
+                .and_then(|name| new.quotes.iter().position(|q| q.provider == name))
+                .unwrap_or(0);
+        }
+    }
     app.swap.rate = sh.swap_rate.clone();
     // A new trade makes the deposit card the subject. Leaving the amount
     // field focused would send `c` into it instead of copying the
@@ -1258,6 +1289,23 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             copy_key(ctx, app);
             false
         }
+        // `r` re-quotes on the swap form. The amount field is digits and
+        // a dot only, so `r` there cannot be a character of a value; a
+        // pointer field keeps its letters. A live trade is left alone:
+        // its deposit address is the one thing a new quote would throw
+        // away, and Enter already refreshes its status.
+        KeyCode::Char('r')
+            if app.unlocked
+                && app.pane == Pane::Swap
+                && !swap_trade_live(app)
+                && (app.focus == Some(tui::Focus::SwAmount) || idle(app))
+                && app.prompt.is_empty()
+                && app.asset_picker.is_none()
+                && app.payout_picker.is_none() =>
+        {
+            swap_quote(ctx, app);
+            false
+        }
         // One key each for the three things the shelf is for. The
         // highlighted file is already the subject, so none of them asks
         // for a name to be typed first.
@@ -1802,18 +1850,10 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
                 Some(tui::Focus::SwPayout) if app.swap.to.eq_ignore_ascii_case("xmr") => {
                     app.open_payout_picker()
                 }
-                _ => match &app.swap.trade {
-                    Some(t) if !t.status.done() => swap_refresh(ctx),
-                    _ if app.swap.rate.is_some() => swap_create(ctx, app),
-                    _ => swap_quote(ctx, app),
-                },
+                _ => swap_enter(ctx, app),
             }
         }
-        Pane::Swap => match &app.swap.trade {
-            Some(t) if !t.status.done() => swap_refresh(ctx),
-            _ if app.swap.rate.is_some() => swap_create(ctx, app),
-            _ => swap_quote(ctx, app),
-        },
+        Pane::Swap => swap_enter(ctx, app),
         Pane::Node => {
             node_enter(ctx, app);
         }
@@ -1941,6 +1981,10 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
 /// has one rather than being forgotten.
 fn local_stop(ctx: &Ctx) {
     let mut sh = ctx.shared.lock().unwrap();
+    // Stopped means stopped: the auto-start at the next unlock must not
+    // resurrect what the user just turned off. A restart or `/set local
+    // on` is the way back.
+    sh.local_declined = true;
     if sh.local_starting {
         sh.local_cancel = true;
         sh.say(
@@ -2226,7 +2270,50 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             Err(_) => toast_err(ctx, "usage: /set lock <seconds, 0 = off>"),
         },
         "tor" => set_tor(ctx, app, Some(value)),
-        _ => toast_err(ctx, "usage: /set theme|fiat|lock|sound|tor <value>"),
+        "local" => set_local(ctx, app, Some(value)),
+        _ => toast_err(ctx, "usage: /set theme|fiat|lock|sound|tor|local <value>"),
+    }
+}
+
+/// `/set local [on|off]`: whether the local node is preferred at unlock.
+///
+/// A bare command reports. Turning it on starts the node now when a wallet
+/// is open — the setting would otherwise wait for the next unlock, and
+/// someone who just asked for local should not be told to come back later.
+/// Turning it off leaves a running child alone: `x` on `/local` stops it,
+/// and the chain on disk is kept either way.
+fn set_local(ctx: &Ctx, app: &mut App, value: Option<&str>) {
+    match value.map(str::trim) {
+        Some("on") => {
+            app.local_auto = Some(true);
+            save_local_auto(true);
+            // Asking for it again undoes an `x` from this session; the
+            // stop only refuses the start nobody asked for.
+            ctx.shared.lock().unwrap().local_declined = false;
+            if app.unlocked {
+                let dial_now = app.daemon.url.is_empty();
+                launch_local(ctx, app.network_name().to_string(), dial_now);
+            } else {
+                toast(ctx, "local node preferred — starts at the next unlock");
+            }
+        }
+        Some("off") => {
+            app.local_auto = Some(false);
+            save_local_auto(false);
+            toast(
+                ctx,
+                "local node not started at unlock — x on /local stops a running one",
+            );
+        }
+        Some("") | None => {
+            let state = match app.local_auto {
+                Some(true) => "preferred at unlock",
+                Some(false) => "started only on request",
+                None => "starts at unlock once its chain exists",
+            };
+            toast(ctx, format!("local node: {state}"));
+        }
+        _ => toast_err(ctx, "usage: /set local on|off"),
     }
 }
 
@@ -2792,6 +2879,70 @@ fn save_node(network: &str, url: &str) {
     let _ = std::fs::write(&path, node_rows(&text, network, url));
 }
 
+fn local_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home).join(".xmrtui").join("local")
+}
+
+/// `on` / `off`, and nothing else. An absent file is `None`: this machine
+/// never chose, so whether to start is decided by the chain on disk.
+fn local_pref(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn local_auto_on() -> Option<bool> {
+    std::fs::read_to_string(local_path())
+        .ok()
+        .and_then(|text| local_pref(&text))
+}
+
+fn save_local_auto(on: bool) {
+    let path = local_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, if on { "on\n" } else { "off\n" });
+}
+
+/// A local start is the choice that makes it preferred from then on, but
+/// only when the choice was never made: an explicit `/set local off` is
+/// not undone by one manual start.
+fn mark_local_used() {
+    if !local_path().exists() {
+        save_local_auto(true);
+    }
+}
+
+/// Whether this unlock should start the local node.
+///
+/// `forced` (`--local-node`) wins. `disabled` (`--no-local-node`) and a
+/// session stop (`x` on `/local`) lose to nothing. An explicit `off`
+/// keeps it off. Otherwise local is preferred when the node this network
+/// was last on is the local one (`saved_local`: the previous node must be
+/// reconnected and only the child can answer) or when its chain is
+/// already on disk (`has_chain`). A machine that has never run it stays
+/// remote-only, because a 200–300 GB mainnet sync is a choice.
+fn local_auto_plan(
+    forced: bool,
+    disabled: bool,
+    pref: Option<bool>,
+    declined: bool,
+    saved_local: bool,
+    has_chain: bool,
+) -> bool {
+    if forced {
+        return true;
+    }
+    if disabled || declined || pref == Some(false) {
+        return false;
+    }
+    saved_local || pref == Some(true) || has_chain
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3300,14 +3451,34 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                 load_node(&net).unwrap_or_default()
             };
             app.node_url = url.clone();
-            if !url.is_empty() {
-                connect_daemon(ctx, app, url);
+            // The last node on this network may be the local child, which
+            // is not running until the start below. Dialling its port
+            // first would only report "connection refused", so that start
+            // is what connects it.
+            let local_url = local::rpc_url(&net);
+            let saved_local = !url.is_empty() && url == local_url;
+            let forced = ctx.local_on_open.swap(false, Ordering::SeqCst);
+            let declined = ctx.shared.lock().unwrap().local_declined;
+            let start_local = local_auto_plan(
+                forced,
+                ctx.local_off,
+                app.local_auto,
+                declined,
+                saved_local,
+                local::has_chain(&net),
+            );
+            if (!saved_local || !start_local) && !url.is_empty() {
+                connect_daemon(ctx, app, url.clone());
             }
-            // `--local-node` waited for a wallet so the network is known.
-            // Start it now and switch once it has caught up, so a fresh
-            // mainnet node does not replace a working remote connection.
-            if ctx.local_on_open.swap(false, Ordering::SeqCst) {
-                launch_local(ctx, app.network_name().to_string(), false);
+            // With a remote to keep, the local node starts behind it and
+            // the wallet switches at tip parity; with no remote, or the
+            // local one saved, it is dialled as soon as its RPC answers.
+            if start_local {
+                launch_local(
+                    ctx,
+                    app.network_name().to_string(),
+                    url.is_empty() || saved_local,
+                );
             }
         }
         Err(e) => app.note(Severity::Err, e),
@@ -3575,7 +3746,9 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
                         };
                         // Only a node that answered is worth remembering: a
                         // typo in `/connect` should not be dialled again
-                        // on the next unlock.
+                        // on the next unlock. This is also the line that
+                        // remembers the local node, so the next unlock
+                        // restores it instead of the remote it replaced.
                         save_node(&network, &url);
                         resolve_restore_hint(&shared, &url, tip as u64).await;
                         let lanes = FetchLanes::connect(&dial, daemon, FETCH_LANES - 1).await;
@@ -5254,6 +5427,48 @@ fn payout_enter(ctx: &Ctx, app: &mut App) {
     }
 }
 
+/// A trade that is still moving money. A finished, expired or refunded
+/// trade keeps its card but no longer blocks a fresh quote.
+fn swap_trade_live(app: &App) -> bool {
+    app.swap.trade.as_ref().is_some_and(|t| !t.status.done())
+}
+
+/// An amount for a message: up to four decimals, no trailing zeros —
+/// `0.01886` reads as `0.0189`, and `1` never as `1.0000`.
+fn trim_num(v: f64) -> String {
+    format!("{v:.4}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
+/// Whether the quote on screen was made for the form as it stands now.
+/// Pair and chain edits already drop the rate; the amount is the one
+/// field a user can change while the estimate stays up, and creating a
+/// swap from the old number would order a different trade.
+fn swap_quote_matches(app: &App) -> bool {
+    let Some(rate) = app.swap.rate.as_ref() else {
+        return false;
+    };
+    let amount: f64 = app.swap.amount.trim().parse().unwrap_or(0.0);
+    amount > 0.0 && (amount - rate.amount_from).abs() < 1e-9
+}
+
+/// Enter on the swap pane. A live trade refreshes; a finished one asks
+/// for a fresh quote instead of creating a second order from the stale
+/// estimate; an edited amount re-quotes before anything is created.
+fn swap_enter(ctx: &Ctx, app: &mut App) {
+    if swap_trade_live(app) {
+        swap_refresh(ctx);
+    } else if app.swap.trade.is_some() {
+        swap_quote(ctx, app);
+    } else if app.swap.rate.is_some() && swap_quote_matches(app) {
+        swap_create(ctx, app);
+    } else {
+        swap_quote(ctx, app);
+    }
+}
+
 fn swap_quote(ctx: &Ctx, app: &mut App) {
     let t = cyphergoat_client();
     if !t.ready() {
@@ -5318,11 +5533,6 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         .get(sel)
         .map(|q| q.provider.clone())
         .unwrap_or_else(|| rate.provider.clone());
-    let t = cyphergoat_client();
-    if !t.ready() {
-        app.swap.message = swap::NO_KEY.to_string();
-        return;
-    }
     let (from, to) = (app.swap.from.to_lowercase(), app.swap.to.to_lowercase());
     let (from_net, to_net) = (
         app.swap.net_of(true, &app.swap_assets),
@@ -5341,6 +5551,27 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     };
     if payout.is_empty() {
         app.swap.message = format!("a {} payout address is needed", to.to_uppercase());
+        return;
+    }
+    // The pair's minimum rides with the quote. Creating below it is a
+    // guaranteed refusal — a 400 whose body names no reason — so the
+    // form says what the number should have been before the request is
+    // spent. Partner minimums above the pair's own are still the
+    // service's to refuse; the refusal now at least names the order.
+    if rate.min_from > 0.0 && rate.amount_from < rate.min_from {
+        app.swap.message = format!(
+            "{} is below the {} {} minimum",
+            trim_num(rate.amount_from),
+            trim_num(rate.min_from),
+            from.to_uppercase()
+        );
+        return;
+    }
+    // Asked after the form's own checks: a client that cannot send is
+    // not worth naming while the form still has a fixable mistake in it.
+    let t = cyphergoat_client();
+    if !t.ready() {
+        app.swap.message = swap::NO_KEY.to_string();
         return;
     }
     let shared = ctx.shared.clone();
@@ -5460,15 +5691,25 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
         sh.daemon_error.clear();
         sh.local_starting = true;
         sh.local_connect_now = connect_now;
+        // A first mainnet sync is the one worth warning about; the other
+        // networks are small enough that the size would be noise.
+        let cost = if network.eq_ignore_ascii_case("mainnet") {
+            ", ~200–300 GB"
+        } else {
+            ""
+        };
         sh.say(
             Severity::Info,
-            format!("starting local cuprate ({network}, ~200GB mainnet)…"),
+            format!("starting local cuprate ({network}{cost})…"),
         );
         if connect_now {
             sh.daemon_url = url.clone();
             sh.daemon_status = daemon::ConnStatus::Connecting;
         }
     }
+    // A child is about to start: this is the choice that makes the local
+    // node preferred at every later unlock.
+    mark_local_used();
     ctx.rt.spawn(async move {
         match local::launch(&network).await {
             Ok(node) => {
@@ -5713,6 +5954,11 @@ async fn connect_daemon_inner(
                         sh.say(Severity::Ok, format!("local node up, tip {tip}"));
                         sh.bump_gen()
                     };
+                    // The local node is now this network's previous node:
+                    // the next unlock restores it, not the remote it
+                    // replaced. `network` arrives capitalised from the
+                    // picker, and `node` rows are keyed lowercase.
+                    save_node(&network.to_ascii_lowercase(), &url);
                     resolve_restore_hint(&shared, &url, tip as u64).await;
                     let lanes = FetchLanes::connect(&dial, daemon, FETCH_LANES - 1).await;
                     spawn_scan(&shared, lanes, &url, gen, &stop);

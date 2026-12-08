@@ -652,6 +652,22 @@ The flow is:
    address is paid from wherever that coin lives, and the trade card
    shows a QR of it for a phone wallet to scan.
 
+A quote carries the pair's minimum, so an amount below it is refused on
+the form — with the number that would pass — instead of being sent and
+answered with a `400` whose body names no reason. `r` asks for a fresh
+quote without creating anything, and editing the amount after a quote
+makes Enter quote again rather than order the old number. A refusal that
+does get through from the service names the order it was about
+(pair, amount, exchange), never the payout address.
+
+The trade card names the exchange holding the swap and colours its state:
+a dot while the deposit is owed, a spinner while the provider is
+confirming or sending, a tick when finished, a cross when it failed or
+halted. A closed trade keeps its id and deposit address for the record —
+support asks for both — but drops the code and the "send exactly" line:
+an address that no longer wants money must not be offered as one to
+scan.
+
 Ticker networks are the chain ids CypherGoat uses: `btc`, `xmr`, `eth`,
 `trx` and the rest of the long tail ride their own ticker, while the two
 coins with many networks pick the one people mean — `usdt` on `tron`,
@@ -784,8 +800,20 @@ scan and build.
   a fast node is a reason to open the picker before a wallet exists.
 - **Local node**: the `local` row runs Cuprate from the same binary. The
   TUI re-executes itself as the node child; `/connect local` dials it
-  immediately, while `--local-node` starts it at unlock and switches when
-  its tip catches up. `cuprated` is linked in, so every build is AGPL-3.0.
+  immediately. Local is the preferred node once its chain exists on disk:
+  every unlock starts it and switches when its tip catches up, behind the
+  remote that is already scanning, and the node that last answered — local
+  or remote — is the one restored. A machine that has never run it stays
+  remote-only, because starting a 200–300 GB mainnet sync is a choice, not
+  a default. That choice lives in `~/.xmrtui/local`: `/set local off`
+  turns the auto-start off again (a manual start still works), `/set local
+  on` turns it back on and starts the node now when a wallet is open, `x`
+  on `/local` declines it for the session, and `--local-node` /
+  `--no-local-node` force it either way for one run. While unlocked, the
+  title bar and the balance header name the node serving the wallet beside
+  the sync state (`local` when Cuprate is the one); the `/nodes` picker
+  has the full host and probe. `cuprated` is linked in, so every build is
+  AGPL-3.0.
   `/local` is the pane for it: state, a bar and the child's height against
   the wallet's tip, peer count, sync rate, database size, tx pool,
   version, how long it has been up, where its chain and log live, and the
@@ -901,7 +929,7 @@ session only: locking clears it, because every line may name an address.
 | `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive) |
 | `/fiat [code\|off]` | quote currency (bare opens the list; type to filter, `^s` sorts, `^p` pins) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
-| `/set theme\|fiat\|lock\|sound\|tor <value>` | settings (see below) |
+| `/set theme\|fiat\|lock\|sound\|tor\|local <value>` | settings (see below) |
 | `/sound` | play the receive cue now |
 | `/seed` | show the 25 words again (asks for the file password) |
 | `/password` | re-encrypt the wallet file under a new password |
@@ -1035,8 +1063,9 @@ makes a cold build much too slow to run on every push.
 | `seed-passphrase` | `xmrtui-core`, `xmrtui-tui` | seed offset support; needs a C compiler and AES-NI |
 
 `seed-passphrase` is off by default. The Cuprate node is always linked and
-started at runtime (`--local-node`, `/connect local`, or the Node pane), so
-the binary is AGPL-3.0. The default build is otherwise Rust-only.
+started at runtime (`/connect local`, the Node pane, or the unlock
+auto-start once the machine has chosen it), so the binary is AGPL-3.0.
+The default build is otherwise Rust-only.
 
 Tests worth knowing about: a wallet2-compatible mnemonic vector
 (spend/view/address checked against monero-seed's suite), a seed-offset

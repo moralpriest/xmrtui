@@ -163,6 +163,66 @@ fn chrome_shows_identity_network_and_every_pane() {
     assert!(!out.contains("2 Send"), "send stays behind /:\n{out}");
 }
 
+/// The unlocked chrome names the node next to the sync state, and the
+/// hero line names it too. The lock screen already has its own node row.
+#[test]
+fn the_unlocked_chrome_names_the_connected_node() {
+    let app = unlocked();
+    let out = draw(&app, 100, 24);
+    let title = out.lines().next().expect("title row");
+    assert!(title.contains("seth"), "title names the node: {title:?}");
+    let hero = out
+        .lines()
+        .find(|l| l.contains("unlocked"))
+        .expect("hero line");
+    assert!(hero.contains("seth"), "hero names the node: {hero:?}");
+
+    // The local child shares its default URL with the catalogue's
+    // `localhost` row; only a running child makes it `local`.
+    let mut local = unlocked();
+    local.local_running = true;
+    local.daemon.url = xmrtui_core::local::rpc_url(local.network_name()).to_string();
+    let out = draw(&local, 100, 24);
+    let title = out.lines().next().unwrap();
+    assert!(title.contains("· local"), "local child: {title:?}");
+    assert!(
+        !title.contains("localhost"),
+        "not the catalogue row: {title:?}"
+    );
+
+    // A hand-typed host has no label: it keeps its host, clipped, and
+    // does not push the tip out of the row.
+    let mut custom = unlocked();
+    custom.daemon.url = "http://some.very.long.host.example.invalid:18081".to_string();
+    let title = draw(&custom, 100, 24).lines().next().unwrap().to_string();
+    assert!(
+        title.contains("some.very.long.host"),
+        "custom host: {title:?}"
+    );
+    assert!(title.contains("tip 2,845,102"), "tip kept: {title:?}");
+
+    // Below 56 columns the label gives way so the numbers stay.
+    let narrow = draw(&app, 48, 24);
+    let title = narrow.lines().next().unwrap();
+    assert!(!title.contains("seth"), "narrow drops the label: {title:?}");
+}
+
+/// A synced wallet still names its node, so `up to date` says which
+/// node says so.
+#[test]
+fn the_hero_names_the_node_beside_up_to_date() {
+    let mut app = unlocked();
+    app.daemon.status = crate::daemon::ConnStatus::Ready;
+    app.view.scanned = app.view.tip + 1;
+    let hero = draw(&app, 100, 40)
+        .lines()
+        .find(|l| l.contains("unlocked"))
+        .expect("hero line")
+        .to_string();
+    assert!(hero.contains("up to date"), "status: {hero:?}");
+    assert!(hero.contains("seth"), "node: {hero:?}");
+}
+
 #[test]
 fn hero_status_tracks_the_chain_not_just_an_open_wallet() {
     // An open wallet with no daemon has no chain to be current with.
@@ -1028,6 +1088,7 @@ fn the_swap_prices_its_xmr_leg() {
     app.swap.amount = "0.5".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
         trade_id: "est".to_string(),
+        min_from: 0.0,
         amount_from: 0.5,
         amount_to: 0.0035,
         provider: "Bitania".to_string(),
@@ -1046,6 +1107,7 @@ fn the_swap_prices_its_xmr_leg() {
     app.swap.amount = "0.01".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
         trade_id: "est".to_string(),
+        min_from: 0.0,
         amount_from: 0.01,
         amount_to: 0.2,
         provider: "Bitania".to_string(),
@@ -1070,6 +1132,46 @@ fn the_swap_prices_its_xmr_leg() {
     assert!(!out.contains("≈ $"), "no guessed cross-rate:\n{out}");
 }
 
+/// An amount under the pair's minimum draws the number that would
+/// pass, in the place the fiat reading would have gone: creating below
+/// it is a refusal the service does not explain.
+#[test]
+fn a_below_minimum_amount_names_the_minimum() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.view.xmr_price = Some(usd_price(100.0));
+    app.swap.from = "xmr".to_string();
+    app.swap.to = "btc".to_string();
+    app.swap.amount = "0.01".to_string();
+    app.swap.rate = Some(xmrtui_core::swap::Rate {
+        trade_id: "est".to_string(),
+        min_from: 0.01886,
+        amount_from: 0.01,
+        amount_to: 0.00006,
+        provider: "Bitania".to_string(),
+        quotes: vec![xmrtui_core::swap::Quote {
+            provider: "Bitania".to_string(),
+            amount_to: 0.00006,
+            kyc_level: 0,
+        }],
+    });
+    let out = draw(&app, 120, 40);
+    assert!(
+        out.contains("min 0.0189 XMR"),
+        "the field says what would pass, not the fiat price:\n{out}"
+    );
+    assert!(
+        !out.contains("≈ $1.00"),
+        "the price yields to the minimum:\n{out}"
+    );
+
+    // At the minimum the warning is gone and the price is back.
+    app.swap.amount = "0.02".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(!out.contains("min 0.0189"), "no warning above it:\n{out}");
+    assert!(out.contains("≈ $2.00"), "the price returns:\n{out}");
+}
+
 /// The deposit QR carries the chain's own URI and the trade shows both
 /// sides, so a scanner fills in the amount and the person can check it.
 #[test]
@@ -1091,21 +1193,24 @@ fn a_trade_deposit_draws_a_chain_aware_qr() {
         "a clipped code is refused:\n{narrow}"
     );
 
-    // A 25-row terminal is the common full screen: the trade leaves only
-    // a handful of rows under the form, far fewer than the code is tall.
-    // The code has to be dropped, not drawn past the bottom of the
-    // buffer (that panics inside ratatui).
+    // A 25-row terminal is the common full screen. A created swap makes
+    // the deposit card the subject, so the form and the quote table give
+    // their rows to it and the code still draws.
     let short = draw(&app, 144, 25);
     assert!(
-        short.contains("no room for the QR"),
-        "a code taller than the tail is refused:\n{short}"
+        short.contains('█'),
+        "the deposit QR draws at 25 rows:\n{short}"
+    );
+    assert!(
+        !short.contains("no room for the QR"),
+        "the code fits the whole card:\n{short}"
     );
 
-    // With a quote table above it the tail is shorter still: the card
-    // compacts instead of spending its rows on blanks and a trade id, so
-    // the amount to send, the deposit address and the keys stay visible.
+    // A quote left over from before the trade is stale: it must not take
+    // rows from the deposit card, and it must not bring the form back.
     app.swap.rate = Some(xmrtui_core::swap::Rate {
         trade_id: "est".to_string(),
+        min_from: 0.0,
         amount_from: 0.01,
         amount_to: 0.5,
         provider: "Bitania".to_string(),
@@ -1120,15 +1225,154 @@ fn a_trade_deposit_draws_a_chain_aware_qr() {
     let cramped = draw(&app, 144, 25);
     assert!(
         cramped.contains("send exactly") && cramped.contains("bc1qexampledepositaddress"),
-        "the compact card keeps the payment rows:\n{cramped}"
+        "the deposit card keeps the payment rows:\n{cramped}"
     );
     assert!(
-        cramped.contains("c copy address"),
-        "and the key that copies it:\n{cramped}"
+        cramped.contains("c copy address") && cramped.contains("tab edit"),
+        "and the keys that act on it:\n{cramped}"
     );
     assert!(
-        cramped.contains("no room for the QR here"),
-        "while still saying why there is no code:\n{cramped}"
+        cramped.contains('█'),
+        "the stale quote does not push the QR off the card:\n{cramped}"
+    );
+    assert!(
+        !cramped.contains("kyc level") && !cramped.contains("best ·"),
+        "the stale quote table is not drawn:\n{cramped}"
+    );
+    assert!(
+        !cramped.contains("sell amount"),
+        "the form waits for Tab:\n{cramped}"
+    );
+    // Tab is the way back to the form, and Esc puts the card back.
+    let mut editing = unlocked();
+    editing.set_pane(Pane::Swap);
+    editing.swap.trade = Some(a_trade());
+    editing.focus = Some(Focus::SwAmount);
+    let with_form = draw(&editing, 144, 25);
+    assert!(
+        with_form.contains("sell amount"),
+        "the form returns with focus:\n{with_form}"
+    );
+}
+
+/// A just-created swap arrives as `NEW`, which used to be labelled
+/// "quoted (not created)" right above the deposit address. It is an
+/// instruction to pay now, and the exchange that holds the swap is named
+/// beside it.
+#[test]
+fn a_new_trade_says_to_send_the_deposit() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    let mut trade = a_trade();
+    trade.status = xmrtui_core::swap::TradeStatus::New;
+    app.swap.trade = Some(trade);
+    let out = draw(&app, 120, 50);
+    assert!(
+        out.contains("send the deposit"),
+        "the label is an instruction, not a claim that nothing exists:\n{out}"
+    );
+    assert!(
+        !out.contains("not created") && !out.contains("quoted"),
+        "the old label is gone:\n{out}"
+    );
+    assert!(
+        out.contains("via Bitania"),
+        "the counterparty is on the card:\n{out}"
+    );
+    assert!(
+        out.contains("send exactly"),
+        "the payment rows stay:\n{out}"
+    );
+    assert!(out.contains('█'), "a live trade keeps its code:\n{out}");
+}
+
+/// A finished trade is a record, not a payment request: no deposit code
+/// to scan, no "send exactly" for an address already paid, and the
+/// amount that arrived is what remains.
+#[test]
+fn a_finished_trade_stops_asking_for_a_deposit() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    let mut trade = a_trade();
+    trade.status = xmrtui_core::swap::TradeStatus::Finished;
+    trade.payout_addr = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".to_string();
+    app.swap.trade = Some(trade);
+    let out = draw(&app, 120, 50);
+    assert!(out.contains("✓ finished"), "the outcome is marked:\n{out}");
+    assert!(
+        !out.contains('█'),
+        "a closed trade has no scannable deposit code:\n{out}"
+    );
+    assert!(
+        !out.contains("send exactly"),
+        "no instruction to pay a finished trade:\n{out}"
+    );
+    assert!(
+        out.contains("received") && out.contains("0.5 XMR"),
+        "what arrived is shown:\n{out}"
+    );
+    assert!(
+        out.contains("bc1qexampledepositaddress"),
+        "the deposit address stays for the record:\n{out}"
+    );
+    assert!(
+        !out.contains("no room for the QR"),
+        "a code is not missing, it is not wanted:\n{out}"
+    );
+    assert!(
+        out.contains("enter re-quote"),
+        "the next move is a quote:\n{out}"
+    );
+}
+
+/// Failed, expired and refunded trades also lose the payment rows: their
+/// deposit address must not be dressed up as somewhere to send money.
+#[test]
+fn a_failed_trade_drops_the_deposit_instruction() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    let mut trade = a_trade();
+    trade.status = xmrtui_core::swap::TradeStatus::Failed;
+    app.swap.trade = Some(trade);
+    let out = draw(&app, 120, 50);
+    assert!(out.contains("✗ failed"), "the outcome is marked:\n{out}");
+    assert!(!out.contains('█'), "no code for a dead deposit:\n{out}");
+    assert!(!out.contains("send exactly"), "nothing to send:\n{out}");
+    assert!(!out.contains("received"), "nothing arrived:\n{out}");
+}
+
+/// A status refresh that failed used to be written to a message the
+/// trade card never drew. It is visible now.
+#[test]
+fn a_failed_refresh_is_visible_over_the_trade() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.swap.trade = Some(a_trade());
+    app.swap.message = "cyphergoat: HTTP 400".to_string();
+    let out = draw(&app, 120, 50);
+    assert!(
+        out.contains("HTTP 400"),
+        "the refresh error is on the card:\n{out}"
+    );
+    assert!(
+        out.contains("● waiting for deposit"),
+        "the status line stays above it:\n{out}"
+    );
+}
+
+/// When the amount-carrying URI is too tall for the card, the deposit
+/// address still gets a code: a scanner filling in the address is the
+/// part that cannot be typed wrong.
+#[test]
+fn a_short_deposit_card_falls_back_to_the_address_qr() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.swap.trade = Some(a_trade());
+    let out = draw(&app, 144, 20);
+    assert!(out.contains('█'), "the fallback code draws:\n{out}");
+    assert!(
+        !out.contains("no room for the QR"),
+        "a code that fits is not refused:\n{out}"
     );
 }
 
@@ -3000,6 +3244,7 @@ mod keys {
             shared: Arc::new(Mutex::new(Shared::default())),
             stop: crate::Stop::new(),
             local_on_open: std::sync::atomic::AtomicBool::new(false),
+            local_off: false,
         }
     }
 
@@ -3585,6 +3830,183 @@ mod keys {
         );
     }
 
+    /// With a trade up, esc puts the card's form down before it leaves
+    /// the pane: the deposit card is the subject, and a second esc backs
+    /// out to the balance.
+    #[test]
+    fn esc_on_a_live_swap_returns_to_the_deposit_card() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.trade = Some(a_trade());
+        app.focus = Some(Focus::SwAmount);
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::Swap, "the pane stays");
+        assert_eq!(app.focus, None, "the form lets go");
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::Balance, "the second esc backs out");
+    }
+
+    /// `r` re-quotes on the amount field instead of typing a letter into
+    /// a number, and an edited amount makes the old quote stale.
+    #[test]
+    fn r_on_the_amount_re_quotes_and_an_edit_makes_it_stale() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.from = "btc".to_string();
+        app.swap.to = "xmr".to_string();
+        app.swap.amount = "0.5".to_string();
+        app.swap.rate = Some(xmrtui_core::swap::Rate {
+            trade_id: "est".to_string(),
+            min_from: 0.0,
+            amount_from: 0.5,
+            amount_to: 0.5,
+            provider: "Bitania".to_string(),
+            quotes: vec![],
+        });
+        app.focus = Some(Focus::SwAmount);
+        assert!(crate::swap_quote_matches(&app), "the quote is current");
+        press(&ctx, &mut app, KeyCode::Char('r'));
+        assert_eq!(app.swap.amount, "0.5", "the letter did not land in it");
+        let started = app.swap.message == xmrtui_core::swap::NO_KEY
+            || ctx.shared.lock().unwrap().swap_msg == "quoting…";
+        assert!(started, "the key asked for a fresh quote");
+        app.swap.amount = "0.6".to_string();
+        assert!(
+            !crate::swap_quote_matches(&app),
+            "the quote priced the old amount"
+        );
+    }
+
+    /// A finished trade asks for a fresh quote instead of creating a
+    /// second order from the estimate it was made from.
+    #[test]
+    fn enter_on_a_done_trade_quotes_instead_of_creating() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        let mut trade = a_trade();
+        trade.status = xmrtui_core::swap::TradeStatus::Finished;
+        app.swap.trade = Some(trade);
+        app.swap.rate = Some(xmrtui_core::swap::Rate {
+            trade_id: "est".to_string(),
+            min_from: 0.0,
+            amount_from: 0.01,
+            amount_to: 0.5,
+            provider: "Bitania".to_string(),
+            quotes: vec![],
+        });
+        app.swap.amount.clear();
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(
+            app.swap.message, "enter an amount first",
+            "the quote path ran, not create"
+        );
+    }
+
+    /// A live trade keeps its deposit address when `r` is pressed: the
+    /// key is for re-quoting, not for throwing the card away.
+    #[test]
+    fn r_on_a_live_trade_keeps_the_deposit() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.trade = Some(a_trade());
+        app.focus = Some(Focus::SwAmount);
+        app.swap.amount = "0.5".to_string();
+        press(&ctx, &mut app, KeyCode::Char('r'));
+        assert_eq!(
+            app.swap.trade.as_ref().map(|t| t.trade_id.as_str()),
+            Some("CG-ABC123")
+        );
+        assert_eq!(app.swap.amount, "0.5r", "the field still takes letters");
+    }
+
+    /// The minimum the quote named is enforced before a request is made:
+    /// the service answers below it with a 400 whose body says nothing.
+    #[test]
+    fn enter_below_the_minimum_asks_for_a_bigger_amount() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.from = "xmr".to_string();
+        app.swap.to = "btc".to_string();
+        app.swap.payout_addr = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT".to_string();
+        app.swap.amount = "0.01".to_string();
+        app.swap.rate = Some(xmrtui_core::swap::Rate {
+            trade_id: "est".to_string(),
+            min_from: 0.01886,
+            amount_from: 0.01,
+            amount_to: 0.00006,
+            provider: "Bitania".to_string(),
+            quotes: vec![xmrtui_core::swap::Quote {
+                provider: "Bitania".to_string(),
+                amount_to: 0.00006,
+                kyc_level: 0,
+            }],
+        });
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(
+            app.swap.message, "0.01 is below the 0.0189 XMR minimum",
+            "the form says how to pass, not a bare 400"
+        );
+        assert!(
+            ctx.shared.lock().unwrap().swap_msg.is_empty(),
+            "nothing was sent"
+        );
+    }
+
+    /// A re-quote re-ranks the partners, so the row the user picked has
+    /// to be found by name again: an index would quietly re-point the
+    /// order at a different exchange.
+    #[test]
+    fn a_requote_keeps_the_picked_exchange_picked() {
+        use std::sync::{Arc, Mutex};
+
+        fn rate(id: &str, shows: &[&str]) -> xmrtui_core::swap::Rate {
+            xmrtui_core::swap::Rate {
+                trade_id: id.to_string(),
+                min_from: 0.0,
+                amount_from: 0.5,
+                amount_to: 0.5,
+                provider: shows[0].to_string(),
+                quotes: shows
+                    .iter()
+                    .map(|s| xmrtui_core::swap::Quote {
+                        provider: s.to_string(),
+                        amount_to: 0.5,
+                        kyc_level: 0,
+                    })
+                    .collect(),
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.rate = Some(rate("est1", &["Alpha", "Beta"]));
+        app.quote_sel = 1; // Beta picked, at the old second row
+        shared.lock().unwrap().swap_rate = Some(rate("est2", &["Beta", "Alpha"]));
+        crate::refresh_view(&shared, &mut app);
+        assert_eq!(app.quote_sel, 0, "Beta is still the pick, now first");
+
+        // The same edit when the picked exchange dropped out of the new
+        // quote: the choice goes back to the best row rather than
+        // silently landing on whoever took the old index.
+        app.swap.rate = Some(rate("est2", &["Beta", "Alpha"]));
+        app.quote_sel = 1; // Alpha
+        shared.lock().unwrap().swap_rate = Some(rate("est3", &["Gamma", "Delta"]));
+        crate::refresh_view(&shared, &mut app);
+        assert_eq!(app.quote_sel, 0, "a vanished pick falls back to best");
+    }
+
     /// `/swap` opens on the pair, not on the amount: the pair is the
     /// choice the rest of the pane hangs on. The amount is the form's
     /// last line, so the Enter that fetches a quote is where a Tab walk
@@ -3821,6 +4243,58 @@ mod keys {
             KeyCode::Char('c'),
             KeyModifiers::CONTROL
         ));
+    }
+
+    /// The local node starts at unlock when this machine chose it, when
+    /// its chain is already on disk, or when the last node was local. The
+    /// flag forces it for one run, `--no-local-node` and `x` on `/local`
+    /// decline it, and an explicit `off` keeps it off.
+    #[test]
+    fn local_autostart_follows_the_chain_and_respects_a_stop() {
+        // forced, disabled, pref, declined, saved_local, has_chain
+        assert!(
+            crate::local_auto_plan(true, true, Some(false), false, false, false),
+            "--local-node forces it"
+        );
+        assert!(
+            crate::local_auto_plan(false, false, Some(true), false, false, false),
+            "the saved choice is followed"
+        );
+        assert!(
+            crate::local_auto_plan(false, false, None, false, false, true),
+            "a chain on disk is the choice that made it"
+        );
+        assert!(
+            crate::local_auto_plan(false, false, None, false, true, false),
+            "the previous node was local, so it is restored"
+        );
+        assert!(
+            !crate::local_auto_plan(false, false, None, false, false, false),
+            "never chosen and no chain: never started"
+        );
+        assert!(
+            !crate::local_auto_plan(false, false, None, true, true, true),
+            "x on /local means stopped for this session"
+        );
+        assert!(
+            !crate::local_auto_plan(false, true, Some(true), false, true, true),
+            "--no-local-node overrides everything for this run"
+        );
+        assert!(
+            !crate::local_auto_plan(false, false, Some(false), false, true, true),
+            "/set local off stays off"
+        );
+    }
+
+    /// `on` and `off` are the two choices; an absent file is `None`, so
+    /// the chain on disk decides rather than a default.
+    #[test]
+    fn local_preference_is_a_tri_state() {
+        assert_eq!(crate::local_pref("on\n"), Some(true));
+        assert_eq!(crate::local_pref(" ON "), Some(true));
+        assert_eq!(crate::local_pref("off\n"), Some(false));
+        assert_eq!(crate::local_pref(""), None);
+        assert_eq!(crate::local_pref("maybe"), None);
     }
 }
 
@@ -4135,6 +4609,7 @@ fn every_pane_and_card_draws_at_every_size() {
     quotes.swap.amount = "0.5".to_string();
     quotes.swap.rate = Some(xmrtui_core::swap::Rate {
         trade_id: "est".to_string(),
+        min_from: 0.0,
         amount_from: 0.5,
         amount_to: 0.0035,
         provider: "Bitania".to_string(),

@@ -1257,6 +1257,11 @@ pub struct App {
     /// Ring the cash-register cue once per incoming payment. `/set sound
     /// off` mutes it.
     pub sound: bool,
+    /// Saved preference for the local Cuprate node: `None` means this
+    /// machine has never chosen, `Some(true)` prefers it at unlock,
+    /// `Some(false)` starts it only on request. A chain already on disk
+    /// makes local preferred even when this is `None`.
+    pub local_auto: Option<bool>,
     /// A sound is due. Played by the event loop, not by a draw: a render
     /// function that played it would play it once per frame.
     pub chime: bool,
@@ -1372,6 +1377,7 @@ impl App {
             lock_after: LOCK_AFTER,
             paid: None,
             sound: true,
+            local_auto: None,
             chime: false,
             paid_row: None,
             view: WalletView::default(),
@@ -1945,6 +1951,13 @@ impl App {
         // half-typed batch is not thrown away by the same key that
         // should only put the cursor down.
         if self.s_multi && self.focus.is_some() {
+            self.focus = None;
+            return;
+        }
+        // With a trade up, esc puts the cursor down before it leaves the
+        // pane: the deposit card is the subject, and Tab is how the form
+        // comes back.
+        if self.pane == Pane::Swap && self.swap.trade.is_some() && self.focus.is_some() {
             self.focus = None;
             return;
         }
@@ -3410,6 +3423,13 @@ impl App {
         }
         // The status is tracked, not inferred: a set URL with no tip is
         // either still dialling or already failed, never "0% progress".
+        //
+        // The node is named beside the state, but only once unlocked: the
+        // lock screen has a dedicated node row with its height and probe,
+        // and repeating it above the tagline would crowd both.
+        let node = self.node_short_label();
+        let show_node = self.unlocked && area.width >= 56 && !node.is_empty();
+        let mut named_in_status = false;
         match (&self.daemon.status, self.daemon.url.is_empty(), v.tip) {
             (_, true, _) => {
                 left.push(Span::styled("○ no daemon", theme::muted()));
@@ -3441,15 +3461,22 @@ impl App {
                 left.push(Span::styled(format!("● tip {age} old"), theme::muted()));
             }
             (_, _, 0) => {
-                let host = self
-                    .daemon
-                    .url
-                    .trim_start_matches("http://")
-                    .trim_start_matches("https://");
-                left.push(Span::styled(
-                    format!("… connecting {}", theme::clip(host, 32)),
-                    theme::muted(),
-                ));
+                if show_node {
+                    // The label is friendlier than the clipped host and is
+                    // what the node list and hero use.
+                    left.push(Span::styled(format!("… connecting {node}"), theme::muted()));
+                    named_in_status = true;
+                } else {
+                    let host = self
+                        .daemon
+                        .url
+                        .trim_start_matches("http://")
+                        .trim_start_matches("https://");
+                    left.push(Span::styled(
+                        format!("… connecting {}", theme::clip(host, 32)),
+                        theme::muted(),
+                    ));
+                }
             }
             _ => {
                 // The draw loop already ticks every 100ms, so the spinner
@@ -3460,6 +3487,12 @@ impl App {
                     theme::accent(),
                 ));
             }
+        }
+        // A failed dial already has a sentence; the node name would make it
+        // longer without answering which host failed (the error names it).
+        if show_node && !named_in_status && self.daemon.status != ConnStatus::Failed {
+            left.push(Span::styled(" · ", theme::rule()));
+            left.push(Span::styled(node, theme::muted()));
         }
         // `scanned` only exists once a wallet is open; before that it
         // is a permanent 0 that reads as stuck progress. Speed is pushed
@@ -3651,7 +3684,12 @@ impl App {
                 // Enter does two things on this form, so the hint names
                 // both: a list on the pair and on receive-to, the quote
                 // everywhere else. The address actions stay chords: this
-                // form's fields take letters, and `n` is one of them.
+                // form's fields take letters, and `n` is one of them. On
+                // the amount field `r` re-quotes, because a digit-only
+                // field has no use for the letter.
+                if self.focus == Some(Focus::SwAmount) {
+                    return "tab field  enter quote/create  r re-quote  ·  ^n new address";
+                }
                 return "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address";
             }
             return "tab next field  enter  esc back";
@@ -3664,6 +3702,12 @@ impl App {
             Pane::Balance => "type /  ·  f fiat off  ·  s stealth",
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
+            Pane::Swap if self.swap.trade.as_ref().is_some_and(|t| t.status.done()) => {
+                "c copy address  ·  enter re-quote  ·  tab edit  ·  esc back"
+            }
+            Pane::Swap if self.swap.trade.is_some() => {
+                "c copy address  ·  enter refresh status  ·  tab edit  ·  esc back"
+            }
             Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
             Pane::Node => "↑↓ pick  enter  n net  r re-test  tab custom  esc back",
             Pane::Local => "enter start/connect  ·  x stop  ·  o settings  ·  esc back",
@@ -3949,12 +3993,7 @@ impl App {
         if let Some(worth) = v.fiat_balance.as_ref().filter(|_| !self.stealth) {
             lines.push(Line::from(Span::styled(worth.clone(), theme::muted())));
         }
-        let mut sub = vec![
-            Span::styled("unlocked ", theme::muted()),
-            Span::styled(format!("{} XMR", self.xmr(v.unlocked)), theme::text()),
-            Span::styled("  ·  ", theme::rule()),
-            Span::styled(self.network_name(), theme::accent_soft()),
-        ];
+        let xmr_text = format!("{} XMR", self.xmr(v.unlocked));
         // "Up to date" is a claim about the chain, not about a wallet
         // being open: without a daemon or a tip there is nothing to be
         // current with, and while blocks remain the wallet is behind.
@@ -3976,19 +4015,47 @@ impl App {
         } else {
             ("syncing", theme::accent_soft())
         };
-        sub.push(Span::styled("  ·  ", theme::rule()));
-        sub.push(Span::styled(status, style));
         // Where the daemon traffic goes. An onion URL is the one case the
         // route is not obvious from the URL alone.
-        if self.tor != tor::Mode::Off {
-            sub.push(Span::styled("  ·  ", theme::rule()));
-            let (text, style) = if tor::is_onion(&self.daemon.url) {
+        let tor_seg = (self.tor != tor::Mode::Off).then(|| {
+            if tor::is_onion(&self.daemon.url) {
                 ("via tor", theme::ok())
             } else if self.tor == tor::Mode::Only {
                 ("tor only", theme::accent_soft())
             } else {
                 ("tor on", theme::muted())
-            };
+            }
+        });
+        // The node sits between the network and the state, but only when
+        // the whole line still fits: `up to date` is the part that must
+        // never be the one clipped off. Each separator is `  ·  `.
+        let sep = "  ·  ";
+        let mut used = "unlocked ".chars().count()
+            + xmr_text.chars().count()
+            + sep.chars().count()
+            + self.network_name().chars().count()
+            + sep.chars().count()
+            + status.chars().count();
+        if let Some((text, _)) = tor_seg {
+            used += sep.chars().count() + text.chars().count();
+        }
+        let node = self.node_short_label();
+        let show_node = !node.is_empty()
+            && used + sep.chars().count() + node.chars().count() <= inner.width as usize;
+        let mut sub = vec![
+            Span::styled("unlocked ", theme::muted()),
+            Span::styled(xmr_text, theme::text()),
+            Span::styled(sep, theme::rule()),
+            Span::styled(self.network_name(), theme::accent_soft()),
+        ];
+        if show_node {
+            sub.push(Span::styled(sep, theme::rule()));
+            sub.push(Span::styled(node, theme::muted()));
+        }
+        sub.push(Span::styled(sep, theme::rule()));
+        sub.push(Span::styled(status, style));
+        if let Some((text, style)) = tor_seg {
+            sub.push(Span::styled(sep, theme::rule()));
             sub.push(Span::styled(text, style));
         }
         lines.push(Line::from(sub));
@@ -4589,6 +4656,35 @@ impl App {
             .find(|r| r.url() == d.url)
             .map(|r| r.label.to_string())
             .unwrap_or_else(|| d.url.clone())
+    }
+
+    /// The node in one short word for the chrome.
+    ///
+    /// The local child shares its default RPC URL with the catalogue's
+    /// `localhost` row, so a running child is what makes this `local`;
+    /// without one, a hand-entered loopback URL stays `localhost`.
+    /// Anything not in the catalogue keeps its host, clipped so a long
+    /// onion cannot crowd out `tip` and `scanned`.
+    fn node_short_label(&self) -> String {
+        let d = &self.daemon;
+        if d.url.is_empty() {
+            return String::new();
+        }
+        if self.local_running && d.url == local::rpc_url(self.network_name()) {
+            return "local".to_string();
+        }
+        if let Some(row) = nodes::for_network_idx(self.network_idx)
+            .iter()
+            .find(|r| r.url() == d.url)
+        {
+            return row.label.to_string();
+        }
+        let host = d
+            .url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .trim_end_matches('/');
+        theme::clip(host, 24)
     }
 
     /// The measured round trip for the node in use, from the last `r`
@@ -5892,10 +5988,24 @@ impl App {
 
     fn draw_swap(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let s = &self.swap;
-        let n_quotes = s.rate.as_ref().map(|r| r.quotes.len().min(6)).unwrap_or(0);
+        // A created swap makes the deposit card the subject: the form and
+        // the quote table priced a trade that already exists, so the card
+        // gets their rows instead. Tab brings the form back.
+        let deposit_mode = s.trade.is_some() && self.focus.is_none();
+        // Once created, the quote is stale: it was the estimate the trade
+        // was made from, not a current offer.
+        let n_quotes = if s.trade.is_some() {
+            0
+        } else {
+            s.rate.as_ref().map(|r| r.quotes.len().min(6)).unwrap_or(0)
+        };
         // form (pair + chain + address + amount) · quotes · trade
         let table_rows = if n_quotes > 0 { 1 + n_quotes } else { 0 };
-        let mid = 1 + 1 + table_rows + 1;
+        let mid = if s.trade.is_some() {
+            0
+        } else {
+            1 + 1 + table_rows + 1
+        };
         let inner = card(f, area, "swap");
         if inner.height == 0 || inner.width == 0 {
             return None;
@@ -5903,7 +6013,7 @@ impl App {
         // Three bands, each clipped to what the card actually holds: a
         // window smaller than the form must not push the quotes, or the
         // hairline that closes them, past the bottom of the buffer.
-        let form_h = 4.min(inner.height);
+        let form_h = if deposit_mode { 0 } else { 4.min(inner.height) };
         let mid_h = (mid as u16).min(inner.height - form_h);
         let tail_h = inner.height - form_h - mid_h;
         let rows = [
@@ -5913,110 +6023,128 @@ impl App {
             Rect::new(inner.x, inner.y + form_h + mid_h, inner.width, tail_h),
         ];
 
-        let mut form = Form::new(rows[0]);
-        form.set_focus(self.focus);
-        // The quote is XMR-only, so a leg is priced only when it is the
-        // XMR one: `xmr → btc` prices what leaves, `btc → xmr` prices
-        // each quote's payout.
-        let sell_xmr = if s.from.eq_ignore_ascii_case("xmr") {
-            s.amount.trim().parse::<f64>().ok()
+        let buy_xmr = s.to.eq_ignore_ascii_case("xmr");
+        let cursor = if form_h > 0 {
+            let mut form = Form::new(rows[0]);
+            form.set_focus(self.focus);
+            // The quote is XMR-only, so a leg is priced only when it is the
+            // XMR one: `xmr → btc` prices what leaves, `btc → xmr` prices
+            // each quote's payout.
+            let sell_xmr = if s.from.eq_ignore_ascii_case("xmr") {
+                s.amount.trim().parse::<f64>().ok()
+            } else {
+                None
+            };
+            let sell_fiat = self.xmr_fiat(sell_xmr);
+            form.field_pair(
+                ("sell", Focus::SwFrom, &s.from),
+                "→  ",
+                ("buy", Focus::SwTo, &s.to),
+            );
+            // The chain each side moves on. A ticker is not an asset on its
+            // own — `usdt` is on seven of them — so the pair line names the
+            // ticker and this line names the network the swap will use.
+            let (from_net, to_net) = (
+                s.net_of(true, &self.swap_assets),
+                s.net_of(false, &self.swap_assets),
+            );
+            let pair_hint = if self.focus == Some(Focus::SwFrom) || self.focus == Some(Focus::SwTo)
+            {
+                "  enter picks the asset · ↑↓ chain"
+            } else {
+                ""
+            };
+            // `btc on Bitcoin  →  xmr on Monero`: the ticker in its coin's
+            // colour, the chain spelled the way a person says it, and the
+            // two ends told apart at a glance — the coins leaving and the
+            // chain they land on. The chain is the part that can burn a
+            // transfer, so it is the word that carries the weight.
+            let mut chain_row = form.lead();
+            chain_row.push(form.label("chain"));
+            for (i, (ticker, net, style)) in [
+                (&s.from, &from_net, theme::accent_bold()),
+                (&s.to, &to_net, theme::ok().add_modifier(Modifier::BOLD)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i == 1 {
+                    chain_row.push(Span::styled("  →  ", theme::muted()));
+                }
+                let t = ticker.trim();
+                if t.is_empty() {
+                    chain_row.push(Span::styled("—", theme::muted()));
+                    continue;
+                }
+                let n = network_name(net);
+                // Tickers are upper case wherever they are shown: `BTC`,
+                // not `btc`. A coin is an acronym, and the chain beside it
+                // stays a spelled-out name (`on Bitcoin`).
+                chain_row.push(Span::styled(t.to_uppercase(), asset_style(t)));
+                chain_row.push(Span::styled(" on ", theme::muted()));
+                chain_row.push(Span::styled(n, style));
+            }
+            if !pair_hint.is_empty() {
+                chain_row.push(Span::styled(format!("    {pair_hint}"), theme::muted()));
+            }
+            form.rows(chain_row);
+            // An empty payout is the wallet's own address, so show which one
+            // the swap will pay instead of an empty line that reads as "no
+            // address". Picking a subaddress is ↑↓ on this field; ^A switches
+            // the field between the name kept here and the raw address.
+            let own = s.to.eq_ignore_ascii_case("xmr");
+            let fallback = own && s.payout_addr.trim().is_empty();
+            let focused = self.focus == Some(Focus::SwPayout);
+            let payout = if fallback {
+                self.shown_address()
+            } else {
+                s.payout_addr.clone()
+            };
+            let own_label = self.receive_label();
+            let (shown, style, end) = if fallback {
+                let (text, toggle) = if s.show_payout_addr {
+                    (payout.as_str(), "^a label")
+                } else {
+                    (own_label.as_str(), "^a address")
+                };
+                let annotation = if focused {
+                    format!("enter list · ↑↓ pick · {toggle}")
+                } else {
+                    toggle.to_string()
+                };
+                (text, theme::muted(), Some((annotation, theme::muted())))
+            } else {
+                (payout.as_str(), theme::text(), None)
+            };
+            form.field_end_tint("receive to", Focus::SwPayout, shown, false, style, end);
+            // The amount is the last line of the form by design: Enter is how
+            // a quote is fetched, so the field a Tab walk ends on is the one
+            // that submits rather than the one that opens a list.
+            // Below the pair's minimum the fiat reading gives way to the
+            // number that would pass: creating below it is a refusal the
+            // service explains with an empty error object, so the field
+            // says it before Enter is spent on one.
+            let typed: f64 = s.amount.trim().parse().unwrap_or(0.0);
+            let under_min = s
+                .rate
+                .as_ref()
+                .is_some_and(|r| r.min_from > 0.0 && typed > 0.0 && typed < r.min_from);
+            let note: Option<(String, Style)> = if under_min {
+                let min = s.rate.as_ref().map(|r| r.min_from).unwrap_or(0.0);
+                Some((
+                    format!("min {} {}", crate::trim_num(min), s.from.to_uppercase()),
+                    theme::err(),
+                ))
+            } else {
+                sell_fiat.map(|f| (f, theme::muted()))
+            };
+            form.field_end("sell amount", Focus::SwAmount, &s.amount, false, note);
+            let (lines, cursor) = form.finish();
+            f.render_widget(Paragraph::new(lines), rows[0]);
+            cursor
         } else {
             None
         };
-        let sell_fiat = self.xmr_fiat(sell_xmr);
-        let buy_xmr = s.to.eq_ignore_ascii_case("xmr");
-        form.field_pair(
-            ("sell", Focus::SwFrom, &s.from),
-            "→  ",
-            ("buy", Focus::SwTo, &s.to),
-        );
-        // The chain each side moves on. A ticker is not an asset on its
-        // own — `usdt` is on seven of them — so the pair line names the
-        // ticker and this line names the network the swap will use.
-        let (from_net, to_net) = (
-            s.net_of(true, &self.swap_assets),
-            s.net_of(false, &self.swap_assets),
-        );
-        let pair_hint = if self.focus == Some(Focus::SwFrom) || self.focus == Some(Focus::SwTo) {
-            "  enter picks the asset · ↑↓ chain"
-        } else {
-            ""
-        };
-        // `btc on Bitcoin  →  xmr on Monero`: the ticker in its coin's
-        // colour, the chain spelled the way a person says it, and the
-        // two ends told apart at a glance — the coins leaving and the
-        // chain they land on. The chain is the part that can burn a
-        // transfer, so it is the word that carries the weight.
-        let mut chain_row = form.lead();
-        chain_row.push(form.label("chain"));
-        for (i, (ticker, net, style)) in [
-            (&s.from, &from_net, theme::accent_bold()),
-            (&s.to, &to_net, theme::ok().add_modifier(Modifier::BOLD)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if i == 1 {
-                chain_row.push(Span::styled("  →  ", theme::muted()));
-            }
-            let t = ticker.trim();
-            if t.is_empty() {
-                chain_row.push(Span::styled("—", theme::muted()));
-                continue;
-            }
-            let n = network_name(net);
-            // Tickers are upper case wherever they are shown: `BTC`,
-            // not `btc`. A coin is an acronym, and the chain beside it
-            // stays a spelled-out name (`on Bitcoin`).
-            chain_row.push(Span::styled(t.to_uppercase(), asset_style(t)));
-            chain_row.push(Span::styled(" on ", theme::muted()));
-            chain_row.push(Span::styled(n, style));
-        }
-        if !pair_hint.is_empty() {
-            chain_row.push(Span::styled(format!("    {pair_hint}"), theme::muted()));
-        }
-        form.rows(chain_row);
-        // An empty payout is the wallet's own address, so show which one
-        // the swap will pay instead of an empty line that reads as "no
-        // address". Picking a subaddress is ↑↓ on this field; ^A switches
-        // the field between the name kept here and the raw address.
-        let own = s.to.eq_ignore_ascii_case("xmr");
-        let fallback = own && s.payout_addr.trim().is_empty();
-        let focused = self.focus == Some(Focus::SwPayout);
-        let payout = if fallback {
-            self.shown_address()
-        } else {
-            s.payout_addr.clone()
-        };
-        let own_label = self.receive_label();
-        let (shown, style, end) = if fallback {
-            let (text, toggle) = if s.show_payout_addr {
-                (payout.as_str(), "^a label")
-            } else {
-                (own_label.as_str(), "^a address")
-            };
-            let annotation = if focused {
-                format!("enter list · ↑↓ pick · {toggle}")
-            } else {
-                toggle.to_string()
-            };
-            (text, theme::muted(), Some((annotation, theme::muted())))
-        } else {
-            (payout.as_str(), theme::text(), None)
-        };
-        form.field_end_tint("receive to", Focus::SwPayout, shown, false, style, end);
-        // The amount is the last line of the form by design: Enter is how
-        // a quote is fetched, so the field a Tab walk ends on is the one
-        // that submits rather than the one that opens a list.
-        form.field_end(
-            "sell amount",
-            Focus::SwAmount,
-            &s.amount,
-            false,
-            sell_fiat.map(|f| (f, theme::muted())),
-        );
-        let (lines, cursor) = form.finish();
-        f.render_widget(Paragraph::new(lines), rows[0]);
 
         // Mid section, row by row: hairline · best-or-prompt · table ·
         // hairline. Built from explicit rows so the empty state and the
@@ -6129,25 +6257,39 @@ impl App {
 
         // The deposit QR sits beside the trade, never under it: a code
         // that pushes the address off the card is worse than no code.
-        // `qr_rows_fitted` trims the quiet zone before it trims the code.
+        // A created swap gets the whole card, so the code usually has the
+        // rows it needs; when the amount-carrying URI is still too tall,
+        // the bare address is the fallback — a code without the amount is
+        // still a deposit a scanner can fill in.
         let tail_area = rows[2];
+        // Only a live trade has a deposit to make. A closed one keeps its
+        // id and address for the record, but a scannable code would point
+        // a wallet at an address the trade no longer wants money at.
         let payload = s
             .trade
             .as_ref()
+            .filter(|t| !t.status.done())
             .map(|t| swap::deposit_uri(&t.ticker_from, &t.deposit_addr, t.amount_from));
-        let qr = payload
-            .as_deref()
-            .and_then(|p| qr_rows_fitted(p, tail_area.height));
-        let qr_cols = qr.as_ref().map(|r| qr_width(r)).unwrap_or(0);
         // Both dimensions, not just the width: `qr_rows_fitted` hands back
         // the trimmed code even when it is still too tall, and drawing it
         // past the bottom of the buffer panics inside ratatui.
-        let qr_fits = qr_cols > 0
-            && tail_area.width >= qr_cols + 24
-            && qr
-                .as_ref()
-                .is_some_and(|r| r.len() <= tail_area.height as usize);
-        let (text_area, qr_area) = if qr_fits {
+        let qr_fits = |rows: Vec<String>| {
+            let cols = qr_width(&rows);
+            (cols > 0 && tail_area.width >= cols + 24 && rows.len() <= tail_area.height as usize)
+                .then_some(rows)
+        };
+        let qr = payload
+            .as_deref()
+            .and_then(|p| qr_rows_fitted(p, tail_area.height))
+            .and_then(&qr_fits)
+            .or_else(|| {
+                s.trade
+                    .as_ref()
+                    .filter(|t| !t.status.done())
+                    .and_then(|t| qr_rows_quiet(t.deposit_addr.trim(), false).and_then(&qr_fits))
+            });
+        let qr_cols = qr.as_ref().map(|r| qr_width(r)).unwrap_or(0);
+        let (text_area, qr_area) = if qr.is_some() {
             let c = Layout::horizontal([
                 Constraint::Min(0),
                 Constraint::Length(2),
@@ -6164,74 +6306,122 @@ impl App {
         // and the keys that act on it are what has to stay on screen.
         let compact = qr_area.is_none() && tail_area.height < 10;
         if let Some(t) = &s.trade {
+            let done = t.status.done();
             if !compact {
                 tail.blank();
             }
             if !compact || tail_area.height >= 8 {
+                // The exchange is named here because it is the party that
+                // holds the swap: support asks for it, and it is the one
+                // thing the quote table showed that the card dropped.
+                let (mark, style) = status_face(&t.status, self.born);
+                let via = if t.provider.is_empty() {
+                    String::new()
+                } else {
+                    format!(" via {}", theme::clip(&t.provider, 16))
+                };
                 tail.raw(
                     &format!(
-                        "trade {} [{}]",
+                        "trade {}{} · {} {}",
                         theme::clip(&t.trade_id, 18),
+                        via,
+                        mark,
                         t.status.label()
                     ),
-                    theme::accent_bold(),
+                    style,
                 );
             }
-            let send_fiat = self.xmr_fiat(
-                t.ticker_from
-                    .eq_ignore_ascii_case("xmr")
-                    .then_some(t.amount_from),
-            );
-            tail.kv(
-                "send exactly",
-                &format!(
-                    "{} {}{}",
-                    t.amount_from,
-                    t.ticker_from.to_uppercase(),
-                    send_fiat.map(|f| format!("  {f}")).unwrap_or_default()
-                ),
-                theme::text(),
-            );
-            // The trade parsed from CypherGoat's reply carries the
-            // payout estimate too; showing it is what makes the fiat
-            // suffix on this side mean something.
-            let got_fiat = self.xmr_fiat(
-                t.ticker_to
-                    .eq_ignore_ascii_case("xmr")
-                    .then_some(t.amount_to),
-            );
-            if t.amount_to > 0.0 && !t.ticker_to.is_empty() {
+            // A failed refresh used to vanish: its message was only drawn
+            // when no trade was on screen, which is exactly when a trade
+            // is not. It sits under the status line now.
+            if !s.message.is_empty() {
+                tail.note(Severity::Err, &s.message);
+            }
+            if done {
+                // A closed trade is a record, not an instruction. The
+                // amounts that describe a payment still to be made and
+                // the memo that tells a depositor where to send it both
+                // go; the address stays, dimmed, because it is what a
+                // support thread asks to see.
+                if matches!(t.status, swap::TradeStatus::Finished)
+                    && t.amount_to > 0.0
+                    && !t.ticker_to.is_empty()
+                {
+                    let to = if t.payout_addr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" to {}", theme::clip(&t.payout_addr, 24))
+                    };
+                    tail.kv(
+                        "received",
+                        &format!("{} {}{}", t.amount_to, t.ticker_to.to_uppercase(), to),
+                        theme::text(),
+                    );
+                }
+            } else {
+                let send_fiat = self.xmr_fiat(
+                    t.ticker_from
+                        .eq_ignore_ascii_case("xmr")
+                        .then_some(t.amount_from),
+                );
                 tail.kv(
-                    "you get",
+                    "send exactly",
                     &format!(
                         "{} {}{}",
-                        t.amount_to,
-                        t.ticker_to.to_uppercase(),
-                        got_fiat.map(|f| format!("  {f}")).unwrap_or_default()
+                        t.amount_from,
+                        t.ticker_from.to_uppercase(),
+                        send_fiat.map(|f| format!("  {f}")).unwrap_or_default()
                     ),
                     theme::text(),
                 );
+                // The trade parsed from CypherGoat's reply carries the
+                // payout estimate too; showing it is what makes the fiat
+                // suffix on this side mean something.
+                let got_fiat = self.xmr_fiat(
+                    t.ticker_to
+                        .eq_ignore_ascii_case("xmr")
+                        .then_some(t.amount_to),
+                );
+                if t.amount_to > 0.0 && !t.ticker_to.is_empty() {
+                    tail.kv(
+                        "you get",
+                        &format!(
+                            "{} {}{}",
+                            t.amount_to,
+                            t.ticker_to.to_uppercase(),
+                            got_fiat.map(|f| format!("  {f}")).unwrap_or_default()
+                        ),
+                        theme::text(),
+                    );
+                }
             }
             let deposit = self.addr(&t.deposit_addr);
+            let addr_style = if done { theme::muted() } else { theme::text() };
             // The address is chunked to the card's width, not a fixed 40:
             // a wide window spends one row on it rather than three.
             let chunk_w =
                 ((text_area.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 60);
             for chunk in deposit.as_bytes().chunks(chunk_w) {
-                tail.raw(&String::from_utf8_lossy(chunk), theme::text());
+                tail.raw(&String::from_utf8_lossy(chunk), addr_style);
             }
-            if !t.deposit_memo.is_empty() && !compact {
+            if !t.deposit_memo.is_empty() && !compact && !done {
                 tail.kv("memo", &theme::clip(&t.deposit_memo, 50), theme::text());
             }
             if !compact {
                 tail.blank();
             }
-            tail.hint(if t.ticker_from == "xmr" {
+            tail.hint(if deposit_mode {
+                if done {
+                    "c copy address  ·  enter re-quote  ·  tab edit"
+                } else {
+                    "c copy address  ·  enter refresh status  ·  tab edit"
+                }
+            } else if t.ticker_from == "xmr" {
                 "c copy address  ·  2 send — the deposit is already filled in"
             } else {
                 "c copy address  ·  enter refresh status"
             });
-            if qr_area.is_none() {
+            if qr_area.is_none() && !done {
                 tail.dim("no room for the QR here");
             }
         } else if !s.message.is_empty() {
@@ -7462,6 +7652,23 @@ fn clamp(v: i32, n: usize) -> usize {
 /// next to it in full and scanners only have to read it once. It buys the
 /// rows and columns a 24-row terminal doesn't have. The quiet zone the
 /// renderer adds is kept whenever the window can afford it: it is what a
+/// The mark and colour for a trade's state. A live trade is the thing to
+/// act on, a closed one says how it ended, and the middle steps spin on
+/// the draw loop's own clock (the same one the sync line uses).
+fn status_face(status: &swap::TradeStatus, born: Instant) -> (String, Style) {
+    use swap::TradeStatus::*;
+    match status {
+        New | Waiting => ("●".to_string(), theme::accent_bold()),
+        Confirming | Sending => {
+            let i = (born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
+            (theme::SPIN[i].to_string(), theme::accent())
+        }
+        Finished => (theme::TICK.to_string(), theme::ok()),
+        Failed | Halted | Expired => (theme::CROSS.to_string(), theme::err()),
+        Refunded | Unknown => ("●".to_string(), theme::muted()),
+    }
+}
+
 /// camera uses to find the code. `qr_rows_fitted` is what trims it on a
 /// short window rather than showing nothing.
 fn qr_rows(payload: &str) -> Option<Vec<String>> {

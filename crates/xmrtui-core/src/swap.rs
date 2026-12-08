@@ -433,6 +433,10 @@ pub struct Rate {
     pub amount_to: f64,
     pub provider: String,
     pub quotes: Vec<Quote>,
+    /// The smallest order the pair accepts, from the quote. Creating
+    /// below it is a guaranteed 400 whose body names no reason, so the
+    /// client refuses first. Zero says the quote carried no minimum.
+    pub min_from: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -471,7 +475,7 @@ impl TradeStatus {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
-            Self::New => "quoted (not created)",
+            Self::New => "send the deposit",
             Self::Waiting => "waiting for deposit",
             Self::Confirming => "deposit confirming",
             Self::Sending => "provider sending",
@@ -491,7 +495,7 @@ impl TradeStatus {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Trade {
     /// CypherGoat's id for the transaction (`CG-…`), which is what
     /// `/transaction` is looked up by.
@@ -663,12 +667,20 @@ impl CypherGoat {
         let body = res.text().await.unwrap_or_default();
         if !status.is_success() {
             // The error body is either `{"error": "why"}` or an empty
-            // `{"error": {}}`; the bare body is the fallback worth
-            // showing, not the word "cyphergoat".
-            let why = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_else(|| format!("HTTP {} {body}", status.as_u16()));
+            // `{"error": {}}`. The string is the message worth showing;
+            // an unnamed object says nothing the status has not already
+            // said, so the raw JSON stays off the screen. A body that is
+            // not that shape (an HTML error page, say) is kept as the
+            // only hint there is.
+            let parsed = serde_json::from_str::<Value>(&body).ok();
+            let why = match parsed {
+                Some(v) if v.get("error").is_some() => v
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16())),
+                _ => format!("HTTP {} {body}", status.as_u16()),
+            };
             return Err(Fetch::Final(format!("cyphergoat: {}", why.trim())));
         }
         serde_json::from_str(&body).map_err(|e| Fetch::Final(format!("json: {e}")))
@@ -735,6 +747,7 @@ impl CypherGoat {
             amount_to: best.amount_to,
             provider: best.provider,
             quotes,
+            min_from: num(&v["min"]),
         })
     }
 
@@ -771,7 +784,18 @@ impl CypherGoat {
         }
         // Never retried: a swap that was created despite a lost answer
         // must not be created a second time.
-        let v = self.get("/swap", extra).await.map_err(Fetch::message)?;
+        let v = self
+            .get("/swap", extra)
+            .await
+            .map_err(Fetch::message)
+            .map_err(|e| {
+                // Name the order in the refusal: the status alone (and
+                // the `{"error": {}}` bodies behind it) says nothing
+                // about which amount or partner was turned away. The
+                // payout address stays out of it — a refusal is not a
+                // place to repeat a secret.
+                format!("{e} — {ticker_from}→{ticker_to} {amount_from} via {provider}")
+            })?;
         if v.get("error").is_some() {
             return Err(format!(
                 "cyphergoat: {}",
@@ -1022,6 +1046,46 @@ mod tests {
         assert!(line.contains("source=xmrtui"), "{line}");
     }
 
+    /// A refusal used to reach the pane as
+    /// `cyphergoat: HTTP 400 {"error":{}}` — the body is an unnamed
+    /// object, so the user learned nothing about which of the four
+    /// numbers on the form was the problem. The order now rides along
+    /// in the message, and the useless body does not.
+    #[tokio::test]
+    async fn a_refused_swap_names_the_order_it_sent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{}}"#;
+            let res = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(res.as_bytes()).await.unwrap();
+        });
+
+        let cg = CypherGoat {
+            client: reqwest::Client::new(),
+            base: format!("http://{addr}"),
+            api_key: "test".to_string(),
+            relay: false,
+        };
+        let err = cg
+            .create("", "xmr", "btc", "xmr", "btc", 0.0001, "4addr", "Bitania")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "cyphergoat: HTTP 400 — xmr→btc 0.0001 via Bitania");
+        server.await.unwrap();
+    }
+
     /// A dead host used to reach the pane as `http: error sending request
     /// for url (…?amount=0.11&…)`. The message names the host and route
     /// now, and keeps the query (amount, payout address) out of the log.
@@ -1090,6 +1154,7 @@ mod tests {
             Err(e) => panic!("the retry did not happen: {e}"),
         };
         assert_eq!(rate.provider, "Bitania");
+        assert_eq!(rate.min_from, 0.01886, "the pair minimum rides along");
         server.await.unwrap();
     }
 

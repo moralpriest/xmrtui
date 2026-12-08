@@ -93,7 +93,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "set",
-        desc: "settings — /set theme|fiat|lock|sound|tor <value>",
+        desc: "settings — /set theme|fiat|lock|sound|tor|local <value>",
         locked_ok: false,
     },
     MenuItem {
