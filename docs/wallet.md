@@ -14,7 +14,7 @@ the activity list, pricing, swaps, daemons. It describes the code in
 | --- | --- | --- |
 | `xmrtui-core` | — | keys, encrypted store, scanning, sends, swaps, daemon transport, curated nodes, headless `Session` |
 | `xmrtui-tui` | `xmrtui` | ratatui chrome, panes, key routing, forms |
-| `xmrtui-mcp` | `xmrtui-mcp` | MCP over stdio: `get_balance`, `quote_swap`, `create_swap`, `send` |
+| `xmrtui-mcp` | `xmrtui-mcp` | MCP over stdio: `get_balance`, `get_address`, `list_addresses`, `new_subaddress`, `list_transactions`, `quote_swap`, `create_swap`, `send` |
 
 Nothing that needs a screen lives in the core. The MCP server and the TUI
 therefore cannot disagree about what a balance or a fee means: both call
@@ -281,7 +281,12 @@ filled in for history rows the scan already has but has not dated yet.
 
 Amounts are piconero (`u64`) everywhere in the core. XMR decimals exist
 only at the edges: parsing a typed amount and formatting for display or
-CSV. Formatting is exact, never a float.
+CSV. Formatting is exact, never a float. The send form additionally
+accepts a fiat amount — `$50`, `€ 50`, `50 USD` — converted at the
+quote the title shows (`Price::parse_amount` in `price.rs`); the field
+previews the XMR it becomes and the review prints both numbers. A
+fiat-looking amount with no quote loaded, or in a different currency
+than the quote, is refused with the reason named.
 
 ## Sending
 
@@ -416,11 +421,14 @@ balance and go to the main address.
 A payment that arrives while the wallet is already at the tip announces
 itself: the balance card flickers green for a second and a half, holds
 `+0.250000 XMR received` under the balance for a few seconds, flashes
-its row in the activity list, states the amount in the footer, and plays
-a short cash-register ka-ching. Outputs found during the initial scan or
-a rescan do not — that is history being read, not money arriving, and a
-restore that made a noise for every old payment would be unusable.
-`/set sound off` keeps the flash and the row and mutes the sound;
+its row in the activity list, states the amount in the footer, plays
+  a short cash-register ka-ching, and — on terminals that support it —
+  raises a desktop notification via OSC 777, which is what reaches you
+  when the window is unfocused. Outputs found during the initial scan
+  or a rescan do not announce — that is history being read, not money
+  arriving, and a restore that made a noise for every old payment would
+  be unusable. `/set sound off` keeps the flash and the row and mutes
+  both the sound and the notification;
 `/sound` plays the cue on demand, which is the only way to hear it before
 a payment decides to arrive.
 
@@ -822,11 +830,29 @@ scan and build.
   count reads `peers unknown`: cuprated's `get_info` returns placeholder
   connection counters, and a zero it did not measure would read as a node
   with no peers. Its `status` command and the log tail have the real
-  connections. `enter` there starts it (or dials it if it is already up),
-  `x` stops it, and `o` opens its settings.
+  connections.   `enter` there starts it (or dials it if it is already up),
+  `x` stops it, and `o` opens its settings. `s` installs the node as a
+  systemd user service (and reports it once installed), and the pane's
+  `service` row holds the live state — not installed, running, enabled
+  but stopped — refreshed every few seconds while the pane is open.
+  `/service install` puts the same node under a systemd *user* unit instead — same binary, config,
+  data directory and RPC port, enabled and started for the user, running
+  after the TUI exits and at login; a bare `/service` reports whether it
+  is installed, enabled and active, and `/service remove` stops, disables
+  and deletes the unit but keeps the chain. A running service is dialled,
+  not owned, and the pane reports it the same way it reports a child: the
+  same `get_info` poll fills the state, height, rate, size, tx pool and
+  version, and the steps below come from cuprated's own tracing files
+  because the unit's stdout belongs to the journal. Only `x` is a child's:
+  a unit is stopped with `systemctl --user stop`, since it would come back
+  at the next login. Installing refuses while a
+  node already answers on the RPC port (stop the child with `x` first),
+  and a later start dials a running service rather than spawning a child
+  that could not bind the port.
   The node belongs to the app, not to the wallet: locking, unlocking, or
   connecting this wallet to a remote daemon leaves it syncing, and only
-  `x`, a `/network` switch to another chain, or leaving the TUI stops it.
+  `x`, a `/network` switch to another chain, or leaving the TUI stops it
+  (a service outlives all three).
   That is why a restart resumes from the chain on disk instead of
   bootstrapping again: the child is never killed as a side effect of
   wallet state.
@@ -983,6 +1009,8 @@ sees a command line anyone typed.
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
+| `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (unset = unlimited, `0` = refuse all) |
+| `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends (unset = unlimited) |
 | `CYPHERGOAT_API_KEY` | CypherGoat key; a `.env` in the launch directory wins |
 | `XMRTUI_RELAY` | relay base URL instead of a key (see Swaps); `direct` turns one off |
 
@@ -992,17 +1020,33 @@ why it cannot work.
 | Tool | Input | Output |
 | --- | --- | --- |
 | `get_balance` | — | address, network, balance/unlocked XMR, scanned and chain height, `synced`, `partial`, new outputs, daemon, wallet file, `sync_error` if any |
+| `get_address` | — | the main address and network, from the keys alone (no daemon round-trip) |
+| `list_addresses` | — | main plus subaddresses up to the highest handed out or used on chain: label (`main`, `sub 3 rent`), account/minor, address, name, unspent balance; plus `known_subaddresses`, `partial`, heights and `sync_error` if any |
+| `new_subaddress` | — | the next account-0 subaddress (`minor` past every handed-out and chain-used index), saved at once; `widened`/`rescanned_from` when the lookahead had to grow and the scan cursor rewound; `save_error`/`sync_error` if any |
+| `list_transactions` | `limit` (default 50, cap 500), `kind` (`in`/`out`) | rows newest first (pending first): direction, amount, height, time (null when unknown), tx hash, label, note, fee when this wallet built the send, subaddress label; plus `total`, `returned`, `partial`, heights and `sync_error` if any |
 | `quote_swap` | `from`, `to` (default `xmr`), `amount` | best rate plus the provider list with each provider's KYC level and risk note |
 | `create_swap` | `from`, `to`, `amount`, `payout_address` (default: this wallet), `provider` | deposit address and exact amount to send |
 | `send` | `address`, `amount` | tx hash, inputs count and total, change plus fee |
 
-`get_balance` and `send` sync first, bounded by `SCAN_BATCH ×
+`get_balance`, `list_addresses`, `new_subaddress`,
+`list_transactions` and `send` sync first, bounded by `SCAN_BATCH ×
 SCAN_BATCHES`, so a tool call cannot run for the length of a chain. A
-sync failure is reported next to the balances, not instead of them.
+sync failure is reported next to the numbers, not instead of them:
+stale balances with a `sync_error` beat no answer, and the list calls
+exist so an agent can report on a wallet, not only spend from it.
+`new_subaddress` syncs so an index another wallet already used on
+chain is never reissued, then saves the cursor at once.
 
-`create_swap` and `send` have no confirmation step. An agent holding this
-server can spend from the wallet it is pointed at; size that wallet
-accordingly, and start on stagenet.
+`create_swap` and `send` have no confirmation step. `send` is bounded
+by the owner-set spend caps (`XMRTUI_MAX_SEND` per send,
+`XMRTUI_DAILY_CAP` per rolling 24 hours), checked in core and
+reported under `caps` in `get_balance`/`get_address`; a refusal
+names the cap and happens before any sync. Only broadcasts count
+toward the daily total — history is the ledger, deduped by
+transaction hash, and dropped or refused sends never consume the
+allowance. Unset is unlimited. An agent holding this server can
+still spend up to the caps; size that wallet accordingly, and start
+on stagenet.
 
 ## Security model
 

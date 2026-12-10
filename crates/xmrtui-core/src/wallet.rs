@@ -11,6 +11,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fmt::Write as _,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -541,10 +542,10 @@ fn remember_restore_height_in(path: &Path, address: &str, height: u64) -> std::i
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let body: String = index
-        .iter()
-        .map(|(k, v)| format!("{k:016x} {v}\n"))
-        .collect();
+    let mut body = String::with_capacity(index.len() * 24);
+    for (k, v) in &index {
+        let _ = writeln!(body, "{k:016x} {v}");
+    }
     // Write then rename: a crash mid-write must not leave a torn index.
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body)?;
@@ -774,8 +775,9 @@ async fn transaction_chain_height(daemon_url: &str, txid: &str) -> Result<Option
         .filter(|h| *h > 0))
 }
 
-/// Wall-clock seconds since the epoch, used to date a pending broadcast.
-fn now_unix() -> u64 {
+/// Wall-clock seconds since the epoch, used to date a pending
+/// broadcast and to date the spend-cap window by front ends.
+pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -800,7 +802,7 @@ pub async fn resolve_restore_start(daemon_url: &str, hint: &str, tip: u64) -> Re
 
 // --- history / outputs --------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EntryKind {
     In,
     Out,
@@ -1755,9 +1757,10 @@ impl OpenWallet {
         // Snapshot the ownership facts before history is borrowed mutably:
         // each key image says which of our outputs it spends and what that
         // output was funded by.
-        let mut by_image: HashMap<[u8; 32], (u64, [u8; 32])> = HashMap::new();
-        let mut change: HashMap<[u8; 32], u64> = HashMap::new();
-        let mut funding: HashMap<[u8; 32], u64> = HashMap::new();
+        let mut by_image: HashMap<[u8; 32], (u64, [u8; 32])> =
+            HashMap::with_capacity(self.outputs.len());
+        let mut change: HashMap<[u8; 32], u64> = HashMap::with_capacity(self.outputs.len());
+        let mut funding: HashMap<[u8; 32], u64> = HashMap::with_capacity(self.outputs.len());
         for o in &self.outputs {
             let funded_by = o.output.transaction();
             by_image.insert(o.key_image, (o.amount, funded_by));
@@ -2852,32 +2855,31 @@ async fn advance_index(
 /// Apply one fetched block: detect spends, scan for our outputs, ingest.
 fn scan_block(
     wallet: &mut OpenWallet,
-    block: ScannableBlock,
+    mut block: ScannableBlock,
     height: u64,
 ) -> Result<(usize, u64), String> {
-    // Key images per transaction, so a spend is recorded against the
-    // transaction that spent the coins, not the one that funded them.
-    // Miner transactions only create coins, so only the others can spend.
-    let images_by_tx: Vec<Vec<[u8; 32]>> = block
-        .transactions
-        .iter()
-        .map(|tx| {
-            let mut images = vec![];
-            for input in tx.prefix().inputs.iter() {
-                if let Input::ToKey { key_image, .. } = input {
-                    images.push(key_image.to_bytes());
-                }
-            }
-            images
-        })
-        .collect();
+    // Everything the scan must not lose is read in one pass before
+    // `scan` takes ownership of the block. Fusing the two old passes
+    // (and dropping the `block.block.transactions.to_vec()` copy, whose
+    // entries are already borrowed via `block.transactions` positionally)
+    // halves the tx_present work and removes one allocation per block.
     // The fee is part of the transaction, not of the payment: a scanned
     // spend has to report it the way a send recorded at broadcast does.
-    // Read before `scan` takes ownership of the block.
-    let fees: Vec<u64> = block
-        .transactions
-        .iter()
-        .map(|tx| match tx {
+    let time = block.block.header.timestamp; // only the header carries one
+    let mut images_by_tx: Vec<Vec<[u8; 32]>> = Vec::with_capacity(block.transactions.len());
+    let mut fees: Vec<u64> = Vec::with_capacity(block.transactions.len());
+    for tx in &block.transactions {
+        // Key images per transaction, so a spend is recorded against the
+        // transaction that spent the coins, not the one that funded them.
+        // Miner transactions only create coins, so only the others spend.
+        let mut images = Vec::new();
+        for input in tx.prefix().inputs.iter() {
+            if let Input::ToKey { key_image, .. } = input {
+                images.push(key_image.to_bytes());
+            }
+        }
+        images_by_tx.push(images);
+        fees.push(match tx {
             Transaction::V2 {
                 proofs: Some(proofs),
                 ..
@@ -2885,14 +2887,14 @@ fn scan_block(
             // A v1 transaction predates RingCT and carries no fee field;
             // it also cannot spend this wallet's CLSAG outputs.
             _ => 0,
-        })
-        .collect();
-    // The block header is the only place a timestamp exists: outputs and
-    // transactions carry none, so this is the moment to keep it.
-    let time = block.block.header.timestamp;
+        });
+    }
     // The hashes come from the block itself, which is the only place they
     // are stated; the transactions are aligned with them by position.
-    let hashes: Vec<[u8; 32]> = block.block.transactions.to_vec();
+    // One `mem::take` moves them out instead of `to_vec()`-copying them
+    // (the block that `scan` consumes below would otherwise move out of
+    // a borrowed `block`).
+    let hashes: Vec<[u8; 32]> = std::mem::take(&mut block.block.transactions);
     // Scanning first lets a spend be netted against its own change: our
     // outputs of the same transaction are what came back, not what left.
     let found: Vec<(WalletOutput, u64)> = wallet
@@ -2903,7 +2905,7 @@ fn scan_block(
         .into_iter()
         .map(|o| (o, height))
         .collect();
-    let mut change: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut change: HashMap<[u8; 32], u64> = HashMap::with_capacity(found.len());
     for (output, _) in &found {
         *change.entry(output.transaction()).or_default() += output.commitment().amount;
     }
@@ -3047,6 +3049,107 @@ fn check_payments(payments: &[(MoneroAddress, u64)]) -> Result<(), String> {
         seen.push(canon);
     }
     Ok(())
+}
+
+/// A rolling day, in seconds, for the daily spend cap.
+pub const SPEND_WINDOW_SECS: u64 = 86_400;
+
+/// Limits on what one front end may send, set by the wallet's owner and
+/// never by the caller. `None` for a field is unlimited there; the MCP
+/// server reads these from `XMRTUI_MAX_SEND` / `XMRTUI_DAILY_CAP` (XMR
+/// decimals) so an agent that holds the server cannot drain the wallet
+/// in one call or one afternoon. A cap of `0` refuses every send.
+///
+/// The check is pure and lives here, next to [`check_payments`], so the
+/// TUI inherits the same policy if it ever chooses to read the env.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpendCaps {
+    pub per_send: Option<u64>,
+    pub daily: Option<u64>,
+}
+
+impl SpendCaps {
+    /// Parse one cap variable. Empty/unset is unlimited; a value that is
+    /// not an XMR amount (or overflows) is an error the caller surfaces,
+    /// never a silent zero.
+    fn parse_var(name: &str) -> Result<Option<u64>, String> {
+        match std::env::var(name) {
+            Err(_) => Ok(None),
+            Ok(raw) => {
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    Ok(None)
+                } else {
+                    parse_xmr(raw).map(Some).map_err(|e| format!("{name}: {e}"))
+                }
+            }
+        }
+    }
+
+    /// Both caps from the environment: `XMRTUI_MAX_SEND` (per send) and
+    /// `XMRTUI_DAILY_CAP` (rolling 24 hours, broadcast sends only).
+    ///
+    /// # Errors
+    /// Either variable is set but is not a valid XMR amount.
+    pub fn from_env() -> Result<Self, String> {
+        Ok(Self {
+            per_send: Self::parse_var("XMRTUI_MAX_SEND")?,
+            daily: Self::parse_var("XMRTUI_DAILY_CAP")?,
+        })
+    }
+
+    /// What `history` says was sent in the window ending at `now`
+    /// (Unix seconds). Only rows that are still in history count:
+    /// pending sends keep their broadcast time, mined rows are dated
+    /// by the block-time repair, and a send the network dropped is
+    /// removed from history — so refused, failed and dropped attempts
+    /// never consume the allowance. Duplicate rows for one transaction
+    /// (a rescan can rebuild one beside the recorded send) count once.
+    pub fn sent_in_window(&self, history: &[HistoryEntry], now: u64) -> u64 {
+        let floor = now.saturating_sub(SPEND_WINDOW_SECS);
+        let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        let mut total: u64 = 0;
+        for h in history {
+            if h.kind != EntryKind::Out || h.time == 0 || h.time < floor || h.time > now {
+                continue;
+            }
+            if seen.insert(h.tx_hash) {
+                total = total.saturating_add(h.amount);
+            }
+        }
+        total
+    }
+
+    /// Refuse `amount` if it breaks either cap. `history` + `now` are
+    /// only consulted when a daily cap is set. Refusals name the cap
+    /// (and its variable) so the caller can report exactly why.
+    ///
+    /// # Errors
+    /// The amount exceeds the per-send cap, or would push the rolling
+    /// daily total over the daily cap.
+    pub fn check(&self, amount: u64, history: &[HistoryEntry], now: u64) -> Result<(), String> {
+        if let Some(cap) = self.per_send {
+            if amount > cap {
+                return Err(format!(
+                    "{} XMR exceeds the per-send cap of {} XMR (XMRTUI_MAX_SEND)",
+                    format_xmr_short(amount),
+                    format_xmr_short(cap)
+                ));
+            }
+        }
+        if let Some(cap) = self.daily {
+            let spent = self.sent_in_window(history, now);
+            if amount.checked_add(spent).is_none_or(|t| t > cap) {
+                return Err(format!(
+                    "daily cap reached: {} XMR sent in the last 24h + {} XMR would exceed the {} XMR daily cap (XMRTUI_DAILY_CAP)",
+                    format_xmr_short(spent),
+                    format_xmr_short(amount),
+                    format_xmr_short(cap)
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Whether one output is available to a sweep: unspent, past the
@@ -4217,7 +4320,7 @@ pub fn open(
     // other tail: a file that ends before them has no names, and a name
     // whose index the scan never saw is kept anyway — the label belongs
     // to the address, not to the payment that revealed it.
-    let mut labels = HashMap::new();
+    let mut labels = HashMap::with_capacity(16);
     let mut labels_at = notes_at;
     if tail_ok && labels_at + 8 <= pt.len() {
         let n = get_u64(&pt, &mut labels_at).unwrap_or(0) as usize;
@@ -4260,7 +4363,7 @@ pub fn open(
     // before them opens with every coin unnamed, the same rule every
     // optional tail follows. A name whose coin the scan has not seen yet
     // is kept: it belongs to the key image, not to the current list.
-    let mut output_labels = HashMap::new();
+    let mut output_labels = HashMap::with_capacity(16);
     let mut coin_at = frozen_at;
     if tail_ok && coin_at + 8 <= pt.len() {
         let n = get_u64(&pt, &mut coin_at).unwrap_or(0) as usize;
@@ -4285,7 +4388,7 @@ pub fn open(
     // Proof keys ride last: `txid, tx key`. Same rule again — a file that
     // ends before them opens with nothing to prove, and a key whose
     // transaction the scan has not re-found is kept anyway.
-    let mut tx_keys = HashMap::new();
+    let mut tx_keys = HashMap::with_capacity(16);
     let mut proof_at = coin_at;
     if tail_ok && proof_at + 8 <= pt.len() {
         let n = get_u64(&pt, &mut proof_at).unwrap_or(0) as usize;
@@ -4463,8 +4566,20 @@ pub fn format_xmr_short(pico: u64) -> String {
     if pico == 0 {
         return "0".to_string();
     }
-    let s = format_xmr(pico);
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    // One allocation: build the full string once, then truncate the
+    // trailing zeros (and a now-bare `.`) in place instead of copying
+    // the trimmed form into a second `String`.
+    let mut s = format_xmr(pico);
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'0' {
+        end -= 1;
+    }
+    if end > 0 && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
 }
 
 /// The `monero:` URI a payer's wallet scans, with the amount baked in
@@ -5315,6 +5430,70 @@ mod tests {
             check_payments(&dup).unwrap_err(),
             "two rows pay the same address"
         );
+    }
+
+    /// The caps an agent lives under: a per-send ceiling, a rolling
+    /// daily total over broadcast sends only, and zero meaning refuse
+    /// everything. Unset is unlimited — the pre-cap behaviour.
+    #[test]
+    fn spend_caps_refuse_over_the_limit_and_count_only_broadcasts() {
+        let hist_row = |kind: EntryKind, amount: u64, hash: u8, time: u64| HistoryEntry {
+            kind,
+            height: 0,
+            amount,
+            tx_hash: [hash; 32],
+            label: "spent".to_string(),
+            subaddress: None,
+            time,
+            fee: Some(1),
+            hex: None,
+            note: None,
+        };
+        const NOW: u64 = 1_800_000_000;
+        // 2 XMR broadcast an hour ago, 1 XMR just outside the window,
+        // a receipt inside it, and a duplicate row for the 2 XMR tx
+        // (a rescan rebuilding the recorded send) which counts once.
+        let history = vec![
+            hist_row(EntryKind::Out, 2 * PICO, 1, NOW - 3_600),
+            hist_row(EntryKind::Out, 2 * PICO, 1, NOW - 3_600),
+            hist_row(EntryKind::Out, PICO, 2, NOW - SPEND_WINDOW_SECS - 1),
+            hist_row(EntryKind::In, 5 * PICO, 3, NOW - 60),
+            hist_row(EntryKind::Out, 7 * PICO, 4, 0),
+        ];
+
+        let none = SpendCaps::default();
+        assert!(none.check(9_999 * PICO, &history, NOW).is_ok());
+        assert_eq!(none.sent_in_window(&history, NOW), 2 * PICO);
+
+        // A cap of zero refuses everything, including dust.
+        let zero = SpendCaps {
+            per_send: Some(0),
+            daily: None,
+        };
+        assert!(zero.check(1, &history, NOW).is_err());
+        assert!(zero.check(0, &history, NOW).is_ok());
+
+        // Per-send: at the cap passes, one piconero over refuses and
+        // the refusal names the variable.
+        let per = SpendCaps {
+            per_send: Some(PICO),
+            daily: None,
+        };
+        assert!(per.check(PICO, &history, NOW).is_ok());
+        let refused = per.check(PICO + 1, &history, NOW).unwrap_err();
+        assert!(refused.contains("XMRTUI_MAX_SEND"), "{refused}");
+
+        // Daily: 2 XMR already sent leaves room for exactly 1 more
+        // under a 3 XMR cap; a refused send adds nothing to history,
+        // so it cannot eat the allowance either.
+        let daily = SpendCaps {
+            per_send: None,
+            daily: Some(3 * PICO),
+        };
+        assert!(daily.check(PICO, &history, NOW).is_ok());
+        assert!(daily.check(PICO + 1, &history, NOW).is_err());
+        let refused = daily.check(2 * PICO, &history, NOW).unwrap_err();
+        assert!(refused.contains("XMRTUI_DAILY_CAP"), "{refused}");
     }
 
     /// A sweep has to pay out exactly what the inputs leave after the

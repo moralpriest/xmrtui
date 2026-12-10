@@ -82,6 +82,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "service",
+        desc: "run the local node under systemd — /service [install|remove|status]",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "network",
         desc: "show / switch network — /network [mainnet|stagenet|testnet]",
         locked_ok: true,
@@ -219,6 +224,11 @@ pub enum Parsed {
     Outputs,
     /// `/local`: the Cuprate node this binary can run, on its own screen.
     Local,
+    /// `/service [install|remove|status]`: the same child, under the user's
+    /// systemd instead of this process. Bare reports what is installed.
+    Service {
+        action: Option<String>,
+    },
     /// `/donate [xmr]`: a tip, sent through the normal review.
     Donate {
         amount: Option<String>,
@@ -398,6 +408,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         },
         "outputs" | "coins" => Some(Parsed::Outputs),
         "local" | "cuprate" => Some(Parsed::Local),
+        "service" | "svc" => Some(Parsed::Service { action: arg(0) }),
         "check" => match args.as_slice() {
             [txid, tx_key, address] => Some(Parsed::Check {
                 txid: txid.to_string(),
@@ -501,6 +512,16 @@ mod tests {
             parse("/check deadbeef 11"),
             Some(Parsed::CheckUsage)
         ));
+        // The local node can be installed as a user service instead of
+        // running as this app's child; a bare `/service` reports it.
+        assert!(matches!(
+            parse("/service"),
+            Some(Parsed::Service { action: None })
+        ));
+        match parse("/service install").unwrap() {
+            Parsed::Service { action } => assert_eq!(action.as_deref(), Some("install")),
+            _ => panic!("/service install"),
+        }
         // A donation is reachable before a wallet exists, from the palette
         // and by name, and takes the amount it is asked for.
         assert!(filter_menu("don", false).iter().any(|m| m.name == "donate"));

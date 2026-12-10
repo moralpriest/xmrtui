@@ -432,7 +432,10 @@ fn local_node_row_shows_its_sync_progress() {
         uptime: 0,
     });
     let out = draw(&app, 100, 40);
-    assert!(out.contains("5,000,000 · 0p"), "a real zero is shown:\n{out}");
+    assert!(
+        out.contains("5,000,000 · 0p"),
+        "a real zero is shown:\n{out}"
+    );
     assert!(out.contains("● connected"), "connected:\n{out}");
 
     // A daemon that does not count its peers has not measured zero, so the
@@ -460,6 +463,12 @@ fn local_pane_shows_state_height_and_where_the_chain_lives() {
         out.contains(&xmrtui_core::local::data_dir().display().to_string()),
         "chain path:\n{out}"
     );
+    // No unit in the App's default state: the row names the key that
+    // installs one instead of guessing at the machine's systemd.
+    assert!(
+        out.contains("not installed — s installs it"),
+        "service row:\n{out}"
+    );
 
     // Syncing on a remote's target: the distance is the point.
     app.local_running = true;
@@ -481,6 +490,62 @@ fn local_pane_shows_state_height_and_where_the_chain_lives() {
     app.local_error = Some("timed out".to_string());
     let out = draw(&app, 100, 40);
     assert!(out.contains("rpc: timed out"), "why no height:\n{out}");
+}
+
+/// A node under systemd has no handle in this process, but it is the same
+/// node: the pane must report its height, peers and steps rather than call
+/// it stopped, and point at the log systemd leaves it.
+#[test]
+fn local_pane_reports_a_systemd_node_as_running() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Local);
+    app.local_service = xmrtui_core::local::ServiceState {
+        installed: true,
+        enabled: true,
+        active: true,
+    };
+    app.local_service_active = true;
+    app.local_child = false;
+    app.local_running = true;
+    app.local_tip = Some(2_000_000);
+    app.daemon.height = 4_000_000;
+    app.local_info = Some(xmrtui_core::local::LocalInfo {
+        height: 2_000_000,
+        target: 0,
+        synced: false,
+        busy: true,
+        // cuprated does not count connections yet: the pane says so.
+        peers_out: 0,
+        peers_in: 0,
+        peers_reported: false,
+        db_bytes: 0,
+        tx_pool: 0,
+        version: "0.1.0-preview".to_string(),
+        uptime: 0,
+    });
+    app.local_log = vec!["INFO p2p: peer connected".to_string()];
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("running — s reports it"),
+        "service row:\n{out}"
+    );
+    assert!(!out.contains("stopped"), "a unit is a running node:\n{out}");
+    assert!(out.contains("syncing"), "state:\n{out}");
+    assert!(
+        out.contains("2,000,000 of 4,000,000"),
+        "height and target:\n{out}"
+    );
+    assert!(out.contains("peers unknown"), "peers:\n{out}");
+    assert!(out.contains("INFO p2p: peer connected"), "steps:\n{out}");
+    // The unit's output is in the journal, so the pane names the tracing
+    // files the poll actually reads instead of the child's stdout log.
+    let net = app.network_name().to_lowercase();
+    assert!(
+        out.contains(&xmrtui_core::local::node_log_dir(&net).display().to_string()),
+        "service log dir:\n{out}"
+    );
+    // `x` kills this app's child only; a unit would come back at login.
+    assert!(!out.contains("x stop"), "stop is not offered:\n{out}");
 }
 
 /// A caught-up wallet has nothing left to measure, and the first moment of
@@ -542,7 +607,10 @@ fn the_local_pane_reports_peers_chain_size_and_steps() {
     // cuprated reports the counters as placeholders, not as zero peers.
     app.local_info.as_mut().unwrap().peers_reported = false;
     let out = draw(&app, 110, 40);
-    assert!(out.contains("synced · peers unknown"), "placeholder:\n{out}");
+    assert!(
+        out.contains("synced · peers unknown"),
+        "placeholder:\n{out}"
+    );
     assert!(
         out.contains("does not count peers yet"),
         "the unknown is explained:\n{out}"
@@ -2865,6 +2933,48 @@ fn a_muted_sound_leaves_the_flash_alone() {
     app.on_paid(1, Instant::now());
     assert!(!app.chime, "/set sound off means no sound");
     assert!(app.paid_flash().is_some(), "the flash is not the sound");
+    assert!(app.notify_paid.is_none(), "muted means no notification either");
+}
+
+/// A payment queues exactly one desktop notification, carrying the
+/// amount, and the event loop takes it once.
+#[test]
+fn a_payment_queues_one_notification() {
+    let mut app = unlocked();
+    app.on_paid(250_000_000_000, Instant::now());
+    assert_eq!(app.notify_paid, Some(250_000_000_000));
+    app.on_paid(1, Instant::now());
+    assert_eq!(app.notify_paid, Some(1), "the newest payment wins the slot");
+}
+
+/// `$50` in the amount field previews as the XMR it converts to, and
+/// with no quote loaded it is refused with the reason named.
+#[test]
+fn a_fiat_amount_previews_its_conversion() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    app.view.xmr_price = Some(usd_price(100.0));
+    app.focus = Some(Focus::SAmount);
+    app.s_amount = "$50".to_string();
+    let out = draw(&app, 110, 30);
+    assert!(out.contains("= 0.5 XMR"), "$50 at $100 previews:
+{out}");
+
+    app.view.xmr_price = None;
+    let out = draw(&app, 110, 30);
+    assert!(
+        out.contains("not a number") || out.contains("no quote"),
+        "no quote says why:
+{out}"
+    );
+    assert_eq!(
+        crate::tui::App::parse_send_amount("$50", None).unwrap_err(),
+        "fiat amount with no quote loaded — /fiat usd first, or type XMR"
+    );
+    assert_eq!(
+        crate::tui::App::parse_send_amount("0.5", None).unwrap(),
+        500_000_000_000
+    );
 }
 
 #[test]

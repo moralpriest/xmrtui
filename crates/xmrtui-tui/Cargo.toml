@@ -12,7 +12,7 @@ path = "src/main.rs"
 xmrtui-core = { path = "../xmrtui-core" }
 ratatui = "0.29"
 crossterm = "0.28"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
 hex = "0.4"
 base64 = "0.22"
 zeroize = "1"

@@ -122,7 +122,8 @@ Notes:
   `hickory-resolver`; do not reuse the daemon client.
 - **Fiat amounts** must use the *current* quote and the review must show
   both numbers; a rate that moved between typing and signing is a
-  disagreement the user has to see.
+  disagreement the user has to see. Shipped that way: conversion happens
+  at submit and at review from the live quote, and both numbers print.
 
 ## 3. Receiving and activity
 
@@ -141,9 +142,9 @@ Notes:
 | Pending (mempool) outgoing txs | yes | yes | yes (height 0, scan confirms) | good | — |
 | Filter/sort history | partial | yes | yes | good | — |
 | CSV export | no | no | yes | good | — |
-| Donation address / donate command | yes | yes | **no** | good | P2 |
-| Incoming-payment notification | no | yes | **no** | awkward (bell/OSC) | P2 |
-| Hide balances / privacy screen | no | yes | **no** | good | P2 |
+| Donation address / donate command | yes | yes | yes (`/donate`, `/tip`) | good | — |
+| Incoming-payment notification | no | yes | yes (flash + sound + OSC 777) | good | P2 |
+| Hide balances / privacy screen | no | yes | yes (`s`, `/stealth`) | good | — |
 
 Notes:
 
@@ -213,9 +214,17 @@ Notes:
   and calls it stalled only when the measured rate is zero; peers show as
   unknown because cuprated still returns placeholder connection counters
   (a zero it did not measure must not read as "no peers"); it also
-  tails the child's log for the steps that are only ever text. `o` edits
-  any key in `cuprate.toml` in place, comments intact, and applies on the
-  next start. Logs are bounded at launch (8 MiB rotated child log, 256 MiB
+  tails the child's log for the steps that are only ever text. `s` on
+  `/local` (or `/service install`) runs the same child under a systemd
+  user unit (same binary, config, data directory and RPC port; enabled
+  and started, and outliving the TUI), the pane's `service` row shows the
+  live systemd state, `/service status` asks it directly, `/service
+  remove` stops and deletes the unit but keeps the chain, and a later
+  local start dials a running service instead of starting a second node.
+  A running unit is reported like a child — the same `get_info` numbers
+  and the steps from cuprated's tracing files, since the unit's stdout is
+  in the journal — and only `x` (a child's key) is refused for it. `o` edits any key in
+  `cuprate.toml` in place, comments intact, and applies on the next start. Logs are bounded at launch (8 MiB rotated child log, 256 MiB
   cuprated log directory). The daemon transport is the released
   `monero-simple-request-rpc` 0.1.0 with one vendored patch, because
   cuprated rejects JSON-RPC batch probes (400) and requests without
@@ -281,10 +290,10 @@ browser, and a TUI that pretends otherwise is a link with extra steps.
 | Balance (bounded sync) | `get_balance` | — |
 | Swap quote / create | `quote_swap`, `create_swap` | — |
 | Send | `send` | — |
-| Address / subaddress, new subaddress | **missing** | P1 |
-| Transaction list with notes | **missing** | P1 |
+| Address / subaddress, new subaddress | `get_address`, `list_addresses`, `new_subaddress` | — |
+| Transaction list with notes | `list_transactions` | — |
 | Swap status | **missing** | P1 |
-| Spend limits / confirmation gate | **missing** | P1 |
+| Spend limits / confirmation gate | **shipped** — `XMRTUI_MAX_SEND` / `XMRTUI_DAILY_CAP`, checked in core | P1 |
 | Key export / proofs | **missing** | P2 |
 
 Notes: the read-only tools are cheap and make the server useful for
@@ -293,6 +302,12 @@ per-call cap and a rolling daily cap from the environment
 (`XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`) checked in core next to
 `check_payments`, so the TUI inherits the same policy if it is ever
 wanted there. "No confirmation step" is defensible only with a cap.
+Shipped as designed: only broadcast sends count toward the daily
+total (history is the ledger, deduped by tx hash), a cap of 0 refuses
+everything, a misconfigured value refuses every spend rather than
+uncapping silently, and the caps are reported under `caps` in
+`get_balance`/`get_address`. The TUI does not read them — a human
+reviewing the confirm screen needs no cap.
 
 ## 8. Interface and comfort
 
@@ -302,10 +317,10 @@ wanted there. "No confirmation step" is defensible only with a cap.
 | 20 colour palettes | no | themes | yes | good | — |
 | Fiat display on balance | no | yes | yes | good | — |
 | Fiat per transaction | no | yes | **no** | good | P2 |
-| Hidden balances | no | yes | **no** | good | P2 |
+| Hidden balances | no | yes | yes (`s`, `/stealth`, session only) | good | — |
 | History charts / sparkline | no | yes | **no** | awkward | P2 |
 | UI translations | no | yes | **no** | awkward (every string) | P2 |
-| Desktop notification on payment | no | yes | **no** | good (bell/OSC 777) | P2 |
+| Desktop notification on payment | no | yes | yes (OSC 777, with the sound) | good | P2 |
 | Multiple wallets in one window | no | yes (tabs) | **no** | good | P2 |
 
 Notes: hidden balances (`/set hide on`) is ten lines and belongs with
@@ -387,8 +402,10 @@ have to undo earlier file-format decisions.
 2. ~~**Receive-with-amount**~~ — shipped: `a` / `/request <xmr>` sets
    the amount, the QR payload becomes
    `monero:<addr>?tx_amount=…`, and `c` copies the full URI.
-3. **Fiat amount entry** — `$50` in the amount field converts at the
-   displayed quote; the review shows XMR and USD.
+3. ~~**Fiat amount entry**~~ — shipped: `$50` (or `50 USD`) in the amount
+   field converts at the displayed quote, the field previews the XMR,
+   and the review shows both numbers. No quote loaded refuses with the
+   reason named; a foreign symbol is refused, never guessed.
 
 ### M3 — Proofs and auditing (`M`)
 
@@ -407,9 +424,9 @@ have to undo earlier file-format decisions.
 
 1. **Read tools** — `get_address`, `list_addresses`, `new_subaddress`,
    `list_transactions`.
-2. **Spend policy** — `XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`, checked in
-   core; refusals name the cap. Tests: a cap of 0 refuses everything; a
-   daily cap counts only broadcast sends.
+2. ~~**Spend policy**~~ — shipped: `XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`,
+   checked in core; refusals name the cap. A cap of 0 refuses everything;
+   the daily total counts only broadcast sends.
 3. **Swap status tool** — `swap_status` plus persisted orders.
 
 ### M5 — Long tail (optional, each `M`/`L`)
@@ -444,9 +461,9 @@ chart, seed language on create.
 | --- | --- | --- | --- |
 | M0 | paper cuts — all shipped | S–M | — |
 | M1 | Tor, coin control, OpenAlias, node health | M–L | — |
-| M2 | accounts, receive-with-amount, fiat entry | M–L | — |
+| M2 | accounts, receive-with-amount ✓, fiat entry ✓ | M–L | — |
 | M3 | tx keys (shipped) + key images; tx/reserve proofs `won't` | M | — |
-| M4 | MCP read tools, spend caps, swap status | M | — |
+| M4 | MCP read tools ✓, spend caps ✓, swap status | M | — |
 | M5 | long tail, picked by demand | — | — |
 
 Section 14 is taken (subaddress names). The file-format decisions worth

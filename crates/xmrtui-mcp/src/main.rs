@@ -14,6 +14,8 @@
 //!   XMRTUI_NETWORK        mainnet | stagenet | testnet
 //!   XMRTUI_DAEMON         daemon URL (default http://127.0.0.1:18081)
 //!   CYPHERGOAT_API_KEY    CypherGoat aggregator key (or `.env`)
+//!   XMRTUI_MAX_SEND       per-send cap in XMR (unset = unlimited, 0 = refuse all)
+//!   XMRTUI_DAILY_CAP      rolling-24h cap in XMR over broadcast sends
 //!
 //! A missing wallet is *not* fatal: the server starts and every tool says
 //! why it cannot work, which an agent can read and act on.
@@ -45,6 +47,11 @@ struct State {
     /// Deferred on purpose: a bad environment must surface in the tool
     /// result, not as a server that dies during handshake.
     session: Result<Session, String>,
+    /// Owner-set spend limits for `send`, read once at startup. A bad
+    /// value is as fatal to a send as a bad password is to the wallet:
+    /// the error rides along in the state and every spend refuses with
+    /// it, rather than silently running uncapped.
+    caps: Result<wallet::SpendCaps, String>,
     cyphergoat: CypherGoat,
 }
 
@@ -88,6 +95,16 @@ struct CreateSwapParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ListTransactionsParams {
+    /// Rows to return, newest first. Defaults to 50, capped at 500.
+    #[serde(default)]
+    limit: Option<u32>,
+    /// Only one direction: "in" or "out". Omit for both.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SendParams {
     /// Destination Monero address.
     address: String,
@@ -116,6 +133,85 @@ fn to_ticker(t: &Option<String>) -> String {
         .unwrap_or_else(|| "xmr".to_string())
 }
 
+/// Sync, but never let a sync failure hide the data: the caller adds
+/// the error to the result alongside whatever the wallet already knows,
+/// the same bargain `get_balance` makes. Returns the error, if any.
+async fn sync_lenient(s: &mut Session) -> Option<String> {
+    // Bounded, like the caps' send: sync already stops at its batch
+    // cap, but a wedged daemon read must not hold the state lock
+    // (and every other tool) forever.
+    match tokio::time::timeout(std::time::Duration::from_secs(120), s.sync(SCAN_BATCH, SCAN_BATCHES)).await {
+        Ok(r) => r.err(),
+        Err(_) => Some("sync timed out after 120s".to_string()),
+    }
+}
+
+fn clamp_limit(limit: Option<u32>) -> usize {
+    usize::try_from(limit.unwrap_or(50).clamp(1, 500)).unwrap_or(50)
+}
+
+fn parse_kind(kind: &Option<String>) -> Result<Option<wallet::EntryKind>, String> {
+    match kind.as_deref().map(str::trim).map(str::to_lowercase) {
+        None => Ok(None),
+        Some(k) if k.is_empty() => Ok(None),
+        Some(k) if k == "in" => Ok(Some(wallet::EntryKind::In)),
+        Some(k) if k == "out" => Ok(Some(wallet::EntryKind::Out)),
+        Some(k) => Err(format!("kind must be \"in\" or \"out\", not {k:?}")),
+    }
+}
+
+/// Newest-first ordering, the TUI's: a pending send (height 0) is the
+/// newest thing that happened even though it has no block time yet.
+fn time_key(h: &wallet::HistoryEntry) -> u64 {
+    if h.height == 0 {
+        u64::MAX
+    } else {
+        h.time
+    }
+}
+
+/// The caps as the agent sees them, in `get_balance`/`get_address`:
+/// per-send and daily limits as human XMR strings, `null` when that
+/// cap is not set (unlimited). Advertised so a caller can plan
+/// around them instead of discovering them by failing — they are not
+/// secret once a send has been refused for naming one.
+fn caps_json(caps: &Result<wallet::SpendCaps, String>) -> serde_json::Value {
+    match caps {
+        Ok(c) => serde_json::json!({
+            "max_send_xmr": c.per_send.map(wallet::format_xmr_short),
+            "daily_cap_xmr": c.daily.map(wallet::format_xmr_short),
+        }),
+        Err(e) => serde_json::json!({ "error": e }),
+    }
+}
+
+fn entry_json(w: &wallet::OpenWallet, h: &wallet::HistoryEntry) -> serde_json::Value {
+    serde_json::json!({
+        "direction": match h.kind {
+            wallet::EntryKind::In => "in",
+            wallet::EntryKind::Out => "out",
+        },
+        "amount_xmr": wallet::format_xmr_short(h.amount),
+        "height": h.height,
+        "pending": h.height == 0,
+        // Null, not 0: an old file may carry no time, and 1970 would be
+        // a lie an agent might quote back as fact.
+        "time": (h.time > 0).then_some(h.time),
+        "tx_hash": hex::encode(h.tx_hash),
+        "label": h.label,
+        // What the person wrote about this row, when they wrote anything.
+        "note": h.note,
+        // Only a send this wallet built knows its fee; incoming rows
+        // carry null rather than a guessed zero.
+        "fee_xmr": h.fee.map(wallet::format_xmr_short),
+        // Where the payment landed (in) or left from (out), named the
+        // way the screens name it: "main", "sub 3 rent".
+        "subaddress": h.subaddress.map(|sa| {
+            wallet::sub_label_named(Some(sa), w.label_of(Some(sa)))
+        }),
+    })
+}
+
 // --- the server --------------------------------------------------------
 
 #[tool_router]
@@ -127,9 +223,11 @@ impl XmrForAgents {
         // A relay needs no key; a direct client needs the one just loaded.
         let cyphergoat = CypherGoat::from_env();
         let session = Session::from_env().await;
+        let caps = wallet::SpendCaps::from_env();
         Self {
             state: Arc::new(Mutex::new(State {
                 session,
+                caps,
                 cyphergoat,
             })),
         }
@@ -146,6 +244,8 @@ impl XmrForAgents {
         if let Err(e) = &st.session {
             return failed(format!("wallet unavailable: {e}"));
         }
+        // Rendered before the mutable session borrow below.
+        let caps = caps_json(&st.caps);
         let s = st.session.as_mut().expect("checked just above");
 
         // A sync failure is reported but does not suppress the balances:
@@ -166,6 +266,7 @@ impl XmrForAgents {
         let mut out = serde_json::json!({
             "address": s.address(),
             "network": session::network_name(s.network),
+            "caps": caps,
             "balance_xmr": wallet::format_xmr_short(s.balance()),
             "unlocked_xmr": wallet::format_xmr_short(s.unlocked_balance()),
             "scanned_height": scanned,
@@ -183,16 +284,191 @@ impl XmrForAgents {
     }
 
     #[tool(
+        description = "Report this wallet's main Monero address. Deterministic from the keys: no sync, no network, so it answers even when the daemon is down."
+    )]
+    async fn get_address(
+        &self,
+        Parameters(_): Parameters<NoParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let st = self.state.lock().await;
+        if let Err(e) = &st.session {
+            return failed(format!("wallet unavailable: {e}"));
+        }
+        let s = st.session.as_ref().expect("checked just above");
+        json_result(serde_json::json!({
+            "address": s.address(),
+            "network": session::network_name(s.network),
+            "caps": caps_json(&st.caps),
+            "wallet_file": s.file(),
+        }))
+    }
+
+    #[tool(
+        description = "List every address this wallet can receive on: the main address, then subaddresses 0/1.. up to the highest one handed out or already used on chain. Each entry carries its label (\"main\", \"sub 3 rent\") and unspent balance. Syncs first (bounded) so balances and the used range are current; a sync failure is reported alongside the last-known data rather than instead of it."
+    )]
+    async fn list_addresses(
+        &self,
+        Parameters(_): Parameters<NoParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut st = self.state.lock().await;
+        if let Err(e) = &st.session {
+            return failed(format!("wallet unavailable: {e}"));
+        }
+        let s = st.session.as_mut().expect("checked just above");
+        let sync_error = sync_lenient(s).await;
+
+        let w = &s.wallet;
+        // Balances only name addresses holding unspent coins; the list
+        // itself runs to the highest index handed out or used, which
+        // is the range a caller choosing where to be paid needs.
+        let holdings: std::collections::HashMap<(u32, u32), u64> = w
+            .address_balances()
+            .into_iter()
+            .map(|b| (b.subaddress.unwrap_or((0, 0)), b.amount))
+            .collect();
+        let top = w
+            .known_subaddresses()
+            .max(holdings.keys().map(|&(_, m)| m).max().unwrap_or(0));
+
+        let mut rows = Vec::with_capacity((top as usize) + 1);
+        let push = |account: u32, minor: u32, rows: &mut Vec<serde_json::Value>| {
+            let index = (minor > 0).then_some((account, minor));
+            let name = w.label_of(index).map(str::to_string);
+            rows.push(serde_json::json!({
+                "label": wallet::sub_label_named(index, name.as_deref()),
+                "account": account,
+                "minor": minor,
+                "address": w.address_for(index).unwrap_or_default(),
+                "name": name,
+                "balance_xmr": wallet::format_xmr_short(
+                    holdings.get(&(account, minor)).copied().unwrap_or(0)
+                ),
+            }));
+        };
+        push(0, 0, &mut rows);
+        for minor in 1..=top {
+            push(0, minor, &mut rows);
+        }
+
+        let mut out = serde_json::json!({
+            "network": session::network_name(s.network),
+            "known_subaddresses": top,
+            "partial": s.wallet.is_partial(),
+            "scanned_height": s.wallet.scanned,
+            "chain_height": s.tip,
+            "addresses": rows,
+        });
+        if let Some(e) = sync_error {
+            out["sync_error"] = serde_json::Value::String(e);
+        }
+        json_result(out)
+    }
+
+    #[tool(
+        description = "Hand out the next subaddress on account 0 and return it. The cursor moves and the wallet file is saved immediately, so the same address is never handed to two payers. Syncs first so an index already used on chain (by another wallet) is not reissued. Normally free; past the scanned lookahead the range widens and the scan cursor rewinds to the restore height (\"widened\": true) — call get_balance to catch up before relying on balances."
+    )]
+    async fn new_subaddress(
+        &self,
+        Parameters(_): Parameters<NoParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut st = self.state.lock().await;
+        if let Err(e) = &st.session {
+            return failed(format!("wallet unavailable: {e}"));
+        }
+        let s = st.session.as_mut().expect("checked just above");
+        let sync_error = sync_lenient(s).await;
+
+        let before = s.wallet.subaddress_lookahead;
+        let (account, minor) = s.wallet.new_subaddress();
+        let widened = s.wallet.subaddress_lookahead != before;
+        let index = Some((account, minor));
+        let name = s.wallet.label_of(index).map(str::to_string);
+        let mut out = serde_json::json!({
+            "address": s.wallet.address_for(index).unwrap_or_default(),
+            "label": wallet::sub_label_named(index, name.as_deref()),
+            "account": account,
+            "minor": minor,
+            "name": name,
+            "widened": widened,
+            // Only present when the widening rewound the scan.
+            "rescanned_from": widened.then_some(s.wallet.restore_height),
+        });
+        // Saved at once, widened or not: a payer told 0/3 must be told
+        // the same thing tomorrow, and the next payer must not get it.
+        if let Err(e) = wallet::save(&s.wallet) {
+            out["save_error"] = serde_json::Value::String(format!(
+                "address issued but the wallet file was not saved: {e}"
+            ));
+        }
+        if let Some(e) = sync_error {
+            out["sync_error"] = serde_json::Value::String(e);
+        }
+        json_result(out)
+    }
+
+    #[tool(
+        description = "List transactions newest first (pending sends first), with direction, amount, height, time, label, note, fee when this wallet built the send, and the subaddress involved. limit defaults to 50 and caps at 500; kind narrows to \"in\" or \"out\". Syncs first (bounded); a sync failure is reported alongside the last-known history."
+    )]
+    async fn list_transactions(
+        &self,
+        Parameters(p): Parameters<ListTransactionsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let kind = match parse_kind(&p.kind) {
+            Ok(k) => k,
+            Err(e) => return failed(e),
+        };
+        let limit = clamp_limit(p.limit);
+
+        let mut st = self.state.lock().await;
+        if let Err(e) = &st.session {
+            return failed(format!("wallet unavailable: {e}"));
+        }
+        let s = st.session.as_mut().expect("checked just above");
+        let sync_error = sync_lenient(s).await;
+
+        let w = &s.wallet;
+        let mut entries: Vec<&wallet::HistoryEntry> = w
+            .history
+            .iter()
+            .filter(|h| kind.is_none_or(|k| h.kind == k))
+            .collect();
+        // The TUI's order: pending first, then newest block time, then
+        // height, tx hash last so equal rows never swap between calls.
+        entries.sort_by(|a, b| {
+            time_key(b)
+                .cmp(&time_key(a))
+                .then(b.height.cmp(&a.height))
+                .then(a.tx_hash.cmp(&b.tx_hash))
+        });
+        let total = entries.len();
+        let rows: Vec<serde_json::Value> = entries
+            .iter()
+            .take(limit)
+            .map(|h| entry_json(w, h))
+            .collect();
+
+        let mut out = serde_json::json!({
+            "total": total,
+            "returned": rows.len(),
+            "partial": w.is_partial(),
+            "scanned_height": w.scanned,
+            "chain_height": s.tip,
+            "transactions": rows,
+        });
+        if let Some(e) = sync_error {
+            out["sync_error"] = serde_json::Value::String(e);
+        }
+        json_result(out)
+    }
+
+    #[tool(
         description = "Quote a non-custodial swap into or out of XMR and list the providers behind the best rate with each one's identity-verification level, so the caller can weigh KYC risk before committing. A level is a rating, not a promise. Read-only: creates nothing."
     )]
     async fn quote_swap(
         &self,
         Parameters(p): Parameters<QuoteParams>,
     ) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().await;
-        if !st.cyphergoat.ready() {
-            return failed(swap::NO_KEY);
-        }
+        // Caller-controlled validation before the lock, as in `send`.
         let from = p.from.trim().to_lowercase();
         let to = to_ticker(&p.to);
         if from == to {
@@ -202,6 +478,10 @@ impl XmrForAgents {
         // otherwise reach the aggregator as a nonsense quote request.
         if !p.amount.is_finite() || p.amount <= 0.0 {
             return failed("amount must be a positive number");
+        }
+        let st = self.state.lock().await;
+        if !st.cyphergoat.ready() {
+            return failed(swap::NO_KEY);
         }
         // Fail in milliseconds when Tor is the route and is not running,
         // instead of spending the request timeout on a bare connect error.
@@ -257,10 +537,7 @@ impl XmrForAgents {
         &self,
         Parameters(p): Parameters<CreateSwapParams>,
     ) -> Result<CallToolResult, McpError> {
-        let st = self.state.lock().await;
-        if !st.cyphergoat.ready() {
-            return failed(swap::NO_KEY);
-        }
+        // Caller-controlled validation before the lock, as in `send`.
         let from = p.from.trim().to_lowercase();
         let to = to_ticker(&p.to);
         if from == to {
@@ -270,6 +547,10 @@ impl XmrForAgents {
         // otherwise reach the aggregator as a nonsense quote request.
         if !p.amount.is_finite() || p.amount <= 0.0 {
             return failed("amount must be a positive number");
+        }
+        let st = self.state.lock().await;
+        if !st.cyphergoat.ready() {
+            return failed(swap::NO_KEY);
         }
         // Fail in milliseconds when Tor is the route and is not running,
         // instead of spending the request timeout on a bare connect error.
@@ -346,29 +627,52 @@ impl XmrForAgents {
     }
 
     #[tool(
-        description = "Send XMR from this wallet. Syncs first so the 10-block spend lock is evaluated against the current tip, then builds, signs, publishes and persists. Returns the transaction hash."
+        description = "Send XMR from this wallet. The amount is checked against the server's spend caps (see the caps field of get_balance; a refusal names the cap) before anything is synced, then the wallet syncs so the 10-block spend lock is evaluated against the current tip, and the transaction is built, signed, published and persisted. Returns the transaction hash."
     )]
     async fn send(
         &self,
         Parameters(p): Parameters<SendParams>,
     ) -> Result<CallToolResult, McpError> {
-        let mut st = self.state.lock().await;
-        if let Err(e) = &st.session {
-            return failed(format!("wallet unavailable: {e}"));
-        }
-        let s = st.session.as_mut().expect("checked just above");
-
+        // Validate everything caller-controlled before taking the
+        // state lock, so a malformed call never queues behind a sync.
         let amount = match wallet::parse_xmr(&p.amount) {
             Ok(a) => a,
             Err(e) => return failed(format!("bad amount: {e}")),
         };
+        let dest = p.address.trim().to_string();
+
+        let mut st = self.state.lock().await;
+        if let Err(e) = &st.session {
+            return failed(format!("wallet unavailable: {e}"));
+        }
+        // The caps ride in the state so a misconfigured cap refuses
+        // every spend loudly instead of uncapping it silently. The
+        // check runs before the sync: a refusal costs no daemon work,
+        // and only sends that actually broadcast (recorded in
+        // history by the wallet itself) consume the daily allowance.
+        let caps = match &st.caps {
+            Ok(c) => *c,
+            Err(e) => return failed(format!("spend caps misconfigured: {e}")),
+        };
+        let s = st.session.as_mut().expect("checked just above");
+        if let Err(e) = caps.check(amount, &s.wallet.history, wallet::now_unix()) {
+            return failed(format!("send refused: {e}"));
+        }
 
         if let Err(e) = s.sync(SCAN_BATCH, SCAN_BATCHES).await {
             return failed(format!("sync before send failed: {e}"));
         }
-        let res = match s.send(p.address.trim(), amount).await {
-            Ok(r) => r,
-            Err(e) => return failed(format!("send failed: {e}")),
+        // Bounded like the sync that precedes it: the daemon calls in
+        // a send are quick, and a hung one must not hold the state
+        // lock (and every other tool) forever. A timeout here cannot
+        // have broadcast — publishing is the daemon call that answers
+        // last — so the agent can simply retry.
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(120), s.send(&dest, amount))
+            .await;
+        let res = match sent {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return failed(format!("send failed: {e}")),
+            Err(_) => return failed("send timed out after 120s — nothing was broadcast; retry".to_string()),
         };
 
         json_result(serde_json::json!({
@@ -386,7 +690,7 @@ impl XmrForAgents {
 #[tool_handler(
     name = "xmrtui",
     version = "0.1.1",
-    instructions = "A private Monero wallet and a non-custodial swap rail. get_balance and quote_swap are safe to call freely; create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone."
+    instructions = "A private Monero wallet and a non-custodial swap rail. get_balance, get_address, list_addresses, list_transactions and quote_swap are safe to call freely (the list calls sync first, bounded); new_subaddress hands out a fresh receive address and saves the wallet; create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only): get_balance reports them under caps, and a send over a cap is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
 )]
 impl ServerHandler for XmrForAgents {}
 
@@ -397,4 +701,369 @@ async fn main() -> anyhow::Result<()> {
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monero_address::Network;
+    use std::path::PathBuf;
+    use xmrtui_core::wallet::{EntryKind, HistoryEntry, Keys, OpenWallet};
+
+    static UNIQUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// The wallet2 vector the core suite restores from: a real seed, so
+    /// derived addresses are real addresses, on stagenet only.
+    const VECTOR_WORDS: &str = "washing thirsty occur lectures tuesday fainted toxic adapt \
+        abnormal memoir nylon mostly building shrugged online ember northern \
+        ruby woes dauntless boil family illness inroads northern";
+
+    fn entry(
+        kind: EntryKind,
+        height: u64,
+        amount: u64,
+        hash: u8,
+        subaddress: Option<(u32, u32)>,
+        time: u64,
+        fee: Option<u64>,
+    ) -> HistoryEntry {
+        HistoryEntry {
+            kind,
+            height,
+            amount,
+            tx_hash: [hash; 32],
+            label: format!("row {hash}"),
+            subaddress,
+            time,
+            fee,
+            hex: None,
+            note: (hash == 3).then(|| "for the rent".to_string()),
+        }
+    }
+
+    /// An agent pointed at a wallet whose daemon died after connecting:
+    /// the seed wallet saved to a temp file, three history rows (one
+    /// pending send, one receipt on a chain-used subaddress, one dated
+    /// send) and a label, behind a session whose daemon handle points
+    /// at a port nothing listens on any more. `sync` therefore fails
+    /// fast and the tools must still answer from what the file knows.
+    async fn agent() -> (XmrForAgents, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "xmrtui-mcp-{}-{}",
+            std::process::id(),
+            UNIQUE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            1_000_000,
+        );
+        w.file = dir.join("agent.xmrw");
+        w.password = zeroize::Zeroizing::new("pw".to_string());
+        w.history
+            .push(entry(EntryKind::Out, 0, 100, 1, None, 0, Some(7)));
+        w.history.push(entry(
+            EntryKind::In,
+            1_000_002,
+            200,
+            2,
+            Some((0, 3)),
+            100,
+            None,
+        ));
+        w.history
+            .push(entry(EntryKind::Out, 1_000_003, 300, 3, None, 200, Some(9)));
+        w.set_label(Some((0, 3)), "rent").unwrap();
+        wallet::save(&w).unwrap();
+
+        // `Session::open` refuses a daemon that will not connect, so
+        // serve its one batch probe a parse-error reply (which the
+        // transport records as "batches unsupported" and carries on),
+        // then drop every later connection on the floor: the handle is
+        // real, and every later request fails inside milliseconds.
+        let url = fake_daemon_once().await;
+        let daemon = Session::connect(&url).await.unwrap();
+        // The in-memory wallet is the session's: a history row's
+        // subaddress tag is rebuilt from its outputs on open, and these
+        // fixture rows carry none, so opening the file would drop 0/3.
+        let lanes = xmrtui_core::wallet::FetchLanes::connect(&url, daemon.clone(), 0).await;
+        let session = Session {
+            wallet: w,
+            daemon,
+            lanes,
+            network: Network::Stagenet,
+            daemon_url: url,
+            tip: 0,
+        };
+        let server = XmrForAgents {
+            state: Arc::new(Mutex::new(State {
+                session: Ok(session),
+                caps: Ok(wallet::SpendCaps::default()),
+                cyphergoat: CypherGoat::from_env(),
+            })),
+        };
+        (server, dir)
+    }
+
+    /// A loopback HTTP fixture: answer the first request (the connect
+    /// probe) with a JSON-RPC parse error, then hang up on everything
+    /// after. Fresh port per call, so the two tool tests never share a
+    /// wallet lock or a listener.
+    async fn fake_daemon_once() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut served_probe = false;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                if served_probe {
+                    let _ = sock.shutdown().await;
+                    continue;
+                }
+                served_probe = true;
+                let mut buf = [0u8; 8192];
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf))
+                        .await;
+                let body =
+                    r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":"Parse error"}}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        url
+    }
+
+    fn text(r: &CallToolResult) -> String {
+        match &r.content[0] {
+            ContentBlock::Text(t) => t.text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_read_tools_answer_without_a_daemon() {
+        let (server, dir) = agent().await;
+
+        // get_address: straight from the keys, no daemon round-trip.
+        let r = server.get_address(Parameters(NoParams {})).await.unwrap();
+        assert!(!r.is_error.unwrap_or(false));
+        let v: serde_json::Value = serde_json::from_str(&text(&r)).unwrap();
+        let main = v["address"].as_str().expect("address");
+        assert_eq!(main.len(), 95, "address: {v}");
+        assert!(main.starts_with('5'), "stagenet main address: {main}");
+        assert_eq!(v["network"], "Stagenet");
+
+        // list_addresses: main plus 0/1..0/3 (0/3 is used on chain), the
+        // label attached, and a sync_error instead of silence.
+        let r = server
+            .list_addresses(Parameters(NoParams {}))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(&r)).unwrap();
+        assert_eq!(v["known_subaddresses"], 3);
+        assert!(v["sync_error"].is_string(), "got: {v}");
+        let rows = v["addresses"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["label"], "main");
+        assert_eq!(rows[3]["label"], "sub 3 rent");
+        assert_eq!(rows[3]["name"], "rent");
+        let sub = rows[1]["address"].as_str().unwrap();
+        assert_eq!(sub.len(), 95);
+        assert!(sub.starts_with('7'), "stagenet subaddress: {sub}");
+        // rows[3] is 0/3: labeled, and its neighbor 0/2 differs.
+        assert_ne!(rows[1]["address"], rows[2]["address"]);
+
+        // list_transactions: pending first, then newest.
+        let r = server
+            .list_transactions(Parameters(ListTransactionsParams {
+                limit: None,
+                kind: None,
+            }))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(&r)).unwrap();
+        assert_eq!(v["total"], 3);
+        let txs = v["transactions"].as_array().unwrap();
+        assert_eq!(txs[0]["pending"], true);
+        assert_eq!(txs[0]["direction"], "out");
+        assert_eq!(txs[1]["tx_hash"], hex::encode([3; 32]));
+        assert_eq!(txs[1]["note"], "for the rent");
+        assert_eq!(txs[1]["fee_xmr"], "0.000000000009");
+        assert_eq!(txs[2]["subaddress"], "sub 3 rent");
+        assert!(txs[2]["fee_xmr"].is_null());
+
+        // kind narrows, limit caps.
+        let r = server
+            .list_transactions(Parameters(ListTransactionsParams {
+                limit: Some(1),
+                kind: Some("in".to_string()),
+            }))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(&r)).unwrap();
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["returned"], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_new_subaddress_moves_the_cursor_and_saves() {
+        let (server, dir) = agent().await;
+
+        let r = server
+            .new_subaddress(Parameters(NoParams {}))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(&r)).unwrap();
+        // 0/3 is used on chain, so the next fresh index is 0/4.
+        assert_eq!(v["minor"], 4, "new_subaddress: {v}");
+        assert_eq!(v["account"], 0);
+        assert_eq!(v["widened"], false);
+        assert!(v["rescanned_from"].is_null());
+        assert_eq!(v["address"].as_str().unwrap().len(), 95);
+
+        let second = server
+            .new_subaddress(Parameters(NoParams {}))
+            .await
+            .unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&text(&second)).unwrap();
+        assert_eq!(v2["minor"], 5);
+        assert_ne!(v["address"], v2["address"]);
+
+        // The cursor is on disk, not just in memory.
+        let reopened = wallet::open(&dir.join("agent.xmrw"), "pw", None).unwrap();
+        assert_eq!(reopened.issued_subaddresses(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_kind_and_limits_are_refused_or_capped() {
+        assert!(parse_kind(&Some("sideways".to_string())).is_err());
+        assert_eq!(
+            parse_kind(&Some(" IN ".to_string())).unwrap(),
+            Some(EntryKind::In)
+        );
+        assert_eq!(parse_kind(&None).unwrap(), None);
+        assert_eq!(clamp_limit(None), 50);
+        assert_eq!(clamp_limit(Some(0)), 1);
+        assert_eq!(clamp_limit(Some(99_999)), 500);
+    }
+
+    /// Point the fixture server at a cap set, the way startup would
+    /// from the environment.
+    async fn with_caps(server: &XmrForAgents, caps: wallet::SpendCaps) {
+        server.state.lock().await.caps = Ok(caps);
+    }
+
+    async fn try_send(server: &XmrForAgents, amount: &str) -> String {
+        let r = server
+            .send(Parameters(SendParams {
+                address: "somewhere".to_string(),
+                amount: amount.to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false), "expected refusal, got {r:?}");
+        text(&r)
+    }
+
+    #[tokio::test]
+    async fn spend_caps_refuse_before_any_sync() {
+        let (server, dir) = agent().await;
+
+        // The caps are advertised the way an agent reads them.
+        let shown = caps_json(&Ok(wallet::SpendCaps {
+            per_send: Some(wallet::PICO),
+            daily: None,
+        }));
+        assert_eq!(shown["max_send_xmr"], "1");
+        assert!(shown["daily_cap_xmr"].is_null());
+
+        // A cap of zero refuses even dust, naming the variable, and
+        // never reaches the dead daemon.
+        with_caps(
+            &server,
+            wallet::SpendCaps {
+                per_send: Some(0),
+                daily: None,
+            },
+        )
+        .await;
+        let msg = try_send(&server, "0.000000000001").await;
+        assert!(msg.contains("XMRTUI_MAX_SEND"), "{msg}");
+
+        // Over the per-send cap, refused; at the cap, it gets past
+        // the caps and dies at the sync instead (the fake daemon
+        // hangs up) — proving the cap, not the wallet, said no above.
+        with_caps(
+            &server,
+            wallet::SpendCaps {
+                per_send: Some(wallet::PICO),
+                daily: None,
+            },
+        )
+        .await;
+        let msg = try_send(&server, "1.5").await;
+        assert!(msg.contains("XMRTUI_MAX_SEND"), "{msg}");
+        let msg = try_send(&server, "1").await;
+        assert!(msg.contains("sync before send failed"), "{msg}");
+
+        // A misconfigured cap refuses every spend loudly rather than
+        // silently uncapping.
+        server.state.lock().await.caps =
+            Err("XMRTUI_MAX_SEND: bad amount".to_string());
+        let msg = try_send(&server, "0.1").await;
+        assert!(msg.contains("spend caps misconfigured"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_daily_cap_counts_only_broadcast_sends() {
+        let (server, dir) = agent().await;
+        // 150 pico sent just now (a broadcast still in history); the
+        // fixture's older rows sit outside the window.
+        {
+            let mut st = server.state.lock().await;
+            let s = st.session.as_mut().unwrap();
+            s.wallet.history.push(entry(
+                EntryKind::Out,
+                0,
+                150,
+                9,
+                None,
+                wallet::now_unix(),
+                Some(1),
+            ));
+        }
+        with_caps(
+            &server,
+            wallet::SpendCaps {
+                per_send: None,
+                daily: Some(200),
+            },
+        )
+        .await;
+
+        // 150 + 100 > 200: refused by the daily cap.
+        let msg = try_send(&server, "0.0000000001").await;
+        assert!(msg.contains("XMRTUI_DAILY_CAP"), "{msg}");
+        // 150 + 50 = 200 exactly: allowed past the caps (then the
+        // dead daemon's sync stops it). The refusal above added no
+        // history row, so it consumed none of the allowance.
+        let msg = try_send(&server, "0.00000000005").await;
+        assert!(msg.contains("sync before send failed"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

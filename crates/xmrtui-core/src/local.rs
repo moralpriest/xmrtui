@@ -10,6 +10,11 @@
 //!
 //! The wallet talks to the node over its own localhost RPC, so the exact same
 //! `Daemon` client is used for remote and local nodes.
+//!
+//! The same child can also run under the user's systemd (see
+//! [`install_service`]): that node outlives the TUI and starts at login, and
+//! the child code is unchanged because the unit is this binary with
+//! [`CHILD_FLAG`].
 
 use std::{
     path::{Path, PathBuf},
@@ -315,7 +320,7 @@ fn lookup<'a>(doc: &'a toml_edit::DocumentMut, parts: &[&str]) -> Option<&'a tom
 }
 
 /// What the child's own RPC says about itself, read from `get_info`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalInfo {
     pub height: u64,
     /// The height the node is syncing towards, or 0 when it is at the head.
@@ -337,7 +342,8 @@ pub struct LocalInfo {
 impl LocalInfo {
     /// Peers connected, or `None` when the daemon does not measure them.
     pub fn peers(&self) -> Option<u64> {
-        self.peers_reported.then_some(self.peers_out + self.peers_in)
+        self.peers_reported
+            .then_some(self.peers_out + self.peers_in)
     }
 }
 
@@ -386,12 +392,44 @@ fn parse_info(body: &str) -> Result<LocalInfo, String> {
     })
 }
 
-/// The last `want` lines of the child's log, with the tracing timestamp cut
+/// The last `want` lines of the node's log, with the tracing timestamp cut
 /// off. This is the only place the node's own steps are visible: peer
 /// handshakes, block downloads, cache initialisation and the reason a start
 /// failed all appear here before any RPC answers.
+///
+/// Two files can hold them. A node this app spawns has its stdout and stderr
+/// redirected to [`log_path`], while cuprated always writes its own tracing
+/// files next to the chain data. Under systemd there is no redirected stdout
+/// — the unit's output is in the journal — so the newest tracing file is read
+/// instead. Whichever was written last wins: in child mode that is the
+/// redirected log, and in service mode it is the only one.
 pub fn log_lines(network: &str, want: usize) -> Vec<String> {
-    log_lines_at(&state_log_path(network), want)
+    let stdout_log = state_log_path(network);
+    let pick = match newest_file(&node_log_dir(network)) {
+        Some(tracing) if modified(&tracing) > modified(&stdout_log) => tracing,
+        _ => stdout_log,
+    };
+    log_lines_at(&pick, want)
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
+
+fn newest_file(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.metadata().is_ok_and(|meta| meta.is_file()))
+        .max_by_key(|entry| {
+            entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH)
+        })
+        .map(|entry| entry.path())
 }
 
 fn log_lines_at(path: &Path, want: usize) -> Vec<String> {
@@ -447,6 +485,220 @@ fn rpc_port(network: &str) -> u16 {
     } else {
         28081
     }
+}
+
+// -- systemd user service --------------------------------------------------
+
+/// Where the unit for `network` lives, installed or not. A *user* unit: no
+/// root, and the same `$HOME`, config file and data directory the pane shows.
+fn unit_dir() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config")
+        .join("systemd")
+        .join("user")
+}
+
+pub fn service_name(network: &str) -> String {
+    format!("xmrtui-cuprate-{}.service", network.to_lowercase())
+}
+
+pub fn service_unit_path(network: &str) -> PathBuf {
+    unit_dir().join(service_name(network))
+}
+
+/// Whether the unit file exists. This is a `stat`, cheap enough for the pane
+/// to ask on every draw; [`service_state`] is the one that asks systemd.
+pub fn service_installed(network: &str) -> bool {
+    service_unit_path(network).is_file()
+}
+
+/// What systemd says about the unit. `installed` is the file being there;
+/// the other two are the user manager's answers and need it running.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceState {
+    pub installed: bool,
+    pub enabled: bool,
+    pub active: bool,
+}
+
+pub fn service_state(network: &str) -> ServiceState {
+    if !service_installed(network) {
+        return ServiceState::default();
+    }
+    let unit = service_name(network);
+    ServiceState {
+        installed: true,
+        enabled: systemctl(&["is-enabled", "--quiet", &unit]).is_ok(),
+        active: systemctl(&["is-active", "--quiet", &unit]).is_ok(),
+    }
+}
+
+/// How long one `systemctl` call may take before it is killed. A user
+/// manager that is not answering must not hang its caller: a call from the
+/// event loop would freeze the TUI with the terminal still in raw mode, so
+/// every call is also made off that thread.
+const SYSTEMCTL_WAIT: Duration = Duration::from_secs(10);
+
+fn systemctl(args: &[&str]) -> Result<String, String> {
+    let shown = format!("systemctl --user {}", args.join(" "));
+    let mut child = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{shown}: {e}"))?;
+    // Both pipes are drained on their own threads: a full pipe would
+    // otherwise deadlock the wait below, and this wait has a deadline.
+    let out_reader = child.stdout.take().map(read_pipe);
+    let err_reader = child.stderr.take().map(read_pipe);
+    let deadline = std::time::Instant::now() + SYSTEMCTL_WAIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                // Killing closes the pipes, so the reader threads finish on
+                // their own; a wedged bus is not worth waiting for.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{shown}: no answer after {}s",
+                    SYSTEMCTL_WAIT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("{shown}: {e}"));
+            }
+        }
+    };
+    let stdout = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
+    if !status.success() {
+        let err = stderr.trim().to_string();
+        return Err(if err.is_empty() {
+            format!("{shown}: exited {status}")
+        } else {
+            err
+        });
+    }
+    Ok(stdout.trim().to_string())
+}
+
+fn read_pipe(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = pipe.read_to_string(&mut text);
+        text
+    })
+}
+
+/// Write, enable and start the user unit for `network`.
+///
+/// The unit runs this same binary in its child mode, so the service keeps the
+/// config file, data directory and log path the pane already shows. It
+/// refuses to install over a node that is already answering: two processes
+/// cannot bind one RPC port, and a unit that starts only to fail is worse
+/// than a refusal that says why.
+pub fn install_service(network: &str) -> Result<PathBuf, String> {
+    if !cfg!(target_os = "linux") {
+        return Err("a systemd user service needs Linux".to_string());
+    }
+    // Reinstalling rewrites the unit: a start that failed leaves the file
+    // behind for `journalctl`, and a retry has to be able to fix it.
+    let config = write_config_if_missing()?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let url = rpc_url(network);
+    if port_answers(&url) {
+        return Err(format!(
+            "a node already answers on {url} — stop it first (`x` on /local, or systemctl --user stop {})",
+            service_name(network)
+        ));
+    }
+    let path = service_unit_path(network);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, service_unit(network, &exe, &config))
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    systemctl(&["daemon-reload"])?;
+    if let Err(e) = systemctl(&["enable", "--now", &service_name(network)]) {
+        // The unit stays: `journalctl --user -u <unit>` holds the reason it
+        // would not start, and the failure path has to be debuggable.
+        return Err(format!(
+            "{} installed at {} but did not start: {e}",
+            service_name(network),
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Stop, disable and delete the unit. The chain on disk is untouched, so a
+/// later child start or reinstall resumes from the same block.
+pub fn remove_service(network: &str) -> Result<PathBuf, String> {
+    let path = service_unit_path(network);
+    if !path.is_file() {
+        return Err(format!("{} is not installed", service_name(network)));
+    }
+    // Both are best-effort: a unit that was already stopped still has a
+    // file to remove, and refusing over a redundant stop would strand it.
+    let _ = systemctl(&["stop", &service_name(network)]);
+    let _ = systemctl(&["disable", &service_name(network)]);
+    std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+    systemctl(&["daemon-reload"])?;
+    Ok(path)
+}
+
+/// Whether something already answers on the node's RPC address — the cheap
+/// way to tell a running node from a missing one without asking systemd.
+pub fn rpc_answers(url: &str) -> bool {
+    port_answers(url)
+}
+
+fn port_answers(url: &str) -> bool {
+    let Ok(addr) = url
+        .trim_start_matches("http://")
+        .parse::<std::net::SocketAddr>()
+    else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+/// The unit text. `ExecStart` is this binary in child mode, on the same
+/// network and config a manual start would use.
+fn service_unit(network: &str, exe: &Path, config: &Path) -> String {
+    format!(
+        "[Unit]\n\
+Description=xmrtui local Cuprate node ({network})\n\
+After=network-online.target\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={} {CHILD_FLAG} {network} {}\n\
+Restart=on-failure\n\
+RestartSec=5\n\
+\n\
+[Install]\n\
+WantedBy=default.target\n",
+        exec_arg(&exe.display().to_string()),
+        exec_arg(&config.display().to_string()),
+    )
+}
+
+/// Quote one `ExecStart` word the way systemd reads it. A `%` starts a
+/// specifier and a `$` an environment variable, so both are doubled; the
+/// quotes keep spaces inside one argument.
+fn exec_arg(word: &str) -> String {
+    let escaped = word
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+        .replace('$', "$$");
+    format!("\"{escaped}\"")
 }
 
 /// If this process was started as the node child, run it and return the exit
@@ -670,8 +922,9 @@ fn rotate_log(path: &Path, max: u64) {
 
 /// Cuprated's own tracing files, next to the chain data it was given. A
 /// fast sync logs every batch at debug and can write gigabytes in a day, so
-/// the count limit in its config is not enough on its own.
-fn node_log_dir(network: &str) -> PathBuf {
+/// the count limit in its config is not enough on its own. This is where the
+/// service's steps are read from: its stdout belongs to the journal.
+pub fn node_log_dir(network: &str) -> PathBuf {
     if network.eq_ignore_ascii_case("mainnet") {
         data_root().join("logs")
     } else {
@@ -953,6 +1206,50 @@ mod tests {
         // A node that refuses is an error with the status, not a zero.
         assert!(parse_info(r#"{"status":"BUSY"}"#).is_err());
         assert!(parse_info("not json").is_err());
+    }
+
+    /// The unit is the same child the pane drives: this binary, the child
+    /// flag, the network and the config file, with no shell involved.
+    #[test]
+    fn the_service_unit_runs_child_mode_on_the_same_config() {
+        let unit = service_unit(
+            "Stagenet",
+            Path::new("/opt/xmrtui"),
+            Path::new("/home/me/.config/xmrtui/cuprate.toml"),
+        );
+        assert!(
+            unit.contains(
+                "ExecStart=\"/opt/xmrtui\" --xmrtui-cuprate-node Stagenet \"/home/me/.config/xmrtui/cuprate.toml\""
+            ),
+            "{unit}"
+        );
+        assert!(unit.contains("Restart=on-failure"), "{unit}");
+        assert!(unit.contains("WantedBy=default.target"), "{unit}");
+        assert_eq!(service_name("Mainnet"), "xmrtui-cuprate-mainnet.service");
+    }
+
+    /// A path with a space stays one argument, and `%` (a systemd specifier)
+    /// and `$` (an environment variable) are not expanded.
+    #[test]
+    fn service_paths_are_quoted_for_systemd() {
+        let unit = service_unit(
+            "Mainnet",
+            Path::new("/home/a b/100%/xmrtui"),
+            Path::new("/cfg/$HOME.toml"),
+        );
+        assert!(unit.contains("\"/home/a b/100%%/xmrtui\""), "{unit}");
+        assert!(unit.contains("\"/cfg/$$HOME.toml\""), "{unit}");
+    }
+
+    /// The start/connect path asks the port, not systemd, whether a node is
+    /// already up: that call is on the event loop and must stay cheap.
+    #[test]
+    fn a_listening_rpc_port_is_recognised() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(rpc_answers(&format!("http://{addr}")));
+        drop(listener);
+        assert!(!rpc_answers(&format!("http://{addr}")));
     }
 
     #[test]

@@ -20,6 +20,7 @@ use crossterm::{
 };
 use ratatui::prelude::*;
 use std::{
+    fmt::Write as _,
     io::{self, Write},
     path::PathBuf,
     sync::{
@@ -38,7 +39,7 @@ use theme::Severity;
 use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane};
 use wallet::{
     apply_batch, build_and_send, change_password, default_file, draft_send, fetch_batch,
-    next_batch, open_locked, parse_xmr, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet,
+    next_batch, open_locked, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet,
     ScanPhase, FETCH_LANES,
 };
 
@@ -179,6 +180,19 @@ pub struct Shared {
     /// next unlock. Only a restart, `/set local on`, or an explicit start
     /// brings it back, so a stop means stopped.
     pub local_declined: bool,
+    /// What systemd says about the local node's unit, refreshed by
+    /// `spawn_local_service_poll` — never by the draw or the event loop.
+    pub local_service: local::ServiceState,
+    /// The network whose unit the pane is showing. `None` while `/local` is
+    /// closed, which is what tells the poller it can skip the call.
+    pub local_service_network: Option<String>,
+    /// The network [`local_service`](Self::local_service) describes. Kept
+    /// with the state so a unit for one network is never read as the other's
+    /// after a switch.
+    pub local_service_for: Option<String>,
+    /// A detail poll is already reading that unit's RPC, so the service
+    /// poller must not start a second one.
+    pub local_service_detail: bool,
 }
 
 impl Shared {
@@ -241,6 +255,10 @@ impl Default for Shared {
             local_declined: false,
             local_cancel: false,
             local_connect_now: false,
+            local_service: local::ServiceState::default(),
+            local_service_network: None,
+            local_service_for: None,
+            local_service_detail: false,
         }
     }
 }
@@ -429,6 +447,7 @@ fn main() -> io::Result<()> {
     spawn_signal_watch(&ctx);
     spawn_price_poll(&ctx);
     spawn_tor_poll(&ctx);
+    spawn_local_service_poll(&ctx);
     // A saved Tor mode is a standing choice, so the proxy it needs is
     // brought up at launch rather than on the first onion dial that fails.
     // One that already answers is left alone, quietly.
@@ -447,6 +466,9 @@ fn main() -> io::Result<()> {
         if app.chime {
             app.chime = false;
             coin_sound();
+        }
+        if let Some(amount) = app.notify_paid.take() {
+            notify_paid(amount);
         }
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
@@ -507,21 +529,53 @@ fn main() -> io::Result<()> {
 /// Copy wallet/daemon/swap snapshot into the render view.
 fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     let mut sh = shared.lock().unwrap();
-    app.daemon.url = sh.daemon_url.clone();
+    // Clone-on-change: this runs every frame, and most fields are
+    // unchanged between frames. `String`/`Vec` assignment only allocates
+    // when the value actually differs (the old code cloned ~10 strings
+    // and vecs unconditionally per poll).
+    if app.daemon.url != sh.daemon_url {
+        app.daemon.url.clone_from(&sh.daemon_url);
+    }
     app.daemon.height = sh.tip;
-    app.daemon.status = sh.daemon_status.clone();
-    app.daemon.error = sh.daemon_error.clone();
-    app.daemon.stats = sh.scan_stats.clone();
+    app.daemon.status = sh.daemon_status;
+    if app.daemon.error != sh.daemon_error {
+        app.daemon.error.clone_from(&sh.daemon_error);
+    }
+    if app.daemon.stats != sh.scan_stats {
+        app.daemon.stats.clone_from(&sh.scan_stats);
+    }
     app.node_testing = sh.node_testing;
-    app.node_health = sh.node_health.clone();
-    app.tor_state = sh.tor_state.clone();
-    app.local_running = sh.local.is_some();
+    if app.node_health != sh.node_health {
+        app.node_health.clone_from(&sh.node_health);
+    }
+    if app.tor_state != sh.tor_state {
+        app.tor_state.clone_from(&sh.tor_state);
+    }
+    // A node running as a user service is just as much this machine's local
+    // node as a child is, and it reports the same things over RPC.
+    let service_here = sh.local_service_for.as_deref() == Some(app.network_name());
+    app.local_service = if service_here {
+        sh.local_service
+    } else {
+        local::ServiceState::default()
+    };
+    app.local_service_active = service_here && sh.local_service.active;
+    app.local_child = sh.local.is_some();
+    app.local_running = app.local_child || app.local_service_active;
     app.local_tip = sh.local_tip;
-    app.local_error = sh.local_error.clone();
-    app.local_info = sh.local_info.clone();
+    if app.local_error != sh.local_error {
+        app.local_error.clone_from(&sh.local_error);
+    }
+    if app.local_info != sh.local_info {
+        app.local_info.clone_from(&sh.local_info);
+    }
     app.local_rate = sh.local_rate;
-    app.local_log = sh.local_log.clone();
+    if app.local_log != sh.local_log {
+        app.local_log.clone_from(&sh.local_log);
+    }
     app.local_up = sh.local.as_ref().map(|node| node.started.elapsed());
+    // The poller is idle unless the pane that shows the unit is open.
+    sh.local_service_network = (app.pane == Pane::Local).then(|| app.network_name().to_string());
     // "Local" describes the connection in use, not merely a running child:
     // while a started node syncs in the background the wallet may still be
     // on a remote daemon, and the pane should say so.
@@ -553,7 +607,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     // currency is, and a quote's age is only meaningful at draw time.
     let price = sh.price.clone();
     app.view.fiat = price.as_ref().map(|p| p.label(unix_now()));
-    app.view.xmr_price = price.clone();
+    app.view.xmr_price.clone_from(&price);
     let tip_fresh = app.tip_fresh();
     app.daemon.tip_stale = app.view.tip > 0 && !tip_fresh;
     // A re-quote re-ranks the partner list, so an index picked against
@@ -573,18 +627,20 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                 .unwrap_or(0);
         }
     }
-    app.swap.rate = sh.swap_rate.clone();
+    app.swap.rate.clone_from(&sh.swap_rate);
     // A new trade makes the deposit card the subject. Leaving the amount
     // field focused would send `c` into it instead of copying the
     // address the card tells the user to copy.
     let old_trade = app.swap.trade.as_ref().map(|t| t.trade_id.clone());
-    app.swap.trade = sh.swap_trade.clone();
+    app.swap.trade.clone_from(&sh.swap_trade);
     if let Some(t) = &app.swap.trade {
         if old_trade.as_deref() != Some(t.trade_id.as_str()) {
             app.focus = None;
         }
     }
-    app.swap.message = sh.swap_msg.clone();
+    if app.swap.message != sh.swap_msg {
+        app.swap.message.clone_from(&sh.swap_msg);
+    }
     // The catalogue replaces the built-in copy only when it arrived: an
     // empty or failed read leaves the list the picker already draws
     // from rather than blanking it.
@@ -798,6 +854,27 @@ fn coin_sound() {
         return;
     }
     bell();
+}
+
+/// Desktop notification for an incoming payment, via OSC 777 — the
+/// sequence urxvt/kitty-style terminals turn into a real notification
+/// even when the window is unfocused, which is when a terminal payment
+/// alert actually matters. Title and body are sanitised to one line:
+/// the amount is ours, but a stray control character in a title would
+/// end the sequence early and print the rest as commands. Terminals
+/// that ignore 777 simply skip it; `/set sound off` mutes it with the
+/// sound.
+fn notify_paid(amount: u64) {
+    let body = format!("+{} XMR received", wallet::format_xmr_short(amount));
+    let one_line = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    let seq = format!("\x1b]777;notify;xmrtui;{}\x07", one_line(&body));
+    let mut out = io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
 }
 
 /// The fallback when no player can play the sample. Terminals differ on
@@ -1366,6 +1443,18 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         KeyCode::Char('x') if idle(app) && app.pane == Pane::Local => {
             local_stop(ctx);
+            false
+        }
+        // `s` on `/local` installs the node as a systemd user service; once
+        // it is installed the same key reports it instead of rewriting it.
+        KeyCode::Char('s') if idle(app) && app.pane == Pane::Local => {
+            let network = app.network_name().to_string();
+            let action = if local::service_installed(&network) {
+                None
+            } else {
+                Some("install".to_string())
+            };
+            run_service(ctx, network, action);
             false
         }
         KeyCode::Char('r') if idle(app) && app.pane == Pane::Receive => {
@@ -1994,6 +2083,19 @@ fn local_stop(ctx: &Ctx) {
         return;
     }
     if sh.local.is_none() {
+        // A unit is not this app's to kill: `s` reports it, and stopping it
+        // is systemd's job, because it would come back at the next login.
+        if sh.local_service.active {
+            let network = sh.local_service_for.clone().unwrap_or_default();
+            sh.say(
+                Severity::Info,
+                format!(
+                    "the node runs under systemd — systemctl --user stop {}",
+                    local::service_name(&network)
+                ),
+            );
+            return;
+        }
         sh.say(Severity::Info, "no local node is running");
         return;
     }
@@ -2037,7 +2139,110 @@ fn local_enter(ctx: &Ctx, app: &mut App) {
         toast(ctx, "already on the local node");
         return;
     }
+    // Something already answering is either a service node or a manual
+    // one; spawning a child would only fight it for the RPC port. A TCP
+    // probe, not `systemctl`: this runs on the event loop.
+    if !app.local_running && local::rpc_answers(&url) {
+        toast(ctx, "local node is already running — dialling it");
+        connect_daemon(ctx, app, url);
+        return;
+    }
     launch_local(ctx, app.network_name().to_string(), true);
+}
+
+/// `/service`: the same local child, under the user's systemd instead of this
+/// process. Nothing is installed on a bare invocation — writing a unit, and
+/// enabling and starting it, is an explicit act.
+fn run_service(ctx: &Ctx, network: String, action: Option<String>) {
+    let action = action.map(|a| a.to_ascii_lowercase());
+    match action.as_deref() {
+        None | Some("status") => {
+            // `systemctl` can block on a wedged user manager; asking it from
+            // here would freeze the TUI, since this is the event loop.
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let asked = network.clone();
+                let state = tokio::task::spawn_blocking(move || local::service_state(&asked))
+                    .await
+                    .unwrap_or_default();
+                let unit = local::service_unit_path(&network);
+                let mut sh = shared.lock().unwrap();
+                if !state.installed {
+                    sh.say(
+                        Severity::Info,
+                        format!("no cuprate service for {network} — /service install"),
+                    );
+                    return;
+                }
+                let what = match (state.enabled, state.active) {
+                    (_, true) => "running",
+                    (true, false) => "enabled, stopped",
+                    (false, false) => "installed, disabled",
+                };
+                sh.say(
+                    Severity::Info,
+                    format!("cuprate service {what} — {}", unit.display()),
+                );
+            });
+        }
+        Some("install") => {
+            // The lock is released before the toast: `toast_err` takes the
+            // same `std::sync::Mutex`, which is not reentrant, so reporting
+            // it from inside this block would hang the event loop for good.
+            let ours = {
+                let sh = ctx.shared.lock().unwrap();
+                sh.local.is_some() || sh.local_starting
+            };
+            if ours {
+                toast_err(
+                    ctx,
+                    "stop this app's local node first (x on /local) — the service needs its port",
+                );
+                return;
+            }
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let result = tokio::task::spawn_blocking({
+                    let network = network.clone();
+                    move || local::install_service(&network)
+                })
+                .await;
+                report_service(shared, result, |path| {
+                    format!("cuprate service installed and started — {}", path.display())
+                });
+            });
+        }
+        Some("remove" | "uninstall") => {
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let result = tokio::task::spawn_blocking({
+                    let network = network.clone();
+                    move || local::remove_service(&network)
+                })
+                .await;
+                report_service(shared, result, |_| {
+                    format!("cuprate service removed for {network} — the chain is kept")
+                });
+            });
+        }
+        Some(other) => toast_err(
+            ctx,
+            format!("usage: /service [install|remove|status] — not {other}"),
+        ),
+    }
+}
+
+fn report_service(
+    shared: Arc<Mutex<Shared>>,
+    result: Result<Result<std::path::PathBuf, String>, tokio::task::JoinError>,
+    ok: impl FnOnce(&std::path::PathBuf) -> String,
+) {
+    let mut sh = shared.lock().unwrap();
+    match result {
+        Ok(Ok(path)) => sh.say(Severity::Ok, ok(&path)),
+        Ok(Err(e)) => sh.say(Severity::Err, format!("service: {e}")),
+        Err(e) => sh.say(Severity::Err, format!("service: {e}")),
+    }
 }
 
 /// `r` in the Node pane: ask every listed node for its height and keep the
@@ -2446,6 +2651,59 @@ fn start_tor(ctx: &Ctx, quiet_if_up: bool) {
 /// The state is measured off the event loop: a draw only reads it, and a
 /// SOCKS probe per frame would be a connect every 100ms for a line that
 /// changes every few seconds.
+/// Keep `/local`'s service row live without ever calling `systemctl` from
+/// the event loop: a user manager that stops answering would freeze the TUI
+/// with the terminal still in raw mode, and Ctrl+C would not be read.
+fn spawn_local_service_poll(ctx: &Ctx) {
+    let shared = ctx.shared.clone();
+    let stop = ctx.stop.clone();
+    ctx.rt.spawn(async move {
+        loop {
+            let network = shared.lock().unwrap().local_service_network.clone();
+            if let Some(network) = network {
+                let asked = network.clone();
+                let state = tokio::task::spawn_blocking(move || local::service_state(&asked))
+                    .await
+                    .unwrap_or_default();
+                let start_details = {
+                    let mut sh = shared.lock().unwrap();
+                    // A pane closed while the answer was in flight needs no
+                    // update; the row will be refreshed on the next visit.
+                    if sh.local_service_network.is_some() {
+                        sh.local_service = state;
+                        sh.local_service_for = Some(network.clone());
+                    }
+                    // A unit answers the same RPC a child does, so the pane
+                    // gets the same numbers from its `get_info`. Everything
+                    // that reads them lives in `local_poll`, which needs to be
+                    // started here because a service has no launch handle.
+                    let start = sh.local_service_network.is_some()
+                        && state.active
+                        && sh.local.is_none()
+                        && !sh.local_service_detail;
+                    if start {
+                        sh.local_service_detail = true;
+                    }
+                    start
+                };
+                if start_details {
+                    tokio::spawn(local_poll(
+                        shared.clone(),
+                        local::rpc_url(&network),
+                        network,
+                        stop.clone(),
+                        LocalSource::Service,
+                    ));
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(tui::SERVICE_REFRESH) => {}
+                _ = stop.wait() => break,
+            }
+        }
+    });
+}
+
 fn spawn_tor_poll(ctx: &Ctx) {
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
@@ -2537,6 +2795,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         ),
         cmd::Parsed::Outputs => app.set_pane(Pane::Outputs),
         cmd::Parsed::Local => app.set_pane(Pane::Local),
+        cmd::Parsed::Service { action } => run_service(ctx, app.network_name().to_string(), action),
         cmd::Parsed::Check {
             txid,
             tx_key,
@@ -4080,10 +4339,10 @@ async fn scan_loop(
                     _ => format!("scanned {}", theme::num(scanned)),
                 };
                 if partial && total > 0 {
-                    notice += &format!(" ({}% of chain)", done * 100 / total);
+                    let _ = write!(notice, " ({}% of chain)", done * 100 / total);
                 }
                 if step.new_outputs > 0 {
-                    notice += &format!(" (+{} outputs)", step.new_outputs);
+                    let _ = write!(notice, " (+{} outputs)", step.new_outputs);
                 }
                 sh.say(Severity::Info, notice);
             }
@@ -4254,8 +4513,16 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                 return;
             }
         };
-        let amount = match parse_xmr(amount_s) {
+        // Fiat amounts (`$50`) convert at the quote the title shows;
+        // the same helper the form validates with, so what previewed
+        // is what is priced.
+        let quote = app.view.xmr_price.clone();
+        let amount = match tui::App::parse_send_amount(amount_s, quote.as_ref()) {
             Ok(a) if a > 0 => a,
+            Err(e) => {
+                app.note(Severity::Err, format!("bad amount: {e}"));
+                return;
+            }
             _ => {
                 app.note(Severity::Err, "bad amount");
                 return;
@@ -4343,7 +4610,7 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                 }
             }
         };
-        cands.sort();
+        cands.sort_unstable();
         if cands.is_empty() {
             shared.lock().unwrap().say(
                 Severity::Err,
@@ -5686,6 +5953,20 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
         }
         return;
     }
+    // A node is already answering — a systemd service, or one started by
+    // hand. A child could not bind the port, so dial what is there. This is
+    // a TCP probe on the event loop, not a `systemctl` call.
+    if local::rpc_answers(&url) {
+        let mut sh = shared.lock().unwrap();
+        sh.say(
+            Severity::Info,
+            "local node is already running — connecting to it",
+        );
+        drop(sh);
+        ctx.rt
+            .spawn(connect_daemon_inner(shared, url, network, stop));
+        return;
+    }
     {
         let mut sh = shared.lock().unwrap();
         sh.daemon_error.clear();
@@ -5750,6 +6031,7 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
                     url.clone(),
                     network.clone(),
                     stop.clone(),
+                    LocalSource::Child,
                 ));
                 if immediate {
                     connect_daemon_inner(shared, url, network, stop).await;
@@ -5771,21 +6053,55 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
     });
 }
 
-/// Re-read the local child's own status on its own clock, for `/local`.
+/// What keeps a `/local` detail poll alive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalSource {
+    /// This app's own child, which dies with the app.
+    Child,
+    /// A unit under systemd, which outlives it and has no handle here.
+    Service,
+}
+
+impl LocalSource {
+    /// Whether the node this poll describes is still the one running. Both
+    /// cases answer the same RPC; only the thing that owns the process
+    /// differs, and with it how the poll learns it is over.
+    fn running(self, sh: &Shared, url: &str, network: &str) -> bool {
+        match self {
+            Self::Child => sh.local.as_ref().is_some_and(|node| node.rpc_url == url),
+            Self::Service => {
+                sh.local.is_none()
+                    && sh.local_service.active
+                    && sh.local_service_for.as_deref() == Some(network)
+            }
+        }
+    }
+}
+
+/// Re-read the local node's own status on its own clock, for `/local`.
 ///
 /// `daemon.height` is the tip of whichever node the wallet has dialled, and a
 /// node that was started to catch up is deliberately not that node until it
-/// has. This loop talks to the child directly, so it keeps reporting while the
+/// has. This loop talks to the node directly, so it keeps reporting while the
 /// wallet is locked, while the wallet is on a remote, and while nobody is
 /// looking at the pane — the node does not stop for any of those. A failed
 /// read clears the number instead of leaving a height no answering node stands
-/// behind, and the loop ends only when that child is gone.
-async fn local_poll(shared: Arc<Mutex<Shared>>, url: String, network: String, stop: Arc<Stop>) {
+/// behind, and the loop ends only when that node is gone.
+///
+/// It is the same loop for a child and for a systemd unit: the only difference
+/// is what says "still running", since a service has no handle to drop.
+async fn local_poll(
+    shared: Arc<Mutex<Shared>>,
+    url: String,
+    network: String,
+    stop: Arc<Stop>,
+    source: LocalSource,
+) {
     let mut prev: Option<(u64, Instant)> = None;
     loop {
         let running = {
             let sh = shared.lock().unwrap();
-            !stop.requested() && sh.local.as_ref().is_some_and(|node| node.rpc_url == url)
+            !stop.requested() && source.running(&sh, &url, &network)
         };
         if !running {
             break;
@@ -5796,7 +6112,7 @@ async fn local_poll(shared: Arc<Mutex<Shared>>, url: String, network: String, st
         // sleep below, which the spawn requires to be a Send future.
         {
             let mut sh = shared.lock().unwrap();
-            if sh.local.as_ref().is_some_and(|node| node.rpc_url == url) {
+            if source.running(&sh, &url, &network) {
                 match read {
                     Ok(Ok(info)) => {
                         // Rate only from a measurement that moved, and only from
@@ -5839,9 +6155,13 @@ async fn local_poll(shared: Arc<Mutex<Shared>>, url: String, network: String, st
             _ = stop.wait() => break,
         }
     }
-    // Leave no status behind for a child that is no longer running, unless
+    // Leave no status behind for a node that is no longer running, unless
     // a newer one has already taken the field.
     let mut sh = shared.lock().unwrap();
+    if source == LocalSource::Service {
+        // The unit is gone: the next start may spawn a poll of its own.
+        sh.local_service_detail = false;
+    }
     if !sh.local.as_ref().is_some_and(|node| node.rpc_url != url) {
         sh.local_tip = None;
         sh.local_error = None;
@@ -6079,6 +6399,44 @@ mod node_file_tests {
         assert_eq!(
             node_rows("", "testnet", "http://t:1"),
             "testnet http://t:1\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod service_key_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// `s` refusing an install because this app's own node is running must
+    /// report and return. The notice takes the same `Shared` mutex the
+    /// refusal is decided under, and that mutex is not reentrant: holding it
+    /// across the toast parked the event loop for good, so the whole TUI
+    /// froze and Ctrl+C was never read.
+    #[test]
+    fn a_refused_install_reports_without_deadlocking() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let ctx = Ctx {
+                rt: Runtime::new().expect("tokio runtime"),
+                shared: Arc::new(Mutex::new(Shared::default())),
+                stop: Stop::new(),
+                local_on_open: AtomicBool::new(false),
+                local_off: true,
+            };
+            // The child this app started is still alive, so the key has to
+            // refuse instead of installing over its port.
+            ctx.shared.lock().unwrap().local_starting = true;
+            run_service(&ctx, "mainnet".to_string(), Some("install".to_string()));
+            let notice = ctx.shared.lock().unwrap().notice.clone();
+            let _ = tx.send(notice);
+        });
+        let notice = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the shared lock was taken twice — the event loop would hang");
+        assert!(
+            notice.contains("stop this app's local node first"),
+            "notice: {notice:?}"
         );
     }
 }

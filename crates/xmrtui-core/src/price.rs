@@ -5,7 +5,7 @@
 //! why the poll is silent on failure — a wallet that cannot reach a price
 //! API is a wallet that works.
 
-use std::time::Duration;
+use std::{fmt::Write as _, time::Duration};
 
 use crate::wallet::PICO;
 
@@ -34,7 +34,7 @@ impl Price {
         let mut s = format!("1 XMR ≈ {}{:.2}", symbol(&self.currency), self.per_xmr);
         let age = now.saturating_sub(self.at);
         if age >= STALE_AFTER {
-            s.push_str(&format!(" ({})", age_text(age)));
+            let _ = write!(s, " ({})", age_text(age));
         }
         s
     }
@@ -48,7 +48,7 @@ impl Price {
         let mut s = format!("≈ {}{}", symbol(&self.currency), money(self.per_xmr * xmr));
         let age = now.saturating_sub(self.at);
         if age >= STALE_AFTER {
-            s.push_str(&format!(" ({})", age_text(age)));
+            let _ = write!(s, " ({})", age_text(age));
         }
         s
     }
@@ -68,6 +68,102 @@ impl Price {
     pub fn xmr_value(&self, xmr: f64) -> String {
         format!("{}{}", symbol(&self.currency), money(self.per_xmr * xmr))
     }
+
+    /// Parse a typed amount that may be fiat rather than XMR.
+    ///
+    /// Plain numbers are XMR, exactly as [`crate::wallet::parse_xmr`]
+    /// reads them. A fiat amount is marked by this quote's own symbol
+    /// or its currency code, in either position — `$50`, `€ 50`,
+    /// `CA$50`, `50 USD`, `50usd` — and converts at this rate. A bare
+    /// `$` with no rate behind it, a foreign symbol, or anything that
+    /// is neither, is refused rather than guessed: silently treating
+    /// `$50` as 50 XMR would be a very expensive typo.
+    ///
+    /// Returns the amount in piconero.
+    ///
+    /// # Errors
+    /// The text is neither a valid XMR amount nor a fiat amount in
+    /// this quote's currency, or it converts to zero.
+    pub fn parse_amount(&self, text: &str) -> Result<u64, String> {
+        let text = text.trim();
+        // A fiat marker is this currency's symbol, or its code. The
+        // code is matched case-insensitively and may hug the number.
+        let sym = symbol(&self.currency);
+        let body = if let Some(rest) = strip_prefix_ci(text, sym) {
+            rest.trim()
+        } else if let Some(rest) = strip_suffix_ci(text, &self.currency) {
+            rest.trim()
+        } else if let Some(rest) = strip_prefix_ci(text, &self.currency) {
+            rest.trim()
+        } else {
+            // No marker in this currency: plain XMR, if it parses.
+            return crate::wallet::parse_xmr(text);
+        };
+        // A marker that belongs to a *different* currency than the
+        // quote (`$50` while quoting EUR) lands here: `body` still
+        // carries the foreign sign, and the number parse refuses it.
+        let fiat: f64 = body
+            .trim_matches(',')
+            .replace(',', "")
+            .parse()
+            .map_err(|_| format!("not an amount in {}", self.currency.to_uppercase()))?;
+        if !fiat.is_finite() || fiat <= 0.0 {
+            return Err("amount must be positive".to_string());
+        }
+        let pico = (fiat / self.per_xmr * PICO as f64).round();
+        if !(1.0..=(u64::MAX as f64)).contains(&pico) {
+            return Err("amount converts to nothing (or overflows)".to_string());
+        }
+        Ok(pico as u64)
+    }
+
+    /// Whether `text` is written as fiat rather than XMR — it carries
+    /// a currency symbol or code at either end. Used to tell the user
+    /// *why* an amount needs a quote when none is loaded, instead of
+    /// leaving `50 USD` as an unexplained `not a number`.
+    pub fn looks_fiat(text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        // A leading sign of money: `$`, `€`, `£`, `¥`, `₹`, `₩`, `₱`,
+        // `฿`, `₫`, `₦`, `₽`, `₺`, or a letter-led code prefix.
+        let first = text.chars().next().unwrap();
+        if !first.is_ascii_digit() && first != '.' {
+            return true;
+        }
+        // Trailing code: `50 usd`, `50usd`, `50 CHF`.
+        let tail: String = text
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        !tail.is_empty() && currency(&tail).is_some()
+    }
+}
+
+/// Strip a prefix, case-insensitively for letters (`usd50`), exactly
+/// otherwise (`$50` has no case to fold). Symbols are not ASCII, so
+/// the fold is byte-wise on the lowered prefix length.
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() || text.len() < prefix.len() {
+        return None;
+    }
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix) || head == prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+fn strip_suffix_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    if suffix.is_empty() || text.len() < suffix.len() {
+        return None;
+    }
+    text.get(text.len() - suffix.len()..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix) || tail == suffix)
+        .then(|| &text[..text.len() - suffix.len()])
 }
 
 /// Two decimals, grouped by thousands. `{:.2}` alone turns a five-figure
@@ -330,6 +426,45 @@ mod tests {
             .value(1_500_000_000_000),
             "CA$150.00"
         );
+        assert_eq!(money(0.0), "0.00");
+    }
+
+    /// A typed fiat amount converts at the quote; a plain number is
+    /// XMR untouched; anything ambiguous is refused rather than
+    /// guessed — `$50` read as 50 XMR is the expensive typo this
+    /// exists to prevent.
+    #[test]
+    fn a_fiat_amount_converts_at_the_quote() {
+        let p = Price {
+            currency: "usd".to_string(),
+            per_xmr: 100.0,
+            at: 1_000,
+        };
+        assert_eq!(p.parse_amount("0.5").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("$50").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("$ 50").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("50 USD").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("50usd").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("$1,250.50").unwrap(), 12_505_000_000_000);
+        // A foreign symbol against a USD quote is not a USD amount.
+        assert!(p.parse_amount("€50").is_err());
+        assert!(p.parse_amount("$0").is_err());
+        assert!(Price::looks_fiat("$50"));
+        assert!(Price::looks_fiat("50 EUR"));
+        assert!(!Price::looks_fiat("0.5"));
+        assert!(!Price::looks_fiat(""));
+        // The code-keyed prefix keeps its own space when printed.
+        let chf = Price {
+            currency: "chf".to_string(),
+            per_xmr: 110.0,
+            at: 0,
+        };
+        assert!(chf.parse_amount("CHF 110").is_ok());
+        assert!(chf.parse_amount("110 chf").is_ok());
+    }
+
+    #[test]
+    fn legacy_money_cases_still_hold() {
         assert_eq!(money(0.0), "0.00");
         // Grouping runs after rounding, so a carry across the boundary
         // still gets its comma.

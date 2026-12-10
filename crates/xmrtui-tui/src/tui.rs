@@ -10,7 +10,9 @@
 //!   * values are clipped to their column instead of spilling over it
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
+    fmt::Write as _,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -76,6 +78,9 @@ const PAGE: i32 = 8;
 /// Five minutes is long enough to read a transaction and short enough
 /// that walking away from the terminal is not an unlocked wallet.
 pub const LOCK_AFTER: Duration = Duration::from_secs(300);
+/// How often the open `/local` pane asks systemd about the unit. Each ask
+/// is two `systemctl` processes; a redraw is not the right clock for it.
+pub const SERVICE_REFRESH: Duration = Duration::from_secs(3);
 
 /// Whether a wallet that last saw input at `last` should lock at `now`.
 /// A zero limit is off, which is why this is not a bare comparison:
@@ -374,19 +379,76 @@ impl HistoryRow {
 /// for it. Matching is a lowercase substring on purpose — a person typing
 /// `rent` should not have to think about globs.
 pub fn history_matches(row: &HistoryRow, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
+    let q = query.trim();
     if q.is_empty() {
         return true;
     }
-    row.tx_hash.to_lowercase().contains(&q)
-        || row.label.to_lowercase().contains(&q)
-        || row.sub_label().to_lowercase().contains(&q)
-        || row.height.to_string().contains(&q)
-        || format_xmr_short(row.amount).contains(&q)
+    // Allocation-free in the common case. The old version lowercased the
+    // query and every field: five fresh `String`s per row, re-done on
+    // every keystroke re-filter. ASCII (hashes, heights, amounts, most
+    // labels) compares byte-wise ignoring case; non-ASCII falls back to
+    // the exact old `to_lowercase().contains(..)` semantics. Height and
+    // amount are formatted into stack buffers, not `String`s.
+    let mut hbuf = [0u8; 20];
+    let mut abuf = [0u8; 40];
+    history_contains_ci(&row.tx_hash, q)
+        || history_contains_ci(&row.label, q)
+        || history_contains_ci(&row.sub_label(), q)
+        || history_contains_ci(history_u64_dec(row.height, &mut hbuf), q)
+        || history_contains_ci(history_xmr_short(row.amount, &mut abuf), q)
         || row
             .note
             .as_deref()
-            .is_some_and(|n| n.to_lowercase().contains(&q))
+            .is_some_and(|n| history_contains_ci(n, q))
+}
+
+fn history_contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn history_u64_dec(mut v: u64, buf: &mut [u8; 20]) -> &str {
+    let mut end = buf.len();
+    loop {
+        end -= 1;
+        buf[end] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[end..]).expect("digits are ascii")
+}
+
+fn history_xmr_short(pico: u64, buf: &mut [u8; 40]) -> &str {
+    // `wallet::format_xmr_short` semantics, stack-allocated.
+    let whole = pico / 1_000_000_000_000;
+    let mut frac = pico % 1_000_000_000_000;
+    let mut digits = [b'0'; 12];
+    for slot in digits.iter_mut().rev() {
+        *slot = b'0' + (frac % 10) as u8;
+        frac /= 10;
+    }
+    let mut frac_end = 12;
+    while frac_end > 0 && digits[frac_end - 1] == b'0' {
+        frac_end -= 1;
+    }
+    let mut wbuf = [0u8; 20];
+    let whole_s = history_u64_dec(whole, &mut wbuf);
+    let n = whole_s.len();
+    buf[..n].copy_from_slice(whole_s.as_bytes());
+    if frac_end == 0 {
+        return std::str::from_utf8(&buf[..n]).expect("digits are ascii");
+    }
+    buf[n] = b'.';
+    buf[n + 1..n + 1 + frac_end].copy_from_slice(&digits[..frac_end]);
+    std::str::from_utf8(&buf[..n + 1 + frac_end]).expect("digits are ascii")
 }
 
 /// Block explorer for a transaction on `network_idx`'s chain.
@@ -746,7 +808,7 @@ impl TorState {
 }
 
 /// One row's answer from the Node pane's `r` re-test.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NodeHealth {
     pub url: String,
     /// Time to the node's height. Zero when `error` explains why there is
@@ -1223,6 +1285,13 @@ pub struct App {
     /// belongs to whichever node the wallet is dialled to — which, while a
     /// started node catches up, is deliberately still the remote.
     pub local_running: bool,
+    /// The node running now is this app's own child, not a unit under
+    /// systemd. It decides which log the pane points at: a child's stdout is
+    /// redirected to a file, a service's output goes to the journal.
+    pub local_child: bool,
+    /// The unit systemd reports running for the open network. A service also
+    /// answers `get_info`, so the pane shows the same numbers for it.
+    pub local_service_active: bool,
     pub local_tip: Option<u64>,
     /// Why the child's RPC last gave no height, and how long it has been up.
     /// A running node that has not answered is not "starting" for ever: the
@@ -1238,6 +1307,10 @@ pub struct App {
     /// The tail of the child's log, newest last: the only place its steps
     /// (peers, block download, cache init, a failed launch) are visible.
     pub local_log: Vec<String>,
+    /// What systemd says about the local node's user unit. Filled by a
+    /// background poll (never by a draw: a `systemctl` call is a process
+    /// spawn, and a wedged user manager must not touch the event loop).
+    pub local_service: local::ServiceState,
     /// `/local` → `o`: every setting in the node's config file, editable in
     /// place. `None` while the card is closed.
     pub node_opts: Option<NodeOpts>,
@@ -1265,6 +1338,11 @@ pub struct App {
     /// A sound is due. Played by the event loop, not by a draw: a render
     /// function that played it would play it once per frame.
     pub chime: bool,
+    /// A desktop notification is due (OSC 777), with the amount it
+    /// names. Sent by the event loop alongside the sound, and only
+    /// when sound is on: `/set sound off` means no interruptions at
+    /// all, not just a quieter one.
+    pub notify_paid: Option<u64>,
     /// The activity row the payment alert is about, held by transaction
     /// hash so it still points at the right row after a re-sort.
     pub paid_row: Option<String>,
@@ -1364,12 +1442,15 @@ impl App {
             tor: tor::mode(),
             tor_state: TorState::default(),
             local_running: false,
+            local_child: false,
+            local_service_active: false,
             local_tip: None,
             local_error: None,
             local_up: None,
             local_info: None,
             local_rate: 0.0,
             local_log: Vec::new(),
+            local_service: local::ServiceState::default(),
             node_opts: None,
             logo: None,
             logo_sm: None,
@@ -1379,6 +1460,7 @@ impl App {
             sound: true,
             local_auto: None,
             chime: false,
+            notify_paid: None,
             paid_row: None,
             view: WalletView::default(),
             swap_paid_for: None,
@@ -1438,9 +1520,9 @@ impl App {
             "stalled".to_string()
         };
         if let Some(eta) = v.eta {
-            s.push_str(&format!("  ·  eta {}", eta_text(eta)));
+            let _ = write!(s, "  ·  eta {}", eta_text(eta));
         }
-        s.push_str(&format!("  ·  scanned {}", theme::num(v.scanned)));
+        let _ = write!(s, "  ·  scanned {}", theme::num(v.scanned));
         Some(s)
     }
 
@@ -1505,6 +1587,24 @@ impl App {
 
     // -- messages --------------------------------------------------------
 
+    /// Parse a send-form amount, which may be fiat (`$50`, `50 USD`)
+    /// when a quote is loaded. Plain numbers are XMR exactly as before;
+    /// a fiat-looking amount with no quote is refused here so the form
+    /// can say why, instead of `not a number`.
+    pub fn parse_send_amount(
+        text: &str,
+        quote: Option<&price::Price>,
+    ) -> Result<u64, String> {
+        match quote {
+            Some(p) => p.parse_amount(text),
+            None if price::Price::looks_fiat(text) => Err(
+                "fiat amount with no quote loaded — /fiat usd first, or type XMR"
+                    .to_string(),
+            ),
+            None => wallet::parse_xmr(text),
+        }
+    }
+
     /// Immediate status, always shown (command feedback, startup gfx).
     /// An incoming payment reached the screen. The footer states the
     /// amount, the hero flashes it, and the bell rings once unless it is
@@ -1519,6 +1619,9 @@ impl App {
             &format!("+{} XMR received", format_xmr_short(amount)),
         );
         self.chime |= self.sound;
+        if self.sound {
+            self.notify_paid = Some(amount);
+        }
     }
 
     /// Point the alert at the row it is about: the newest receive as the
@@ -2093,8 +2196,22 @@ impl App {
             return;
         }
         // A clipboard can hold megabytes; a field only ever needs a line.
-        let capped: String = text.chars().take(PASTE_MAX).collect();
-        let flat = capped.split_whitespace().collect::<Vec<_>>().join(" ");
+        // One allocation: capped + whitespace-collapsed in a single pass
+        // (the old code built a capped `String`, then a `Vec<&str>`, then
+        // the joined result).
+        let capped_len = text
+            .char_indices()
+            .nth(PASTE_MAX)
+            .map(|(i, _)| i)
+            .unwrap_or(text.len());
+        let capped = &text[..capped_len];
+        let mut flat = String::with_capacity(capped.len());
+        for (i, word) in capped.split_whitespace().enumerate() {
+            if i > 0 {
+                flat.push(' ');
+            }
+            flat.push_str(word);
+        }
         if flat.is_empty() {
             return;
         }
@@ -2370,11 +2487,11 @@ impl App {
     /// One address, as the screen may show it. The send form keeps its
     /// buffer: a mask over a field being edited would hide the address
     /// the person is about to pay.
-    fn addr(&self, addr: &str) -> String {
+    fn addr<'a>(&self, addr: &'a str) -> Cow<'a, str> {
         if self.stealth {
-            HIDDEN.to_string()
+            Cow::Borrowed(HIDDEN)
         } else {
-            addr.to_string()
+            Cow::Borrowed(addr)
         }
     }
 
@@ -3213,7 +3330,16 @@ impl App {
     /// the old pair is dropped: it priced a different swap.
     pub fn take_asset_picker(&mut self) -> Option<(SwapSide, swap::Asset)> {
         let picker = self.asset_picker.as_ref()?;
-        let (side, asset) = (picker.side, self.asset_rows().get(picker.sel).cloned()?);
+        let (side, asset) = (
+            picker.side,
+            // Only the taken row is cloned; the old code cloned the
+            // whole filtered list to reach one element.
+            self.swap_assets
+                .iter()
+                .filter(|a| a.matches(&picker.query))
+                .nth(picker.sel)
+                .cloned()?,
+        );
         self.asset_picker = None;
         match side {
             SwapSide::Sell => {
@@ -3710,7 +3836,12 @@ impl App {
             }
             Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
             Pane::Node => "↑↓ pick  enter  n net  r re-test  tab custom  esc back",
-            Pane::Local => "enter start/connect  ·  x stop  ·  o settings  ·  esc back",
+            Pane::Local if self.local_service_active => {
+                "enter connect  ·  s service  ·  o settings  ·  esc back"
+            }
+            Pane::Local => {
+                "enter start/connect  ·  x stop  ·  s service  ·  o settings  ·  esc back"
+            }
             Pane::Outputs => "↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
@@ -4278,7 +4409,7 @@ impl App {
                 if !compact {
                     match &h.fiat {
                         Some(v) if fiat => {
-                            cells.push(Cell::from(Span::styled(v.clone(), mark_style)))
+                            cells.push(Cell::from(Span::styled(v.as_str(), mark_style)))
                         }
                         _ => cells.push(Cell::from(theme::clip(&h.tx_hash, 18))),
                     }
@@ -4807,7 +4938,8 @@ impl App {
         // payer compares against and the code encodes. Chunked rather
         // than wrapped, like the receive pane, so the pieces line up.
         form.heading(&self.receive_label());
-        let addr = self.addr(&self.shown_address());
+        let shown = self.shown_address();
+        let addr = self.addr(&shown);
         if addr.is_empty() {
             form.dim("no address yet");
         } else {
@@ -5402,7 +5534,9 @@ impl App {
                 );
                 form.set_focus(if i == self.s_row { self.focus } else { None });
                 let amt = row.amount.trim();
-                let paid = wallet::parse_xmr(amt).ok().filter(|p| *p > 0);
+                let paid = Self::parse_send_amount(amt, v.xmr_price.as_ref())
+                    .ok()
+                    .filter(|p| *p > 0);
                 if let Some(p) = paid {
                     total = total.saturating_add(p);
                 }
@@ -5417,7 +5551,7 @@ impl App {
                         theme::err(),
                     )),
                     (_, Some(p)) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
-                    (_, None) if wallet::parse_xmr(amt).is_ok() => {
+                    (_, None) if Self::parse_send_amount(amt, v.xmr_price.as_ref()).is_ok() => {
                         Some((format!("{} zero", theme::CROSS), theme::err()))
                     }
                     (_, None) => Some((format!("{} not a number", theme::CROSS), theme::err())),
@@ -5469,7 +5603,7 @@ impl App {
         let amt_end = if amt.is_empty() {
             None
         } else {
-            match wallet::parse_xmr(amt) {
+            match Self::parse_send_amount(amt, v.xmr_price.as_ref()) {
                 Ok(0) => Some((format!("{} zero", theme::CROSS), theme::err())),
                 Ok(p) if p > v.unlocked => Some((
                     format!(
@@ -5521,6 +5655,18 @@ impl App {
                     &format!("{} XMR", format_xmr_short(c.total)),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
+                // When the row was typed as fiat, the review says both
+                // numbers: the XMR that will move, and the fiat it was
+                // converted from at the quote on the title.
+                if let Some(p) = &v.xmr_price {
+                    if c.recipients.len() == 1
+                        && c.request
+                            .first()
+                            .is_some_and(|(_, a)| price::Price::looks_fiat(a))
+                    {
+                        form.kv("fiat", &p.value(c.total), theme::muted());
+                    }
+                }
             } else {
                 form.heading(if c.sweep {
                     "Sweep — this empties the wallet · [enter] broadcasts"
@@ -5607,7 +5753,9 @@ impl App {
                 let mut total: u64 = 0;
                 let mut ok = !self.s_rows.is_empty();
                 for row in &self.s_rows[..self.send_rows_filled()] {
-                    let paid = wallet::parse_xmr(row.amount.trim()).ok().unwrap_or(0);
+                    let paid = Self::parse_send_amount(row.amount.trim(), v.xmr_price.as_ref())
+                        .ok()
+                        .unwrap_or(0);
                     ok &= wallet::addr_valid(net, row.addr.trim()) && paid > 0;
                     total = total.saturating_add(paid);
                 }
@@ -5618,7 +5766,8 @@ impl App {
                 } else {
                     !addr.is_empty()
                         && wallet::addr_valid(net, addr)
-                        && wallet::parse_xmr(amt).is_ok_and(|p| p > 0 && p <= v.unlocked)
+                        && Self::parse_send_amount(amt, v.xmr_price.as_ref())
+                            .is_ok_and(|p| p > 0 && p <= v.unlocked)
                 }
             } && !v.partial;
             if v.partial {
@@ -5838,7 +5987,6 @@ impl App {
         // The QR is off under stealth: it is the address, just harder to
         // read, and a camera pointed at the screen defeats the mask.
         let addr = self.addr(addr);
-        let addr = addr.as_str();
         if addr.is_empty() {
             form.blank();
             form.dim("no address yet");
@@ -5969,8 +6117,11 @@ impl App {
         let x = area.x + area.width.saturating_sub(w) / 2;
         let y = area.y + area.height.saturating_sub(rows.len() as u16) / 2;
         for (i, l) in rows.iter().enumerate() {
+            // Borrowed: `Span::styled` takes `Into<Cow<str>>`, so the
+            // per-line `String` clone the old code paid every frame is
+            // gone.
             f.render_widget(
-                Paragraph::new(Line::styled(l.clone(), ink)),
+                Paragraph::new(Line::styled(l.as_str(), ink)),
                 Rect::new(x, y + i as u16, w, 1),
             );
         }
@@ -6167,7 +6318,7 @@ impl App {
                         r.provider
                     );
                     if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(r.amount_to)) {
-                        text.push_str(&format!("  {fiat}"));
+                        let _ = write!(text, "  {fiat}");
                     }
                     best.raw(&text, theme::ok().add_modifier(Modifier::BOLD));
                 }
@@ -6217,7 +6368,7 @@ impl App {
                             };
                             let mut got = format!("{:.4} {}", q.amount_to, s.to.to_uppercase());
                             if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(q.amount_to)) {
-                                got.push_str(&format!("  {fiat}"));
+                                let _ = write!(got, "  {fiat}");
                             }
                             Row::new(vec![
                                 Cell::from(theme::clip(&q.provider, 15)),
@@ -6884,6 +7035,25 @@ impl App {
             .unwrap_or(self.daemon.height);
         form.kv("rpc", &url, theme::text());
         form.kv("network", self.network_name(), theme::accent_bold());
+        // The polled state, not a stat: whether the unit is installed, and
+        // whether systemd has it running right now.
+        let service = self.local_service;
+        form.kv(
+            "service",
+            match (service.installed, service.active, service.enabled) {
+                (false, _, _) => "not installed — s installs it",
+                (true, true, _) => "running — s reports it",
+                (true, false, true) => "enabled, stopped — s reports it",
+                (true, false, false) => "installed, disabled — s reports it",
+            },
+            if service.active {
+                theme::ok()
+            } else if service.installed {
+                theme::accent_soft()
+            } else {
+                theme::muted()
+            },
+        );
         if self.local_running {
             let (state, st) = match (info, self.local_tip) {
                 (Some(i), _) if i.busy || i.height < target => ("syncing", theme::accent_soft()),
@@ -7002,13 +7172,14 @@ impl App {
             &local::data_dir().display().to_string(),
             theme::muted(),
         );
-        form.kv(
-            "log",
-            &local::log_path(&self.network_name().to_lowercase())
-                .display()
-                .to_string(),
-            theme::muted(),
-        );
+        // A node under systemd writes its tracing next to the chain data and
+        // leaves the redirected stdout log to whoever ran it as a child.
+        let log_path = if self.local_service_active && !self.local_child {
+            local::node_log_dir(&self.network_name().to_lowercase())
+        } else {
+            local::log_path(&self.network_name().to_lowercase())
+        };
+        form.kv("log", &log_path.display().to_string(), theme::muted());
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor
@@ -7204,7 +7375,7 @@ impl App {
     /// The swap form's asset list. Every row names the chain as well as
     /// the ticker, because that is the choice a swap actually makes.
     fn draw_asset_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.asset_picker.clone() else {
+        let Some(picker) = self.asset_picker.as_ref() else {
             return;
         };
         let rows = self.asset_rows();
@@ -7372,7 +7543,7 @@ impl App {
     }
 
     fn draw_fiat_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.fiat_picker.clone() else {
+        let Some(picker) = self.fiat_picker.as_ref() else {
             return;
         };
         let rows = self.fiat_rows();

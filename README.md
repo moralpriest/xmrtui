@@ -69,7 +69,7 @@ crates/xmrtui-core   keys, encrypted store, scanning, sends, daemon
                      transport, curated nodes, CypherGoat swaps, headless
                      Session. No UI dependencies at all.
 crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
-crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, four tools
+crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, eight tools
 vendor/monero-simple-request-rpc   the 0.1.0 daemon transport, patched
                      for Cuprate's JSON-RPC quirks (`[patch.crates-io]`)
 relay/               xmrtui-relay — standalone swap relay, built and
@@ -113,6 +113,22 @@ starts or dials it. The peer count reads `peers unknown`: cuprated's `get_info`
 fills the connection counters with placeholders for now, so the pane says it
 did not measure them instead of showing a zero; its `status` command and the
 log below still report the connections it actually has.
+
+`/service install` moves that node out of the TUI and into a systemd user
+unit: the same binary in its child mode, the same config, data directory and
+RPC port, enabled and started for the user and still running after the TUI
+exits (and at login). `s` on `/local` installs it (and reports it once it is
+installed), the pane's `service` row shows the live state systemd reports,
+and a bare `/service` says whether it is installed, enabled and running. A
+running unit gets the same rows a child does — state, height, rate, size, tx
+pool, version and the steps from cuprated's own tracing files, since the
+unit's stdout is in the journal — but `x` only stops a child; a unit is
+stopped with `systemctl --user stop`.
+`/service remove` stops, disables and deletes the unit while keeping the
+chain. The two modes are alternatives: installing
+refuses while a node already answers on that RPC port, so stop the child
+with `x` on `/local` first. Starting or connecting the local node then dials
+the service instead of spawning a second process.
 
 The node is a process, not a setting of the wallet: locking the wallet,
 reopening it, or pointing the wallet at a remote node leaves it syncing. It
@@ -201,6 +217,8 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
+| `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (unset = unlimited, `0` = refuse all) |
+| `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends (unset = unlimited) |
 | `CYPHERGOAT_API_KEY` | CypherGoat swap key; a `.env` in the launch directory wins |
 | `XMRTUI_RELAY` | swap relay base URL instead of a key; `direct` turns one off |
 
@@ -231,13 +249,20 @@ Example client entry:
 | Tool | Effect |
 | --- | --- |
 | `get_balance` | read-only. Syncs toward the tip first, bounded. |
+| `get_address` | read-only, no sync. The main address, straight from the keys. |
+| `list_addresses` | read-only. Main plus every handed-out or chain-used subaddress, with label and unspent balance. Syncs first, bounded. |
+| `new_subaddress` | **hands out a fresh receive address** and saves the wallet. Syncs first so a chain-used index is not reissued. |
+| `list_transactions` | read-only. Newest first (pending sends first), with notes and fees. `limit` (default 50, cap 500) and `kind` (`in`/`out`) narrow it. Syncs first, bounded. |
 | `quote_swap` | read-only. Best rate plus the provider list with each provider's identity-verification level. |
 | `create_swap` | **creates an order** and returns the deposit address. Nothing moves until funds are sent there. |
-| `send` | **moves real XMR.** Syncs first so the 10-block lock uses the current tip. Irreversible. |
+| `send` | **moves real XMR.** Checked against the caps, then syncs so the 10-block lock uses the current tip. Irreversible. |
 
-`create_swap` and `send` have no confirmation step. An agent holding
-this server can spend. Point it at a wallet sized for that, and start on
-stagenet.
+`create_swap` and `send` have no confirmation step. The owner-set
+spend caps (`XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`) bound what `send`
+can move: reported under `caps` in `get_balance`, enforced before
+any sync, and a refusal names the cap. Only sends that broadcast
+count toward the daily total — retries and refusals don't. Unset is
+unlimited, so size the wallet for that, and start on stagenet.
 
 Balances are bounded by a batch cap (`SCAN_BATCH` × `SCAN_BATCHES` in
 `crates/xmrtui-mcp/src/main.rs`), so a first sync of the whole chain can
