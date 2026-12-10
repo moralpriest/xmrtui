@@ -446,6 +446,74 @@ fn local_node_row_shows_its_sync_progress() {
     assert!(!out.contains("0p"), "no made-up zero:\n{out}");
 }
 
+/// `/miner`: stopped shows the door and the caveat; a live run shows the
+/// template it is working and the rate it is measuring, not a guess.
+#[test]
+fn miner_pane_shows_state_template_and_rate() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Miner);
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("miner"), "title:\n{out}");
+    assert!(out.contains("stopped"), "no run yet:\n{out}");
+    assert!(
+        out.contains("enter starts the search"),
+        "the door is named:\n{out}"
+    );
+    assert!(
+        out.contains("public node may refuse"),
+        "the caveat is named:\n{out}"
+    );
+
+    app.miner_running = true;
+    app.miner_threads = 4;
+    app.miner_height = Some(3_195_018);
+    app.miner_difficulty = 283_305_047_039;
+    app.miner_reward = 600_000_000_000;
+    app.miner_hashrate = 12_345.0;
+    app.miner_hashes = 9_876_543;
+    app.miner_total_hashes = 19_876_543;
+    app.miner_phase = "searching".to_string();
+    app.miner_workers_alive = 3;
+    app.miner_seed_height = 3_194_880;
+    app.miner_seed_hash = [0xAB; 32];
+    app.miner_prev_hash = [0xCD; 32];
+    app.miner_reserved_offset = 131;
+    app.miner_templates = 7;
+    app.miner_rejected = 1;
+    app.miner_last_block = Some("deadbeef".repeat(8));
+    app.miner_elapsed = std::time::Duration::from_secs(3661);
+    app.miner_template_elapsed = std::time::Duration::from_secs(125);
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("mining"), "live state:\n{out}");
+    assert!(out.contains("3,195,018"), "height:\n{out}");
+    assert!(out.contains("283,305,047,039"), "difficulty:\n{out}");
+    assert!(out.contains("0.6 XMR"), "reward:\n{out}");
+    assert!(out.contains("12,345 H/s"), "hashrate:\n{out}");
+    assert!(out.contains("9,876,543"), "hashes tried:\n{out}");
+    assert!(out.contains("searching"), "phase:\n{out}");
+    assert!(out.contains("3 of 4"), "workers alive:\n{out}");
+    assert!(out.contains("3,086 H/s"), "per-thread rate:\n{out}");
+    assert!(out.contains("expected"), "expected wait:\n{out}");
+    assert!(out.contains("19,876,543"), "run-total hashes:\n{out}");
+    assert!(out.contains("1h 1m"), "run elapsed:\n{out}");
+    assert!(out.contains("2m 5s"), "template elapsed:\n{out}");
+    assert!(out.contains("3,194,880"), "seed height:\n{out}");
+    assert!(out.contains("abababababababab"), "seed hash:\n{out}");
+    assert!(out.contains("cdcdcdcdcdcdcdcd"), "prev hash:\n{out}");
+    assert!(out.contains("reserved"), "reserved offset label:\n{out}");
+    assert!(out.contains("rejected"), "rejected label:\n{out}");
+    assert!(out.contains("deadbeefdeadbeef"), "last block:\n{out}");
+
+    app.miner_found = 2;
+    app.miner_error = Some("connection refused".to_string());
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("2 blocks"), "found count:\n{out}");
+    assert!(
+        out.contains("connection refused"),
+        "the error is shown:\n{out}"
+    );
+}
+
 /// `/local`: the one row's worth of status, with room for the numbers and
 /// the paths that explain a start which has not answered yet.
 #[test]
@@ -1229,6 +1297,66 @@ fn the_swap_prices_its_xmr_leg() {
     app.swap.to = "usdt".to_string();
     let out = draw(&app, 120, 40);
     assert!(!out.contains("≈ $"), "no guessed cross-rate:\n{out}");
+}
+
+/// A fiat amount in the sell field converts at the on-screen quote
+/// when the coin being sold is XMR, previews as the XMR it becomes,
+/// and is refused — with the reason named — when selling anything
+/// else, or with no quote loaded.
+#[test]
+fn the_swap_takes_a_fiat_amount_when_selling_xmr() {
+    let quote = usd_price(100.0);
+    assert!(
+        (crate::tui::App::parse_swap_amount("$50", true, Some(&quote)).unwrap() - 0.5).abs()
+            < 1e-12
+    );
+    assert!(
+        (crate::tui::App::parse_swap_amount("50 USD", true, Some(&quote)).unwrap() - 0.5).abs()
+            < 1e-12
+    );
+    assert!(
+        (crate::tui::App::parse_swap_amount("0.01", false, Some(&quote)).unwrap() - 0.01).abs()
+            < 1e-12
+    );
+    let refused = crate::tui::App::parse_swap_amount("$50", false, Some(&quote)).unwrap_err();
+    assert!(
+        refused.contains("flip the pair"),
+        "non-XMR sell names the fix: {refused}"
+    );
+    let no_quote = crate::tui::App::parse_swap_amount("$50", true, None).unwrap_err();
+    assert!(
+        no_quote.contains("no quote loaded"),
+        "no quote names the fix: {no_quote}"
+    );
+    assert!(
+        crate::tui::App::parse_swap_amount("€50", true, Some(&quote)).is_err(),
+        "a foreign symbol is refused, never guessed"
+    );
+    assert_eq!(
+        crate::tui::App::parse_swap_amount("", true, Some(&quote)).unwrap(),
+        0.0
+    );
+
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.view.xmr_price = Some(usd_price(100.0));
+    app.swap.from = "xmr".to_string();
+    app.swap.to = "btc".to_string();
+    app.swap.amount = "$50".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(
+        out.contains("= 0.5 XMR"),
+        "$50 previews as 0.5 XMR sold:\n{out}"
+    );
+
+    // Selling BTC for XMR, the same text is refused on the form itself.
+    app.swap.from = "btc".to_string();
+    app.swap.to = "xmr".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(
+        out.contains("flip the pair"),
+        "the refusal is on the form:\n{out}"
+    );
 }
 
 /// An amount under the pair's minimum draws the number that would
@@ -2933,7 +3061,10 @@ fn a_muted_sound_leaves_the_flash_alone() {
     app.on_paid(1, Instant::now());
     assert!(!app.chime, "/set sound off means no sound");
     assert!(app.paid_flash().is_some(), "the flash is not the sound");
-    assert!(app.notify_paid.is_none(), "muted means no notification either");
+    assert!(
+        app.notify_paid.is_none(),
+        "muted means no notification either"
+    );
 }
 
 /// A payment queues exactly one desktop notification, carrying the
@@ -2957,8 +3088,11 @@ fn a_fiat_amount_previews_its_conversion() {
     app.focus = Some(Focus::SAmount);
     app.s_amount = "$50".to_string();
     let out = draw(&app, 110, 30);
-    assert!(out.contains("= 0.5 XMR"), "$50 at $100 previews:
-{out}");
+    assert!(
+        out.contains("= 0.5 XMR"),
+        "$50 at $100 previews:
+{out}"
+    );
 
     app.view.xmr_price = None;
     let out = draw(&app, 110, 30);

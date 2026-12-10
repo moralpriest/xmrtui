@@ -661,6 +661,9 @@ pub enum Pane {
     /// The Cuprate child this binary can run: state, height and where its
     /// chain and log live, on one screen instead of a table row.
     Local,
+    /// Solo mining: the template being searched, the hashrate, and the
+    /// blocks this run has found, on one screen.
+    Miner,
     Outputs,
     Debug,
 }
@@ -1311,6 +1314,30 @@ pub struct App {
     /// background poll (never by a draw: a `systemctl` call is a process
     /// spawn, and a wedged user manager must not touch the event loop).
     pub local_service: local::ServiceState,
+    /// Solo mining, as the pane shows it: whether a run is live, the
+    /// template it is working, the measured hashrate, and why not when
+    /// it cannot start. Filled by the miner loop, never by a draw.
+    pub miner_running: bool,
+    pub miner_threads: usize,
+    pub miner_height: Option<u64>,
+    pub miner_difficulty: u128,
+    pub miner_reward: u64,
+    pub miner_hashrate: f64,
+    pub miner_hashes: u64,
+    pub miner_total_hashes: u64,
+    pub miner_found: u64,
+    pub miner_rejected: u64,
+    pub miner_templates: u64,
+    pub miner_phase: String,
+    pub miner_last_block: Option<String>,
+    pub miner_seed_height: u64,
+    pub miner_seed_hash: [u8; 32],
+    pub miner_reserved_offset: u64,
+    pub miner_prev_hash: [u8; 32],
+    pub miner_elapsed: Duration,
+    pub miner_template_elapsed: Duration,
+    pub miner_workers_alive: usize,
+    pub miner_error: Option<String>,
     /// `/local` → `o`: every setting in the node's config file, editable in
     /// place. `None` while the card is closed.
     pub node_opts: Option<NodeOpts>,
@@ -1451,6 +1478,27 @@ impl App {
             local_rate: 0.0,
             local_log: Vec::new(),
             local_service: local::ServiceState::default(),
+            miner_running: false,
+            miner_threads: 0,
+            miner_height: None,
+            miner_difficulty: 0,
+            miner_reward: 0,
+            miner_hashrate: 0.0,
+            miner_hashes: 0,
+            miner_total_hashes: 0,
+            miner_found: 0,
+            miner_rejected: 0,
+            miner_templates: 0,
+            miner_phase: String::new(),
+            miner_last_block: None,
+            miner_seed_height: 0,
+            miner_seed_hash: [0; 32],
+            miner_reserved_offset: 0,
+            miner_prev_hash: [0; 32],
+            miner_elapsed: Duration::ZERO,
+            miner_template_elapsed: Duration::ZERO,
+            miner_workers_alive: 0,
+            miner_error: None,
             node_opts: None,
             logo: None,
             logo_sm: None,
@@ -1591,17 +1639,55 @@ impl App {
     /// when a quote is loaded. Plain numbers are XMR exactly as before;
     /// a fiat-looking amount with no quote is refused here so the form
     /// can say why, instead of `not a number`.
-    pub fn parse_send_amount(
-        text: &str,
-        quote: Option<&price::Price>,
-    ) -> Result<u64, String> {
+    pub fn parse_send_amount(text: &str, quote: Option<&price::Price>) -> Result<u64, String> {
         match quote {
             Some(p) => p.parse_amount(text),
-            None if price::Price::looks_fiat(text) => Err(
-                "fiat amount with no quote loaded — /fiat usd first, or type XMR"
-                    .to_string(),
-            ),
+            None if price::Price::looks_fiat(text) => {
+                Err("fiat amount with no quote loaded — /fiat usd first, or type XMR".to_string())
+            }
             None => wallet::parse_xmr(text),
+        }
+    }
+
+    /// Parse the swap form's amount, in the *sell* coin's units.
+    ///
+    /// A plain number is that coin, exactly as typing it today. A fiat
+    /// amount (`$50`, `50 USD`) converts through the on-screen XMR
+    /// quote — but only when the coin being sold *is* XMR: the app has
+    /// no BTC/USD feed, and a guessed cross-rate would quote a trade
+    /// the user never asked for. Selling anything else with a fiat
+    /// amount is refused naming the reason, and a fiat amount with no
+    /// quote loaded is refused like the send form refuses it.
+    pub fn parse_swap_amount(
+        text: &str,
+        sell_xmr: bool,
+        quote: Option<&price::Price>,
+    ) -> Result<f64, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            // Zero, so callers keep saying "enter an amount first"
+            // rather than calling an empty field malformed.
+            return Ok(0.0);
+        }
+        if !price::Price::looks_fiat(text) {
+            // Plain number in the sell coin's units (or an error naming
+            // itself, via the f64 parse below).
+            return text.parse::<f64>().map_err(|_| "not a number".to_string());
+        }
+        if !sell_xmr {
+            return Err(
+                "a fiat amount needs the XMR price of what you're selling — flip the pair, or type the coin amount"
+                    .to_string(),
+            );
+        }
+        match quote {
+            Some(p) => {
+                let pico = p.parse_amount(text)?;
+                Ok(pico as f64 / wallet::PICO as f64)
+            }
+            None => {
+                Err("fiat amount with no quote loaded — /fiat usd first, or type XMR".to_string())
+            }
         }
     }
 
@@ -3511,6 +3597,7 @@ impl App {
                 Pane::Swap => self.draw_swap(f, body),
                 Pane::Node => self.draw_node(f, body),
                 Pane::Local => self.draw_local(f, body),
+                Pane::Miner => self.draw_miner(f, body),
                 Pane::Outputs => self.draw_outputs(f, body),
                 Pane::Debug => self.draw_debug(f, body),
             };
@@ -3842,6 +3929,8 @@ impl App {
             Pane::Local => {
                 "enter start/connect  ·  x stop  ·  s service  ·  o settings  ·  esc back"
             }
+            Pane::Miner if self.miner_running => "enter stop  ·  esc back (keeps mining)",
+            Pane::Miner => "enter start  ·  esc back",
             Pane::Outputs => "↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
@@ -6180,13 +6269,17 @@ impl App {
             form.set_focus(self.focus);
             // The quote is XMR-only, so a leg is priced only when it is the
             // XMR one: `xmr → btc` prices what leaves, `btc → xmr` prices
-            // each quote's payout.
-            let sell_xmr = if s.from.eq_ignore_ascii_case("xmr") {
-                s.amount.trim().parse::<f64>().ok()
+            // each quote's payout. A fiat entry converts to XMR first
+            // (`$50` at a $100 quote shows as 0.5 XMR sold), so the
+            // priced leg and the quoted leg are the same number.
+            let sell_is_xmr = s.from.eq_ignore_ascii_case("xmr");
+            let parsed_swap =
+                Self::parse_swap_amount(&s.amount, sell_is_xmr, self.view.xmr_price.as_ref());
+            let sell_fiat = if sell_is_xmr {
+                self.xmr_fiat(parsed_swap.as_ref().ok().copied())
             } else {
                 None
             };
-            let sell_fiat = self.xmr_fiat(sell_xmr);
             form.field_pair(
                 ("sell", Focus::SwFrom, &s.from),
                 "→  ",
@@ -6275,7 +6368,7 @@ impl App {
             // number that would pass: creating below it is a refusal the
             // service explains with an empty error object, so the field
             // says it before Enter is spent on one.
-            let typed: f64 = s.amount.trim().parse().unwrap_or(0.0);
+            let typed: f64 = parsed_swap.as_ref().copied().unwrap_or(0.0);
             let under_min = s
                 .rate
                 .as_ref()
@@ -6286,6 +6379,19 @@ impl App {
                     format!("min {} {}", crate::trim_num(min), s.from.to_uppercase()),
                     theme::err(),
                 ))
+            } else if price::Price::looks_fiat(s.amount.trim()) && sell_is_xmr {
+                // The typed fiat and the XMR it becomes, in that order:
+                // what was asked for, then what will actually be sold.
+                match &parsed_swap {
+                    Ok(xmr) => Some((format!("= {} XMR", crate::trim_num(*xmr)), theme::ok())),
+                    Err(e) => Some((format!("{}{}", theme::CROSS, e), theme::err())),
+                }
+            } else if let Err(e) = &parsed_swap {
+                if price::Price::looks_fiat(s.amount.trim()) {
+                    Some((format!("{}{}", theme::CROSS, e), theme::err()))
+                } else {
+                    sell_fiat.map(|f| (f, theme::muted()))
+                }
             } else {
                 sell_fiat.map(|f| (f, theme::muted()))
             };
@@ -7180,6 +7286,196 @@ impl App {
             local::log_path(&self.network_name().to_lowercase())
         };
         form.kv("log", &log_path.display().to_string(), theme::muted());
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cursor
+    }
+
+    /// Solo mining: the template under search, the hashrate, and what
+    /// this run has found, on one screen instead of a footnote.
+    ///
+    /// Everything here is a measurement the miner loop published, never
+    /// a guess: the height and difficulty come from the daemon's own
+    /// template, the hashrate from the workers' counters, and a stopped
+    /// run says why instead of pretending to still be searching.
+    fn draw_miner(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let inner = card(f, area, "miner");
+        let mut form = Form::new(inner);
+        form.kv(
+            "state",
+            if self.miner_running {
+                "mining"
+            } else {
+                "stopped"
+            },
+            if self.miner_running {
+                theme::ok()
+            } else {
+                theme::muted()
+            },
+        );
+        if !self.miner_phase.is_empty() {
+            form.kv("phase", &self.miner_phase, theme::accent_soft());
+        }
+        // The address the coinbase pays: the shown one, because that is
+        // the address the user is looking at and would expect to be paid.
+        let addr = self.shown_address();
+        form.kv(
+            "payout",
+            if addr.is_empty() { "—" } else { &addr },
+            theme::muted(),
+        );
+        form.kv(
+            "daemon",
+            if self.daemon.url.is_empty() {
+                "not connected"
+            } else {
+                &self.daemon.url
+            },
+            theme::text(),
+        );
+        if self.miner_threads > 0 {
+            form.kv(
+                "threads",
+                &theme::num(self.miner_threads as u64),
+                theme::text(),
+            );
+        }
+        if self.miner_running && self.miner_threads > 0 {
+            form.kv(
+                "workers",
+                &format!("{} of {}", self.miner_workers_alive, self.miner_threads),
+                theme::text(),
+            );
+        }
+        if let Some(height) = self.miner_height {
+            form.kv("height", &theme::num(height), theme::text());
+        }
+        if self.miner_difficulty > 0 {
+            // Full wide difficulty, not a u64 truncation: a difficulty
+            // past 2^64 still prints whole.
+            let d = if self.miner_difficulty <= u64::MAX as u128 {
+                theme::num(self.miner_difficulty as u64)
+            } else {
+                self.miner_difficulty.to_string()
+            };
+            form.kv("difficulty", &d, theme::text());
+        }
+        if self.miner_reward > 0 {
+            form.kv(
+                "reward",
+                &format!("{} XMR", format_xmr_short(self.miner_reward)),
+                theme::muted(),
+            );
+        }
+        if self.miner_seed_height > 0 {
+            let short: String = self.miner_seed_hash[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            form.kv(
+                "seed",
+                &format!("{} · {}", theme::num(self.miner_seed_height), short),
+                theme::muted(),
+            );
+        }
+        if self.miner_prev_hash != [0; 32] {
+            let short: String = self.miner_prev_hash[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            form.kv("prev", &short, theme::muted());
+        }
+        if self.miner_reserved_offset > 0 {
+            form.kv(
+                "reserved",
+                &theme::num(self.miner_reserved_offset),
+                theme::muted(),
+            );
+        }
+        if self.miner_running {
+            form.kv(
+                "hashrate",
+                &format!("{} H/s", theme::num(self.miner_hashrate.round() as u64)),
+                theme::accent_bold(),
+            );
+            if self.miner_threads > 0 && self.miner_hashrate > 0.0 {
+                let per = (self.miner_hashrate / self.miner_threads as f64).round();
+                form.kv(
+                    "per thread",
+                    &format!("{} H/s", theme::num(per as u64)),
+                    theme::muted(),
+                );
+            }
+            if self.miner_hashrate > 0.0 && self.miner_difficulty > 0 {
+                // Expected hashes to a block is the difficulty itself,
+                // so at this rate the wait is difficulty / hashrate.
+                // Clamped: a duration past ~1000 years is a lie either way.
+                let secs =
+                    (self.miner_difficulty as f64 / self.miner_hashrate).min(31_536_000_000.0);
+                if secs.is_finite() && secs > 0.0 {
+                    form.kv(
+                        "expected",
+                        &format!("~ {}", eta_text(Duration::from_secs(secs as u64))),
+                        theme::muted(),
+                    );
+                }
+            }
+            form.kv("hashes", &theme::num(self.miner_hashes), theme::muted());
+            form.kv(
+                "total hashes",
+                &theme::num(self.miner_total_hashes),
+                theme::muted(),
+            );
+        }
+        if !self.miner_elapsed.is_zero() {
+            form.kv("elapsed", &eta_text(self.miner_elapsed), theme::muted());
+        }
+        if !self.miner_template_elapsed.is_zero() {
+            form.kv(
+                "template",
+                &eta_text(self.miner_template_elapsed),
+                theme::muted(),
+            );
+        }
+        if self.miner_templates > 0 {
+            form.kv(
+                "templates",
+                &theme::num(self.miner_templates),
+                theme::muted(),
+            );
+        }
+        if self.miner_found > 0 {
+            form.kv(
+                "found",
+                &format!(
+                    "{} block{}",
+                    self.miner_found,
+                    if self.miner_found == 1 { "" } else { "s" }
+                ),
+                theme::ok(),
+            );
+        }
+        if self.miner_rejected > 0 {
+            form.kv("rejected", &theme::num(self.miner_rejected), theme::err());
+        }
+        if let Some(id) = &self.miner_last_block {
+            if !id.is_empty() {
+                let short: String = id.chars().take(16).collect();
+                let dots = if id.chars().count() > 16 { "…" } else { "" };
+                form.kv("last block", &format!("{short}{dots}"), theme::ok());
+            }
+        }
+        if let Some(err) = &self.miner_error {
+            form.note(Severity::Err, err);
+        }
+        if !self.miner_running {
+            form.dim("enter starts the search against the connected daemon");
+            form.dim("a public node may refuse mining rpcs — use your own with /local");
+            if self.miner_threads == 0 {
+                form.dim("thread count defaults to every core but two — /miner N overrides");
+            }
+        }
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor

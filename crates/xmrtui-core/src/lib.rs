@@ -8,6 +8,7 @@
 //! Anything that needs a screen belongs in the other crate.
 
 pub mod contacts;
+pub mod miner;
 pub mod nodes;
 pub mod price;
 pub mod session;

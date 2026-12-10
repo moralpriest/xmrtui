@@ -8,7 +8,7 @@ mod tui;
 // The wallet, daemon transport, curated node list and swap client are
 // UI-free and live in `xmrtui-core`, so the MCP server shares them
 // rather than a second copy.
-use xmrtui_core::{contacts, local, nodes, price, swap, tor, wallet};
+use xmrtui_core::{contacts, local, miner, nodes, price, swap, tor, wallet};
 
 use crossterm::{
     event::{
@@ -39,8 +39,8 @@ use theme::Severity;
 use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane};
 use wallet::{
     apply_batch, build_and_send, change_password, default_file, draft_send, fetch_batch,
-    next_batch, open_locked, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet,
-    ScanPhase, FETCH_LANES,
+    next_batch, open_locked, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet, ScanPhase,
+    FETCH_LANES,
 };
 
 /// Blocks per batch in the TUI. One batch is one `get_blocks.bin` request
@@ -193,6 +193,45 @@ pub struct Shared {
     /// A detail poll is already reading that unit's RPC, so the service
     /// poller must not start a second one.
     pub local_service_detail: bool,
+    /// Solo mining: the control the worker threads obey, and the run's
+    /// published state for the pane. The loop that owns the threads
+    /// keeps `miner_control` set for exactly the run's lifetime, so a
+    /// stop from the event loop is just `stop()` on it.
+    pub miner_control: Option<Arc<miner::Control>>,
+    pub miner_running: bool,
+    pub miner_threads: usize,
+    pub miner_height: Option<u64>,
+    pub miner_difficulty: u128,
+    pub miner_reward: u64,
+    pub miner_hashrate: f64,
+    /// This template's hashes. Published per-template, reset on each fetch.
+    pub miner_hashes: u64,
+    /// Hashes across the whole run, never reset while the miner runs.
+    pub miner_total_hashes: u64,
+    pub miner_found: u64,
+    /// Solutions the daemon refused: a stale template, a bad block, a
+    /// node that will not take submissions. Counted apart from found.
+    pub miner_rejected: u64,
+    pub miner_templates: u64,
+    /// Current phase for the pane: fetching / dataset / searching /
+    /// submitting / stopped. Published by the loop, never guessed.
+    pub miner_phase: String,
+    /// Hex id of the last block this run submitted and the daemon took.
+    pub miner_last_block: Option<String>,
+    /// `(seed_height, seed_hash)` of the template under search.
+    pub miner_seed_height: u64,
+    pub miner_seed_hash: [u8; 32],
+    /// Where the daemon left the reserve space in the coinbase extra.
+    pub miner_reserved_offset: u64,
+    /// Hash of the block the current template builds on.
+    pub miner_prev_hash: [u8; 32],
+    pub miner_elapsed: Duration,
+    pub miner_template_elapsed: Duration,
+    pub miner_workers_alive: usize,
+    pub miner_error: Option<String>,
+    /// Bumped on every start/stop so a loop from an older run retires
+    /// instead of publishing over the new one.
+    pub miner_gen: u64,
 }
 
 impl Shared {
@@ -259,6 +298,29 @@ impl Default for Shared {
             local_service_network: None,
             local_service_for: None,
             local_service_detail: false,
+            miner_control: None,
+            miner_running: false,
+            miner_threads: 0,
+            miner_height: None,
+            miner_difficulty: 0,
+            miner_reward: 0,
+            miner_hashrate: 0.0,
+            miner_hashes: 0,
+            miner_total_hashes: 0,
+            miner_found: 0,
+            miner_rejected: 0,
+            miner_templates: 0,
+            miner_phase: String::new(),
+            miner_last_block: None,
+            miner_seed_height: 0,
+            miner_seed_hash: [0; 32],
+            miner_reserved_offset: 0,
+            miner_prev_hash: [0; 32],
+            miner_elapsed: Duration::ZERO,
+            miner_template_elapsed: Duration::ZERO,
+            miner_workers_alive: 0,
+            miner_error: None,
+            miner_gen: 0,
         }
     }
 }
@@ -574,6 +636,33 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
         app.local_log.clone_from(&sh.local_log);
     }
     app.local_up = sh.local.as_ref().map(|node| node.started.elapsed());
+    app.miner_running = sh.miner_running;
+    app.miner_threads = sh.miner_threads;
+    app.miner_height = sh.miner_height;
+    app.miner_difficulty = sh.miner_difficulty;
+    app.miner_reward = sh.miner_reward;
+    app.miner_hashrate = sh.miner_hashrate;
+    app.miner_hashes = sh.miner_hashes;
+    app.miner_total_hashes = sh.miner_total_hashes;
+    app.miner_found = sh.miner_found;
+    app.miner_rejected = sh.miner_rejected;
+    app.miner_templates = sh.miner_templates;
+    if app.miner_phase != sh.miner_phase {
+        app.miner_phase.clone_from(&sh.miner_phase);
+    }
+    if app.miner_last_block != sh.miner_last_block {
+        app.miner_last_block.clone_from(&sh.miner_last_block);
+    }
+    app.miner_seed_height = sh.miner_seed_height;
+    app.miner_seed_hash = sh.miner_seed_hash;
+    app.miner_reserved_offset = sh.miner_reserved_offset;
+    app.miner_prev_hash = sh.miner_prev_hash;
+    app.miner_elapsed = sh.miner_elapsed;
+    app.miner_template_elapsed = sh.miner_template_elapsed;
+    app.miner_workers_alive = sh.miner_workers_alive;
+    if app.miner_error != sh.miner_error {
+        app.miner_error.clone_from(&sh.miner_error);
+    }
     // The poller is idle unless the pane that shows the unit is open.
     sh.local_service_network = (app.pane == Pane::Local).then(|| app.network_name().to_string());
     // "Local" describes the connection in use, not merely a running child:
@@ -1949,6 +2038,9 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
         Pane::Local => {
             local_enter(ctx, app);
         }
+        Pane::Miner => {
+            miner_toggle(ctx, app);
+        }
         // Enter picks the highlighted coin, the same action `s` takes:
         // the two keys a list normally answers to should agree.
         Pane::Outputs => pick_output(ctx, app),
@@ -2795,6 +2887,18 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         ),
         cmd::Parsed::Outputs => app.set_pane(Pane::Outputs),
         cmd::Parsed::Local => app.set_pane(Pane::Local),
+        cmd::Parsed::Miner { threads } => {
+            app.set_pane(Pane::Miner);
+            if let Some(n) = threads
+                .as_deref()
+                .and_then(|t| t.parse::<usize>().ok())
+                .filter(|n| *n > 0)
+            {
+                app.miner_threads = n;
+                let mut sh = ctx.shared.lock().unwrap();
+                sh.miner_threads = n;
+            }
+        }
         cmd::Parsed::Service { action } => run_service(ctx, app.network_name().to_string(), action),
         cmd::Parsed::Check {
             txid,
@@ -5717,7 +5821,10 @@ fn swap_quote_matches(app: &App) -> bool {
     let Some(rate) = app.swap.rate.as_ref() else {
         return false;
     };
-    let amount: f64 = app.swap.amount.trim().parse().unwrap_or(0.0);
+    let sell_xmr = app.swap.from.eq_ignore_ascii_case("xmr");
+    let amount =
+        tui::App::parse_swap_amount(&app.swap.amount, sell_xmr, app.view.xmr_price.as_ref())
+            .unwrap_or(0.0);
     amount > 0.0 && (amount - rate.amount_from).abs() < 1e-9
 }
 
@@ -5750,11 +5857,24 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
         app.swap.net_of(true, &app.swap_assets),
         app.swap.net_of(false, &app.swap_assets),
     );
-    let amount: f64 = app.swap.amount.trim().parse().unwrap_or(0.0);
-    if amount <= 0.0 {
-        app.swap.message = "enter an amount first".to_string();
-        return;
-    }
+    // Fiat amounts convert through the same helper the form previews
+    // with, so what the field showed is what gets quoted.
+    let sell_xmr = from == "xmr";
+    let amount = match tui::App::parse_swap_amount(
+        &app.swap.amount,
+        sell_xmr,
+        app.view.xmr_price.as_ref(),
+    ) {
+        Ok(a) if a > 0.0 => a,
+        Ok(_) => {
+            app.swap.message = "enter an amount first".to_string();
+            return;
+        }
+        Err(e) => {
+            app.swap.message = e;
+            return;
+        }
+    };
     if from == to {
         app.swap.message = "pick two different tickers".to_string();
         return;
@@ -6232,6 +6352,372 @@ async fn local_catch_up(shared: Arc<Mutex<Shared>>, url: String, network: String
             }
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+
+// --- miner ---------------------------------------------------------------
+
+/// Enter on `/miner`: start the search, or stop a running one.
+///
+/// Starting needs the two things the loop cannot guess: a daemon that
+/// will hand out templates, and the address the coinbase pays. Both are
+/// snapshots taken here, on the event loop, because the loop that owns
+/// the worker threads must not reach into `App` or lock the wallet.
+fn miner_toggle(ctx: &Ctx, app: &mut App) {
+    let running = {
+        let mut sh = ctx.shared.lock().unwrap();
+        if sh.miner_running {
+            if let Some(control) = &sh.miner_control {
+                control.stop();
+            }
+            sh.miner_gen += 1;
+            sh.miner_running = false;
+            sh.miner_control = None;
+            sh.miner_phase = "stopped".to_string();
+            sh.miner_workers_alive = 0;
+            sh.say(Severity::Info, "miner stopping");
+            true
+        } else {
+            false
+        }
+    };
+    if running {
+        return;
+    }
+    // The primary address, not whichever subaddress the receive pane
+    // is showing: a coinbase pays a legacy address, and monerod's
+    // template call refuses anything else. The pane says so.
+    let address = app.view.address.clone();
+    if address.is_empty() {
+        toast_err(ctx, "miner: no wallet address — open a wallet first");
+        return;
+    }
+    let daemon_url = app.daemon.url.clone();
+    if daemon_url.is_empty() {
+        toast_err(ctx, "miner: not connected to a daemon — /connect first");
+        return;
+    }
+    // Every core but two: the wallet, the daemon sync and the terminal
+    // still need a machine to run on (never fewer than one).
+    let threads = if app.miner_threads == 0 {
+        miner::default_threads()
+    } else {
+        app.miner_threads
+    };
+    let control = Arc::new(miner::Control::new());
+    let gen = {
+        let mut sh = ctx.shared.lock().unwrap();
+        sh.miner_gen += 1;
+        sh.miner_running = true;
+        sh.miner_threads = threads;
+        sh.miner_control = Some(Arc::clone(&control));
+        sh.miner_error = None;
+        sh.miner_height = None;
+        sh.miner_difficulty = 0;
+        sh.miner_reward = 0;
+        sh.miner_hashrate = 0.0;
+        sh.miner_hashes = 0;
+        sh.miner_total_hashes = 0;
+        sh.miner_found = 0;
+        sh.miner_rejected = 0;
+        sh.miner_templates = 0;
+        sh.miner_phase = "fetching template".to_string();
+        sh.miner_last_block = None;
+        sh.miner_seed_height = 0;
+        sh.miner_seed_hash = [0; 32];
+        sh.miner_reserved_offset = 0;
+        sh.miner_prev_hash = [0; 32];
+        sh.miner_elapsed = Duration::ZERO;
+        sh.miner_template_elapsed = Duration::ZERO;
+        sh.miner_workers_alive = 0;
+        sh.miner_gen
+    };
+    let shared = ctx.shared.clone();
+    let stop = Arc::clone(&ctx.stop);
+    ctx.rt.spawn(async move {
+        miner_loop(shared, stop, daemon_url, address, threads, gen).await;
+    });
+    toast(
+        ctx,
+        format!(
+            "miner starting on {threads} thread{}",
+            if threads == 1 { "" } else { "s" }
+        ),
+    );
+}
+
+/// End this run after a failure that retrying cannot fix: the reason
+/// goes on the pane (`miner_error`) and in the status line + `/debug`
+/// log (`say`), so a dead miner is visible from any pane. Guarded by
+/// generation: a loop from an older run must not publish over a newer.
+fn miner_fatal(shared: &Arc<Mutex<Shared>>, gen: u64, pane_err: String, say_msg: String) {
+    let mut sh = shared.lock().unwrap();
+    if sh.miner_gen == gen {
+        sh.miner_error = Some(pane_err);
+        sh.miner_phase = "stopped".to_string();
+        sh.miner_workers_alive = 0;
+        sh.miner_running = false;
+        sh.miner_control = None;
+        sh.say(Severity::Err, say_msg);
+    }
+}
+
+/// The mining run: fetch a template, build (or reuse) the dataset for
+/// its seed, search with plain OS threads, submit a solution, repeat
+/// until stopped or the node stops answering.
+///
+/// The template is re-fetched whenever the workers stop without a
+/// solution or the height moves: a stale template's block would be
+/// orphaned by the next block, so searching it longer is wasted heat.
+/// The dataset is cached by seed across templates — it is 2 GiB and
+/// only changes at an epoch boundary (~2048 blocks).
+async fn miner_loop(
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<Stop>,
+    daemon_url: String,
+    address: String,
+    threads: usize,
+    gen: u64,
+) {
+    let cached = Arc::new(miner::DatasetCache::new());
+    let run_started = Instant::now();
+    let mut run_total: u64 = 0;
+    // This run still owns the pane: generation unchanged and running.
+    // A user stop (Enter) bumps the generation and clears `running`,
+    // which is how the loop tells "stopped by the user" apart from
+    // "this template is finished, fetch the next".
+    let ours = |s: &Arc<Mutex<Shared>>| {
+        let sh = s.lock().unwrap();
+        sh.miner_gen == gen && sh.miner_running
+    };
+    let mut control = Arc::new(miner::Control::new());
+    {
+        let mut sh = shared.lock().unwrap();
+        sh.miner_control = Some(Arc::clone(&control));
+    }
+    loop {
+        // Per-template stops (a find, an orphan, spent workers) land on
+        // the fresh `control` below; only the user, a newer run, or the
+        // app going away ends the whole run here.
+        if stop.requested() || !ours(&shared) {
+            break;
+        }
+        {
+            let mut sh = shared.lock().unwrap();
+            if sh.miner_gen == gen && sh.miner_phase != "fetching template" {
+                sh.miner_phase = "fetching template".to_string();
+            }
+        }
+        let template = match miner::fetch_template(&daemon_url, &address).await {
+            Ok(t) => t,
+            Err(e) => {
+                let m = short_error(&e);
+                miner_fatal(&shared, gen, m.clone(), format!("miner: {m}"));
+                break;
+            }
+        };
+        let template_height = template.height;
+        {
+            let mut sh = shared.lock().unwrap();
+            if sh.miner_gen == gen {
+                sh.miner_height = Some(template_height);
+                sh.miner_difficulty = template.difficulty;
+                sh.miner_reward = template.expected_reward;
+                sh.miner_seed_height = template.seed_height;
+                sh.miner_seed_hash = template.seed_hash;
+                sh.miner_prev_hash = template.prev_hash;
+                sh.miner_reserved_offset = template.reserved_offset;
+                sh.miner_templates += 1;
+                sh.miner_hashes = 0;
+                sh.miner_phase = "building dataset".to_string();
+            }
+        }
+        // Dataset for this seed, built once and reused across templates.
+        let seed = template.seed_hash;
+        let cache = Arc::clone(&cached);
+        let dataset = match tokio::task::spawn_blocking(move || cache.get(&seed)).await {
+            Ok(Ok(ds)) => Some(ds),
+            Ok(Err(e)) => {
+                let m = format!("miner: dataset: {e}");
+                miner_fatal(&shared, gen, m.clone(), m);
+                break;
+            }
+            Err(e) => {
+                let m = format!("miner: dataset task: {e}");
+                miner_fatal(&shared, gen, m.clone(), m);
+                break;
+            }
+        };
+        control = Arc::new(miner::Control::new());
+        {
+            let mut sh = shared.lock().unwrap();
+            if sh.miner_gen != gen {
+                break;
+            }
+            sh.miner_control = Some(Arc::clone(&control));
+        }
+        let handles =
+            miner::spawn_workers(template.clone(), Arc::clone(&control), threads, dataset);
+        // While the workers search, publish the hashrate on the pane's
+        // clock. Joining them here would hold the loop until they stop,
+        // which is exactly when the numbers matter least.
+        let mut last = Instant::now();
+        let template_started = Instant::now();
+        let mut found: Option<miner::Found> = None;
+        // Set when the tip moved past this template: stopping the
+        // workers then is a rotation, not a failure.
+        let mut orphaned = false;
+        // Set when every worker died without a find and it was not an
+        // orphan rotation: reported as fatal after the join.
+        let mut rotate_fatal: Option<String> = None;
+        {
+            let mut sh = shared.lock().unwrap();
+            if sh.miner_gen == gen {
+                sh.miner_phase = "searching".to_string();
+                sh.miner_workers_alive = threads;
+            }
+        }
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = stop.wait() => break,
+            }
+            if let Some(f) = control.take_found() {
+                found = Some(f);
+                break;
+            }
+            if stop.requested() || !ours(&shared) {
+                break;
+            }
+            let now = Instant::now();
+            let dt = now.duration_since(last).as_secs_f64();
+            if dt > 0.0 {
+                let delta = control.hashes_since_last_read();
+                let alive = handles.iter().filter(|h| !h.is_finished()).count();
+                let mut sh = shared.lock().unwrap();
+                if sh.miner_gen == gen {
+                    sh.miner_hashrate = delta as f64 / dt;
+                    sh.miner_hashes = control.hashes();
+                    sh.miner_total_hashes = run_total + control.hashes();
+                    sh.miner_workers_alive = alive;
+                    sh.miner_elapsed = run_started.elapsed();
+                    sh.miner_template_elapsed = template_started.elapsed();
+                    if sh.miner_phase != "searching" {
+                        sh.miner_phase = "searching".to_string();
+                    }
+                }
+            }
+            last = now;
+            // Someone else's block moved the tip: this template is an
+            // orphan now, and every hash into it is wasted heat. Stop
+            // the workers and let the outer loop fetch the new one.
+            {
+                let sh = shared.lock().unwrap();
+                if sh.miner_gen == gen && sh.tip > template_height {
+                    orphaned = true;
+                    control.stop();
+                }
+            }
+            if handles.iter().all(|h| h.is_finished()) {
+                if !orphaned && !stop.requested() && ours(&shared) {
+                    // Every worker gave up (a RandomX failure on each)
+                    // with no find and no newer block to blame: name it
+                    // instead of spinning on empty templates at 0 H/s.
+                    rotate_fatal = Some(
+                        control
+                            .error()
+                            .unwrap_or_else(|| "workers stopped without a solution".to_string()),
+                    );
+                }
+                break;
+            }
+            if control.stopped() {
+                break;
+            }
+        }
+        control.stop();
+        // Join off the runtime: a worker may be mid-hash, and blocking
+        // the executor on it would stall every other poll.
+        let joined = handles;
+        let _ = tokio::task::spawn_blocking(move || {
+            for h in joined {
+                let _ = h.join();
+            }
+        })
+        .await;
+        // Publish totals before the next template resets its counters.
+        // `miner_hashes` keeps this template's count until the next
+        // template's first tick replaces it.
+        run_total += control.hashes();
+        {
+            let mut sh = shared.lock().unwrap();
+            if sh.miner_gen == gen {
+                sh.miner_hashes = control.hashes();
+                sh.miner_total_hashes = run_total;
+                sh.miner_hashrate = 0.0;
+                sh.miner_workers_alive = 0;
+                sh.miner_elapsed = run_started.elapsed();
+                sh.miner_template_elapsed = template_started.elapsed();
+            }
+        }
+        if let Some(msg) = rotate_fatal.take() {
+            let m = format!("miner: {msg}");
+            miner_fatal(&shared, gen, m.clone(), m);
+            break;
+        }
+        if stop.requested() {
+            break;
+        }
+        if let Some(f) = found.or_else(|| control.take_found()) {
+            {
+                let mut sh = shared.lock().unwrap();
+                if sh.miner_gen == gen {
+                    sh.miner_phase = "submitting block".to_string();
+                }
+            }
+            let blob = f.template.blob_with_nonce(f.nonce);
+            match miner::submit_block(&daemon_url, &blob).await {
+                Ok(id) => {
+                    let short: String = id.chars().take(16).collect();
+                    let shown = if id.is_empty() {
+                        "block submitted".to_string()
+                    } else if id.chars().count() > 16 {
+                        format!("block submitted {short}…")
+                    } else {
+                        format!("block submitted {short}")
+                    };
+                    let mut sh = shared.lock().unwrap();
+                    if sh.miner_gen == gen {
+                        sh.miner_found += 1;
+                        if !id.is_empty() {
+                            sh.miner_last_block = Some(id);
+                        }
+                        sh.miner_error = None;
+                        sh.say(Severity::Ok, format!("miner: {shown}"));
+                    }
+                }
+                Err(e) => {
+                    let m = short_error(&e);
+                    let mut sh = shared.lock().unwrap();
+                    if sh.miner_gen == gen {
+                        sh.miner_rejected += 1;
+                        sh.miner_error = Some(m.clone());
+                        sh.say(Severity::Err, format!("miner: submission refused: {m}"));
+                    }
+                }
+            }
+        }
+    }
+    let mut sh = shared.lock().unwrap();
+    if sh.miner_gen == gen {
+        sh.miner_running = false;
+        sh.miner_control = None;
+        sh.miner_hashrate = 0.0;
+        sh.miner_workers_alive = 0;
+        sh.miner_elapsed = run_started.elapsed();
+        if sh.miner_phase != "stopped" {
+            sh.miner_phase = "stopped".to_string();
+        }
     }
 }
 

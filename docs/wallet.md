@@ -651,7 +651,11 @@ the law requires.
 The flow is:
 
 1. **Quote** — pick sell/buy tickers and an amount; the pane lists
-   providers and the best rate. Read-only.
+   providers and the best rate. Read-only. When the coin being sold is
+   XMR, the amount field takes fiat too — `$50` — converted at the quote
+   the title shows and previewed as the XMR it becomes (`= 0.5 XMR`);
+   selling any other coin, a fiat amount is refused naming the reason,
+   since the only feed here is XMR/fiat.
 2. **Create** — returns a deposit address and the exact amount to send.
    The trade only advances once funds arrive there.
 3. **Fund** — pay the deposit address. For an XMR-funded swap the TUI
@@ -856,6 +860,40 @@ scan and build.
   That is why a restart resumes from the chain on disk instead of
   bootstrapping again: the child is never killed as a side effect of
   wallet state.
+
+  `/miner` is the other half of running your own node: solo mining
+  against the connected daemon. Ordinarily the daemon builds the
+  template (`get_block_template` with `reserve_size` 60), but
+  cuprated's handler there is still an upstream `todo!()` — it
+  answers a bare HTTP 500, and rejects any non-primary address first
+  — so when that call is refused the template is built here instead,
+  from `get_miner_data` (height, previous hash, difficulty, the
+  transaction backlog with each fee) plus one header lookup for the
+  RandomX seed: the coinbase pays the base reward plus the fitting
+  backlog fees to the wallet's primary address, and `submit_block`
+  (implemented on both nodes) takes either template. Mining always
+  pays the primary address, never a receive-pane subaddress. One
+  RandomX worker thread per nonce stream hashes the
+  `blockhashing_blob` — seed key from the template, dataset built once
+  per epoch and shared — until a digest drops under
+  `2^256 / difficulty`, and the finished `blocktemplate_blob` goes
+  back through `submit_block`. When the tip moves the template is
+  replaced and the run continues onto the next height; only Enter
+  (to stop), locking the wallet, or quitting the TUI ends it, and
+  leaving the pane keeps mining. `/miner 4` sets the thread count
+  (default: every core but two, so the node and UI stay schedulable).
+  The pane shows the phase, live workers and per-thread rate, the
+  template's height, difficulty and reward, seed height/hash,
+  previous hash and reserve offset, hashes for this template and
+  the run total, expected wait at the measured rate, elapsed and
+  template times, templates tried, blocks found or refused, and the
+  last accepted block. Template refusals (with the HTTP status and a
+  snippet of the daemon's body), dataset or worker failures, and
+  rejected submissions are reported in the pane, the footer, and
+  `/debug` — never as silence. A public node that refuses the
+  mining RPCs says so there: mine against your own node (`/local`
+  or `/service`) and the reward lands in the primary address like
+  any other coinbase.
   Below the numbers the pane tails the child's own log, because
   cuprated reports the interesting steps — peers, the syncer, cache
   initialisation, block downloads, a failed launch — only as text. The
@@ -947,6 +985,7 @@ session only: locking clears it, because every line may name an address.
 | `/donate [xmr]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
 | `/connect [label\|url\|local]` | pick a daemon (alias `/node`) |
 | `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths |
+| `/miner [threads]` | solo-mine to the primary address: enter starts/stops (alias `/mine`) |
 | `/network [mainnet\|stagenet\|testnet]` | show or switch network |
 | `/theme [name]` | pick or set the palette |
 | `/fee [low\|normal\|elevated\|priority]` | next send's priority |

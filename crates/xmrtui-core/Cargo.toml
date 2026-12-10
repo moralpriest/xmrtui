@@ -31,6 +31,9 @@ cuprated = { git = "https://github.com/Cuprate/cuprate", tag = "cuprated-0.1.0-p
 # Seed-offset passphrases need CryptoNight v0, which is only available as
 # Monero's own C. Optional so the default build stays Rust-only.
 cryptonight-rs = { version = "0.2", optional = true }
+# RandomX for the solo miner. Already in the tree via cuprated (same
+# rev), so the C++ build is shared, not duplicated. BSD-3.
+randomx-rs = { git = "https://github.com/Cuprate/randomx-rs", rev = "76c2385" }
 
 [features]
 default = []

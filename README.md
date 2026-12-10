@@ -143,6 +143,22 @@ subset, and edits the value in place while leaving the file's comments alone.
 The file is created with cuprated's full documented config, so an option this
 UI has never heard of is one line away. Changes apply on the next start.
 
+Against that same node, `/miner` solo-mines to the wallet's primary address.
+Cuprated's `get_block_template` is still an upstream `todo!()` — a bare
+HTTP 500 — so when the daemon refuses, xmrtui builds the template itself
+from `get_miner_data` plus one header lookup for the RandomX seed, and
+submits through `submit_block` either way; monerod's daemon-built template
+is tried first and unchanged. RandomX worker threads (every core but two,
+or `/miner N`) search its nonce space. Templates rotate as the tip moves, so a run only stops
+when you stop it. Enter starts and stops; the pane shows the phase, live
+workers, per-thread hashrate, template height, difficulty, reward, seed and
+previous hashes, hashes and totals, expected wait, elapsed times, blocks
+found or refused, and the last accepted block. RandomX is the same
+`randomx-rs` build the node already links — no new C++. A public node that
+refuses mining RPCs says so in the pane, footer, and `/debug` (with the
+HTTP status and the daemon's answer in the message); your own node
+(`/local` or `/service`) is the one to mine against.
+
 The wallet syncs through the node as through any daemon, bulk block downloads
 included. cuprated answers a JSON-RPC *batch* with a plain-text error, which
 `monero-daemon-rpc` treats as an unreachable node; the transport is patched in

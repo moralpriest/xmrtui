@@ -2855,16 +2855,13 @@ async fn advance_index(
 /// Apply one fetched block: detect spends, scan for our outputs, ingest.
 fn scan_block(
     wallet: &mut OpenWallet,
-    mut block: ScannableBlock,
+    block: ScannableBlock,
     height: u64,
 ) -> Result<(usize, u64), String> {
     // Everything the scan must not lose is read in one pass before
-    // `scan` takes ownership of the block. Fusing the two old passes
-    // (and dropping the `block.block.transactions.to_vec()` copy, whose
-    // entries are already borrowed via `block.transactions` positionally)
-    // halves the tx_present work and removes one allocation per block.
-    // The fee is part of the transaction, not of the payment: a scanned
-    // spend has to report it the way a send recorded at broadcast does.
+    // `scan` takes ownership of the block; the fee is part of the
+    // transaction, not of the payment, so a scanned spend has to
+    // report it the way a send recorded at broadcast does.
     let time = block.block.header.timestamp; // only the header carries one
     let mut images_by_tx: Vec<Vec<[u8; 32]>> = Vec::with_capacity(block.transactions.len());
     let mut fees: Vec<u64> = Vec::with_capacity(block.transactions.len());
@@ -2891,10 +2888,11 @@ fn scan_block(
     }
     // The hashes come from the block itself, which is the only place they
     // are stated; the transactions are aligned with them by position.
-    // One `mem::take` moves them out instead of `to_vec()`-copying them
-    // (the block that `scan` consumes below would otherwise move out of
-    // a borrowed `block`).
-    let hashes: Vec<[u8; 32]> = std::mem::take(&mut block.block.transactions);
+    // This is a clone, not a move: `Scanner::scan` refuses a block whose
+    // hash list was emptied, because its count must match the
+    // transactions (`scan.rs`: "more/less transactions than it should
+    // have"); a coinbase-only block is the only one that survived a move.
+    let hashes: Vec<[u8; 32]> = block.block.transactions.clone();
     // Scanning first lets a spend be netted against its own change: our
     // outputs of the same transaction are what came back, not what left.
     let found: Vec<(WalletOutput, u64)> = wallet
@@ -6612,6 +6610,59 @@ mod tests {
         assert!(!words[..24].contains(&"abbey"));
         words[24] = "abbey";
         assert!(Keys::from_seed_words(&words.join(" ")).is_err());
+    }
+
+    /// A block with a non-miner transaction must scan. Regression: the
+    /// hash list was moved out of the block before `Scanner::scan`, which
+    /// refuses a block whose hash count disagrees with its transactions
+    /// ("more/less transactions than it should have"); only coinbase-only
+    /// blocks survived that. A v1 non-miner transaction is the cheapest
+    /// real repro: the scanner skips v1 payloads wholesale, so nothing
+    /// else about the transaction matters.
+    #[test]
+    fn a_block_with_a_non_miner_transaction_scans() {
+        use monero_oxide::{
+            block::{Block, BlockHeader},
+            transaction::{NotPruned, Timelock},
+        };
+        let prefix = |inputs| TransactionPrefix {
+            additional_timelock: Timelock::None,
+            inputs,
+            outputs: vec![],
+            extra: vec![],
+        };
+        let miner_tx = Transaction::<NotPruned>::V1 {
+            prefix: prefix(vec![Input::Gen(3_824_468)]),
+            signatures: vec![],
+        };
+        let other_tx = Transaction::<NotPruned>::V1 {
+            prefix: prefix(vec![]),
+            signatures: vec![],
+        };
+        let other_hash = other_tx.hash();
+        let block = Block::new(
+            BlockHeader {
+                hardfork_version: 16,
+                hardfork_signal: 0,
+                timestamp: 1_700_000_000,
+                previous: [0; 32],
+                nonce: 0,
+            },
+            miner_tx,
+            vec![other_hash],
+        )
+        .expect("coinbase input names the block");
+        let scannable = ScannableBlock {
+            block,
+            transactions: vec![Transaction::from(other_tx)],
+            output_index_for_first_ringct_output: Some(0),
+        };
+        let mut w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            3_824_468,
+        );
+        assert_eq!(scan_block(&mut w, scannable, 3_824_468), Ok((0, 0)));
     }
 
     /// Rows written before fees were kept carry the fee inside `amount`.

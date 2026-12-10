@@ -140,7 +140,12 @@ async fn sync_lenient(s: &mut Session) -> Option<String> {
     // Bounded, like the caps' send: sync already stops at its batch
     // cap, but a wedged daemon read must not hold the state lock
     // (and every other tool) forever.
-    match tokio::time::timeout(std::time::Duration::from_secs(120), s.sync(SCAN_BATCH, SCAN_BATCHES)).await {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        s.sync(SCAN_BATCH, SCAN_BATCHES),
+    )
+    .await
+    {
         Ok(r) => r.err(),
         Err(_) => Some("sync timed out after 120s".to_string()),
     }
@@ -667,12 +672,16 @@ impl XmrForAgents {
         // lock (and every other tool) forever. A timeout here cannot
         // have broadcast — publishing is the daemon call that answers
         // last — so the agent can simply retry.
-        let sent = tokio::time::timeout(std::time::Duration::from_secs(120), s.send(&dest, amount))
-            .await;
+        let sent =
+            tokio::time::timeout(std::time::Duration::from_secs(120), s.send(&dest, amount)).await;
         let res = match sent {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => return failed(format!("send failed: {e}")),
-            Err(_) => return failed("send timed out after 120s — nothing was broadcast; retry".to_string()),
+            Err(_) => {
+                return failed(
+                    "send timed out after 120s — nothing was broadcast; retry".to_string(),
+                )
+            }
         };
 
         json_result(serde_json::json!({
@@ -1020,8 +1029,7 @@ mod tests {
 
         // A misconfigured cap refuses every spend loudly rather than
         // silently uncapping.
-        server.state.lock().await.caps =
-            Err("XMRTUI_MAX_SEND: bad amount".to_string());
+        server.state.lock().await.caps = Err("XMRTUI_MAX_SEND: bad amount".to_string());
         let msg = try_send(&server, "0.1").await;
         assert!(msg.contains("spend caps misconfigured"), "{msg}");
 

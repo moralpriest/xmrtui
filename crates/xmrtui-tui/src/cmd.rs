@@ -87,6 +87,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "miner",
+        desc: "solo-mine to this wallet — /miner [threads] (enter start/stop)",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "network",
         desc: "show / switch network — /network [mainnet|stagenet|testnet]",
         locked_ok: true,
@@ -228,6 +233,12 @@ pub enum Parsed {
     /// systemd instead of this process. Bare reports what is installed.
     Service {
         action: Option<String>,
+    },
+    /// `/miner [threads]`: solo mining on its own screen. An optional
+    /// thread count: a bare `/miner` just opens the pane, where Enter
+    /// starts and stops the search.
+    Miner {
+        threads: Option<String>,
     },
     /// `/donate [xmr]`: a tip, sent through the normal review.
     Donate {
@@ -409,6 +420,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "outputs" | "coins" => Some(Parsed::Outputs),
         "local" | "cuprate" => Some(Parsed::Local),
         "service" | "svc" => Some(Parsed::Service { action: arg(0) }),
+        "miner" | "mine" => Some(Parsed::Miner { threads: arg(0) }),
         "check" => match args.as_slice() {
             [txid, tx_key, address] => Some(Parsed::Check {
                 txid: txid.to_string(),
@@ -512,6 +524,22 @@ mod tests {
             parse("/check deadbeef 11"),
             Some(Parsed::CheckUsage)
         ));
+        // `/miner` opens the pane; an optional count is clamped by the
+        // handler, not the parser. `mine` is the same word shorter.
+        assert!(matches!(
+            parse("/miner"),
+            Some(Parsed::Miner { threads: None })
+        ));
+        assert!(matches!(
+            parse("/mine"),
+            Some(Parsed::Miner { threads: None })
+        ));
+        match parse("/miner 4").unwrap() {
+            Parsed::Miner { threads } => assert_eq!(threads.as_deref(), Some("4")),
+            _ => panic!("/miner 4"),
+        }
+        assert!(filter_menu("min", true).iter().any(|m| m.name == "miner"));
+        assert!(!filter_menu("min", false).iter().any(|m| m.name == "miner"));
         // The local node can be installed as a user service instead of
         // running as this app's child; a bare `/service` reports it.
         assert!(matches!(
