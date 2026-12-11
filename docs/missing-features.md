@@ -89,7 +89,7 @@ Notes:
 | Locked transfer (`unlock` height) | yes | no | **no** | awkward | P2 |
 | Payment ID / integrated address | yes | no | **no** | good | P2 |
 | OpenAlias recipient | yes | yes | **no** | good | P1 |
-| Amount typed in fiat | no | yes | **no** | good | P2 |
+| Amount typed in fiat | no | yes | yes (`$50`, `50 USD`; also in `/swap`) | good | — |
 | Dust-change guard (`ignore-fractional-outputs`) | yes | no | **no** | good | P2 |
 | ~~Address book / contacts~~ | yes | yes | yes (`/contact`, `^O`) | good | — |
 | Open a tx in an explorer | no | no | yes (`o`) | good | — |
@@ -124,6 +124,8 @@ Notes:
   both numbers; a rate that moved between typing and signing is a
   disagreement the user has to see. Shipped that way: conversion happens
   at submit and at review from the live quote, and both numbers print.
+  The same conversion applies in `/swap` when selling XMR (`10usd`); a
+  fiat amount for any other sell coin is refused, naming the reason.
 
 ## 3. Receiving and activity
 
@@ -143,7 +145,7 @@ Notes:
 | Filter/sort history | partial | yes | yes | good | — |
 | CSV export | no | no | yes | good | — |
 | Donation address / donate command | yes | yes | yes (`/donate`, `/tip`) | good | — |
-| Incoming-payment notification | no | yes | yes (flash + sound + OSC 777) | good | P2 |
+| Incoming-payment notification | no | yes | yes (flash + sound + OSC 777) | good | — |
 | Hide balances / privacy screen | no | yes | yes (`s`, `/stealth`) | good | — |
 
 Notes:
@@ -178,6 +180,7 @@ Notes:
 | Tor / SOCKS5 proxy | yes (`set proxy`) | yes | yes (`/set tor`) | good | — |
 | `.onion` nodes | no (needs Tor) | yes | yes (4 mainnet + typed) | good | — |
 | Local node | no | no | yes (`--local-node`, `/local`) | good | — |
+| Solo mining to your own wallet | no | no | yes (`/miner`) | good | — |
 | Node settings in the TUI | no | no | yes (`o` on `/local`, every key in `cuprate.toml`) | good | — |
 | Node log / live steps | no | no | yes (`/local`) | good | — |
 | Multiple networks | yes | yes | yes | good | — |
@@ -232,6 +235,13 @@ Notes:
   as an invalid node. A full mainnet sync and a wallet backfill through it
   were verified end to end; sending and ring lookups through cuprated are
   not yet exercised.
+- **Solo mining** — `/miner` search against the connected daemon pays
+  the primary address and defaults to every core but two. cuprated's
+  `get_block_template` is an upstream `todo!()` (a bare HTTP 500), so
+  there xmrtui builds the template locally from `get_miner_data` plus
+  one header lookup and submits via `submit_block`; template refusals
+  surface the HTTP status and body in the pane. Details in
+  [`wallet.md`](wallet.md).
 - ~~**Node health**~~ — shipped: `r` in the Node pane probes every
   curated node concurrently through the same Tor routing a connect uses,
   and a `probe` column holds each answer's latency and height (or the
@@ -320,7 +330,7 @@ reviewing the confirm screen needs no cap.
 | Hidden balances | no | yes | yes (`s`, `/stealth`, session only) | good | — |
 | History charts / sparkline | no | yes | **no** | awkward | P2 |
 | UI translations | no | yes | **no** | awkward (every string) | P2 |
-| Desktop notification on payment | no | yes | yes (OSC 777, with the sound) | good | P2 |
+| Desktop notification on payment | no | yes | yes (OSC 777, with the sound) | good | — |
 | Multiple wallets in one window | no | yes (tabs) | **no** | good | P2 |
 
 Notes: hidden balances (`/set hide on`) is ten lines and belongs with
@@ -422,8 +432,8 @@ have to undo earlier file-format decisions.
 
 ### M4 — Agent parity and safety (`M`)
 
-1. **Read tools** — `get_address`, `list_addresses`, `new_subaddress`,
-   `list_transactions`.
+1. ~~**Read tools**~~ — shipped: `get_address`, `list_addresses`,
+   `new_subaddress`, `list_transactions`.
 2. ~~**Spend policy**~~ — shipped: `XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`,
    checked in core; refusals name the cap. A cap of 0 refuses everything;
    the daily total counts only broadcast sends.
@@ -432,8 +442,8 @@ have to undo earlier file-format decisions.
 ### M5 — Long tail (optional, each `M`/`L`)
 
 Watch-only wallets, offline signing, custom fees, payment IDs,
-locked transfers, per-tx fiat, notifications, swap history UI, price
-chart, seed language on create.
+locked transfers, per-tx fiat, swap history UI, price chart, seed
+language on create.
 
 ## What we will not build
 
