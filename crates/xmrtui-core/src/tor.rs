@@ -136,10 +136,36 @@ pub fn proxy_url() -> Option<String> {
 /// Route a reqwest client through Tor when it is on. `socks5h` makes the
 /// proxy resolve the name, which is what keeps a leak from happening at
 /// the local resolver. A mode of `off` leaves the builder untouched.
+///
+/// Fails closed: a proxy that cannot even be constructed (or `only`
+/// mode) is an error, never a silent clearnet fallback — the old
+/// `.ok()` dropped the proxy and sent the request out in the clear.
+/// Returns the builder itself when Tor is `off` (direct is the intent
+/// then). Loopback still bypasses the proxy via `no_proxy`, so a local
+/// or embedded daemon never detours through Tor.
+pub fn proxy_builder_result(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::ClientBuilder, String> {
+    match proxy_url() {
+        None => Ok(builder),
+        Some(p) => {
+            let proxy = reqwest::Proxy::all(&p).map_err(|e| format!("tor proxy: {e}"))?;
+            let no_proxy = reqwest::NoProxy::from_string("127.0.0.1,::1,localhost")
+                .ok_or_else(|| "tor proxy: bad no-proxy list".to_string())?;
+            Ok(builder.proxy(proxy.no_proxy(Some(no_proxy))))
+        }
+    }
+}
+
+/// [`proxy_builder_result`] for call sites that build a client once and
+/// have no error channel (the swap client). On a proxy misconfiguration
+/// it substitutes a dead SOCKS endpoint so every request fails closed
+/// instead of silently going out over clearnet.
 pub fn proxy_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    match proxy_url().and_then(|p| reqwest::Proxy::all(p).ok()) {
-        Some(proxy) => builder.proxy(proxy),
-        None => builder,
+    match proxy_builder_result(builder) {
+        Ok(b) => b,
+        Err(_) => reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static proxy")),
     }
 }
 

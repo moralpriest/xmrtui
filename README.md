@@ -233,8 +233,10 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
-| `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (unset = unlimited, `0` = refuse all) |
-| `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends (unset = unlimited) |
+| `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (`0` = refuse all; neither cap set refuses all — see below) |
+| `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends |
+| `XMRTUI_ALLOW_UNCAPPED_SEND` | `1` opts into sends with no caps (default: refuse-all when no caps are set) |
+| `XMRTUI_MCP_READS` | `1` enables wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`); default off |
 | `CYPHERGOAT_API_KEY` | CypherGoat swap key; a `.env` in the launch directory wins |
 | `XMRTUI_RELAY` | swap relay base URL instead of a key; `direct` turns one off |
 
@@ -277,8 +279,11 @@ Example client entry:
 spend caps (`XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`) bound what `send`
 can move: reported under `caps` in `get_balance`, enforced before
 any sync, and a refusal names the cap. Only sends that broadcast
-count toward the daily total — retries and refusals don't. Unset is
-unlimited, so size the wallet for that, and start on stagenet.
+count toward the daily total — retries and refusals don't. With
+neither cap set, `send` refuses everything unless the owner opts in
+with `XMRTUI_ALLOW_UNCAPPED_SEND=1`, and the wallet read tools stay
+off until `XMRTUI_MCP_READS=1` — an unconfigured server is not an
+open wallet. Size the wallet for the caps, and start on stagenet.
 
 Balances are bounded by a batch cap (`SCAN_BATCH` × `SCAN_BATCHES` in
 `crates/xmrtui-mcp/src/main.rs`), so a first sync of the whole chain can

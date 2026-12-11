@@ -1048,8 +1048,10 @@ sees a command line anyone typed.
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
 | `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
-| `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (unset = unlimited, `0` = refuse all) |
-| `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends (unset = unlimited) |
+| `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (`0` = refuse all; neither cap set = refuse all, see below) |
+| `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends |
+| `XMRTUI_ALLOW_UNCAPPED_SEND` | `1` opts into sends with no caps at all (default: refuse-all when no caps are set) |
+| `XMRTUI_MCP_READS` | `1` enables the wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`); default off |
 | `CYPHERGOAT_API_KEY` | CypherGoat key; a `.env` in the launch directory wins |
 | `XMRTUI_RELAY` | relay base URL instead of a key (see Swaps); `direct` turns one off |
 
@@ -1058,7 +1060,7 @@ why it cannot work.
 
 | Tool | Input | Output |
 | --- | --- | --- |
-| `get_balance` | — | address, network, balance/unlocked XMR, scanned and chain height, `synced`, `partial`, new outputs, daemon, wallet file, `sync_error` if any |
+| `get_balance` | — | address, network, balance/unlocked XMR, scanned and chain height, `synced`, `partial`, new outputs, `sync_error` if any |
 | `get_address` | — | the main address and network, from the keys alone (no daemon round-trip) |
 | `list_addresses` | — | main plus subaddresses up to the highest handed out or used on chain: label (`main`, `sub 3 rent`), account/minor, address, name, unspent balance; plus `known_subaddresses`, `partial`, heights and `sync_error` if any |
 | `new_subaddress` | — | the next account-0 subaddress (`minor` past every handed-out and chain-used index), saved at once; `widened`/`rescanned_from` when the lookahead had to grow and the scan cursor rewound; `save_error`/`sync_error` if any |
@@ -1083,9 +1085,15 @@ reported under `caps` in `get_balance`/`get_address`; a refusal
 names the cap and happens before any sync. Only broadcasts count
 toward the daily total — history is the ledger, deduped by
 transaction hash, and dropped or refused sends never consume the
-allowance. Unset is unlimited. An agent holding this server can
-still spend up to the caps; size that wallet accordingly, and start
-on stagenet.
+allowance. With neither cap set, `send` refuses everything until
+the owner opts into uncapped sends with
+`XMRTUI_ALLOW_UNCAPPED_SEND=1` — a server nobody configured caps
+for must not be an open wallet. The wallet read tools are likewise
+off until the owner sets `XMRTUI_MCP_READS=1`: an agent host logs
+what it is told, so enumerating balances, addresses and history is
+opt-in, not ambient. `quote_swap` needs no opt-in. An agent holding
+this server can still spend up to the caps; size that wallet
+accordingly, and start on stagenet.
 
 ## Security model
 
@@ -1110,8 +1118,9 @@ What it does not protect against:
 - No hardware wallet, no multisig, no air gap. Keys are in process memory
   while unlocked, and the OS can swap them; nothing here calls
   `mlock`/`mlockall`.
-- Wallet files are written with the process umask, not forced to `0600`.
-  The contents are encrypted, but the filename and timing are visible.
+- Wallet, contacts, lock and restore-index files are created `0600`.
+  The wallet's contents are encrypted regardless; the filename and
+  timing are still visible to anyone who can list the directory.
 - Metadata leaks where it is inherent: the daemon sees your IP and which
   blocks you fetch, CoinGecko sees that you asked for a rate, CypherGoat
   and the exchange it routes to see the trade. Use Tor or a local node

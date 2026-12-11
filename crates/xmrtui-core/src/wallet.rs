@@ -549,6 +549,7 @@ fn remember_restore_height_in(path: &Path, address: &str, height: u64) -> std::i
     // Write then rename: a crash mid-write must not leave a torn index.
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body)?;
+    chmod_600(&tmp);
     std::fs::rename(&tmp, path)
 }
 
@@ -638,10 +639,29 @@ pub fn date_to_unix(s: &str) -> Option<u64> {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("http: {e}"))
+    // The Tor proxy is fail-closed (`Only` refuses rather than silently
+    // falling back to clearnet) and loopback URLs stay direct via the
+    // proxy's no-proxy list, so this is a shield, not a detour.
+    let builder = crate::tor::proxy_builder_result(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)),
+    )?;
+    builder.build().map_err(|e| format!("http: {e}"))
+}
+
+/// Owner-only mode for a file this app creates. A wallet file is
+/// ciphertext but still broadcasts that it is a wallet; contacts and
+/// the restore index are plaintext and say even more. Set perms
+/// immediately after creation — best effort, never a reason to fail.
+fn chmod_600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 /// One block header's timestamp over plain JSON-RPC. The typed client's
@@ -3052,11 +3072,19 @@ fn check_payments(payments: &[(MoneroAddress, u64)]) -> Result<(), String> {
 /// A rolling day, in seconds, for the daily spend cap.
 pub const SPEND_WINDOW_SECS: u64 = 86_400;
 
+/// Owner-only escape hatch name. The MCP server refuses every send
+/// unless at least one cap is set, unless the owner deliberately sets
+/// this to `1` — an agent that can read tool output should never find
+/// the wallet uncapped merely because nobody configured caps.
+pub const ALLOW_UNCAPPED_SEND_ENV: &str = "XMRTUI_ALLOW_UNCAPPED_SEND";
+
 /// Limits on what one front end may send, set by the wallet's owner and
 /// never by the caller. `None` for a field is unlimited there; the MCP
 /// server reads these from `XMRTUI_MAX_SEND` / `XMRTUI_DAILY_CAP` (XMR
 /// decimals) so an agent that holds the server cannot drain the wallet
-/// in one call or one afternoon. A cap of `0` refuses every send.
+/// in one call or one afternoon. A cap of `0` refuses every send. The
+/// MCP server treats "neither cap set" as refuse-all unless
+/// [`ALLOW_UNCAPPED_SEND_ENV`] is `1` (see `from_env`).
 ///
 /// The check is pure and lives here, next to [`check_payments`], so the
 /// TUI inherits the same policy if it ever chooses to read the env.
@@ -3066,10 +3094,37 @@ pub struct SpendCaps {
     pub daily: Option<u64>,
 }
 
+/// True only when the owner deliberately opted into uncapped MCP
+/// sends (`XMRTUI_ALLOW_UNCAPPED_SEND=1`).
+pub fn uncapped_allowed() -> bool {
+    std::env::var(ALLOW_UNCAPPED_SEND_ENV).ok().as_deref() == Some("1")
+}
+
 impl SpendCaps {
-    /// Parse one cap variable. Empty/unset is unlimited; a value that is
-    /// not an XMR amount (or overflows) is an error the caller surfaces,
-    /// never a silent zero.
+    /// Pure decision behind [`Self::from_env`]'s fail-closed branch so
+    /// it can be tested without touching the process environment.
+    pub fn resolve(
+        per_send: Result<Option<u64>, String>,
+        daily: Result<Option<u64>, String>,
+        allow_uncapped: bool,
+    ) -> Result<Self, String> {
+        let caps = Self {
+            per_send: per_send?,
+            daily: daily?,
+        };
+        if caps.fully_unset() && !allow_uncapped {
+            return Ok(Self {
+                per_send: Some(0),
+                daily: None,
+            });
+        }
+        Ok(caps)
+    }
+
+    /// Parse one cap variable. Empty/unset is unlimited (subject to
+    /// `from_env`'s fail-closed rule); a value that is not an XMR
+    /// amount (or overflows) is an error the caller surfaces, never
+    /// a silent zero.
     fn parse_var(name: &str) -> Result<Option<u64>, String> {
         match std::env::var(name) {
             Err(_) => Ok(None),
@@ -3084,16 +3139,34 @@ impl SpendCaps {
         }
     }
 
+    pub fn fully_unset(&self) -> bool {
+        self.per_send.is_none() && self.daily.is_none()
+    }
+
     /// Both caps from the environment: `XMRTUI_MAX_SEND` (per send) and
     /// `XMRTUI_DAILY_CAP` (rolling 24 hours, broadcast sends only).
+    ///
+    /// Fail-closed for the MCP server: with neither variable set, the
+    /// caps are returned as a refusal (`per_send: Some(0)`) unless the
+    /// owner opted in with `XMRTUI_ALLOW_UNCAPPED_SEND=1`. A malformed
+    /// value is still a hard error, which the server turns into a
+    /// refusal of every spend.
     ///
     /// # Errors
     /// Either variable is set but is not a valid XMR amount.
     pub fn from_env() -> Result<Self, String> {
-        Ok(Self {
+        let caps = Self {
             per_send: Self::parse_var("XMRTUI_MAX_SEND")?,
             daily: Self::parse_var("XMRTUI_DAILY_CAP")?,
-        })
+        };
+        if caps.fully_unset() && !uncapped_allowed() {
+            // Refuse-all sentinel; `check` names XMRTUI_MAX_SEND.
+            return Ok(Self {
+                per_send: Some(0),
+                daily: None,
+            });
+        }
+        Ok(caps)
     }
 
     /// What `history` says was sent in the window ending at `now`
@@ -4038,6 +4111,7 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
     std::fs::write(&wallet.file, file).map_err(|e| format!("write: {e}"))?;
+    chmod_600(&wallet.file);
     Ok(())
 }
 
@@ -4509,6 +4583,7 @@ fn lock_wallet(path: &Path) -> Result<std::fs::File, String> {
     })?;
     // Best effort, for the message above on the next launch.
     let _ = std::fs::write(&lock_path, std::process::id().to_string());
+    chmod_600(&lock_path);
     Ok(file)
 }
 
@@ -5462,6 +5537,19 @@ mod tests {
         let none = SpendCaps::default();
         assert!(none.check(9_999 * PICO, &history, NOW).is_ok());
         assert_eq!(none.sent_in_window(&history, NOW), 2 * PICO);
+
+        // The MCP fail-closed rule: with neither cap set and no explicit
+        // uncapped opt-in, env resolution refuses everything. This is
+        // the default a freshly spawned server now sees.
+        let resolved = SpendCaps::resolve(Ok(None), Ok(None), false).unwrap();
+        assert_eq!(resolved.per_send, Some(0));
+        assert!(resolved.check(1, &history, NOW).is_err());
+        let uncapped = SpendCaps::resolve(Ok(None), Ok(None), true).unwrap();
+        assert!(uncapped.fully_unset());
+        // A single cap set is honored as-is, no sentinel injected.
+        let one = SpendCaps::resolve(Ok(Some(PICO)), Ok(None), false).unwrap();
+        assert_eq!(one.per_send, Some(PICO));
+        assert!(one.check(PICO, &history, NOW).is_ok());
 
         // A cap of zero refuses everything, including dust.
         let zero = SpendCaps {

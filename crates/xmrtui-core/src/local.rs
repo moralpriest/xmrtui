@@ -351,7 +351,10 @@ impl LocalInfo {
 /// to. `get_info` is what makes the pane able to say *what* it is doing
 /// (`synced`, `busy`) rather than only a height.
 pub async fn info(url: &str) -> Result<LocalInfo, String> {
-    let body = reqwest::Client::new()
+    let client = crate::tor::proxy_builder_result(reqwest::Client::builder())?
+        .build()
+        .map_err(|e| format!("get_info: {e}"))?;
+    let body = client
         .get(format!("{url}/get_info"))
         .timeout(Duration::from_secs(5))
         .send()

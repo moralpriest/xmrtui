@@ -14,8 +14,12 @@
 //!   XMRTUI_NETWORK        mainnet | stagenet | testnet
 //!   XMRTUI_DAEMON         daemon URL (default http://127.0.0.1:18081)
 //!   CYPHERGOAT_API_KEY    CypherGoat aggregator key (or `.env`)
-//!   XMRTUI_MAX_SEND       per-send cap in XMR (unset = unlimited, 0 = refuse all)
+//!   XMRTUI_MAX_SEND       per-send cap in XMR (0 = refuse all)
 //!   XMRTUI_DAILY_CAP      rolling-24h cap in XMR over broadcast sends
+//!   XMRTUI_ALLOW_UNCAPPED_SEND  set to 1 to allow sends with no caps
+//!                               (deliberate opt-in; default is refuse-all)
+//!   XMRTUI_MCP_READS      set to 1 to enable wallet read tools
+//!                         (default: reads disabled, wallet tools refuse)
 //!
 //! A missing wallet is *not* fatal: the server starts and every tool says
 //! why it cannot work, which an agent can read and act on.
@@ -43,10 +47,23 @@ const SCAN_BATCH: u64 = 500;
 /// never hold a tool call open indefinitely.
 const SCAN_BATCHES: u32 = 40;
 
+/// Owner opt-in for wallet read tools. Default off: an agent host
+/// that merely spawns this server — and logs everything it says —
+/// must not be able to enumerate the wallet. `XMRTUI_MCP_READS=1`
+/// enables `get_balance`, `get_address`, `list_addresses`,
+/// `list_transactions` and `new_subaddress`.
+const MCP_READS_ENV: &str = "XMRTUI_MCP_READS";
+
+fn reads_enabled() -> bool {
+    std::env::var(MCP_READS_ENV).ok().as_deref() == Some("1")
+}
+
 struct State {
     /// Deferred on purpose: a bad environment must surface in the tool
     /// result, not as a server that dies during handshake.
     session: Result<Session, String>,
+    /// Wallet read tools enabled by the owner (`XMRTUI_MCP_READS=1`).
+    reads: bool,
     /// Owner-set spend limits for `send`, read once at startup. A bad
     /// value is as fatal to a send as a bad password is to the wallet:
     /// the error rides along in the state and every spend refuses with
@@ -155,6 +172,17 @@ fn clamp_limit(limit: Option<u32>) -> usize {
     usize::try_from(limit.unwrap_or(50).clamp(1, 500)).unwrap_or(50)
 }
 
+/// The gate every wallet read tool checks before touching the session.
+/// The refusal names the variable so an operator can fix it without
+/// reading source.
+fn reads_refusal(reads: bool) -> Option<String> {
+    (!reads).then(|| {
+        format!(
+            "wallet reads are disabled — set {MCP_READS_ENV}=1 in the server environment to enable them"
+        )
+    })
+}
+
 fn parse_kind(kind: &Option<String>) -> Result<Option<wallet::EntryKind>, String> {
     match kind.as_deref().map(str::trim).map(str::to_lowercase) {
         None => Ok(None),
@@ -229,9 +257,11 @@ impl XmrForAgents {
         let cyphergoat = CypherGoat::from_env();
         let session = Session::from_env().await;
         let caps = wallet::SpendCaps::from_env();
+        let reads = reads_enabled();
         Self {
             state: Arc::new(Mutex::new(State {
                 session,
+                reads,
                 caps,
                 cyphergoat,
             })),
@@ -246,6 +276,9 @@ impl XmrForAgents {
         Parameters(_): Parameters<NoParams>,
     ) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().await;
+        if let Some(e) = reads_refusal(st.reads) {
+            return failed(e);
+        }
         if let Err(e) = &st.session {
             return failed(format!("wallet unavailable: {e}"));
         }
@@ -279,8 +312,6 @@ impl XmrForAgents {
             "synced": tip > 0 && !partial && scanned >= tip,
             "partial": partial,
             "new_outputs": new_outputs,
-            "daemon": s.daemon_url,
-            "wallet_file": s.file(),
         });
         if let Some(e) = sync_error {
             out["sync_error"] = serde_json::Value::String(e);
@@ -296,6 +327,9 @@ impl XmrForAgents {
         Parameters(_): Parameters<NoParams>,
     ) -> Result<CallToolResult, McpError> {
         let st = self.state.lock().await;
+        if let Some(e) = reads_refusal(st.reads) {
+            return failed(e);
+        }
         if let Err(e) = &st.session {
             return failed(format!("wallet unavailable: {e}"));
         }
@@ -304,7 +338,6 @@ impl XmrForAgents {
             "address": s.address(),
             "network": session::network_name(s.network),
             "caps": caps_json(&st.caps),
-            "wallet_file": s.file(),
         }))
     }
 
@@ -316,6 +349,9 @@ impl XmrForAgents {
         Parameters(_): Parameters<NoParams>,
     ) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().await;
+        if let Some(e) = reads_refusal(st.reads) {
+            return failed(e);
+        }
         if let Err(e) = &st.session {
             return failed(format!("wallet unavailable: {e}"));
         }
@@ -377,6 +413,9 @@ impl XmrForAgents {
         Parameters(_): Parameters<NoParams>,
     ) -> Result<CallToolResult, McpError> {
         let mut st = self.state.lock().await;
+        if let Some(e) = reads_refusal(st.reads) {
+            return failed(e);
+        }
         if let Err(e) = &st.session {
             return failed(format!("wallet unavailable: {e}"));
         }
@@ -425,6 +464,9 @@ impl XmrForAgents {
         let limit = clamp_limit(p.limit);
 
         let mut st = self.state.lock().await;
+        if let Some(e) = reads_refusal(st.reads) {
+            return failed(e);
+        }
         if let Err(e) = &st.session {
             return failed(format!("wallet unavailable: {e}"));
         }
@@ -699,7 +741,7 @@ impl XmrForAgents {
 #[tool_handler(
     name = "xmrtui",
     version = "0.1.1",
-    instructions = "A private Monero wallet and a non-custodial swap rail. get_balance, get_address, list_addresses, list_transactions and quote_swap are safe to call freely (the list calls sync first, bounded); new_subaddress hands out a fresh receive address and saves the wallet; create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only): get_balance reports them under caps, and a send over a cap is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
+    instructions = "A private Monero wallet and a non-custodial swap rail. Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; quote_swap is read-only and needs no such opt-in. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
 )]
 impl ServerHandler for XmrForAgents {}
 
@@ -807,6 +849,7 @@ mod tests {
         let server = XmrForAgents {
             state: Arc::new(Mutex::new(State {
                 session: Ok(session),
+                reads: true,
                 caps: Ok(wallet::SpendCaps::default()),
                 cyphergoat: CypherGoat::from_env(),
             })),
@@ -953,6 +996,40 @@ mod tests {
         assert_eq!(reopened.issued_subaddresses(), 5);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wallet_reads_refuse_until_the_owner_opts_in() {
+        let (mut server, dir) = agent().await;
+        // The fixture defaults to reads on (as `new()` would with
+        // XMRTUI_MCP_READS=1); turn them off and every wallet read
+        // must refuse before touching the session.
+        server.state.lock().await.reads = false;
+
+        let r = server.get_address(Parameters(NoParams {})).await.unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("XMRTUI_MCP_READS"), "{}", text(&r));
+
+        let r = server.get_balance(Parameters(NoParams {})).await.unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("XMRTUI_MCP_READS"), "{}", text(&r));
+
+        let r = server
+            .list_transactions(Parameters(ListTransactionsParams {
+                limit: None,
+                kind: None,
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("XMRTUI_MCP_READS"), "{}", text(&r));
+
+        // The pure gate itself.
+        assert!(reads_refusal(false).is_some());
+        assert!(reads_refusal(true).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = &mut server;
     }
 
     #[test]

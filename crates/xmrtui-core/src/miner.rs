@@ -602,7 +602,14 @@ async fn post_json(
     body: &serde_json::Value,
     what: &str,
 ) -> Result<serde_json::Value, String> {
-    let resp = reqwest::Client::new()
+    // A daemon URL here is already loopback-bridged (`tor::dial` ran
+    // first) or loopback, so going through the proxy helper is a no-op
+    // for it — but a clearnet daemon with Tor `only` must fail closed
+    // here too, not just at dial time.
+    let client = crate::tor::proxy_builder_result(reqwest::Client::builder())?
+        .build()
+        .map_err(|e| format!("{what}: {e}"))?;
+    let resp = client
         .post(url)
         .timeout(RPC_TIMEOUT)
         .json(body)
