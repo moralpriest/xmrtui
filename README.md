@@ -65,6 +65,12 @@ Linux x86_64 only — other platforms use the `cargo install` lines above.
 Then run `xmrtui`. Wallets go to `~/.xmrtui/wallets/`, and the app starts on
 the welcome screen even with no wallet and no node yet.
 
+The top row has eight numbered tabs: Wallet, Send, Receive, Swap, Outputs,
+Node, Local and Miner. Press a number to open its pane. The row hides itself
+when the window is too narrow for every tab, so no tab is cut off. The
+interface speaks eight languages; `/lang` picks one for the session. See
+[docs/wallet.md](docs/wallet.md#terminal-ui) for the keys and the panes.
+
 ## Layout
 
 ```

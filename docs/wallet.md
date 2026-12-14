@@ -959,16 +959,23 @@ under the wallet lock, so a slow node cannot wedge the UI.
 
 ## Terminal UI
 
-Panes: **Balance**, **Send**, **Receive**, **Swap**, **Node**,
-**Local**, **Outputs**. A pane is opened by its command (`/send`,
-`/receive`, `/swap`, `/connect`, `/local`, `/outputs`) or by picking it
-in the palette: `/`
+Eight panes, each with a number on the top tab row: **1 Wallet**,
+**2 Send**, **3 Receive**, **4 Swap**, **5 Outputs**, **6 Node**,
+**7 Local**, **8 Miner**. Press the number to open its pane. A pane also
+opens by its command (`/send`, `/receive`, `/swap`, `/outputs`,
+`/connect`, `/local`, `/miner`) or by picking it in the palette: `/`
 opens it, typing filters it, and `esc` returns to the balance. The debug
 console (`/debug`) is another screen, not part of that cycle.
+
+The tab row hides itself when the window is too narrow for all eight
+tabs. The numbers still work, and `/` still lists every pane. No tab is
+cut off. A non-English name can be wider than the English one, so the
+row hides later in a language with long words.
 
 | Key | Action |
 | --- | --- |
 | `/` | command palette (also `?`) |
+| `1`–`8` | open the pane with that tab number |
 | `tab` / `shift-tab` | next / previous field |
 | `↑↓`, `pgup`/`pgdn` | move selection, page |
 | `enter` | act on selection, or build the form |
@@ -988,6 +995,14 @@ console (`/debug`) is another screen, not part of that cycle.
 20 palettes are built in (`/theme <name>`, or `/theme` for a live
 picker). The choice is stored in `~/.xmrtui/theme`.
 
+The interface speaks eight languages: English, Spanish, French, German,
+Portuguese, Russian, Chinese and Japanese. `/lang` opens a live picker
+and `/lang <code>` sets one (for example `/lang de`). The panes, the tab
+row, the pickers, the help card and the common messages change. A wrong
+code gets the list of codes in the error. The choice lasts for this
+session only: it is not written to a file, so a new launch starts in
+English.
+
 The debug pane (`/debug`, `/debug clear`) is an event log for this
 session only: locking clears it, because every line may name an address.
 
@@ -998,6 +1013,7 @@ session only: locking clears it, because every line may name an address.
 | `/create`, `/restore`, `/open [name]` | get into a wallet |
 | `/rm <name>` | delete a wallet file (the name typed twice) |
 | `/rename <old> <new>` | rename a wallet file |
+| `/lang [code]` | UI language: `en`, `es`, `fr`, `de`, `pt`, `ru`, `zh`, `ja`; bare for a picker |
 | `/send [amount] [address]` | one payment; `/send +` for several |
 | `/sweep <address> [below <xmr>]` | empty the wallet, or its small outputs |
 | `/outputs` | coins: name one, freeze one, pick the ones a send spends (alias `/coins`) |
