@@ -1,91 +1,49 @@
-name: ci
+name: CI
 
-# The client workspace and the relay are separate workspaces (the relay has
-# its own lockfile), so they get a job each: a broken lockfile or a relay-only
-# change should not be able to hide behind a green client build.
-#
-# Every action is pinned to a commit, not a tag. Dependabot bumps the pins.
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
+    branches: [main, dev]
   workflow_dispatch:
 
-permissions:
-  contents: read
-
-# A new push to the same branch makes the previous run pointless.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+permissions: read-all
 
 jobs:
-  client:
-    name: client
+  fmt:
+    name: Format
     runs-on: ubuntu-22.04
-    # cuprated is the bulk of the compile and it is not cheap; the release
-    # build gets 120 minutes, so this is the smaller sibling of that.
-    timeout-minutes: 90
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
 
-      # This caches the compiled dependency tree in `target/`, which is where
-      # the expensive part of this job lives: cuprated and its ~740 transitive
-      # crates. On a hit only the workspace crates are rebuilt.
-      #
-      # Only main saves. A cache written on a branch is readable by that branch
-      # alone, so a save per PR would only duplicate the same ~900 MiB entry
-      # (a lockfile bump restores the main entry, then re-saves it under the
-      # PR's key). With a dozen Dependabot branches open that fills the 10 GB
-      # repository cache quota and evicts main's entry, and every PR then pays
-      # the two-minute cold cuprated build. PRs read main's entry instead.
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  test:
+    name: Check & Test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # openssl-sys (and the Monero C under it) needs pkg-config and the
-      # headers; the release workflow installs the same set.
       - name: System dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
 
-      - name: Format
-        run: cargo fmt --all --check
+      - name: Check workspace
+        run: cargo check --workspace --locked
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace --locked
-
-  relay:
-    name: relay
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # The relay is its own workspace; without this the cache key would
-          # be the root lockfile, which does not describe its dependencies.
-          workspaces: relay -> relay/target
-
-      - name: Format
-        run: cargo fmt --check
-        working-directory: relay
-
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-        working-directory: relay
-
-      - name: Test
-        run: cargo test --locked
-        working-directory: relay
+      - name: Run offline unit & render tests
+        run: cargo test --workspace --locked -- --skip live

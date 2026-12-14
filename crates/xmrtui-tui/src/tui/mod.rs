@@ -3731,11 +3731,6 @@ impl App {
             Block::default().style(Style::default().bg(theme::palette().bg)),
             area,
         );
-        // Full repaint every frame. A Paragraph only paints its own lines,
-        // so a shrinking pane could otherwise leave the tail of a longer
-        // previous frame on screen. Clearing first makes every frame
-        // independent of the one before it.
-        f.render_widget(Clear, area);
 
         let palette_rows = if self.menu_open() {
             self.menu_matches().len().min(MENU_MAX) as u16

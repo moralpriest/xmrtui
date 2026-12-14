@@ -30,3 +30,8 @@ monero-simple-request-rpc = { path = "vendor/monero-simple-request-rpc" }
 
 # The local Cuprate node is runtime opt-in, not a feature:
 #   cargo run -p xmrtui-tui -- --local-node
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

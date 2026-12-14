@@ -72,3 +72,95 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" \
             dist/*.tar.gz dist/*.tar.gz.sha256 \
             --clobber
+
+  macos-aarch64:
+    name: aarch64-apple-darwin
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build
+        run: cargo build --release --locked -p xmrtui-tui -p xmrtui-mcp
+
+      - name: Package
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          asset="xmrtui-${tag}-aarch64-apple-darwin"
+          mkdir -p "dist/${asset}"
+          cp target/release/xmrtui target/release/xmrtui-mcp "dist/${asset}/"
+          cp README.md LICENSE SECURITY.md "dist/${asset}/"
+          tar -C dist -czf "dist/${asset}.tar.gz" "${asset}"
+          ( cd dist && shasum -a 256 "${asset}.tar.gz" > "${asset}.tar.gz.sha256" )
+          ls -lh dist
+
+      - name: Attest provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/*.tar.gz dist/*.tar.gz.sha256 \
+            --clobber
+
+  windows-x86_64:
+    name: x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build
+        run: cargo build --release --locked -p xmrtui-tui -p xmrtui-mcp
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $asset = "xmrtui-$tag-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path "dist/$asset" | Out-Null
+          Copy-Item target/release/xmrtui.exe, target/release/xmrtui-mcp.exe "dist/$asset/"
+          Copy-Item README.md, LICENSE, SECURITY.md "dist/$asset/"
+          Compress-Archive -Path "dist/$asset" -DestinationPath "dist/$asset.zip"
+          $hash = (Get-FileHash "dist/$asset.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $asset.zip" | Out-File -Encoding ascii "dist/$asset.zip.sha256"
+          Get-ChildItem dist
+
+      - name: Attest provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.zip.sha256
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$env:GITHUB_REF_NAME" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:GITHUB_REF_NAME" --title "$env:GITHUB_REF_NAME" --generate-notes --verify-tag
+          }
+          gh release upload "$env:GITHUB_REF_NAME" dist/*.zip dist/*.zip.sha256 --clobber
