@@ -43,7 +43,7 @@ jobs:
       # PR's key). With a dozen Dependabot branches open that fills the 10 GB
       # repository cache quota and evicts main's entry, and every PR then pays
       # the two-minute cold cuprated build. PRs read main's entry instead.
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -72,7 +72,7 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The relay is its own workspace; without this the cache key would
           # be the root lockfile, which does not describe its dependencies.
