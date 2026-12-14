@@ -25,6 +25,16 @@ mnemonic seeds never leave your machine.
   transparent **1% dev fee** (1 in every 100 rounds mines to the project's
   donation address). Stagenet and Testnet always mine 100% to your wallet.
 
+## Dependency Audits
+
+The `audit` workflow runs `cargo audit` on both lockfiles on every push and
+once a week. `cargo update` keeps the client and relay trees current. Five
+advisories cannot be cleared from this repository, because they live in
+dependencies of cuprated, monero-oxide or arti and the fix is a breaking
+upstream bump. They are listed with their source in
+[`.cargo/audit.toml`](.cargo/audit.toml), which the audit reads and skips.
+An entry leaves that file when the upstream release lands.
+
 ## Reporting a Vulnerability
 If you discover a security or cryptographic issue, please open a private
 security advisory on GitHub or contact the maintainer directly before public
