@@ -1,0 +1,31 @@
+# Security Policy
+
+`xmrtui` is a non-custodial Monero wallet. Your spend keys, view keys, and
+mnemonic seeds never leave your machine.
+
+## Cryptographic & Memory Hygiene
+- **Encrypted at rest:** Wallet files are encrypted with ChaCha20-Poly1305 using
+  an Argon2id-derived key and written with `0600` permissions.
+- **Memory zeroization:** Spend/view scalars, wallet passwords, per-transaction
+  proof keys (`tx_keys`), serialized plaintext buffers, and TUI unlock/seed
+  input fields are zeroized in memory via `zeroize` on clear and on `Drop`.
+- **Clipboard hygiene:** Copying a 25-word mnemonic seed via OSC52 schedules an
+  automatic 30-second clipboard clear.
+- **Node & RPC isolation:** The embedded Cuprate node (`--local-node`) enforces
+  loopback-only unrestricted RPC binding (`127.0.0.1` / `::1`) so it cannot be
+  accidentally exposed to the LAN or internet.
+- **Tor routing:** Built-in Tor support (`--tor` / `/tor`) routes daemon, price,
+  and swap traffic over SOCKS5h and fails closed in `only` mode.
+
+## Transparency & Fees
+- **Swaps (`/swap`):** Swap quotes are routed through third-party non-custodial
+  aggregators (CypherGoat / GhostSwap). Affiliate referrals fund `xmrtui`
+  development at no extra markup above the quoted rate.
+- **Miner (`/miner`):** Solo and Stratum pool mining on Mainnet includes a
+  transparent **1% dev fee** (1 in every 100 rounds mines to the project's
+  donation address). Stagenet and Testnet always mine 100% to your wallet.
+
+## Reporting a Vulnerability
+If you discover a security or cryptographic issue, please open a private
+security advisory on GitHub or contact the maintainer directly before public
+disclosure.
