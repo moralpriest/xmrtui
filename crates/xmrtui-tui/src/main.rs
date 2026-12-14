@@ -1456,7 +1456,7 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             KeyCode::End => app.lang_picker_move(PAGE_JUMP),
             KeyCode::Enter => {
                 if let Some(lang) = app.take_lang_picker() {
-                    toast(ctx, &format!("language: {} ({})", lang.name(), lang.code()));
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
                 }
             }
             _ => {}
@@ -1810,7 +1810,7 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
             Some(Click::Lang(i)) => {
                 app.lang_picker_goto(i);
                 if let Some(lang) = app.take_lang_picker() {
-                    toast(ctx, &format!("language: {} ({})", lang.name(), lang.code()));
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
                 }
             }
             Some(Click::Theme(i)) => {
@@ -2629,7 +2629,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             Some(n) => match i18n::Lang::parse(n) {
                 Some(lang) => {
                     i18n::set(lang);
-                    toast(ctx, &format!("language: {} ({})", lang.name(), lang.code()));
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
                 }
                 None => toast_err(
                     ctx,
@@ -3116,7 +3116,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             if let Some(pool) = addr {
                 toast(
                     ctx,
-                    &format!("miner pool set to {pool} — press enter to mine"),
+                    format!("miner pool set to {pool} — press enter to mine"),
                 );
             } else {
                 toast(ctx, "miner set to solo mode — press enter to mine");
@@ -3239,7 +3239,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             Some(n) => match i18n::Lang::parse(n) {
                 Some(lang) => {
                     i18n::set(lang);
-                    toast(ctx, &format!("language: {} ({})", lang.name(), lang.code()));
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
                 }
                 None => toast_err(
                     ctx,
@@ -6959,7 +6959,7 @@ async fn run_pool_miner(
             .unwrap_or_else(|e| e.into_inner())
             .daemon_net
             .eq_ignore_ascii_case("mainnet");
-        let dev_round = is_mainnet && job_count % 100 == 0;
+        let dev_round = is_mainnet && job_count.is_multiple_of(100);
         let login_addr = if dev_round {
             tui::DONATE_ADDRESS
         } else {
@@ -7095,7 +7095,7 @@ async fn run_pool_miner(
             if let Some(nj) = next_job {
                 job = nj;
                 job_count += 1;
-                if is_mainnet && job_count % 100 == 0 {
+                if is_mainnet && job_count.is_multiple_of(100) {
                     // Reconnect on the 100th job for the 1% dev round.
                     break;
                 }
@@ -7170,7 +7170,7 @@ async fn miner_loop(
         let dev_round = {
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             let is_dev = sh.daemon_net.eq_ignore_ascii_case("mainnet")
-                && (sh.miner_templates + 1) % 100 == 0;
+                && (sh.miner_templates + 1).is_multiple_of(100);
             if sh.miner_gen == gen && sh.miner_phase != "fetching template" {
                 sh.miner_phase = if is_dev {
                     "fetching template (1% dev)".to_string()

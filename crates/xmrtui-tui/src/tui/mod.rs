@@ -1766,14 +1766,14 @@ impl App {
         let typed_ccy = price::detect_currency(text);
         if let Some((ticker, p)) = sell_quote {
             if ticker.eq_ignore_ascii_case(sell_ticker)
-                && typed_ccy.map_or(true, |c| p.currency.eq_ignore_ascii_case(c))
+                && typed_ccy.is_none_or(|c| p.currency.eq_ignore_ascii_case(c))
             {
                 return p.parse_coin_amount(text);
             }
         }
         if sell_ticker.eq_ignore_ascii_case("xmr") {
             if let Some(p) = xmr_quote {
-                if typed_ccy.map_or(true, |c| p.currency.eq_ignore_ascii_case(c)) {
+                if typed_ccy.is_none_or(|c| p.currency.eq_ignore_ascii_case(c)) {
                     let pico = p.parse_amount(text)?;
                     return Ok(pico as f64 / wallet::PICO as f64);
                 }
