@@ -3881,7 +3881,10 @@ impl App {
         let mut named_in_status = false;
         match (&self.daemon.status, self.daemon.url.is_empty(), v.tip) {
             (_, true, _) => {
-                left.push(Span::styled("○ no daemon", theme::muted()));
+                left.push(Span::styled(
+                    format!("○ {}", crate::i18n::tr("no daemon")),
+                    theme::muted(),
+                ));
             }
             (ConnStatus::Failed, _, _) => {
                 let why = if self.daemon.error.is_empty() {
@@ -3895,25 +3898,39 @@ impl App {
                 // A tip with no wallet open: the chain is reachable, but
                 // nothing is syncing — sync means wallet scanning, and
                 // `scanned` is 0 until a wallet exists.
-                left.push(Span::styled("● connected", theme::ok()));
+                left.push(Span::styled(
+                    format!("● {}", crate::i18n::tr("connected")),
+                    theme::ok(),
+                ));
             }
             // `scanned` is one past the last scanned block, so a wallet
             // that has the tip block is only done at `tip + 1` — and only
             // against a tip that was read recently.
             (_, _, tip) if tip > 0 && !v.partial && v.scanned > tip && self.tip_fresh() => {
-                left.push(Span::styled("● synced", theme::ok()));
+                left.push(Span::styled(
+                    format!("● {}", crate::i18n::tr("synced")),
+                    theme::ok(),
+                ));
             }
             (_, _, tip) if tip > 0 && !v.partial && v.scanned > tip => {
                 // Caught up with a height nobody has re-read: the chain
                 // has probably mined since, so this is not the head.
-                let age = self.tip_age_text().unwrap_or_else(|| "a while".to_string());
-                left.push(Span::styled(format!("● tip {age} old"), theme::muted()));
+                let age = self
+                    .tip_age_text()
+                    .unwrap_or_else(|| crate::i18n::tr("a while").to_string());
+                left.push(Span::styled(
+                    format!("● {} {age} {}", crate::i18n::tr("tip"), crate::i18n::tr("old")),
+                    theme::muted(),
+                ));
             }
             (_, _, 0) => {
                 if show_node {
                     // The label is friendlier than the clipped host and is
                     // what the node list and hero use.
-                    left.push(Span::styled(format!("… connecting {node}"), theme::muted()));
+                    left.push(Span::styled(
+                        format!("… {} {node}", crate::i18n::tr("connecting")),
+                        theme::muted(),
+                    ));
                     named_in_status = true;
                 } else {
                     let host = self
@@ -3922,7 +3939,7 @@ impl App {
                         .trim_start_matches("http://")
                         .trim_start_matches("https://");
                     left.push(Span::styled(
-                        format!("… connecting {}", theme::clip(host, 32)),
+                        format!("… {} {}", crate::i18n::tr("connecting"), theme::clip(host, 32)),
                         theme::muted(),
                     ));
                 }
@@ -3932,7 +3949,12 @@ impl App {
                 // advances without any extra wakeup.
                 let i = (self.born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
                 left.push(Span::styled(
-                    format!("{} {} {}%", theme::SPIN[i], v.phase.word(), v.scan_pct),
+                    format!(
+                        "{} {} {}%",
+                        theme::SPIN[i],
+                        crate::i18n::tr(v.phase.word()),
+                        v.scan_pct
+                    ),
                     theme::accent(),
                 ));
             }
@@ -3956,23 +3978,27 @@ impl App {
                 if v.rate > 0.0 {
                     right.push(rate_text(v.rate));
                 } else if v.rate_known {
-                    right.push("stalled".to_string());
+                    right.push(crate::i18n::tr("stalled").to_string());
                 }
                 if let Some(eta) = v.eta {
                     right.push(format!("eta {}", eta_text(eta)));
                 }
             }
-            right.push(format!("tip {}", theme::num(v.tip)));
+            right.push(crate::trf!("{} {}", crate::i18n::tr("tip"), theme::num(v.tip)));
             if !self.tip_fresh() {
                 if let Some(age) = self.tip_age_text() {
-                    right.push(format!("{age} old"));
+                    right.push(format!("{age} {}", crate::i18n::tr("old")));
                 }
             }
-            right.push(format!("scanned {}", theme::num(v.scanned)));
+            right.push(crate::trf!(
+                "{} {}",
+                crate::i18n::tr("scanned"),
+                theme::num(v.scanned)
+            ));
         } else if v.tip > 0 {
-            right.push(format!("tip {}", theme::num(v.tip)));
+            right.push(crate::trf!("{} {}", crate::i18n::tr("tip"), theme::num(v.tip)));
         } else {
-            right.push("waiting for a daemon".to_string());
+            right.push(crate::i18n::tr("waiting for a daemon").to_string());
         }
         // Truly last, so a narrow terminal sacrifices the price before the
         // chain: rows are trimmed from the end of this list.
@@ -4000,7 +4026,7 @@ impl App {
     }
 
     fn draw_palette(&self, f: &mut Frame, area: Rect) {
-        let inner = card(f, area, "commands");
+        let inner = card(f, area, crate::i18n::tr("commands"));
         let matches = self.menu_matches();
         let sel = self.menu_sel.min(matches.len().saturating_sub(1));
         for (i, m) in matches.iter().take(MENU_MAX).enumerate() {
@@ -4010,7 +4036,7 @@ impl App {
             let active = i == sel;
             let name = format!("/{}", m.name);
             let desc = theme::clip(
-                m.desc,
+                crate::i18n::tr(m.desc),
                 (inner.width as usize).saturating_sub(name.chars().count() + 8),
             );
             let (name_st, desc_st) = if active {
@@ -4065,9 +4091,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
     fn draw_footer(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let typing = !self.prompt.is_empty() || self.naming.is_some() || self.out_naming.is_some();
         let prefix = if self.naming.is_some() {
-            format!(" name sub {}: ", self.naming.unwrap_or(0))
+            crate::trf!(" name sub {}: ", self.naming.unwrap_or(0))
         } else if self.out_naming.is_some() {
-            " name coin: ".to_string()
+            crate::i18n::tr(" name coin: ").to_string()
         } else {
             " ".to_string()
         };
@@ -4077,7 +4103,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 Span::styled(self.prompt.clone(), theme::text()),
             ])
         } else {
-            Self::styled_hints(self.hints())
+            Self::styled_hints(crate::i18n::tr(self.hints()))
         };
         f.render_widget(Paragraph::new(left).style(theme::bar()), area);
         // Right-aligned so a long scan status does not paint over the
@@ -4299,12 +4325,15 @@ fn styled_hints(hints: &str) -> Line<'static> {
         }
         if y < inner.bottom() {
             let lines = vec![
-                Line::from(Span::styled("your keys, your coins", theme::accent_bold())),
+                Line::from(Span::styled(
+                    crate::i18n::tr("your keys, your coins"),
+                    theme::accent_bold(),
+                )),
                 Line::from(Span::styled(
                     if self.wallet_files.is_empty() {
-                        "type / to create, restore or open a wallet"
+                        crate::i18n::tr("type / to create, restore or open a wallet")
                     } else {
-                        "pick a wallet, or type / for everything else"
+                        crate::i18n::tr("pick a wallet, or type / for everything else")
                     },
                     theme::muted(),
                 )),
@@ -4335,7 +4364,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
         if d.url.is_empty() {
             spans.push(Span::styled("○ ", theme::muted()));
             spans.push(Span::styled(
-                format!("no node · {}", self.network_name()),
+                format!("{} · {}", crate::i18n::tr("no node"), self.network_name()),
                 theme::muted(),
             ));
         } else {
@@ -4407,13 +4436,13 @@ fn styled_hints(hints: &str) -> Line<'static> {
             .map(|name| name.chars().count().min(room_for_name))
             .max()
             .unwrap_or(0);
-        let head = format!("wallets  {n}");
+        let head = format!("{}  {n}", crate::i18n::tr("wallets"));
         let block_w = (2 + name_w).max(head.chars().count()) as u16;
         let block_w = block_w.min(inner.width);
         let mut lines = Vec::new();
         if n > 1 {
             lines.push(Line::from(vec![
-                Span::styled("wallets", theme::muted()),
+                Span::styled(crate::i18n::tr("wallets"), theme::muted()),
                 Span::styled(format!("  {n}"), theme::muted()),
             ]));
         }
@@ -4484,14 +4513,14 @@ fn styled_hints(hints: &str) -> Line<'static> {
         } else if v.tip == 0 {
             (crate::i18n::t("status.connecting"), theme::muted())
         } else if v.partial {
-            ("partial scan", theme::accent_soft())
+            (crate::i18n::tr("partial scan"), theme::accent_soft())
         } else if v.loaded && v.scanned > v.tip && self.tip_fresh() {
             (crate::i18n::t("status.up_to_date"), theme::ok())
         } else if v.loaded && v.scanned > v.tip {
             // Scanned past a tip that is no longer recent: the head may
             // have moved, so "up to date" would be a guess and "syncing"
             // a lie — nothing is scanning.
-            ("checking tip", theme::accent_soft())
+            (crate::i18n::tr("checking tip"), theme::accent_soft())
         } else {
             (crate::i18n::t("status.syncing"), theme::accent_soft())
         };
@@ -4499,11 +4528,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // route is not obvious from the URL alone.
         let tor_seg = (self.tor != tor::Mode::Off).then(|| {
             if tor::is_onion(&self.daemon.url) {
-                ("via tor", theme::ok())
+                (crate::i18n::tr("via tor"), theme::ok())
             } else if self.tor == tor::Mode::Only {
-                ("tor only", theme::accent_soft())
+                (crate::i18n::tr("tor only"), theme::accent_soft())
             } else {
-                ("tor on", theme::muted())
+                (crate::i18n::tr("tor on"), theme::muted())
             }
         });
         // The node sits between the network and the state, but only when
@@ -4544,13 +4573,13 @@ fn styled_hints(hints: &str) -> Line<'static> {
             // colour changes: a line that came and went at 6Hz would be
             // unreadable, and it would re-flow the block around it.
             lines.push(Line::from(Span::styled(
-                format!("+{} XMR received", self.xmr(amount)),
+                crate::trf!("+{} XMR received", self.xmr(amount)),
                 if bright { theme::ok() } else { theme::muted() },
             )));
         }
         if v.partial {
             lines.push(Line::from(Span::styled(
-                "balance provisional — backfilling older history",
+                crate::i18n::tr("balance provisional — backfilling older history"),
                 theme::muted(),
             )));
         }
@@ -4617,7 +4646,10 @@ fn styled_hints(hints: &str) -> Line<'static> {
         let inner = card(f, area, crate::i18n::t("card.address"));
         if self.view.address.is_empty() {
             f.render_widget(
-                Paragraph::new(Line::styled("no address yet", theme::muted())),
+                Paragraph::new(Line::styled(
+                    crate::i18n::tr("no address yet"),
+                    theme::muted(),
+                )),
                 inner,
             );
             return;
@@ -4631,8 +4663,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
             .map(|c| Line::styled(c.iter().collect::<String>(), theme::text()))
             .collect();
         lines.push(Line::from(vec![
-            Span::styled("c copy", theme::accent_bold()),
-            Span::styled(" · /receive QR", theme::muted()),
+            Span::styled(crate::i18n::tr("c copy"), theme::accent_bold()),
+            Span::styled(
+                format!(" · /receive {}", crate::i18n::tr("QR")),
+                theme::muted(),
+            ),
         ]));
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -4643,12 +4678,17 @@ fn styled_hints(hints: &str) -> Line<'static> {
             // A filter hides rows, so the card says how many: a list that
             // silently shrank is how a payment looks lost.
             Some(q) => format!(
-                "Recent activity · {} of {} · {}",
+                "{} · {} of {} · {}",
+                crate::i18n::tr("Recent activity"),
                 v.history.len(),
                 v.history_total,
                 theme::clip(q, 18)
             ),
-            None => format!("Recent activity · {}", v.history.len()),
+            None => format!(
+                "{} · {}",
+                crate::i18n::tr("Recent activity"),
+                v.history.len()
+            ),
         };
         let inner = card(f, area, &title);
         if inner.height == 0 {
@@ -4658,11 +4698,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
             f.render_widget(
                 Paragraph::new(Line::styled(
                     if self.hist_filter.is_some() {
-                        "nothing matches — esc clears the filter"
+                        crate::i18n::tr("nothing matches — esc clears the filter")
                     } else if v.loaded {
-                        "no transactions yet"
+                        crate::i18n::tr("no transactions yet")
                     } else {
-                        "waiting for the wallet to open"
+                        crate::i18n::tr("waiting for the wallet to open")
                     },
                     theme::muted(),
                 )),
@@ -4717,12 +4757,12 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     head("±", HistSort::Direction),
                     Cell::from(format!(
                         "{:>amount_w$}",
-                        format!("amount{}", mark(HistSort::Amount).0),
+                        format!("{}{}", crate::i18n::tr("amount"), mark(HistSort::Amount).0),
                         amount_w = amount_w
                     ))
                     .style(mark(HistSort::Amount).1),
-                    head("date", HistSort::Date),
-                    head("address", HistSort::Address),
+                    head(crate::i18n::tr("date"), HistSort::Date),
+                    head(crate::i18n::tr("address"), HistSort::Address),
                 ]),
             )
         } else {
@@ -4738,20 +4778,20 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     head("±", HistSort::Direction),
                     Cell::from(format!(
                         "{:>amount_w$}",
-                        format!("amount XMR{}", mark(HistSort::Amount).0),
+                        format!("{}{}", crate::i18n::tr("amount XMR"), mark(HistSort::Amount).0),
                         amount_w = amount_w
                     ))
                     .style(mark(HistSort::Amount).1),
-                    head("date", HistSort::Date),
-                    head("address", HistSort::Address),
+                    head(crate::i18n::tr("date"), HistSort::Date),
+                    head(crate::i18n::tr("address"), HistSort::Address),
                     // The hash gives way to the fiat figure: a clipped hash
                     // confirms a row already picked, while the worth of a
                     // payment is what a list is scanned for. The full hash
                     // is in the detail view and behind `c`.
                     if fiat {
-                        head("fiat", HistSort::Fiat)
+                        head(crate::i18n::tr("fiat"), HistSort::Fiat)
                     } else {
-                        Cell::from("hash")
+                        Cell::from(crate::i18n::tr("hash"))
                     },
                 ]),
             )
@@ -4798,7 +4838,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                         mark_style,
                     )),
                     Cell::from(if h.pending() {
-                        Span::styled("pending", theme::accent_soft())
+                        Span::styled(crate::i18n::tr("pending"), theme::accent_soft())
                     } else if blink.is_some() {
                         Span::styled(history_date(h.time), mark_style)
                     } else {
@@ -4889,10 +4929,10 @@ fn styled_hints(hints: &str) -> Line<'static> {
 
     fn draw_debug(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let d = &self.daemon;
-        let area = card(f, area, "debug");
+        let area = card(f, area, crate::i18n::tr("debug"));
         let mut head = Form::new(area);
         head.kv(
-            "daemon",
+            crate::i18n::tr("daemon"),
             if d.url.is_empty() {
                 "not connected"
             } else {
@@ -4901,27 +4941,29 @@ fn styled_hints(hints: &str) -> Line<'static> {
             theme::text(),
         );
         head.kv(
-            "chain",
+            crate::i18n::tr("chain"),
             &format!(
-                "tip {}  scanned {}  {}",
+                "{} {}  {} {}  {}",
+                crate::i18n::tr("tip"),
                 theme::num(d.height),
+                crate::i18n::tr("scanned"),
                 theme::num(d.scanned),
                 if d.status == ConnStatus::Failed {
-                    "offline"
+                    crate::i18n::tr("offline")
                 } else if d.tip_stale {
-                    "tip stale — head not confirmed"
+                    crate::i18n::tr("tip stale — head not confirmed")
                 } else if d.synced {
-                    "synced"
+                    crate::i18n::tr("synced")
                 } else if d.partial {
-                    "backfilling (balance provisional)"
+                    crate::i18n::tr("backfilling (balance provisional)")
                 } else {
-                    "syncing"
+                    crate::i18n::tr("syncing")
                 }
             ),
             theme::muted(),
         );
         head.kv(
-            "batch",
+            crate::i18n::tr("batch"),
             if d.stats.is_empty() {
                 "—"
             } else {
@@ -4930,15 +4972,23 @@ fn styled_hints(hints: &str) -> Line<'static> {
             theme::muted(),
         );
         head.kv(
-            "wallet",
-            if self.unlocked { "open" } else { "locked" },
+            crate::i18n::tr("wallet"),
+            if self.unlocked {
+                crate::i18n::tr("open")
+            } else {
+                crate::i18n::tr("locked")
+            },
             if self.unlocked {
                 theme::ok()
             } else {
                 theme::muted()
             },
         );
-        head.kv("network", self.network_name(), theme::accent_bold());
+        head.kv(
+            crate::i18n::tr("network"),
+            self.network_name(),
+            theme::accent_bold(),
+        );
         let (lines, _) = head.finish();
         let head_h = (lines.len() as u16).min(area.height);
         f.render_widget(
@@ -5141,9 +5191,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
             .saturating_sub(CMD.chars().count() + 3)
             .max(4);
         let mut spans = form.lead();
-        spans.push(form.label("node"));
+        spans.push(form.label(crate::i18n::tr("node")));
         if d.url.is_empty() {
-            let text = format!("not connected · {}", self.network_name());
+            let text = format!("{} · {}", crate::i18n::tr("not connected"), self.network_name());
             spans.push(Span::styled(theme::clip(&text, field_w), theme::muted()));
         } else {
             let (state, st) = self.node_state();
@@ -5247,17 +5297,17 @@ fn styled_hints(hints: &str) -> Line<'static> {
     fn node_state(&self) -> (&'static str, Style) {
         let d = &self.daemon;
         if d.status == ConnStatus::Failed {
-            ("offline", theme::err())
+            (crate::i18n::tr("offline"), theme::err())
         } else if d.status != ConnStatus::Ready {
-            ("connecting", theme::accent_soft())
+            (crate::i18n::tr("connecting"), theme::accent_soft())
         } else if d.tip_stale {
-            ("tip stale", theme::accent_soft())
+            (crate::i18n::tr("tip stale"), theme::accent_soft())
         } else if !self.unlocked {
-            ("connected", theme::ok())
+            (crate::i18n::tr("connected"), theme::ok())
         } else if d.synced {
-            ("synced", theme::ok())
+            (crate::i18n::tr("synced"), theme::ok())
         } else {
-            ("syncing", theme::accent_soft())
+            (crate::i18n::tr("syncing"), theme::accent_soft())
         }
     }
 
@@ -5303,7 +5353,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             w,
             h,
         );
-        let inner = card(f, card_area, "request");
+        let inner = card(f, card_area, crate::i18n::tr("request"));
         let (text_rect, qr_rect) = if qr_cols > 0 && inner.width >= qr_cols + 24 {
             let c = Layout::horizontal([
                 Constraint::Min(0),
@@ -5321,18 +5371,25 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // the pane gives a request, and only once it parses — a half-typed
         // `0.2` is not an amount yet.
         form.set_focus(self.focus);
-        form.field("amount", Focus::ReqAmount, &card_state.amount, false);
+        form.field(
+            crate::i18n::tr("amount"),
+            Focus::ReqAmount,
+            &card_state.amount,
+            false,
+        );
         match amount {
             Some(p) => form.kv(
-                "asks for",
+                crate::i18n::tr("asks for"),
                 &format!("{} XMR", wallet::format_xmr_short(p)),
                 theme::ok(),
             ),
-            None if card_state.amount.trim().is_empty() => form.dim("empty clears the request"),
-            None => form.dim("not an amount yet"),
+            None if card_state.amount.trim().is_empty() => {
+                form.dim(crate::i18n::tr("empty clears the request"))
+            }
+            None => form.dim(crate::i18n::tr("not an amount yet")),
         }
         if qr_rect.is_none() && amount.is_some() {
-            form.dim("no room for the QR in this window");
+            form.dim(crate::i18n::tr("no room for the QR in this window"));
         }
         form.hairline();
         // The address itself, not just its name: this is the string the
@@ -5342,7 +5399,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
         let shown = self.shown_address();
         let addr = self.addr(&shown);
         if addr.is_empty() {
-            form.dim("no address yet");
+            form.dim(crate::i18n::tr("no address yet"));
         } else {
             let w = ((text_rect.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
             for chunk in addr.as_bytes().chunks(w) {
@@ -5358,11 +5415,17 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // beside the code is about 40 wide, and narrower still once the
         // card has to share a small terminal with the code.
         if text_rect.width >= 36 {
-            form.keys(&[("enter", "sets it"), ("esc", "cancels")]);
-            form.keys(&[("↑↓", "picks the address")]);
+            form.keys(&[
+                ("enter", crate::i18n::tr("sets it")),
+                ("esc", crate::i18n::tr("cancels")),
+            ]);
+            form.keys(&[("↑↓", crate::i18n::tr("picks the address"))]);
         } else {
-            form.keys(&[("enter", "set"), ("esc", "cancel")]);
-            form.keys(&[("↑↓", "address")]);
+            form.keys(&[
+                ("enter", crate::i18n::tr("set")),
+                ("esc", crate::i18n::tr("cancel")),
+            ]);
+            form.keys(&[("↑↓", crate::i18n::tr("address"))]);
         }
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), text_rect);
@@ -5376,7 +5439,10 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     let parts =
                         Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(qa);
                     f.render_widget(
-                        Paragraph::new(Line::styled("scan to pay", theme::accent_soft())),
+                        Paragraph::new(Line::styled(
+                            crate::i18n::tr("scan to pay"),
+                            theme::accent_soft(),
+                        )),
                         parts[0],
                     );
                     parts[1]
@@ -5385,8 +5451,12 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 };
                 if rows.len() > code.height as usize {
                     let mut short = Form::new(code);
-                    short.dim("no room for the QR");
-                    short.dim(&format!("{} rows, {} needed", code.height, rows.len()));
+                    short.dim(crate::i18n::tr("no room for the QR"));
+                    short.dim(&crate::trf!(
+                        "{} rows, {} needed",
+                        code.height,
+                        rows.len()
+                    ));
                     let (lines, _) = short.finish();
                     f.render_widget(Paragraph::new(lines), code);
                 } else {
@@ -5430,7 +5500,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             w,
             h,
         );
-        let inner = card(f, card_area, "donate");
+        let inner = card(f, card_area, crate::i18n::tr("donate"));
         let (text_rect, qr_rect) = if qr_cols > 0 && inner.width >= qr_cols + 24 {
             let c = Layout::horizontal([
                 Constraint::Min(0),
@@ -5446,18 +5516,25 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // The amount first: it is what the keyboard edits and what Enter
         // reviews. The address under it is fixed, not a field.
         form.set_focus(self.focus);
-        form.field("amount", Focus::DonateAmount, &card_state.amount, false);
+        form.field(
+            crate::i18n::tr("amount"),
+            Focus::DonateAmount,
+            &card_state.amount,
+            false,
+        );
         match amount {
             Some(p) => form.kv(
-                "tips",
+                crate::i18n::tr("tips"),
                 &format!("{} XMR", wallet::format_xmr_short(p)),
                 theme::ok(),
             ),
-            None if card_state.amount.trim().is_empty() => form.dim("type an amount in XMR"),
-            None => form.dim("not an amount yet"),
+            None if card_state.amount.trim().is_empty() => {
+                form.dim(crate::i18n::tr("type an amount in XMR"))
+            }
+            None => form.dim(crate::i18n::tr("not an amount yet")),
         }
-        form.kv("network", "mainnet", theme::muted());
-        form.dim("a tip keeps the app free");
+        form.kv(crate::i18n::tr("network"), "mainnet", theme::muted());
+        form.dim(crate::i18n::tr("a tip keeps the app free"));
         form.hairline();
         form.heading("xmrtui");
         // Chunked like the receive pane: an address is copied and
@@ -5467,8 +5544,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
             form.value(&String::from_utf8_lossy(chunk), theme::text());
         }
         form.blank();
-        form.keys(&[("enter", "review the tip"), ("esc", "cancel")]);
-        form.keys(&[("c", "copy address")]);
+        form.keys(&[
+            ("enter", crate::i18n::tr("review the tip")),
+            ("esc", crate::i18n::tr("cancel")),
+        ]);
+        form.keys(&[("c", crate::i18n::tr("copy address"))]);
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), text_rect);
         if let Some((qa, rows)) = qr_rect.zip(rows.as_ref()) {
@@ -5478,7 +5558,10 @@ fn styled_hints(hints: &str) -> Line<'static> {
             let code = if rows.len() < qa.height as usize {
                 let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(qa);
                 f.render_widget(
-                    Paragraph::new(Line::styled("scan to tip", theme::accent_soft())),
+                    Paragraph::new(Line::styled(
+                        crate::i18n::tr("scan to tip"),
+                        theme::accent_soft(),
+                    )),
                     parts[0],
                 );
                 parts[1]
@@ -5487,8 +5570,8 @@ fn styled_hints(hints: &str) -> Line<'static> {
             };
             if rows.len() > code.height as usize {
                 let mut short = Form::new(code);
-                short.dim("no room for the QR here");
-                short.dim("c copies the address");
+                                    short.dim(crate::i18n::tr("no room for the QR here"));
+                    short.dim(crate::i18n::tr("c copies the address"));
                 let (lines, _) = short.finish();
                 f.render_widget(Paragraph::new(lines), code);
             } else {
@@ -5512,10 +5595,14 @@ fn styled_hints(hints: &str) -> Line<'static> {
             w,
             h,
         );
-        let inner = card(f, card_area, "change password");
+        let inner = card(f, card_area, crate::i18n::tr("change password"));
         let mut form = Form::new(inner);
         form.set_focus(self.focus);
-        form.kv("network", self.network_name(), theme::muted());
+        form.kv(
+            crate::i18n::tr("network"),
+            self.network_name(),
+            theme::muted(),
+        );
         form.blank();
         form.field("current", Focus::PwCurrent, &pw.current, true);
         form.field("new", Focus::PwNew, &pw.new, true);
@@ -5525,7 +5612,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             form.note(sev, msg);
         }
         form.blank();
-        form.hint("enter re-encrypts the file · esc cancels");
+        form.hint(crate::i18n::tr("enter re-encrypts the file · esc cancels"));
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor
@@ -5562,7 +5649,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             w,
             h,
         );
-        let inner = card(f, card_area, "seed backup");
+        let inner = card(f, card_area, crate::i18n::tr("seed backup"));
         // Prose rows start past the gutter, so the clip has to leave it
         // out or the right edge of every warning is cut.
         let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
@@ -5588,7 +5675,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     form.note(sev, msg);
                 }
                 form.blank();
-                form.hint("enter reveals them · esc cancels");
+                form.hint(crate::i18n::tr("enter reveals them · esc cancels"));
             }
             Some(words) => {
                 form.raw(
@@ -5624,7 +5711,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 if !tight {
                     form.blank();
                 }
-                form.hint("c copies  ·  enter or esc puts the words away");
+                form.hint(crate::i18n::tr("c copies  ·  enter or esc puts the words away"));
             }
         }
         let (lines, cursor) = form.finish();
@@ -5637,7 +5724,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
     fn draw_wallet_picker(&self, form: &mut Form) {
         const SHOWN: usize = 6;
         if self.wallet_files.is_empty() {
-            form.dim("no wallet files yet — /create one");
+            form.dim(crate::i18n::tr("no wallet files yet — /create one"));
             return;
         }
         let sel = self.wallet_sel.min(self.wallet_files.len() - 1);
@@ -5645,7 +5732,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             .saturating_sub(SHOWN - 1)
             .min(self.wallet_files.len().saturating_sub(SHOWN));
         form.blank();
-        form.heading_count("wallets", self.wallet_files.len());
+        form.heading_count(crate::i18n::tr("wallets"), self.wallet_files.len());
         for (i, name) in self.wallet_files.iter().skip(start).take(SHOWN).enumerate() {
             let active = start + i == sel;
             let mut spans = form.lead();
@@ -5714,10 +5801,10 @@ fn styled_hints(hints: &str) -> Line<'static> {
             .border_type(BorderType::Rounded)
             .border_style(theme::accent())
             .style(theme::card())
-            .title(Span::styled(
-                " seed backup ",
+                        .title(Span::styled(
+                format!(" {} ", crate::i18n::tr("seed backup")),
                 theme::err().add_modifier(Modifier::BOLD),
-            ))
+            )) 
             .padding(Padding::horizontal(2));
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -5737,17 +5824,25 @@ fn styled_hints(hints: &str) -> Line<'static> {
     fn draw_tx(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let h = self.selected_tx()?;
         let incoming = h.kind == '+';
-        let title = format!("Transaction · {}", theme::clip(&h.tx_hash, 24));
+        let title = format!(
+            "{} · {}",
+            crate::i18n::tr("Transaction"),
+            theme::clip(&h.tx_hash, 24)
+        );
         let inner = card(f, area, &title);
         let mut form = Form::new(inner);
         form.blank();
         form.kv(
-            "direction",
-            if incoming { "incoming" } else { "outgoing" },
+            crate::i18n::tr("direction"),
+            if incoming {
+                crate::i18n::tr("incoming")
+            } else {
+                crate::i18n::tr("outgoing")
+            },
             if incoming { theme::ok() } else { theme::text() },
         );
         form.kv(
-            "amount",
+            crate::i18n::tr("amount"),
             &format!(
                 "{}{} XMR",
                 if incoming { "+" } else { "-" },
@@ -5759,32 +5854,44 @@ fn styled_hints(hints: &str) -> Line<'static> {
             // Broadcast, not mined. A height and a confirmation count
             // would both be invented: there is no block to count from.
             form.kv(
-                "status",
-                "pending — broadcast, waiting for a block",
+                crate::i18n::tr("status"),
+                crate::i18n::tr("pending — broadcast, waiting for a block"),
                 theme::accent_soft(),
             );
         } else {
             form.kv(
-                "date",
+                crate::i18n::tr("date"),
                 &if h.time == 0 {
-                    "unknown".to_string()
+                    crate::i18n::tr("unknown").to_string()
                 } else {
                     local_long(h.time)
                 },
                 theme::text(),
             );
-            form.kv("height", &theme::num(h.height), theme::text());
+            form.kv(
+                crate::i18n::tr("height"),
+                &theme::num(h.height),
+                theme::text(),
+            );
             // Confirmations count the block itself: a payment in the tip
             // block has one. No tip means no honest count — an unread
             // height is not zero confirmations, it is an unknown.
             let confirmations = if self.view.tip == 0 {
-                "unknown".to_string()
+                crate::i18n::tr("unknown").to_string()
             } else {
                 theme::num(self.view.tip.saturating_sub(h.height).saturating_add(1))
             };
-            form.kv("confirmations", &confirmations, theme::text());
+            form.kv(
+                crate::i18n::tr("confirmations"),
+                &confirmations,
+                theme::text(),
+            );
         }
-        form.kv("label", &theme::clip(&h.label, 60), theme::muted());
+        form.kv(
+            crate::i18n::tr("label"),
+            &theme::clip(&h.label, 60),
+            theme::muted(),
+        );
         if let Some(note) = &h.note {
             // The note is the row's own prose, so it gets the normal text
             // colour: `label` is the wallet's word for what happened, the
@@ -5795,14 +5902,18 @@ fn styled_hints(hints: &str) -> Line<'static> {
             for (i, part) in chars.chunks(w).enumerate() {
                 let text: String = part.iter().collect();
                 if i == 0 {
-                    form.kv("note", &text, theme::text());
+                    form.kv(crate::i18n::tr("note"), &text, theme::text());
                 } else {
                     form.value(&text, theme::text());
                 }
             }
         }
         if let Some(fee) = h.fee {
-            form.kv("fee", &format!("{} XMR", self.xmr(fee)), theme::text());
+            form.kv(
+                crate::i18n::tr("fee"),
+                &format!("{} XMR", self.xmr(fee)),
+                theme::text(),
+            );
         }
         // From and to, as far as the chain goes. A received output is a
         // one-time key: Monero records no sender address, and it does not
@@ -5811,14 +5922,14 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // wallet's own side is the one row that can be filled honestly,
         // and the other says so rather than guessing at a counterparty.
         let (own, other) = if incoming {
-            ("to", "from")
+            (crate::i18n::tr("to"), crate::i18n::tr("from"))
         } else {
-            ("from", "to")
+            (crate::i18n::tr("from"), crate::i18n::tr("to"))
         };
         let own_label = if h.subaddress.is_some() {
             h.sub_label()
         } else {
-            "main".to_string()
+            crate::i18n::tr("main").to_string()
         };
         form.kv(own, &own_label, theme::muted());
         if let Some(addr) = self.view.selected_address.as_deref().map(|a| self.addr(a)) {
@@ -5830,9 +5941,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 form.value(&String::from_utf8_lossy(chunk), theme::text());
             }
         }
-        form.kv(other, "not on chain", theme::muted());
+        form.kv(other, crate::i18n::tr("not on chain"), theme::muted());
         form.blank();
-        form.heading("hash");
+        form.heading(crate::i18n::tr("hash"));
         for chunk in h.tx_hash.as_bytes().chunks(40) {
             form.raw(&String::from_utf8_lossy(chunk), theme::text());
         }
@@ -5841,7 +5952,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // recipient's check succeed.
         if let Some(key) = &h.tx_key {
             form.blank();
-            form.heading("tx key");
+            form.heading(crate::i18n::tr("tx key"));
             for chunk in key.as_bytes().chunks(64) {
                 form.value(&String::from_utf8_lossy(chunk), theme::text());
             }
@@ -5850,9 +5961,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
         let copy = if h.raw.is_some() { "raw tx" } else { "hash" };
         if let Some(raw) = &h.raw {
             form.blank();
-            form.heading("raw");
+            form.heading(crate::i18n::tr("raw"));
             form.kv(
-                "size",
+                crate::i18n::tr("size"),
                 &format!("{} bytes · c copies the hex", raw.len() / 2),
                 theme::muted(),
             );
@@ -5892,13 +6003,16 @@ fn styled_hints(hints: &str) -> Line<'static> {
         let addr_end = if addr.is_empty() {
             None
         } else if wallet::addr_valid(net, addr) {
-            Some((format!("{} valid", theme::TICK), theme::ok()))
+            Some((
+                format!("{} {}", theme::TICK, crate::i18n::tr("valid")),
+                theme::ok(),
+            ))
         } else {
             Some((
                 format!(
-                    "{} not a {} address",
+                    "{} {}",
                     theme::CROSS,
-                    self.network_name().to_lowercase()
+                    crate::trf!("not a {} address", self.network_name().to_lowercase())
                 ),
                 theme::err(),
             ))
@@ -5907,7 +6021,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             // One row per payee, edited in place: a batch is a list of
             // destinations, and a hidden one would be a payment nobody
             // reviewed.
-            form.heading_count("recipients", self.s_rows.len());
+            form.heading_count(crate::i18n::tr("recipients"), self.s_rows.len());
             let mut total: u64 = 0;
             for (i, row) in self.s_rows.iter().enumerate() {
                 form.set_focus(if i == self.s_row { self.focus } else { None });
@@ -5915,19 +6029,22 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 let a_end = if ra.is_empty() {
                     None
                 } else if wallet::addr_valid(net, ra) {
-                    Some((format!("{} valid", theme::TICK), theme::ok()))
+                    Some((
+                        format!("{} {}", theme::TICK, crate::i18n::tr("valid")),
+                        theme::ok(),
+                    ))
                 } else {
                     Some((
                         format!(
-                            "{} not a {} address",
+                            "{} {}",
                             theme::CROSS,
-                            self.network_name().to_lowercase()
+                            crate::trf!("not a {} address", self.network_name().to_lowercase())
                         ),
                         theme::err(),
                     ))
                 };
                 form.field_end(
-                    &format!("{}. to", i + 1),
+                    &format!("{}. {}", i + 1, crate::i18n::tr("to")),
                     Focus::SAddr,
                     &row.addr,
                     false,
@@ -5945,20 +6062,26 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     (true, _) => None,
                     (_, Some(p)) if p > v.unlocked => Some((
                         format!(
-                            "{} exceeds unlocked {}",
+                            "{} {}",
                             theme::CROSS,
-                            format_xmr_short(v.unlocked)
+                            crate::trf!("exceeds unlocked {}", format_xmr_short(v.unlocked))
                         ),
                         theme::err(),
                     )),
                     (_, Some(p)) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
                     (_, None) if Self::parse_send_amount(amt, v.xmr_price.as_ref()).is_ok() => {
-                        Some((format!("{} zero", theme::CROSS), theme::err()))
+                        Some((
+                            format!("{} {}", theme::CROSS, crate::i18n::tr("zero")),
+                            theme::err(),
+                        ))
                     }
-                    (_, None) => Some((format!("{} not a number", theme::CROSS), theme::err())),
+                    (_, None) => Some((
+                        format!("{} {}", theme::CROSS, crate::i18n::tr("not a number")),
+                        theme::err(),
+                    )),
                 };
                 form.field_end(
-                    &format!("{}. amount", i + 1),
+                    &format!("{}. {}", i + 1, crate::i18n::tr("amount")),
                     Focus::SAmount,
                     &row.amount,
                     false,
@@ -5967,17 +6090,17 @@ fn styled_hints(hints: &str) -> Line<'static> {
             }
             form.set_focus(None);
             form.kv(
-                "total",
+                crate::i18n::tr("total"),
                 &format!(
                     "{} XMR{}{}",
                     format_xmr_short(total),
                     if total > v.unlocked {
-                        " — exceeds unlocked"
+                        crate::i18n::tr(" — exceeds unlocked")
                     } else {
                         ""
                     },
                     if self.s_rows.len() > 1 {
-                        format!(" · {} recipients", self.s_rows.len())
+                        format!(" · {} {}", self.s_rows.len(), crate::i18n::tr("recipients"))
                     } else {
                         String::new()
                     }
@@ -5989,7 +6112,13 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 },
             );
         } else {
-            form.field_end("to", Focus::SAddr, &self.s_addr, false, addr_end);
+            form.field_end(
+                crate::i18n::tr("to"),
+                Focus::SAddr,
+                &self.s_addr,
+                false,
+                addr_end,
+            );
             // The one comparison a person can make on 95 base58 characters.
             // Shown only once the address parses: a fingerprint of a typo
             // would give the typo an air of verification.
@@ -6005,54 +6134,68 @@ fn styled_hints(hints: &str) -> Line<'static> {
             None
         } else {
             match Self::parse_send_amount(amt, v.xmr_price.as_ref()) {
-                Ok(0) => Some((format!("{} zero", theme::CROSS), theme::err())),
+                Ok(0) => Some((
+                    format!("{} {}", theme::CROSS, crate::i18n::tr("zero")),
+                    theme::err(),
+                )),
                 Ok(p) if p > v.unlocked => Some((
                     format!(
-                        "{} exceeds unlocked {} XMR",
+                        "{} {} {} XMR",
                         theme::CROSS,
+                        crate::i18n::tr("exceeds unlocked"),
                         format_xmr_short(v.unlocked)
                     ),
                     theme::err(),
                 )),
                 Ok(p) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
-                Err(_) => Some((format!("{} not a number", theme::CROSS), theme::err())),
+                Err(_) => Some((
+                    format!("{} {}", theme::CROSS, crate::i18n::tr("not a number")),
+                    theme::err(),
+                )),
             }
         };
         if self.sweeping {
             // No amount field: a sweep pays whatever the inputs leave
             // after the fee, and a number typed here would be a lie.
             form.kv(
-                "sweep",
+                crate::i18n::tr("sweep"),
                 &match self.sweep_below {
-                    Some(b) => format!(
+                    Some(b) => crate::trf!(
                         "outputs up to {} XMR — this empties the wallet",
                         format_xmr_short(b)
                     ),
-                    None => "everything unlocked — this empties the wallet".to_string(),
+                    None => crate::i18n::tr("everything unlocked — this empties the wallet")
+                        .to_string(),
                 },
                 theme::err(),
             );
         } else if !self.s_multi {
-            form.field_end("amount", Focus::SAmount, &self.s_amount, false, amt_end);
+            form.field_end(
+                crate::i18n::tr("amount"),
+                Focus::SAmount,
+                &self.s_amount,
+                false,
+                amt_end,
+            );
         }
         form.hairline();
 
         if let Some(c) = &self.send_confirm {
             if c.recipients.len() > 1 {
-                form.heading(&format!(
+                form.heading(&crate::trf!(
                     "Review — {} recipients · [enter] broadcasts",
                     c.recipients.len()
                 ));
                 for (i, (addr, amount)) in c.recipients.iter().enumerate() {
                     form.kv_end(
-                        &format!("{}. to", i + 1),
+                        &format!("{}. {}", i + 1, crate::i18n::tr("to")),
                         &theme::clip(addr, 46),
                         theme::text(),
                         Some((format!("{} XMR", format_xmr_short(*amount)), theme::text())),
                     );
                 }
                 form.kv(
-                    "total",
+                    crate::i18n::tr("total"),
                     &format!("{} XMR", format_xmr_short(c.total)),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
@@ -6070,29 +6213,29 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 }
             } else {
                 form.heading(if c.sweep {
-                    "Sweep — this empties the wallet · [enter] broadcasts"
+                    crate::i18n::tr("Sweep — this empties the wallet · [enter] broadcasts")
                 } else {
-                    "Review — [enter] broadcasts"
+                    crate::i18n::tr("Review — [enter] broadcasts")
                 });
                 let dest = c.recipients.first().map(|r| r.0.as_str()).unwrap_or("");
-                form.kv("to", &theme::clip(dest, 62), theme::text());
+                form.kv(crate::i18n::tr("to"), &theme::clip(dest, 62), theme::text());
                 if let Some(fp) = address_fingerprint(dest) {
-                    form.kv("verify", &fp, theme::muted());
+                    form.kv(crate::i18n::tr("verify"), &fp, theme::muted());
                 }
                 form.kv(
-                    "amount",
+                    crate::i18n::tr("amount"),
                     &format!("{} XMR", format_xmr_short(c.total)),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
             }
             form.kv(
-                "inputs",
+                crate::i18n::tr("inputs"),
                 &format!(
                     "{} · {} XMR{}",
                     c.n_inputs,
                     format_xmr_short(c.inputs_sum),
                     if c.picked_inputs > 0 {
-                        format!(" · {} picked", c.picked_inputs)
+                        format!(" · {} {}", c.picked_inputs, crate::i18n::tr("picked"))
                     } else {
                         String::new()
                     }
@@ -6100,26 +6243,26 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 theme::text(),
             );
             form.kv(
-                "fee",
+                crate::i18n::tr("fee"),
                 &format!("{} XMR · {}", format_xmr_short(c.fee), c.priority.name()),
                 theme::text(),
             );
             if c.sweep {
                 form.kv(
-                    "change",
-                    "nothing left — the wallet is emptied",
+                    crate::i18n::tr("change"),
+                    crate::i18n::tr("nothing left — the wallet is emptied"),
                     theme::muted(),
                 );
             } else {
                 form.kv(
-                    "change",
-                    &format!("{} XMR back to main", format_xmr_short(c.change)),
+                    crate::i18n::tr("change"),
+                    &crate::trf!("{} XMR back to main", format_xmr_short(c.change)),
                     theme::muted(),
                 );
             }
         } else {
             form.kv(
-                "unlocked",
+                crate::i18n::tr("unlocked"),
                 &format!("{} XMR", format_xmr_short(v.unlocked)),
                 theme::muted(),
             );
@@ -6131,14 +6274,14 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     .map(|o| o.amount)
                     .sum();
                 form.kv(
-                    "picked",
-                    &format!(
+                    crate::i18n::tr("picked"),
+                    &crate::trf!(
                         "{} {} · {} XMR — s on /outputs changes this",
                         self.out_picked.len(),
                         if self.out_picked.len() == 1 {
-                            "output"
+                            crate::i18n::tr("output")
                         } else {
-                            "outputs"
+                            crate::i18n::tr("outputs")
                         },
                         format_xmr_short(total)
                     ),
@@ -6146,7 +6289,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 );
             }
             form.kv(
-                "fee",
+                crate::i18n::tr("fee"),
                 &format!("{} (/fee to change)", self.fee_level.name()),
                 theme::muted(),
             );
@@ -6174,19 +6317,23 @@ fn styled_hints(hints: &str) -> Line<'static> {
             if v.partial {
                 // The inputs this would pick are chosen from a balance
                 // that may be missing an old output.
-                form.hint("still backfilling — sends unlock when history is complete");
+                form.hint(crate::i18n::tr(
+                    "still backfilling — sends unlock when history is complete",
+                ));
             } else if !ready {
                 form.hint(if self.s_multi {
-                    "fill every row, then [enter] to review"
+                    crate::i18n::tr("fill every row, then [enter] to review")
                 } else if self.sweeping {
-                    "fill the address, then [enter] to review the sweep"
+                    crate::i18n::tr("fill the address, then [enter] to review the sweep")
                 } else {
-                    "fill both fields, then [enter] to review"
+                    crate::i18n::tr("fill both fields, then [enter] to review")
                 });
             } else if self.sweeping {
-                form.hint("sweeps every unlocked output · enter review");
+                form.hint(crate::i18n::tr("sweeps every unlocked output · enter review"));
             } else if self.s_multi {
-                form.hint("^A add row · ^D remove row · ↑↓ select · enter review");
+                form.hint(crate::i18n::tr(
+                    "^A add row · ^D remove row · ↑↓ select · enter review",
+                ));
             }
         }
         if let Some((sev, msg)) = self.note_get() {
@@ -6216,8 +6363,15 @@ fn styled_hints(hints: &str) -> Line<'static> {
             Constraint::Length(8),
             Constraint::Length(6),
         ];
-        let header = Row::new(vec!["amount", "height", "name", "address", "state", "pick"])
-            .style(theme::muted());
+        let header = Row::new(vec![
+            crate::i18n::tr("amount"),
+            crate::i18n::tr("height"),
+            crate::i18n::tr("name"),
+            crate::i18n::tr("address"),
+            crate::i18n::tr("state"),
+            crate::i18n::tr("pick"),
+        ])
+        .style(theme::muted());
         let items: Vec<Row> = self
             .view
             .outputs
@@ -6250,7 +6404,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
                         theme::muted(),
                     )),
                     Cell::from(Span::styled(
-                        if o.frozen { "frozen" } else { "" },
+                        if o.frozen {
+                            crate::i18n::tr("frozen")
+                        } else {
+                            ""
+                        },
                         theme::accent_soft(),
                     )),
                     Cell::from(Span::styled(
@@ -6283,7 +6441,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
         let mut form = Form::new(rows[1]);
         form.hairline();
         if self.view.outputs.is_empty() {
-            form.dim("no unspent outputs yet");
+            form.dim(crate::i18n::tr("no unspent outputs yet"));
         } else {
             let picked_total: u64 = self
                 .view
@@ -6293,17 +6451,17 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 .map(|o| o.amount)
                 .sum();
             form.kv(
-                "picked",
+                crate::i18n::tr("picked"),
                 &if self.out_picked.is_empty() {
-                    "none — sends pick automatically".to_string()
+                    crate::i18n::tr("none — sends pick automatically").to_string()
                 } else {
                     format!(
                         "{} {} · {} XMR",
                         self.out_picked.len(),
                         if self.out_picked.len() == 1 {
-                            "output"
+                            crate::i18n::tr("output")
                         } else {
-                            "outputs"
+                            crate::i18n::tr("outputs")
                         },
                         self.xmr(picked_total)
                     )
@@ -6311,15 +6469,17 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 theme::text(),
             );
             form.kv(
-                "frozen",
-                &format!(
+                crate::i18n::tr("frozen"),
+                &crate::trf!(
                     "{} XMR — kept out of automatic sends and sweeps",
                     self.xmr(self.view.frozen_balance)
                 ),
                 theme::muted(),
             );
         }
-        form.hint("↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back");
+        form.hint(crate::i18n::tr(
+            "↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
+        ));
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), rows[1]);
         None
@@ -6383,15 +6543,19 @@ fn styled_hints(hints: &str) -> Line<'static> {
         } else {
             (area, None)
         };
-        let text_area = card(f, text_rect, "receive");
+        let text_area = card(f, text_rect, crate::i18n::tr("receive"));
         let mut form = Form::new(text_area);
-        form.kv("address", &self.receive_label(), theme::muted());
+        form.kv(
+            crate::i18n::tr("address"),
+            &self.receive_label(),
+            theme::muted(),
+        );
         // The QR is off under stealth: it is the address, just harder to
         // read, and a camera pointed at the screen defeats the mask.
         let addr = self.addr(addr);
         if addr.is_empty() {
             form.blank();
-            form.dim("no address yet");
+            form.dim(crate::i18n::tr("no address yet"));
         } else {
             // Fixed chunks rather than word wrap: a Monero address is
             // read aloud and copied in pieces, so the pieces line up
@@ -6407,18 +6571,22 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // and not a holding, so it is never saved and the amount is
         // masked under stealth with everything else.
         if let Some(amount) = self.recv_amount.filter(|p| *p > 0) {
-            form.kv("request", &format!("{} XMR", self.xmr(amount)), theme::ok());
+            form.kv(
+                crate::i18n::tr("request"),
+                &format!("{} XMR", self.xmr(amount)),
+                theme::ok(),
+            );
         }
         // Which address actually holds the money. A subaddress that a CLI
         // handed out is invisible otherwise: the balance above is one
         // number, and sending spends from all of them. Only funded
         // addresses are listed, so this stays a few rows.
         form.hairline();
-        form.heading("holdings");
+        form.heading(crate::i18n::tr("holdings"));
         let funded: Vec<&AddressBalance> =
             self.view.holdings.iter().filter(|h| h.amount > 0).collect();
         if funded.is_empty() {
-            form.dim("nothing on any address yet");
+            form.dim(crate::i18n::tr("nothing on any address yet"));
         } else {
             for h in funded.iter().take(HOLDINGS_MAX) {
                 form.kv(
@@ -6433,7 +6601,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 );
             }
             if funded.len() > HOLDINGS_MAX {
-                form.dim(&format!("+{} more", funded.len() - HOLDINGS_MAX));
+                form.dim(&crate::trf!("+{} more", funded.len() - HOLDINGS_MAX));
             }
         }
         // One line on how to get another one: an address handed to a
@@ -6445,29 +6613,35 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // one next to them.
         form.hairline();
         let (known, issued, shown) = (self.view.known, self.view.issued, self.receive_shown());
+        let fill = |text: &'static str| -> String {
+            crate::i18n::tr(text)
+                .replace("{known}", &known.to_string())
+                .replace("{shown}", &shown.to_string())
+                .replace("{issued}", &issued.to_string())
+        };
         let which = if known == 0 {
-            "n hands out a subaddress — one per payer".to_string()
+            crate::i18n::tr("n hands out a subaddress — one per payer").to_string()
         } else if shown == 0 {
             if known == issued {
-                format!("{known} handed out — ↓ for the newest")
+                fill("{known} handed out — ↓ for the newest")
             } else {
-                format!("{known} addresses — ↓ for the newest")
+                fill("{known} addresses — ↓ for the newest")
             }
         } else if known == issued {
-            format!("{shown} of {known} handed out")
+            fill("{shown} of {known} handed out")
         } else if issued == 0 {
             // Every one of them came from the chain, not from here.
-            format!("{shown} of {known} addresses")
+            fill("{shown} of {known} addresses")
         } else {
             // Some predate this app, so the counts differ.
-            format!("{shown} of {known} addresses · {issued} handed out")
+            fill("{shown} of {known} addresses · {issued} handed out")
         };
         form.dim(&which);
         form.hint(
             if request.as_ref().is_some_and(|u| u.contains("tx_amount=")) {
-                "n new  ·  a amount  ·  c copy link  ·  esc back"
+                crate::i18n::tr("n new  ·  a amount  ·  c copy link  ·  esc back")
             } else {
-                "n new  ·  a amount  ·  c copy address  ·  esc back"
+                crate::i18n::tr("n new  ·  a amount  ·  c copy address  ·  esc back")
             },
         );
         let (lines, _) = form.finish();
@@ -6475,9 +6649,12 @@ fn styled_hints(hints: &str) -> Line<'static> {
         if let Some((qa, rows)) = qr_rect.zip(rows.as_ref()).filter(|_| panel) {
             self.draw_qr(f, rows, qa);
         } else if let Some(qa) = qr_rect {
-            let qa = card_pad(f, qa, "scan", 0);
+            let qa = card_pad(f, qa, crate::i18n::tr("scan"), 0);
             if self.stealth {
-                f.render_widget(Paragraph::new(Line::styled("hidden", theme::muted())), qa);
+                f.render_widget(
+                    Paragraph::new(Line::styled(crate::i18n::tr("hidden"), theme::muted())),
+                    qa,
+                );
             } else {
                 match &rows {
                     // Half a code is worse than none: a clipped QR still
@@ -6486,12 +6663,16 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     // not mistaken for a broken one.
                     Some(rows) if rows.len() > qa.height as usize => {
                         let mut short = Form::new(qa);
-                        short.dim("no room for the QR here");
-                        short.dim(&format!("{} rows tall, {} needed", qa.height, rows.len()));
+                        short.dim(crate::i18n::tr("no room for the QR here"));
+                        short.dim(&crate::trf!(
+                            "{} rows tall, {} needed",
+                            qa.height,
+                            rows.len()
+                        ));
                         short.dim(if request.is_some() {
-                            "c copies the payment link"
+                            crate::i18n::tr("c copies the payment link")
                         } else {
-                            "c copies the address"
+                            crate::i18n::tr("c copies the address")
                         });
                         let (lines, _) = short.finish();
                         f.render_widget(Paragraph::new(lines), qa);
@@ -6621,7 +6802,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             // chain they land on. The chain is the part that can burn a
             // transfer, so it is the word that carries the weight.
             let mut chain_row = form.lead();
-            chain_row.push(form.label("chain"));
+            chain_row.push(form.label(crate::i18n::tr("chain")));
             for (i, (ticker, net, style)) in [
                 (&s.from, &from_net, theme::accent_bold()),
                 (&s.to, &to_net, theme::ok().add_modifier(Modifier::BOLD)),
@@ -6686,7 +6867,14 @@ fn styled_hints(hints: &str) -> Line<'static> {
             } else {
                 (payout.as_str(), theme::text(), None)
             };
-            form.field_end_tint("receive to", Focus::SwPayout, shown, false, style, end);
+            form.field_end_tint(
+                crate::i18n::tr("receive to"),
+                Focus::SwPayout,
+                shown,
+                false,
+                style,
+                end,
+            );
             // The amount is the last line of the form by design: Enter is how
             // a quote is fetched, so the field a Tab walk ends on is the one
             // that submits rather than the one that opens a list.
@@ -6751,7 +6939,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     }
                     best.raw(&text, theme::ok().add_modifier(Modifier::BOLD));
                 }
-                None => best.dim("no quotes yet — [enter] to fetch"),
+                None => best.dim(crate::i18n::tr("no quotes yet — [enter] to fetch")),
             }
             let (best_lines, _) = best.finish();
             f.render_widget(Paragraph::new(best_lines), row(mid_area.y + 1, 1));
@@ -6777,9 +6965,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 Constraint::Min(6),
             ];
             let header = Row::new(vec![
-                Cell::from("provider"),
-                Cell::from(format!("{:>12}", "you get")),
-                Cell::from("kyc level"),
+                Cell::from(crate::i18n::tr("provider")),
+                Cell::from(format!("{:>12}", crate::i18n::tr("you get"))),
+                Cell::from(crate::i18n::tr("kyc level")),
             ])
             .style(theme::muted());
             let items: Vec<Row> = s
@@ -6903,7 +7091,8 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 };
                 tail.raw(
                     &format!(
-                        "trade {}{} · {} {}",
+                        "{} {}{} · {} {}",
+                        crate::i18n::tr("trade"),
                         theme::clip(&t.trade_id, 18),
                         via,
                         mark,
@@ -6934,7 +7123,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                         format!(" to {}", theme::clip(&t.payout_addr, 24))
                     };
                     tail.kv(
-                        "received",
+                        crate::i18n::tr("received"),
                         &format!("{} {}{}", t.amount_to, t.ticker_to.to_uppercase(), to),
                         theme::text(),
                     );
@@ -6946,7 +7135,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                         .then_some(t.amount_from),
                 );
                 tail.kv(
-                    "send exactly",
+                    crate::i18n::tr("send exactly"),
                     &format!(
                         "{} {}{}",
                         t.amount_from,
@@ -6965,7 +7154,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 );
                 if t.amount_to > 0.0 && !t.ticker_to.is_empty() {
                     tail.kv(
-                        "you get",
+                        crate::i18n::tr("you get"),
                         &format!(
                             "{} {}{}",
                             t.amount_to,
@@ -6986,24 +7175,28 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 tail.raw(&String::from_utf8_lossy(chunk), addr_style);
             }
             if !t.deposit_memo.is_empty() && !compact && !done {
-                tail.kv("memo", &theme::clip(&t.deposit_memo, 50), theme::text());
+                tail.kv(
+                    crate::i18n::tr("memo"),
+                    &theme::clip(&t.deposit_memo, 50),
+                    theme::text(),
+                );
             }
             if !compact {
                 tail.blank();
             }
             tail.hint(if deposit_mode {
                 if done {
-                    "c copy address  ·  enter re-quote  ·  tab edit"
+                    crate::i18n::tr("c copy address  ·  enter re-quote  ·  tab edit")
                 } else {
-                    "c copy address  ·  enter refresh status  ·  tab edit"
+                    crate::i18n::tr("c copy address  ·  enter refresh status  ·  tab edit")
                 }
             } else if t.ticker_from == "xmr" {
-                "c copy address  ·  2 send — the deposit is already filled in"
+                crate::i18n::tr("c copy address  ·  2 send — the deposit is already filled in")
             } else {
-                "c copy address  ·  enter refresh status"
+                crate::i18n::tr("c copy address  ·  enter refresh status")
             });
             if qr_area.is_none() && !done {
-                tail.dim("no room for the QR here");
+                tail.dim(crate::i18n::tr("no room for the QR here"));
             }
         } else if !s.message.is_empty() {
             tail.blank();
@@ -7038,7 +7231,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             // The level is a risk rating, not a KYC yes/no: say what it
             // means next to the table that uses it.
             if n_quotes > 0 {
-                tail.dim("kyc level · 0 none  1 rare  2 may ask");
+                tail.dim(crate::i18n::tr("kyc level · 0 none  1 rare  2 may ask"));
             }
             // The counterparty story differs by rail, so the line under
             // the table says which one the visible quote belongs to.
@@ -7071,8 +7264,8 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // The title carries the filter: a one-network list that does not
         // say it is one reads as a catalogue that lost its rows.
         let title = match self.node_net {
-            Some(idx) => format!("nodes · {} only", nodes::name(idx)),
-            None => "nodes · every network".to_string(),
+            Some(idx) => crate::trf!("nodes · {} only", nodes::name(idx)),
+            None => crate::i18n::tr("nodes · every network").to_string(),
         };
         let inner = card(f, area, &title);
         // Six rows is what the card fits at 24 lines: the field, the
@@ -7087,17 +7280,17 @@ fn styled_hints(hints: &str) -> Line<'static> {
             Constraint::Length(18),
         ];
         let header = Row::new(vec![
-            Cell::from("node"),
+            Cell::from(crate::i18n::tr("node")),
             // Like `probe · r`, the column names the key that narrows the
             // list to one network: the filter is invisible otherwise until
             // someone happens to press `n`.
-            Cell::from("net · n"),
-            Cell::from("host"),
-            Cell::from("state"),
+            Cell::from(crate::i18n::tr("net · n")),
+            Cell::from(crate::i18n::tr("host")),
+            Cell::from(crate::i18n::tr("state")),
             // The column names its own key: the values are empty until
             // one is pressed, and an empty column with no hint reads as
             // a broken feature.
-            Cell::from("probe · r"),
+            Cell::from(crate::i18n::tr("probe · r")),
         ])
         .style(theme::muted());
         let mut items: Vec<Row> = remotes
@@ -7106,13 +7299,16 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 let connected =
                     !d.url.is_empty() && d.url == r.url() && d.status != ConnStatus::Failed;
                 let (state, st) = if connected {
-                    ("● connected", theme::ok())
+                    (
+                        format!("● {}", crate::i18n::tr("connected")),
+                        theme::ok(),
+                    )
                 } else if r.onion() {
                     // The host ending in .onion already says it; this says
                     // that the app knows what that means.
-                    ("tor", theme::accent_soft())
+                    ("tor".to_string(), theme::accent_soft())
                 } else {
-                    ("", theme::muted())
+                    (String::new(), theme::muted())
                 };
                 // A probe is per URL, so a stored answer is only shown
                 // against the row it was measured for.
@@ -7169,7 +7365,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 // Once dialled, both numbers are the same reading.
                 if !local_connected && target > tip {
                     (
-                        "syncing",
+                        crate::i18n::tr("syncing").to_string(),
                         theme::accent_soft(),
                         format!(
                             "{}% · {}",
@@ -7181,9 +7377,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 } else {
                     (
                         if local_connected {
-                            "● connected"
+                            format!("● {}", crate::i18n::tr("connected"))
                         } else {
-                            "ready"
+                            crate::i18n::tr("ready").to_string()
                         },
                         theme::ok(),
                         match peers {
@@ -7206,14 +7402,17 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     None => ("cuprate".to_string(), theme::muted()),
                 };
                 let (state, st) = if local_connected {
-                    ("● connected", theme::ok())
+                    (
+                        format!("● {}", crate::i18n::tr("connected")),
+                        theme::ok(),
+                    )
                 } else {
-                    ("starting", theme::accent_soft())
+                    (crate::i18n::tr("starting").to_string(), theme::accent_soft())
                 };
                 (state, st, detail, detail_st)
             }
             _ => (
-                "on demand",
+                crate::i18n::tr("on demand").to_string(),
                 theme::accent_soft(),
                 "cuprate".to_string(),
                 theme::muted(),
@@ -7282,10 +7481,19 @@ fn styled_hints(hints: &str) -> Line<'static> {
 
         let mut form = Form::new(rows[1]);
         form.set_focus(self.focus);
-        form.field("custom host", Focus::NodeUrl, &self.node_url, false);
+        form.field(
+            crate::i18n::tr("custom host"),
+            Focus::NodeUrl,
+            &self.node_url,
+            false,
+        );
         form.hairline();
         if d.url.is_empty() {
-            form.dim(&format!("not connected · {}", self.network_name()));
+            form.dim(&format!(
+                "{} · {}",
+                crate::i18n::tr("not connected"),
+                self.network_name()
+            ));
         } else {
             form.dim(&format!(
                 "{}{} · {} · height {} · scanned {} · {}",
@@ -7299,17 +7507,19 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 theme::num(d.height),
                 theme::num(d.scanned),
                 if d.status == ConnStatus::Failed {
-                    "offline"
+                    crate::i18n::tr("offline")
                 } else if d.tip_stale {
-                    "tip stale"
+                    crate::i18n::tr("tip stale")
                 } else if d.synced {
-                    "synced"
+                    crate::i18n::tr("synced")
                 } else {
-                    "syncing"
+                    crate::i18n::tr("syncing")
                 }
             ));
             if d.partial {
-                form.dim("balance provisional — older history still scanning");
+                form.dim(crate::i18n::tr(
+                    "balance provisional — older history still scanning",
+                ));
             }
         }
         // A proxy that is not listening is local, so the daemon error is
@@ -7332,11 +7542,13 @@ fn styled_hints(hints: &str) -> Line<'static> {
             form.dim(&self.tor_state.line(self.tor, &tor::socks_addr()));
         }
         form.dim(if self.node_testing {
-            "testing every listed node…"
+            crate::i18n::tr("testing every listed node…")
         } else {
-            "n nets · r re-tests · enter connects · other nets switch when locked"
+            crate::i18n::tr("n nets · r re-tests · enter connects · other nets switch when locked")
         });
-        form.dim("or pick local — run cuprate here (stagenet first, mainnet is ~200GB)");
+        form.dim(crate::i18n::tr(
+            "or pick local — run cuprate here (stagenet first, mainnet is ~200GB)",
+        ));
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), rows[1]);
         cursor
@@ -7461,7 +7673,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
     /// when nothing answers — the reason all have somewhere to go here
     /// instead of an 18-column probe cell.
     fn draw_local(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        let inner = card(f, area, "local node");
+        let inner = card(f, area, crate::i18n::tr("local node"));
         let mut form = Form::new(inner);
         let url = local::rpc_url(self.network_name());
         let connected = self.daemon.url == url && self.daemon.status != ConnStatus::Failed;
@@ -7473,18 +7685,22 @@ fn styled_hints(hints: &str) -> Line<'static> {
             .map(|i| i.target)
             .filter(|t| *t > 0)
             .unwrap_or(self.daemon.height);
-        form.kv("rpc", &url, theme::text());
-        form.kv("network", self.network_name(), theme::accent_bold());
+        form.kv(crate::i18n::tr("rpc"), &url, theme::text());
+        form.kv(
+            crate::i18n::tr("network"),
+            self.network_name(),
+            theme::accent_bold(),
+        );
         // The polled state, not a stat: whether the unit is installed, and
         // whether systemd has it running right now.
         let service = self.local_service;
         form.kv(
-            "service",
+            crate::i18n::tr("service"),
             match (service.installed, service.active, service.enabled) {
-                (false, _, _) => "not installed — s installs it",
-                (true, true, _) => "running — s reports it",
-                (true, false, true) => "enabled, stopped — s reports it",
-                (true, false, false) => "installed, disabled — s reports it",
+                (false, _, _) => crate::i18n::tr("not installed — s installs it"),
+                (true, true, _) => crate::i18n::tr("running — s reports it"),
+                (true, false, true) => crate::i18n::tr("enabled, stopped — s reports it"),
+                (true, false, false) => crate::i18n::tr("installed, disabled — s reports it"),
             },
             if service.active {
                 theme::ok()
@@ -7496,13 +7712,15 @@ fn styled_hints(hints: &str) -> Line<'static> {
         );
         if self.local_running {
             let (state, st) = match (info, self.local_tip) {
-                (Some(i), _) if i.busy || i.height < target => ("syncing", theme::accent_soft()),
-                (Some(i), _) if i.synced => ("synced", theme::ok()),
-                (Some(_), _) => ("up", theme::ok()),
-                (None, Some(_)) if connected => ("connected", theme::ok()),
-                (None, Some(_)) => ("ready", theme::ok()),
-                (None, None) if connected => ("connected", theme::ok()),
-                (None, None) => ("starting", theme::accent_soft()),
+                (Some(i), _) if i.busy || i.height < target => {
+                    (crate::i18n::tr("syncing"), theme::accent_soft())
+                }
+                (Some(i), _) if i.synced => (crate::i18n::tr("synced"), theme::ok()),
+                (Some(_), _) => (crate::i18n::tr("up"), theme::ok()),
+                (None, Some(_)) if connected => (crate::i18n::tr("connected"), theme::ok()),
+                (None, Some(_)) => (crate::i18n::tr("ready"), theme::ok()),
+                (None, None) if connected => (crate::i18n::tr("connected"), theme::ok()),
+                (None, None) => (crate::i18n::tr("starting"), theme::accent_soft()),
             };
             // Peers are the difference between "working" and "waiting for a
             // peer": a node with a height but nothing connected is stuck.
@@ -7510,62 +7728,72 @@ fn styled_hints(hints: &str) -> Line<'static> {
             // did not measure is worse than saying so.
             let peers = info.and_then(|i| i.peers());
             let peer_text = match peers {
-                Some(1) => "1 peer".to_string(),
-                Some(peers) => format!("{peers} peers"),
-                None => "peers unknown".to_string(),
+                Some(1) => crate::i18n::tr("1 peer").to_string(),
+                Some(peers) => crate::trf!("{} peers", peers),
+                None => crate::i18n::tr("peers unknown").to_string(),
             };
-            form.kv("state", &format!("{state} · {peer_text}"), st);
+            form.kv(
+                crate::i18n::tr("state"),
+                &format!("{state} · {peer_text}"),
+                st,
+            );
             if info.is_some_and(|i| i.peers().is_none()) {
-                form.dim("cuprated does not count peers yet — see the log below");
+                form.dim(crate::i18n::tr(
+                    "cuprated does not count peers yet — see the log below",
+                ));
             }
             if let Some(tip) = self.local_tip {
                 match tip.checked_mul(100).and_then(|p| p.checked_div(target)) {
                     Some(pct) => {
                         self.local_bar(&mut form, pct.min(100), inner);
                         form.kv(
-                            "height",
-                            &format!("{} of {}", theme::num(tip), theme::num(target)),
+                            crate::i18n::tr("height"),
+                            &crate::trf!("{} of {}", theme::num(tip), theme::num(target)),
                             theme::text(),
                         );
                     }
                     // No target known: a height on its own is still worth
                     // saying, but a percentage of nothing is not.
-                    None => form.kv("height", &theme::num(tip), theme::text()),
+                    None => form.kv(
+                        crate::i18n::tr("height"),
+                        &theme::num(tip),
+                        theme::text(),
+                    ),
                 }
             } else if let Some(err) = &self.local_error {
                 // A node whose RPC answers nothing is not still starting: say
                 // what came back, because that is what is being fixed.
                 form.note(Severity::Err, &format!("rpc: {err}"));
             } else {
-                form.dim("its rpc has not given a height yet");
+                form.dim(crate::i18n::tr("its rpc has not given a height yet"));
             }
             if self.local_rate > 0.0 {
                 form.kv(
-                    "rate",
+                    crate::i18n::tr("rate"),
                     &format!("{:.1} blocks/s", self.local_rate),
                     theme::text(),
                 );
             }
             if let Some(i) = info {
                 if i.db_bytes > 0 {
-                    form.kv("disk", &size_text(i.db_bytes), theme::muted());
+                    form.kv(crate::i18n::tr("disk"), &size_text(i.db_bytes), theme::muted());
                 }
                 if i.tx_pool > 0 {
                     form.kv("tx pool", &theme::num(i.tx_pool), theme::muted());
                 }
                 if !i.version.is_empty() {
-                    form.kv("version", &i.version, theme::muted());
+                    form.kv(crate::i18n::tr("version"), &i.version, theme::muted());
                 }
             }
             if let Some(up) = self.local_up {
                 form.kv("up", &eta_text(up), theme::muted());
             }
             form.kv(
-                "wallet",
+                crate::i18n::tr("wallet"),
                 if connected {
-                    "on this node"
+                    crate::i18n::tr("on this node")
                 } else {
-                    "elsewhere — this one syncs anyway"
+                    crate::i18n::tr("elsewhere — this one syncs anyway")
                 },
                 if connected {
                     theme::ok()
@@ -7582,7 +7810,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             let room = inner.height.saturating_sub(used + 5) as usize;
             if room > 0 {
                 form.hairline();
-                form.heading("steps");
+                form.heading(crate::i18n::tr("steps"));
                 let show = room.min(self.local_log.len());
                 for line in &self.local_log[self.local_log.len() - show..] {
                     let style = if line.starts_with("ERROR") || line.contains("ERROR") {
@@ -7598,17 +7826,21 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     );
                 }
                 if show == 0 {
-                    form.dim("nothing logged yet");
+                    form.dim(crate::i18n::tr("nothing logged yet"));
                 }
             }
         } else {
-            form.kv("state", "stopped", theme::muted());
-            form.dim("enter starts cuprate here, as a child of this process");
-            form.dim("the wallet keeps its node until this one catches up (stagenet first)");
+            form.kv(crate::i18n::tr("state"), crate::i18n::tr("stopped"), theme::muted());
+            form.dim(crate::i18n::tr(
+                "enter starts cuprate here, as a child of this process",
+            ));
+            form.dim(crate::i18n::tr(
+                "the wallet keeps its node until this one catches up (stagenet first)",
+            ));
         }
         form.hairline();
         form.kv(
-            "data",
+            crate::i18n::tr("data"),
             &local::data_dir().display().to_string(),
             theme::muted(),
         );
@@ -7619,7 +7851,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
         } else {
             local::log_path(&self.network_name().to_lowercase())
         };
-        form.kv("log", &log_path.display().to_string(), theme::muted());
+        form.kv(
+            crate::i18n::tr("log"),
+            &log_path.display().to_string(),
+            theme::muted(),
+        );
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor
@@ -7636,11 +7872,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
         let inner = card(f, area, crate::i18n::t("card.miner"));
         let mut form = Form::new(inner);
         form.kv(
-            "state",
+            crate::i18n::tr("state"),
             if self.miner_running {
-                "mining"
+                crate::i18n::tr("mining")
             } else {
-                "stopped"
+                crate::i18n::tr("stopped")
             },
             if self.miner_running {
                 theme::ok()
@@ -7649,13 +7885,17 @@ fn styled_hints(hints: &str) -> Line<'static> {
             },
         );
         if !self.miner_phase.is_empty() {
-            form.kv("phase", &self.miner_phase, theme::accent_soft());
+            form.kv(
+                crate::i18n::tr("phase"),
+                &self.miner_phase,
+                theme::accent_soft(),
+            );
         }
         // The address the coinbase pays: the shown one, because that is
         // the address the user is looking at and would expect to be paid.
         let addr = self.shown_address();
         form.kv(
-            "payout",
+            crate::i18n::tr("payout"),
             if addr.is_empty() { "—" } else { &addr },
             theme::muted(),
         );
@@ -7721,7 +7961,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 .map(|b| format!("{b:02x}"))
                 .collect();
             form.kv(
-                "seed",
+                crate::i18n::tr("seed"),
                 &format!("{} · {}", theme::num(self.miner_seed_height), short),
                 theme::muted(),
             );
@@ -7731,25 +7971,25 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            form.kv("prev", &short, theme::muted());
+            form.kv(crate::i18n::tr("prev"), &short, theme::muted());
         }
         if self.miner_reserved_offset > 0 {
             form.kv(
-                "reserved",
+                crate::i18n::tr("reserved"),
                 &theme::num(self.miner_reserved_offset),
                 theme::muted(),
             );
         }
         if self.miner_running {
             form.kv(
-                "hashrate",
+                crate::i18n::tr("hashrate"),
                 &format!("{} H/s", theme::num(self.miner_hashrate.round() as u64)),
                 theme::accent_bold(),
             );
             if self.miner_threads > 0 && self.miner_hashrate > 0.0 {
                 let per = (self.miner_hashrate / self.miner_threads as f64).round();
                 form.kv(
-                    "per thread",
+                    crate::i18n::tr("per thread"),
                     &format!("{} H/s", theme::num(per as u64)),
                     theme::muted(),
                 );
@@ -7762,39 +8002,47 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     (self.miner_difficulty as f64 / self.miner_hashrate).min(31_536_000_000.0);
                 if secs.is_finite() && secs > 0.0 {
                     form.kv(
-                        "expected",
+                        crate::i18n::tr("expected"),
                         &format!("~ {}", eta_text(Duration::from_secs(secs as u64))),
                         theme::muted(),
                     );
                 }
             }
-            form.kv("hashes", &theme::num(self.miner_hashes), theme::muted());
             form.kv(
-                "total hashes",
+                crate::i18n::tr("hashes"),
+                &theme::num(self.miner_hashes),
+                theme::muted(),
+            );
+            form.kv(
+                crate::i18n::tr("total hashes"),
                 &theme::num(self.miner_total_hashes),
                 theme::muted(),
             );
         }
         if !self.miner_elapsed.is_zero() {
-            form.kv("elapsed", &eta_text(self.miner_elapsed), theme::muted());
+            form.kv(
+                crate::i18n::tr("elapsed"),
+                &eta_text(self.miner_elapsed),
+                theme::muted(),
+            );
         }
         if !self.miner_template_elapsed.is_zero() {
             form.kv(
-                "template",
+                crate::i18n::tr("template"),
                 &eta_text(self.miner_template_elapsed),
                 theme::muted(),
             );
         }
         if self.miner_templates > 0 {
             form.kv(
-                "templates",
+                crate::i18n::tr("templates"),
                 &theme::num(self.miner_templates),
                 theme::muted(),
             );
         }
         if self.miner_found > 0 {
             form.kv(
-                "found",
+                crate::i18n::tr("found"),
                 &format!(
                     "{} block{}",
                     self.miner_found,
@@ -7804,21 +8052,33 @@ fn styled_hints(hints: &str) -> Line<'static> {
             );
         }
         if self.miner_rejected > 0 {
-            form.kv("rejected", &theme::num(self.miner_rejected), theme::err());
+            form.kv(
+                crate::i18n::tr("rejected"),
+                &theme::num(self.miner_rejected),
+                theme::err(),
+            );
         }
         if let Some(id) = &self.miner_last_block {
             if !id.is_empty() {
                 let short: String = id.chars().take(16).collect();
                 let dots = if id.chars().count() > 16 { "…" } else { "" };
-                form.kv("last block", &format!("{short}{dots}"), theme::ok());
+                form.kv(
+                    crate::i18n::tr("last block"),
+                    &format!("{short}{dots}"),
+                    theme::ok(),
+                );
             }
         }
         if let Some(err) = &self.miner_error {
             form.note(Severity::Err, err);
         }
         if !self.miner_running {
-            form.dim("enter starts the search against the connected daemon");
-            form.dim("a public node may refuse mining rpcs — use your own with /local");
+            form.dim(crate::i18n::tr(
+                "enter starts the search against the connected daemon",
+            ));
+            form.dim(crate::i18n::tr(
+                "a public node may refuse mining rpcs — use your own with /local",
+            ));
             if self.miner_threads == 0 {
                 form.dim("thread count defaults to every core but two — /miner N overrides");
             }
@@ -7848,7 +8108,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             w,
             h,
         );
-        let inner = card(f, rect, "node settings");
+        let inner = card(f, rect, crate::i18n::tr("node settings"));
         let mut form = Form::new(inner);
         // Below the list: a blank, the hint (or the edit line and its
         // error), a hairline, the file path and the apply note. The list
@@ -7899,12 +8159,18 @@ fn styled_hints(hints: &str) -> Line<'static> {
         }
         match &opts.error {
             Some(err) => form.note(Severity::Err, err),
-            None if opts.edit.is_some() => form.dim("enter saves the value · esc cancels"),
-            None => form.keys(&[("↑↓", "pick"), ("enter", "edit"), ("esc", "close")]),
+            None if opts.edit.is_some() => {
+                form.dim(crate::i18n::tr("enter saves the value · esc cancels"))
+            }
+            None => form.keys(&[
+                ("↑↓", crate::i18n::tr("pick")),
+                ("enter", crate::i18n::tr("edit")),
+                ("esc", crate::i18n::tr("close")),
+            ]),
         }
         form.hairline();
         form.kv(
-            "file",
+            crate::i18n::tr("file"),
             &local::config_path().display().to_string(),
             theme::muted(),
         );

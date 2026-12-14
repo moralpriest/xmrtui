@@ -40,7 +40,7 @@ impl App {
             }
         }
         form.blank();
-        form.dim("↑↓ preview · enter apply · esc cancel");
+        form.dim(crate::i18n::tr("↑↓ preview · enter apply · esc cancel"));
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -136,8 +136,8 @@ impl App {
             return;
         }
         let side = match picker.side {
-            SwapSide::Sell => "sell",
-            SwapSide::Buy => "buy",
+            SwapSide::Sell => crate::i18n::tr("sell"),
+            SwapSide::Buy => crate::i18n::tr("buy"),
         };
         let w = area.width.saturating_sub(4).clamp(30, 60);
         // A window shorter than the card's minimum gets the window: a
@@ -149,22 +149,39 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, rect, &format!("{side} · asset and chain"));
+        let inner = card(
+            f,
+            rect,
+            &format!(
+                "{} · {}",
+                side,
+                crate::i18n::tr("asset and chain")
+            ),
+        );
         let mut form = Form::new(inner);
         let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
         let mut filter = vec![
-            Span::styled(" filter  ", theme::muted()),
+            Span::styled(
+                format!(" {}  ", crate::i18n::tr("filter")),
+                theme::muted(),
+            ),
             Span::styled("› ", theme::muted()),
         ];
         if picker.query.is_empty() {
-            filter.push(Span::styled("ticker, name or chain", theme::muted()));
+            filter.push(Span::styled(
+                crate::i18n::tr("ticker, name or chain"),
+                theme::muted(),
+            ));
         } else {
             filter.push(Span::styled(picker.query.clone(), theme::text()));
         }
         form.rows(filter);
         if rows.is_empty() {
             form.rows(vec![Span::styled(
-                "          nothing matches — cyphergoat does not trade it",
+                format!(
+                    "          {}",
+                    crate::i18n::tr("nothing matches — cyphergoat does not trade it")
+                ),
                 theme::muted(),
             )]);
         }
@@ -221,14 +238,15 @@ impl App {
         }
         form.blank();
         let esc = if picker.query.is_empty() {
-            "esc close"
+            crate::i18n::tr("esc close")
         } else {
-            "esc clear"
+            crate::i18n::tr("esc clear")
         };
-        form.dim(&format!(
-            " {}/{} · enter take · ↑↓ move · {esc}",
+        form.dim(&crate::trf!(
+            " {}/{} · enter take · ↑↓ move · {}",
             if rows.is_empty() { 0 } else { picker.sel + 1 },
-            rows.len()
+            rows.len(),
+            esc
         ));
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
@@ -259,7 +277,7 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, rect, "receive to · own address");
+        let inner = card(f, rect, crate::i18n::tr("receive to · own address"));
         let mut form = Form::new(inner);
         let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
         let top = picker
@@ -292,7 +310,7 @@ impl App {
             self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Payout(i));
             form.rows(spans);
         }
-        form.dim(&format!(
+        form.dim(&crate::trf!(
             " {}/{} · enter take · ↑↓ move · esc close",
             picker.sel + 1,
             rows.len()
@@ -317,7 +335,7 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, rect, "fiat");
+        let inner = card(f, rect, crate::i18n::tr("fiat"));
         let mut form = Form::new(inner);
         // A row to type into, then the list, then the hint. Fifty
         // currencies do not fit a terminal, so the rows scroll with the
@@ -325,18 +343,24 @@ impl App {
         let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
         let query = self.fiat_query();
         let mut filter = vec![
-            Span::styled(" filter  ", theme::muted()),
+            Span::styled(
+                format!(" {}  ", crate::i18n::tr("filter")),
+                theme::muted(),
+            ),
             Span::styled("› ", theme::muted()),
         ];
         if query.is_empty() {
-            filter.push(Span::styled("type a code or name", theme::muted()));
+            filter.push(Span::styled(
+                crate::i18n::tr("type a code or name"),
+                theme::muted(),
+            ));
         } else {
             filter.push(Span::styled(query.to_string(), theme::text()));
         }
         form.rows(filter);
         if rows.is_empty() {
             form.rows(vec![Span::styled(
-                "          no currency matches",
+                format!("          {}", crate::i18n::tr("no currency matches")),
                 theme::muted(),
             )]);
         }
@@ -457,12 +481,12 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, rect, "contacts");
+        let inner = card(f, rect, crate::i18n::tr("contacts"));
         let mut form = Form::new(inner);
         if self.contacts.is_empty() {
-            form.dim("no contacts on this network yet");
+            form.dim(crate::i18n::tr("no contacts on this network yet"));
             form.blank();
-            form.hint("add one with /contact add <name> <address>");
+            form.hint(crate::i18n::tr("add one with /contact add <name> <address>"));
         } else {
             let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
             let top = picker.sel.saturating_sub(list_rows.saturating_sub(1)).min(
@@ -495,9 +519,9 @@ impl App {
             }
             form.blank();
             form.hint(if self.pane == Pane::Send {
-                "↑↓ pick · enter fills the destination · esc close"
+                crate::i18n::tr("↑↓ pick · enter fills the destination · esc close")
             } else {
-                "↑↓ pick · enter copies the address · esc close"
+                crate::i18n::tr("↑↓ pick · enter copies the address · esc close")
             });
         }
         let (lines, _) = form.finish();
@@ -506,18 +530,28 @@ impl App {
     }
 
     pub(super) fn draw_help(&self, f: &mut Frame, area: Rect) {
-        let inner = card(f, area, "keys");
+        let inner = card(f, area, crate::i18n::tr("keys"));
         let mut form = Form::new(inner);
         for (k1, d1, k2, d2) in HELP {
-            form.help_row(k1, d1, k2, d2);
+            form.help_row(
+                k1,
+                crate::i18n::tr(d1),
+                k2,
+                crate::i18n::tr(d2),
+            );
         }
         form.blank();
-        form.heading("Before a wallet is open");
+        form.heading(crate::i18n::tr("Before a wallet is open"));
         for (k1, d1, k2, d2) in HELP_LOCK {
-            form.help_row(k1, d1, k2, d2);
+            form.help_row(
+                k1,
+                crate::i18n::tr(d1),
+                k2,
+                crate::i18n::tr(d2),
+            );
         }
         form.blank();
-        form.dim("? or esc closes this");
+        form.dim(crate::i18n::tr("? or esc closes this"));
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
     }
