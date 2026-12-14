@@ -102,6 +102,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: true,
     },
     MenuItem {
+        name: "lang",
+        desc: "UI language — /lang [en|es|fr|de|pt|ru|zh|ja]",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "set",
         desc: "settings — /set theme|fiat|lock|sound|tor|local|swap <value>",
         locked_ok: false,
@@ -260,6 +265,7 @@ pub enum Parsed {
     Network {
         arg: Option<String>,
     },
+    Lang { name: Option<String> },
     Theme {
         name: Option<String>,
     },
@@ -448,6 +454,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "connect" | "node" | "nodes" => Some(Parsed::Connect { arg: arg(0) }),
         "network" => Some(Parsed::Network { arg: arg(0) }),
         "theme" | "themes" => Some(Parsed::Theme { name: arg(0) }),
+        "lang" | "language" => Some(Parsed::Lang { name: arg(0) }),
         "seed" => Some(Parsed::Seed),
         "sound" => Some(Parsed::Sound),
         // The whole rest of the line: a currency may be named in words

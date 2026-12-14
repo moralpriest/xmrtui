@@ -1,4 +1,5 @@
 mod cmd;
+mod i18n;
 mod daemon;
 #[cfg(test)]
 mod render_tests;
@@ -1435,6 +1436,22 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     // The theme picker is a modal: every palette it walks past is on
     // screen, so Enter is the only key that may keep one and esc is the
     // only way out without.
+    if app.lang_picker.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_lang_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.lang_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.lang_picker_move(1),
+            KeyCode::Home => app.lang_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.lang_picker_move(PAGE_JUMP),
+            KeyCode::Enter => {
+                if let Some(lang) = app.take_lang_picker() {
+                    toast(ctx, &format!("language: {} ({})", lang.name(), lang.code()));
+                }
+            }
+            _ => {}
+        }
+        return false;
+    }
     if app.theme_picker.is_some() {
         match code {
             KeyCode::Esc => app.cancel_theme_picker(),
@@ -1777,6 +1794,12 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
             // it had been highlighted and Enter pressed.
             Some(Click::Menu) => {
                 action_enter(ctx, app);
+            }
+            Some(Click::Lang(i)) => {
+                app.lang_picker_goto(i);
+                if let Some(lang) = app.take_lang_picker() {
+                    toast(ctx, &format!("language: {} ({})", lang.name(), lang.code()));
+                }
             }
             Some(Click::Theme(i)) => {
                 app.theme_picker_goto(i);
@@ -2586,6 +2609,21 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
         // A palette is a preference, not wallet state: it works on the
         // lock screen too, which is where a new user first sees the app.
+        cmd::Parsed::Lang { name } => match name.as_deref() {
+            Some(n) => match i18n::Lang::parse(n) {
+                Some(lang) => {
+                    i18n::set(lang);
+                    toast(ctx, &format!("language: {} ({})", lang.name(), lang.code()));
+                }
+                None => toast_err(
+                    ctx,
+                    "unknown language — try: en, es, fr, de, pt, ru, zh, ja",
+                ),
+            },
+            None => {
+                app.open_lang_picker();
+            }
+        },
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         // A cue nobody can hear on demand is a cue nobody knows about.
         cmd::Parsed::Sound => sound_cmd(ctx, app),
@@ -3152,6 +3190,21 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             }
         },
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
+        cmd::Parsed::Lang { name } => match name.as_deref() {
+            Some(n) => match i18n::Lang::parse(n) {
+                Some(lang) => {
+                    i18n::set(lang);
+                    toast(ctx, &format!("language: {} ({})", lang.name(), lang.code()));
+                }
+                None => toast_err(
+                    ctx,
+                    "unknown language — try: en, es, fr, de, pt, ru, zh, ja",
+                ),
+            },
+            None => {
+                app.open_lang_picker();
+            }
+        },
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         cmd::Parsed::Sound => sound_cmd(ctx, app),
         cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, app, arg.as_deref()),

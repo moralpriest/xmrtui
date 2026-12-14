@@ -309,6 +309,8 @@ pub enum Hit {
     HistorySort(HistSort),
     /// Row of the `/theme` picker.
     Theme(usize),
+    /// Row of the `/lang` picker.
+    Lang(usize),
     /// Row of the `/fiat` picker.
     Fiat(usize),
     /// The picker's sort toggle and pin action, in its hint row.
@@ -335,6 +337,8 @@ pub enum Hit {
 /// saving a theme, or dialling a node.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Click {
+    /// A click on the `/lang` list applies that language.
+    Lang(usize),
     /// Run the palette command now highlighted (`App::menu_sel`).
     Menu,
     /// Keep the theme at this index, which is also the current preview.
@@ -747,6 +751,12 @@ pub enum Focus {
 /// `/themes`: a modal list where moving the highlight re-skins the whole
 /// app behind it. Only Enter keeps the palette, because a preview the
 /// user walked past should not survive as their setting.
+#[derive(Clone, Copy)]
+pub struct LangPicker {
+    pub sel: usize,
+    pub original: usize,
+}
+
 #[derive(Clone, Copy)]
 pub struct ThemePicker {
     pub sel: usize,
@@ -1210,6 +1220,7 @@ pub struct App {
     pub node_net: Option<usize>,
     /// Open `/themes` list, if any. Takes the arrows and Enter.
     pub theme_picker: Option<ThemePicker>,
+    pub lang_picker: Option<LangPicker>,
     /// Open `/fiat` list, if any. Takes the arrows and Enter.
     pub fiat_picker: Option<FiatPicker>,
     /// The address book for this network, as last read from disk. It is
@@ -1470,6 +1481,7 @@ impl App {
             node_sel: 0,
             node_net: None,
             theme_picker: None,
+            lang_picker: None,
             fiat_picker: None,
             contacts: Vec::new(),
             contact_picker: None,
@@ -2862,6 +2874,7 @@ impl App {
                 Some(Click::Menu)
             }
             Hit::Theme(i) => Some(Click::Theme(i)),
+            Hit::Lang(i) => Some(Click::Lang(i)),
             Hit::Fiat(i) => {
                 self.fiat_picker_goto(i);
                 Some(Click::Fiat(i))
@@ -3090,6 +3103,47 @@ impl App {
     /// Open `/themes` on the palette in use: the first frame of the picker
     /// is the app as it already looks, so no highlight lies about what is
     /// applied.
+    pub fn open_lang_picker(&mut self) {
+        let cur = crate::i18n::current() as usize;
+        self.lang_picker = Some(LangPicker {
+            sel: cur,
+            original: cur,
+        });
+    }
+
+    pub fn lang_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.lang_picker.as_mut() else {
+            return;
+        };
+        let n = crate::i18n::ALL.len();
+        p.sel = (p.sel as i32 + delta).clamp(0, n.saturating_sub(1) as i32) as usize;
+        crate::i18n::set(crate::i18n::ALL[p.sel]);
+    }
+
+    pub fn lang_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.lang_picker.as_mut() else {
+            return;
+        };
+        if idx < crate::i18n::ALL.len() {
+            p.sel = idx;
+            crate::i18n::set(crate::i18n::ALL[p.sel]);
+        }
+    }
+
+    pub fn take_lang_picker(&mut self) -> Option<crate::i18n::Lang> {
+        let p = self.lang_picker.take()?;
+        let lang = crate::i18n::ALL.get(p.sel).copied().unwrap_or(crate::i18n::Lang::En);
+        crate::i18n::set(lang);
+        Some(lang)
+    }
+
+    pub fn cancel_lang_picker(&mut self) {
+        if let Some(p) = self.lang_picker.take() {
+            let orig = crate::i18n::ALL.get(p.original).copied().unwrap_or(crate::i18n::Lang::En);
+            crate::i18n::set(orig);
+        }
+    }
+
     pub fn open_theme_picker(&mut self) {
         let i = theme::current();
         self.theme_picker = Some(ThemePicker { sel: i, origin: i });
@@ -3680,6 +3734,8 @@ impl App {
             self.draw_backup(f, body);
         } else if self.theme_picker.is_some() {
             self.draw_theme_picker(f, body);
+        } else if self.lang_picker.is_some() {
+            self.draw_lang_picker(f, body);
         } else if self.fiat_picker.is_some() {
             self.draw_fiat_picker(f, body);
         } else if self.contact_picker.is_some() {
@@ -3743,25 +3799,30 @@ impl App {
     }
 
     fn draw_tabs(&self, f: &mut Frame, area: Rect) {
-        const TABS: [(&str, Pane); 7] = [
-            ("1 Wallet", Pane::Balance),
-            ("2 Send", Pane::Send),
-            ("3 Receive", Pane::Receive),
-            ("4 Swap", Pane::Swap),
-            ("5 Outputs", Pane::Outputs),
-            ("6 Node", Pane::Node),
-            ("7 Miner", Pane::Miner),
+        let tabs_spec: [(&str, &str, Pane); 7] = [
+            ("1", crate::i18n::t("tab.wallet"), Pane::Balance),
+            ("2", crate::i18n::t("tab.send"), Pane::Send),
+            ("3", crate::i18n::t("tab.receive"), Pane::Receive),
+            ("4", crate::i18n::t("tab.swap"), Pane::Swap),
+            ("5", crate::i18n::t("tab.outputs"), Pane::Outputs),
+            ("6", crate::i18n::t("tab.node"), Pane::Node),
+            ("7", crate::i18n::t("tab.miner"), Pane::Miner),
         ];
-        let selected = TABS.iter().position(|(_, p)| *p == self.pane).unwrap_or(0);
-        let titles: Vec<Line> = TABS
+        let selected = tabs_spec
+            .iter()
+            .position(|(_, _, p)| *p == self.pane)
+            .unwrap_or(0);
+        let titles: Vec<Line> = tabs_spec
             .iter()
             .enumerate()
-            .map(|(i, (label, _))| {
-                let (num, name) = label.split_once(' ').unwrap_or(("", label));
+            .map(|(i, (num, name, _))| {
                 if i == selected {
                     Line::from(vec![
                         Span::styled(format!(" {num} "), theme::accent_bold()),
-                        Span::styled(format!("{name} "), theme::text().add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            format!("{name} "),
+                            theme::text().add_modifier(Modifier::BOLD),
+                        ),
                     ])
                 } else {
                     Line::from(vec![
@@ -3781,13 +3842,14 @@ impl App {
 
         // Register click targets matching each tab's rendered width.
         let mut x = area.x;
-        for (i, (label, pane)) in TABS.iter().enumerate() {
-            let w = (label.chars().count() as u16 + 2).min(area.right().saturating_sub(x));
+        for (i, (num, name, pane)) in tabs_spec.iter().enumerate() {
+            let w = (num.chars().count() as u16 + name.chars().count() as u16 + 3)
+                .min(area.right().saturating_sub(x));
             if w > 0 {
                 self.hit(Rect::new(x, area.y, w, 1), Hit::Tab(*pane));
             }
             x = x.saturating_add(w);
-            if i + 1 < TABS.len() {
+            if i + 1 < tabs_spec.len() {
                 x = x.saturating_add(1); // divider
             }
         }
@@ -4054,7 +4116,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 "type filter  ↑↓ pick  enter quote  ·  esc"
             };
         }
-        if self.theme_picker.is_some() {
+        if self.theme_picker.is_some() || self.lang_picker.is_some() {
             return "↑↓ preview  enter apply  esc cancel";
         }
         if self.asset_picker.is_some() {
@@ -4400,9 +4462,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
             Some((_, true)) => theme::ok(),
             _ => theme::border(),
         };
-        let inner = card_border(f, area, "wallet", border);
+        let inner = card_border(f, area, crate::i18n::t("card.wallet"), border);
         let mut lines = vec![
-            Line::from(Span::styled("Available balance", theme::muted())),
+            Line::from(Span::styled(crate::i18n::t("hero.available"), theme::muted())),
             Line::from(balance_spans(&self.xmr(v.balance))),
         ];
         // The worth line goes entirely under stealth rather than turning
@@ -4416,22 +4478,22 @@ fn styled_hints(hints: &str) -> Line<'static> {
         // being open: without a daemon or a tip there is nothing to be
         // current with, and while blocks remain the wallet is behind.
         let (status, style) = if self.daemon.url.is_empty() {
-            ("no daemon", theme::muted())
+            (crate::i18n::t("status.no_daemon"), theme::muted())
         } else if self.daemon.status == ConnStatus::Failed {
-            ("daemon offline", theme::err())
+            (crate::i18n::t("status.offline"), theme::err())
         } else if v.tip == 0 {
-            ("connecting", theme::muted())
+            (crate::i18n::t("status.connecting"), theme::muted())
         } else if v.partial {
             ("partial scan", theme::accent_soft())
         } else if v.loaded && v.scanned > v.tip && self.tip_fresh() {
-            ("up to date", theme::ok())
+            (crate::i18n::t("status.up_to_date"), theme::ok())
         } else if v.loaded && v.scanned > v.tip {
             // Scanned past a tip that is no longer recent: the head may
             // have moved, so "up to date" would be a guess and "syncing"
             // a lie — nothing is scanning.
             ("checking tip", theme::accent_soft())
         } else {
-            ("syncing", theme::accent_soft())
+            (crate::i18n::t("status.syncing"), theme::accent_soft())
         };
         // Where the daemon traffic goes. An onion URL is the one case the
         // route is not obvious from the URL alone.
@@ -4461,7 +4523,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
         let show_node = !node.is_empty()
             && used + sep.chars().count() + node.chars().count() <= inner.width as usize;
         let mut sub = vec![
-            Span::styled("unlocked ", theme::muted()),
+            Span::styled(crate::i18n::t("hero.unlocked"), theme::muted()),
             Span::styled(xmr_text, theme::text()),
             Span::styled(sep, theme::rule()),
             Span::styled(self.network_name(), theme::accent_soft()),
@@ -4552,7 +4614,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
     }
 
     fn draw_address_card(&self, f: &mut Frame, area: Rect) {
-        let inner = card(f, area, "address");
+        let inner = card(f, area, crate::i18n::t("card.address"));
         if self.view.address.is_empty() {
             f.render_widget(
                 Paragraph::new(Line::styled("no address yet", theme::muted())),
@@ -5820,7 +5882,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
     fn draw_send(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let v = &self.view;
         let net = nodes::network_of(self.network_idx);
-        let inner = card(f, area, "send");
+        let inner = card(f, area, crate::i18n::t("card.send"));
         let mut form = Form::new(inner);
         form.set_focus(self.focus);
 
@@ -6144,7 +6206,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
     /// rescan that renumbers the wallet does not move a freeze onto a
     /// different coin.
     fn draw_outputs(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        let inner = card(f, area, "outputs");
+        let inner = card(f, area, crate::i18n::t("card.outputs"));
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(5)]).split(inner);
         let widths = [
             Constraint::Length(19),
@@ -6497,7 +6559,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
         } else {
             1 + 1 + table_rows + 1
         };
-        let inner = card(f, area, "swap");
+        let inner = card(f, area, crate::i18n::t("card.swap"));
         if inner.height == 0 || inner.width == 0 {
             return None;
         }
@@ -6536,9 +6598,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 None
             };
             form.field_pair(
-                ("sell", Focus::SwFrom, &s.from),
+                (crate::i18n::t("field.sell"), Focus::SwFrom, &s.from),
                 "→  ",
-                ("buy", Focus::SwTo, &s.to),
+                (crate::i18n::t("field.buy"), Focus::SwTo, &s.to),
             );
             // The chain each side moves on. A ticker is not an asset on its
             // own — `usdt` is on seven of them — so the pair line names the
@@ -6656,7 +6718,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
             } else {
                 sell_fiat.map(|f| (f, theme::muted()))
             };
-            form.field_end("sell amount", Focus::SwAmount, &s.amount, false, note);
+            form.field_end(crate::i18n::t("field.sell_amount"), Focus::SwAmount, &s.amount, false, note);
             let (lines, cursor) = form.finish();
             f.render_widget(Paragraph::new(lines), rows[0]);
             cursor
@@ -7571,7 +7633,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
     /// template, the hashrate from the workers' counters, and a stopped
     /// run says why instead of pretending to still be searching.
     fn draw_miner(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        let inner = card(f, area, "miner");
+        let inner = card(f, area, crate::i18n::t("card.miner"));
         let mut form = Form::new(inner);
         form.kv(
             "state",
@@ -7603,10 +7665,10 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 .find(|(_, addr)| *addr == pool)
                 .map(|(name, _)| format!("{name} ({pool})"))
                 .unwrap_or_else(|| pool.to_string());
-            form.kv("mode", &format!("pool · {label}"), theme::accent_soft());
+            form.kv(crate::i18n::t("field.mode"), &format!("pool · {label}"), theme::accent_soft());
         } else {
             form.kv(
-                "mode",
+                crate::i18n::t("field.mode"),
                 &format!(
                     "solo · {}",
                     if self.daemon.url.is_empty() {
@@ -7620,21 +7682,21 @@ fn styled_hints(hints: &str) -> Line<'static> {
         }
         if self.miner_threads > 0 {
             form.kv(
-                "threads",
+                crate::i18n::t("field.threads"),
                 &theme::num(self.miner_threads as u64),
                 theme::text(),
             );
         }
-        form.kv("dev fee", "1%", theme::accent_soft());
+        form.kv(crate::i18n::t("field.dev_fee"), "1%", theme::accent_soft());
         if self.miner_running && self.miner_threads > 0 {
             form.kv(
-                "workers",
+                crate::i18n::t("field.workers"),
                 &format!("{} of {}", self.miner_workers_alive, self.miner_threads),
                 theme::text(),
             );
         }
         if let Some(height) = self.miner_height {
-            form.kv("height", &theme::num(height), theme::text());
+            form.kv(crate::i18n::t("field.height"), &theme::num(height), theme::text());
         }
         if self.miner_difficulty > 0 {
             // Full wide difficulty, not a u64 truncation: a difficulty
@@ -7644,11 +7706,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
             } else {
                 self.miner_difficulty.to_string()
             };
-            form.kv("difficulty", &d, theme::text());
+            form.kv(crate::i18n::t("field.difficulty"), &d, theme::text());
         }
         if self.miner_reward > 0 {
             form.kv(
-                "reward",
+                crate::i18n::t("field.reward"),
                 &format!("{} XMR", format_xmr_short(self.miner_reward)),
                 theme::muted(),
             );

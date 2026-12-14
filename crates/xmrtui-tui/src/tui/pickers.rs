@@ -3,6 +3,48 @@
 use super::*;
 
 impl App {
+    pub(super) fn draw_lang_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.lang_picker else {
+            return;
+        };
+        let langs = crate::i18n::ALL;
+        let w = 36u16.min(area.width);
+        let h = (langs.len() as u16 + 4).min(area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+        let inner = card(f, rect, crate::i18n::t("card.language"));
+        let mut form = Form::new(inner);
+        for (i, &lang) in langs.iter().enumerate() {
+            let selected = i == picker.sel;
+            let row_y = inner.y + form.lines.len() as u16;
+            if row_y < inner.bottom() {
+                self.hit(Rect::new(inner.x, row_y, inner.width, 1), Hit::Lang(i));
+            }
+            let marker = if selected { "● " } else { "  " };
+            let line = format!("{marker}{}  {}", lang.code(), lang.name());
+            if selected {
+                form.lines.push(Line::from(Span::styled(
+                    format!(" {line:<w$}", w = inner.width.saturating_sub(1) as usize),
+                    theme::accent_bold().bg(theme::palette().surface),
+                )));
+            } else {
+                form.lines.push(Line::from(Span::styled(
+                    format!(" {line}"),
+                    theme::text(),
+                )));
+            }
+        }
+        form.blank();
+        form.dim("↑↓ preview · enter apply · esc cancel");
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     pub(super) fn draw_theme_picker(&self, f: &mut Frame, area: Rect) {
         let Some(picker) = self.theme_picker else {
             return;
@@ -23,7 +65,7 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, rect, "themes");
+        let inner = card(f, rect, crate::i18n::t("card.themes"));
         let mut form = Form::new(inner);
         // Bottom row is the hint, so the list gets what is left.
         let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
