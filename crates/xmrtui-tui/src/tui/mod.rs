@@ -171,6 +171,8 @@ pub struct OutputRow {
 pub struct WalletView {
     pub loaded: bool,
     pub address: String,
+    pub active_account: u32,
+    pub account_label: Option<String>,
     pub balance: u64,
     pub unlocked: u64,
     pub scanned: u64,
@@ -311,6 +313,8 @@ pub enum Hit {
     Theme(usize),
     /// Row of the `/lang` picker.
     Lang(usize),
+    /// Row of the `/account` picker.
+    Account(usize),
     /// Row of the `/fiat` picker.
     Fiat(usize),
     /// The picker's sort toggle and pin action, in its hint row.
@@ -339,6 +343,8 @@ pub enum Hit {
 pub enum Click {
     /// A click on the `/lang` list applies that language.
     Lang(usize),
+    /// A click on the `/account` list switches to or creates an account.
+    Account(usize),
     /// Run the palette command now highlighted (`App::menu_sel`).
     Menu,
     /// Keep the theme at this index, which is also the current preview.
@@ -778,6 +784,19 @@ pub enum Focus {
 /// `/themes`: a modal list where moving the highlight re-skins the whole
 /// app behind it. Only Enter keeps the palette, because a preview the
 /// user walked past should not survive as their setting.
+#[derive(Clone, Debug)]
+pub struct AccountRow {
+    pub index: u32,
+    pub label: Option<String>,
+    pub balance: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountPicker {
+    pub sel: usize,
+    pub rows: Vec<AccountRow>,
+}
+
 #[derive(Clone, Copy)]
 pub struct LangPicker {
     pub sel: usize,
@@ -1248,6 +1267,7 @@ pub struct App {
     /// Open `/themes` list, if any. Takes the arrows and Enter.
     pub theme_picker: Option<ThemePicker>,
     pub lang_picker: Option<LangPicker>,
+    pub account_picker: Option<AccountPicker>,
     /// Open `/fiat` list, if any. Takes the arrows and Enter.
     pub fiat_picker: Option<FiatPicker>,
     /// The address book for this network, as last read from disk. It is
@@ -1511,6 +1531,7 @@ impl App {
             node_net: None,
             theme_picker: None,
             lang_picker: None,
+            account_picker: None,
             fiat_picker: None,
             contacts: Vec::new(),
             contact_picker: None,
@@ -2923,6 +2944,7 @@ impl App {
             }
             Hit::Theme(i) => Some(Click::Theme(i)),
             Hit::Lang(i) => Some(Click::Lang(i)),
+            Hit::Account(i) => Some(Click::Account(i)),
             Hit::Fiat(i) => {
                 self.fiat_picker_goto(i);
                 Some(Click::Fiat(i))
@@ -3151,6 +3173,40 @@ impl App {
     /// Open `/themes` on the palette in use: the first frame of the picker
     /// is the app as it already looks, so no highlight lies about what is
     /// applied.
+    pub fn open_account_picker(&mut self, rows: Vec<AccountRow>, active: u32) {
+        let sel = rows.iter().position(|r| r.index == active).unwrap_or(0);
+        self.account_picker = Some(AccountPicker { sel, rows });
+    }
+
+    pub fn account_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.account_picker.as_mut() else {
+            return;
+        };
+        // Last row is "+ new account".
+        let total = p.rows.len() + 1;
+        p.sel = (p.sel as i32 + delta).clamp(0, total.saturating_sub(1) as i32) as usize;
+    }
+
+    pub fn account_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.account_picker.as_mut() else {
+            return;
+        };
+        if idx <= p.rows.len() {
+            p.sel = idx;
+        }
+    }
+
+    /// Returns `Some(Some(index))` to switch to an existing account, or
+    /// `Some(None)` to create a new account.
+    pub fn take_account_picker(&mut self) -> Option<Option<u32>> {
+        let p = self.account_picker.take()?;
+        Some(p.rows.get(p.sel).map(|r| r.index))
+    }
+
+    pub fn cancel_account_picker(&mut self) {
+        self.account_picker = None;
+    }
+
     pub fn open_lang_picker(&mut self) {
         let cur = crate::i18n::current() as usize;
         self.lang_picker = Some(LangPicker {
@@ -3789,6 +3845,8 @@ impl App {
             self.draw_theme_picker(f, body);
         } else if self.lang_picker.is_some() {
             self.draw_lang_picker(f, body);
+        } else if self.account_picker.is_some() {
+            self.draw_account_picker(f, body);
         } else if self.fiat_picker.is_some() {
             self.draw_fiat_picker(f, body);
         } else if self.contact_picker.is_some() {
@@ -4211,6 +4269,9 @@ impl App {
                 "type filter  ↑↓ pick  enter quote  ·  esc"
             };
         }
+        if self.account_picker.is_some() {
+            return "↑↓ pick  enter switch/create  esc close";
+        }
         if self.theme_picker.is_some() || self.lang_picker.is_some() {
             return "↑↓ preview  enter apply  esc cancel";
         }
@@ -4560,7 +4621,15 @@ impl App {
             Some((_, true)) => theme::ok(),
             _ => theme::border(),
         };
-        let inner = card_border(f, area, crate::i18n::t("card.wallet"), border);
+        let card_title = if v.active_account > 0 {
+            match v.account_label.as_deref() {
+                Some(l) => format!("{} · #{} {l}", crate::i18n::t("card.wallet"), v.active_account),
+                None => format!("{} · #{}", crate::i18n::t("card.wallet"), v.active_account),
+            }
+        } else {
+            crate::i18n::t("card.wallet").to_string()
+        };
+        let inner = card_border(f, area, &card_title, border);
         let mut lines = vec![
             Line::from(Span::styled(
                 crate::i18n::t("hero.available"),

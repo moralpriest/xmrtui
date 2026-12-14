@@ -645,6 +645,8 @@ pub struct OpenWallet {
     /// chain with subaddresses.
     pub subaddress_lookahead: u32,
     pub subaddress_accounts: u32,
+    /// Currently selected account index (0 = primary account).
+    pub active_account: u32,
     /// Next subaddress minor index to hand out on account 0. Issued in
     /// order and kept in the file, so a payer given `0/3` is never given
     /// it again, even after a restart. 1 or 0 both mean "none issued
@@ -716,6 +718,7 @@ impl OpenWallet {
             start_at_tip: false,
             subaddress_lookahead: SUBADDRESS_LOOKAHEAD,
             subaddress_accounts: SUBADDRESS_ACCOUNTS,
+            active_account: 0,
             subaddress_cursor: 1,
             epoch: 0,
             registered: (0, 0),
@@ -755,6 +758,104 @@ impl OpenWallet {
 
     pub fn address(&self) -> String {
         self.keys.main_address(self.network)
+    }
+
+    /// Base address for `account` (account 0 is the primary address; account N > 0
+    /// is subaddress `(N, 0)`).
+    pub fn account_address(&self, account: u32) -> String {
+        if account == 0 {
+            self.address()
+        } else {
+            self.address_for(Some((account, 0)))
+                .unwrap_or_else(|| self.address())
+        }
+    }
+
+    /// Optional user label for `account`, stored under `(account, 0)` in `labels`.
+    pub fn account_label(&self, account: u32) -> Option<&str> {
+        self.labels.get(&(account, 0)).map(String::as_str)
+    }
+
+    /// Set or clear the label for `account`.
+    pub fn set_account_label(&mut self, account: u32, label: &str) {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            self.labels.remove(&(account, 0));
+        } else {
+            self.labels.insert((account, 0), trimmed.to_string());
+        }
+    }
+
+    /// Highest account index currently known (active, labeled, or seen on chain).
+    pub fn max_account(&self) -> u32 {
+        let labeled = self.labels.keys().map(|(a, _)| *a).max().unwrap_or(0);
+        let used = self
+            .outputs
+            .iter()
+            .filter_map(|o| o.output.subaddress().map(|s| s.account()))
+            .max()
+            .unwrap_or(0);
+        self.active_account.max(labeled).max(used)
+    }
+
+    /// Switch to `account`, widening scanner coverage if needed.
+    pub fn switch_account(&mut self, account: u32) {
+        self.active_account = account;
+        if account + 1 > self.subaddress_accounts {
+            self.subaddress_accounts = account + 1;
+            if register_subaddresses(
+                &mut self.scanner,
+                self.registered,
+                self.subaddress_accounts,
+                self.subaddress_lookahead,
+            ) {
+                self.registered = (self.subaddress_accounts, self.subaddress_lookahead);
+            }
+        }
+    }
+
+    /// Create a new account at `max_account() + 1`, optionally label it, and
+    /// switch `active_account` to it.
+    pub fn create_account(&mut self, label: Option<&str>) -> u32 {
+        let next = self.max_account().saturating_add(1);
+        self.switch_account(next);
+        if let Some(l) = label {
+            self.set_account_label(next, l);
+        }
+        next
+    }
+
+    /// Unspent balance belonging to `account` (piconero).
+    pub fn account_balance(&self, account: u32) -> u64 {
+        self.outputs
+            .iter()
+            .filter(|o| {
+                !o.spent
+                    && o.output
+                        .subaddress()
+                        .map(|s| s.account())
+                        .unwrap_or(0)
+                        == account
+            })
+            .map(|o| o.amount)
+            .sum()
+    }
+
+    /// Unlocked unspent balance belonging to `account` at `tip` (piconero).
+    pub fn account_unlocked(&self, account: u32, tip: u64) -> u64 {
+        self.outputs
+            .iter()
+            .filter(|o| {
+                !o.spent
+                    && o.output
+                        .subaddress()
+                        .map(|s| s.account())
+                        .unwrap_or(0)
+                        == account
+                    && tip.saturating_sub(o.seen_height) >= 10
+            })
+            .map(|o| o.amount)
+            .sum()
     }
 
     /// The address a `(account, minor)` index names, or `None` when it is

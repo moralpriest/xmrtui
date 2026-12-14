@@ -809,7 +809,10 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
         drop(sh);
         if let Ok(w) = w.try_lock() {
             app.view.loaded = true;
-            app.view.address = w.address();
+            let acct = w.active_account;
+            app.view.active_account = acct;
+            app.view.account_label = w.account_label(acct).map(str::to_string);
+            app.view.address = w.account_address(acct);
             // The receive pane offers a subaddress as soon as one has been
             // handed out. The address itself is derived here because the
             // screen has no keys: only the index and the count cross over.
@@ -823,7 +826,11 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             app.view.receive_address = w
                 .address_for((shown > 0).then_some((0, shown)))
                 .unwrap_or_default();
-            app.view.balance = w.balance();
+            app.view.balance = if acct == 0 {
+                w.balance()
+            } else {
+                w.account_balance(acct)
+            };
             app.view.unlocked = w.unlocked_balance(app.view.tip);
             // Priced from the same quote as the title, so the hero and the
             // chrome cannot quote different rates. Zero stays blank: the
@@ -1462,6 +1469,18 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     // The theme picker is a modal: every palette it walks past is on
     // screen, so Enter is the only key that may keep one and esc is the
     // only way out without.
+    if app.account_picker.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_account_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.account_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.account_picker_move(1),
+            KeyCode::Home => app.account_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.account_picker_move(PAGE_JUMP),
+            KeyCode::Enter => apply_account_picker(ctx, app),
+            _ => {}
+        }
+        return false;
+    }
     if app.lang_picker.is_some() {
         match code {
             KeyCode::Esc => app.cancel_lang_picker(),
@@ -1821,6 +1840,10 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
             // it had been highlighted and Enter pressed.
             Some(Click::Menu) => {
                 action_enter(ctx, app);
+            }
+            Some(Click::Account(i)) => {
+                app.account_picker_goto(i);
+                apply_account_picker(ctx, app);
             }
             Some(Click::Lang(i)) => {
                 app.lang_picker_goto(i);
@@ -3120,6 +3143,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             "usage: /sweep <address> [below <xmr>] — empties the wallet",
         ),
         cmd::Parsed::Outputs => app.set_pane(Pane::Outputs),
+        cmd::Parsed::Account { action, label } => account_cmd(ctx, app, action, label),
         cmd::Parsed::Local => app.set_pane(Pane::Local),
         cmd::Parsed::MinerPool { addr } => {
             app.set_pane(Pane::Miner);
@@ -6009,6 +6033,85 @@ fn copy_seed(ctx: &Ctx, app: &App) {
 /// pick, if there was one, is dropped: a frozen coin cannot fund the send
 /// it was picked for, and leaving it picked would fail at review with a
 /// message about a state the screen no longer shows.
+fn apply_account_picker(ctx: &Ctx, app: &mut App) {
+    let Some(choice) = app.take_account_picker() else {
+        return;
+    };
+    match choice {
+        Some(idx) => account_cmd(ctx, app, Some(idx.to_string()), None),
+        None => account_cmd(ctx, app, Some("new".to_string()), None),
+    }
+}
+
+fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<String>) {
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(mut w) = wallet.try_lock() else {
+        toast_err(ctx, "wallet busy scanning — try again");
+        return;
+    };
+    match action.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None => {
+            let max = w.max_account();
+            let cur = w.active_account;
+            let rows: Vec<tui::AccountRow> = (0..=max)
+                .map(|i| tui::AccountRow {
+                    index: i,
+                    label: w.account_label(i).map(str::to_string),
+                    balance: if i == 0 {
+                        w.balance()
+                    } else {
+                        w.account_balance(i)
+                    },
+                })
+                .collect();
+            drop(w);
+            app.open_account_picker(rows, cur);
+        }
+        Some("new") => {
+            let idx = w.create_account(label.as_deref());
+            let _ = save(&w);
+            let name = w
+                .account_label(idx)
+                .map(|l| format!(" ({l})"))
+                .unwrap_or_default();
+            toast(ctx, &format!("created & switched to account #{idx}{name}"));
+        }
+        Some("name") | Some("label") => {
+            let cur = w.active_account;
+            let text = label.unwrap_or_default();
+            w.set_account_label(cur, &text);
+            let _ = save(&w);
+            if text.trim().is_empty() {
+                toast(ctx, &format!("cleared label on account #{cur}"));
+            } else {
+                toast(ctx, &format!("account #{cur} named {}", text.trim()));
+            }
+        }
+        Some(other) => match other.parse::<u32>() {
+            Ok(idx) => {
+                w.switch_account(idx);
+                let name = w
+                    .account_label(idx)
+                    .map(|l| format!(" ({l})"))
+                    .unwrap_or_default();
+                toast(ctx, &format!("switched to account #{idx}{name}"));
+            }
+            Err(_) => {
+                toast_err(ctx, "usage: /account [N | new <label> | name <label>]");
+            }
+        },
+    }
+}
+
 fn freeze_output(ctx: &Ctx, app: &mut App) {
     let Some(row) = app.view.outputs.get(app.out_sel).cloned() else {
         toast_err(ctx, "no output selected");

@@ -3,6 +3,75 @@
 use super::*;
 
 impl App {
+    pub(super) fn draw_account_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.account_picker.as_ref() else {
+            return;
+        };
+        let total = picker.rows.len() + 1;
+        let w = 48u16.min(area.width);
+        let h = (total as u16 + 5).min(area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+        let inner = card(f, rect, "accounts");
+        let mut form = Form::new(inner);
+        for (i, row) in picker.rows.iter().enumerate() {
+            let selected = i == picker.sel;
+            let active = row.index == self.view.active_account;
+            let row_y = inner.y + form.lines.len() as u16;
+            if row_y < inner.bottom() {
+                self.hit(Rect::new(inner.x, row_y, inner.width, 1), Hit::Account(i));
+            }
+            let marker = if active { "● " } else { "  " };
+            let name = row
+                .label
+                .as_deref()
+                .unwrap_or(if row.index == 0 { "primary" } else { "unnamed" });
+            let bal = format!("{} XMR", format_xmr_short(row.balance));
+            let line = format!("{marker}#{}  {:<16}  {bal}", row.index, name);
+            if selected {
+                form.lines.push(Line::from(Span::styled(
+                    format!(" {line:<w$}", w = inner.width.saturating_sub(1) as usize),
+                    theme::accent_bold().bg(theme::palette().surface),
+                )));
+            } else {
+                form.lines.push(Line::from(Span::styled(
+                    format!(" {line}"),
+                    theme::text(),
+                )));
+            }
+        }
+        // Final row: "+ new account"
+        let new_idx = picker.rows.len();
+        let row_y = inner.y + form.lines.len() as u16;
+        if row_y < inner.bottom() {
+            self.hit(
+                Rect::new(inner.x, row_y, inner.width, 1),
+                Hit::Account(new_idx),
+            );
+        }
+        let new_line = "  + new account";
+        if picker.sel == new_idx {
+            form.lines.push(Line::from(Span::styled(
+                format!(" {new_line:<w$}", w = inner.width.saturating_sub(1) as usize),
+                theme::ok().add_modifier(Modifier::BOLD).bg(theme::palette().surface),
+            )));
+        } else {
+            form.lines.push(Line::from(Span::styled(
+                format!(" {new_line}"),
+                theme::ok(),
+            )));
+        }
+        form.blank();
+        form.dim("↑↓ pick · enter switch/create · esc close");
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     pub(super) fn draw_lang_picker(&self, f: &mut Frame, area: Rect) {
         let Some(picker) = self.lang_picker else {
             return;

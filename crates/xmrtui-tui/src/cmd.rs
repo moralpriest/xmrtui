@@ -52,6 +52,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "account",
+        desc: "accounts — /account [N | new <label> | name <label>]",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "receive",
         desc: "address + QR — /receive [new|main|N]",
         locked_ok: false,
@@ -232,6 +237,10 @@ pub enum Parsed {
     SweepUsage,
     /// `/outputs`: the coin-control pane.
     Outputs,
+    Account {
+        action: Option<String>,
+        label: Option<String>,
+    },
     /// `/local`: the Cuprate node this binary can run, on its own screen.
     Local,
     /// `/service [install|remove|status]`: the same child, under the user's
@@ -429,6 +438,15 @@ pub fn parse(input: &str) -> Option<Parsed> {
             _ => Some(Parsed::SweepUsage),
         },
         "outputs" | "coins" => Some(Parsed::Outputs),
+        "account" | "acct" | "accounts" => {
+            let action = arg(0);
+            let label = if args.len() > 1 {
+                Some(args[1..].join(" "))
+            } else {
+                None
+            };
+            Some(Parsed::Account { action, label })
+        }
         "local" | "cuprate" => Some(Parsed::Local),
         "service" | "svc" => Some(Parsed::Service { action: arg(0) }),
         "miner" | "mine" => match args.as_slice() {
