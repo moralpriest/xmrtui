@@ -944,6 +944,335 @@ pub fn spawn_workers(
     handles
 }
 
+// --- Stratum pool mining (P2Pool / MoneroOcean / SupportXMR / etc.) --------
+
+/// A work unit pushed by a Monero Stratum pool (`login` or `job` notification).
+#[derive(Clone, Debug)]
+pub struct StratumJob {
+    pub job_id: String,
+    /// Hashing blob with the 4-byte nonce at bytes `39..43`.
+    pub blob: Vec<u8>,
+    /// 256-bit little-endian target (a hash <= target is a valid share).
+    pub target: [u8; 32],
+    /// RandomX seed hash for this job.
+    pub seed_hash: [u8; 32],
+    pub height: u64,
+    pub difficulty: u128,
+}
+
+/// A winning share ready to submit over Stratum.
+#[derive(Clone, Debug)]
+pub struct StratumShare {
+    pub job_id: String,
+    /// 4-byte little-endian nonce as 8 hex chars.
+    pub nonce_hex: String,
+    /// 32-byte RandomX hash as 64 hex chars.
+    pub result_hex: String,
+}
+
+/// Decode a compact Monero Stratum hex target (4-byte LE or 8-byte LE) into a
+/// full 256-bit little-endian target and its approximate difficulty.
+pub fn decode_stratum_target(hex_str: &str) -> Result<([u8; 32], u128), String> {
+    let bytes = hex::decode(hex_str.trim()).map_err(|e| format!("stratum target hex: {e}"))?;
+    let mut target = [0u8; 32];
+    match bytes.len() {
+        4 => {
+            let v = u32::from_le_bytes(bytes.try_into().unwrap());
+            if v == 0 {
+                return Err("stratum target is zero".to_string());
+            }
+            // Place 4-byte compact target in the most-significant 32 bits (LE).
+            target[28..32].copy_from_slice(&v.to_le_bytes());
+            let diff = (u32::MAX as u128) / (v as u128);
+            Ok((target, diff.max(1)))
+        }
+        8 => {
+            let v = u64::from_le_bytes(bytes.try_into().unwrap());
+            if v == 0 {
+                return Err("stratum target is zero".to_string());
+            }
+            target[24..32].copy_from_slice(&v.to_le_bytes());
+            let diff = (u64::MAX as u128) / (v as u128);
+            Ok((target, diff.max(1)))
+        }
+        32 => {
+            target.copy_from_slice(&bytes);
+            let top = u64::from_le_bytes(target[24..32].try_into().unwrap());
+            let diff = if top > 0 {
+                (u64::MAX as u128) / (top as u128)
+            } else {
+                u64::MAX as u128
+            };
+            Ok((target, diff.max(1)))
+        }
+        n => Err(format!("unexpected stratum target length: {n} bytes")),
+    }
+}
+
+/// Parse a Stratum `job` JSON object into a [`StratumJob`].
+pub fn parse_stratum_job(v: &serde_json::Value) -> Result<StratumJob, String> {
+    let job_id = v["job_id"]
+        .as_str()
+        .ok_or("stratum job missing job_id")?
+        .to_string();
+    let blob_hex = v["blob"].as_str().ok_or("stratum job missing blob")?;
+    let blob = hex::decode(blob_hex).map_err(|e| format!("stratum blob hex: {e}"))?;
+    if blob.len() < 43 {
+        return Err(format!("stratum blob too short: {} bytes", blob.len()));
+    }
+    let target_hex = v["target"].as_str().ok_or("stratum job missing target")?;
+    let (target, difficulty) = decode_stratum_target(target_hex)?;
+    let seed_hex = v["seed_hash"]
+        .as_str()
+        .ok_or("stratum job missing seed_hash")?;
+    let seed_bytes = hex::decode(seed_hex).map_err(|e| format!("stratum seed_hash hex: {e}"))?;
+    let seed_hash: [u8; 32] = seed_bytes
+        .try_into()
+        .map_err(|_| "stratum seed_hash was not 32 bytes".to_string())?;
+    let height = v["height"].as_u64().unwrap_or(0);
+    Ok(StratumJob {
+        job_id,
+        blob,
+        target,
+        seed_hash,
+        height,
+        difficulty,
+    })
+}
+
+/// Compare two 256-bit little-endian integers: `hash <= target`.
+fn hash_le_target(hash: &[u8; 32], target: &[u8; 32]) -> bool {
+    for i in (0..32).rev() {
+        if hash[i] < target[i] {
+            return true;
+        }
+        if hash[i] > target[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// A live TCP JSON-RPC Stratum connection to a Monero mining pool (P2Pool,
+/// MoneroOcean, SupportXMR, HashVault, etc.).
+pub struct StratumClient {
+    reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    session_id: String,
+    next_id: u64,
+}
+
+impl StratumClient {
+    /// Connect to `addr` (`host:port`), log in with `wallet_address`, and
+    /// return the client plus the initial [`StratumJob`].
+    pub async fn connect(addr: &str, wallet_address: &str) -> Result<(Self, StratumJob), String> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .map_err(|_| format!("pool connect timeout: {addr}"))?
+        .map_err(|e| format!("pool connect {addr}: {e}"))?;
+
+        let (read_half, mut writer) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(read_half);
+
+        let login = serde_json::json!({
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "login",
+            "params": {
+                "login": wallet_address,
+                "pass": "x",
+                "agent": concat!("xmrtui/", env!("CARGO_PKG_VERSION")),
+            }
+        });
+        let mut line = serde_json::to_string(&login).map_err(|e| e.to_string())?;
+        line.push('\n');
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("pool login write: {e}"))?;
+
+        let mut resp_line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut resp_line))
+            .await
+            .map_err(|_| "pool login response timeout".to_string())?
+            .map_err(|e| format!("pool login read: {e}"))?;
+        if resp_line.is_empty() {
+            return Err("pool closed connection on login".to_string());
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&resp_line).map_err(|e| format!("pool login json: {e}"))?;
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            return Err(format!("pool login rejected: {err}"));
+        }
+        let result = v.get("result").ok_or("pool login missing result")?;
+        let session_id = result["id"]
+            .as_str()
+            .ok_or("pool login missing session id")?
+            .to_string();
+        let job = parse_stratum_job(&result["job"])?;
+        Ok((
+            Self {
+                reader,
+                writer,
+                session_id,
+                next_id: 2,
+            },
+            job,
+        ))
+    }
+
+    /// Wait up to `timeout` for a new `job` push from the pool. Returns
+    /// `Ok(None)` on timeout so the caller can poll for found shares.
+    pub async fn poll_job(&mut self, timeout: Duration) -> Result<Option<StratumJob>, String> {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut line = String::new();
+        match tokio::time::timeout(timeout, self.reader.read_line(&mut line)).await {
+            Err(_) => Ok(None),
+            Ok(Err(e)) => Err(format!("pool read: {e}")),
+            Ok(Ok(0)) => Err("pool closed connection".to_string()),
+            Ok(Ok(_)) => {
+                let v: serde_json::Value = match serde_json::from_str(&line) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(None),
+                };
+                if v["method"].as_str() == Some("job") {
+                    parse_stratum_job(&v["params"]).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Submit a winning share to the pool.
+    pub async fn submit(&mut self, share: &StratumShare) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt as _;
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = serde_json::json!({
+            "id": id,
+            "jsonrpc": "2.0",
+            "method": "submit",
+            "params": {
+                "id": self.session_id,
+                "job_id": share.job_id,
+                "nonce": share.nonce_hex,
+                "result": share.result_hex,
+            }
+        });
+        let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        line.push('\n');
+        self.writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("pool submit write: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Spawn `threads` RandomX worker threads searching `job` for a valid pool
+/// share. Winning shares are stored in `found_share` and stop the current
+/// worker batch cleanly.
+pub fn spawn_pool_workers(
+    job: StratumJob,
+    control: Arc<Control>,
+    found_share: Arc<std::sync::Mutex<Option<StratumShare>>>,
+    threads: usize,
+    dataset: Option<RandomXDataset>,
+) -> Vec<std::thread::JoinHandle<()>> {
+    let threads = threads.max(1);
+    let stride = threads as u32;
+    let mut handles = Vec::with_capacity(threads);
+    for idx in 0..threads {
+        let job = job.clone();
+        let control = Arc::clone(&control);
+        let found_share = Arc::clone(&found_share);
+        let dataset = dataset.clone();
+        let start = idx as u32;
+        let handle = std::thread::spawn(move || {
+            let flags = if dataset.is_some() {
+                full_mem_flags()
+            } else {
+                RandomXFlag::get_recommended_flags()
+            };
+            let vm = match dataset {
+                Some(ds) => match RandomXVM::new(flags, None, Some(ds)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        control.report_error(format!("randomx vm: {e}"));
+                        return;
+                    }
+                },
+                None => {
+                    let cache = match RandomXCache::new(flags, &job.seed_hash) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            control.report_error(format!("randomx cache: {e}"));
+                            return;
+                        }
+                    };
+                    match RandomXVM::new(flags, Some(cache), None) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            control.report_error(format!("randomx vm: {e}"));
+                            return;
+                        }
+                    }
+                }
+            };
+            let mut blob = job.blob.clone();
+            let mut nonce = start;
+            let mut local_hashes: u64 = 0;
+            while !control.stopped() {
+                blob[39..43].copy_from_slice(&nonce.to_le_bytes());
+                let hash_vec = match vm.calculate_hash(&blob) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        control.report_error(format!("randomx hash: {e}"));
+                        return;
+                    }
+                };
+                local_hashes += 1;
+                if local_hashes >= 32 {
+                    control.hashes.fetch_add(local_hashes, AtomicOrdering::Relaxed);
+                    local_hashes = 0;
+                }
+                if hash_vec.len() == 32 {
+                    let mut hash = [0u8; 32];
+                    hash.copy_from_slice(&hash_vec);
+                    if hash_le_target(&hash, &job.target) {
+                        control.hashes.fetch_add(local_hashes, AtomicOrdering::Relaxed);
+                        let share = StratumShare {
+                            job_id: job.job_id.clone(),
+                            nonce_hex: hex::encode(nonce.to_le_bytes()),
+                            result_hex: hex::encode(hash),
+                        };
+                        let mut slot = found_share.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(share);
+                            control.stop();
+                        }
+                        return;
+                    }
+                }
+                match nonce.checked_add(stride) {
+                    Some(next) => nonce = next,
+                    None => break,
+                }
+            }
+            if local_hashes > 0 {
+                control.hashes.fetch_add(local_hashes, AtomicOrdering::Relaxed);
+            }
+        });
+        handles.push(handle);
+    }
+    handles
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

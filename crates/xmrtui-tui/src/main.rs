@@ -201,6 +201,7 @@ pub struct Shared {
     /// stop from the event loop is just `stop()` on it.
     pub miner_control: Option<Arc<miner::Control>>,
     pub miner_running: bool,
+    pub miner_pool: Option<String>,
     pub miner_threads: usize,
     pub miner_height: Option<u64>,
     pub miner_difficulty: u128,
@@ -304,6 +305,7 @@ impl Default for Shared {
             local_service_detail: false,
             miner_control: None,
             miner_running: false,
+            miner_pool: None,
             miner_threads: 0,
             miner_height: None,
             miner_difficulty: 0,
@@ -662,6 +664,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     }
     app.local_up = sh.local.as_ref().map(|node| node.started.elapsed());
     app.miner_running = sh.miner_running;
+    app.miner_pool.clone_from(&sh.miner_pool);
     app.miner_threads = sh.miner_threads;
     app.miner_height = sh.miner_height;
     app.miner_difficulty = sh.miner_difficulty;
@@ -1696,6 +1699,41 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                 app.menu_sel = 0;
             } else if app.focus.is_some() {
                 app.type_char(c);
+            } else if app.unlocked
+                && app.pane == Pane::Miner
+                && app.focus.is_none()
+                && app.prompt.is_empty()
+                && c == 'p'
+            {
+                let next = match app.miner_pool.as_deref() {
+                    None => Some(tui::POPULAR_POOLS[0].1.to_string()),
+                    Some(cur) => {
+                        let idx = tui::POPULAR_POOLS.iter().position(|(_, a)| *a == cur);
+                        match idx {
+                            Some(i) if i + 1 < tui::POPULAR_POOLS.len() => {
+                                Some(tui::POPULAR_POOLS[i + 1].1.to_string())
+                            }
+                            _ => None,
+                        }
+                    }
+                };
+                app.miner_pool = next.clone();
+                ctx.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .miner_pool = next.clone();
+                let msg = match next.as_deref() {
+                    None => "miner mode: solo (daemon)".to_string(),
+                    Some(addr) => {
+                        let name = tui::POPULAR_POOLS
+                            .iter()
+                            .find(|(_, a)| *a == addr)
+                            .map(|(n, _)| *n)
+                            .unwrap_or(addr);
+                        format!("miner pool: {name} ({addr})")
+                    }
+                };
+                toast(ctx, &msg);
             } else if app.unlocked
                 && app.prompt.is_empty()
                 && matches!(c, '1' | '2' | '3' | '4' | '5' | '6' | '7')
@@ -2988,6 +3026,19 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         ),
         cmd::Parsed::Outputs => app.set_pane(Pane::Outputs),
         cmd::Parsed::Local => app.set_pane(Pane::Local),
+        cmd::Parsed::MinerPool { addr } => {
+            app.set_pane(Pane::Miner);
+            app.miner_pool = addr.clone();
+            {
+                let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.miner_pool = addr.clone();
+            }
+            if let Some(pool) = addr {
+                toast(ctx, &format!("miner pool set to {pool} — press enter to mine"));
+            } else {
+                toast(ctx, "miner set to solo mode — press enter to mine");
+            }
+        }
         cmd::Parsed::Miner { threads } => {
             app.set_pane(Pane::Miner);
             if let Some(n) = threads
@@ -6696,6 +6747,181 @@ fn miner_toggle(ctx: &Ctx, app: &mut App) {
 /// goes on the pane (`miner_error`) and in the status line + `/debug`
 /// log (`say`), so a dead miner is visible from any pane. Guarded by
 /// generation: a loop from an older run must not publish over a newer.
+/// Stratum pool mining loop (P2Pool, MoneroOcean, SupportXMR, etc.).
+/// Reuses `miner::DatasetCache` and `miner::spawn_pool_workers` and includes
+/// the 1% Mainnet dev fee (1 in 100 jobs mines to `tui::DONATE_ADDRESS`).
+async fn run_pool_miner(
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<Stop>,
+    gen: u64,
+    pool_addr: String,
+    address: String,
+    threads: usize,
+) {
+    let ours = |sh: &Arc<Mutex<Shared>>| -> bool {
+        let g = sh.lock().unwrap_or_else(|e| e.into_inner());
+        g.miner_running && g.miner_gen == gen
+    };
+    let cached = Arc::new(miner::DatasetCache::new());
+    let started = Instant::now();
+    let mut job_count: u64 = 0;
+
+    loop {
+        if stop.requested() || !ours(&shared) {
+            break;
+        }
+        job_count += 1;
+        let is_mainnet = shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .daemon_net
+            .eq_ignore_ascii_case("mainnet");
+        let dev_round = is_mainnet && job_count % 100 == 0;
+        let login_addr = if dev_round {
+            tui::DONATE_ADDRESS
+        } else {
+            &address
+        };
+        {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.miner_gen == gen {
+                sh.miner_phase = if dev_round {
+                    format!("connecting {pool_addr} (1% dev)")
+                } else {
+                    format!("connecting {pool_addr}")
+                };
+            }
+        }
+        let (mut client, mut job) = match miner::StratumClient::connect(&pool_addr, login_addr).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let m = short_error(&e);
+                miner_fatal(&shared, gen, m.clone(), format!("miner pool: {m}"));
+                break;
+            }
+        };
+
+        // Mine jobs on this connection until stopped, error, or dev-round boundary.
+        loop {
+            if stop.requested() || !ours(&shared) {
+                break;
+            }
+            {
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.miner_gen == gen {
+                    sh.miner_height = Some(job.height);
+                    sh.miner_difficulty = job.difficulty;
+                    sh.miner_seed_hash = job.seed_hash;
+                    sh.miner_templates = sh.miner_templates.saturating_add(1);
+                    sh.miner_phase = if dev_round {
+                        "mining pool (1% dev)".to_string()
+                    } else {
+                        "mining pool".to_string()
+                    };
+                }
+            }
+            let dataset = {
+                let c = Arc::clone(&cached);
+                let seed = job.seed_hash;
+                tokio::task::spawn_blocking(move || c.get(&seed))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+            };
+            let control = Arc::new(miner::Control::new());
+            let found_share = Arc::new(Mutex::new(None));
+            {
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.miner_gen == gen {
+                    sh.miner_control = Some(Arc::clone(&control));
+                }
+            }
+            let handles = miner::spawn_pool_workers(
+                job.clone(),
+                Arc::clone(&control),
+                Arc::clone(&found_share),
+                threads,
+                dataset,
+            );
+            let mut next_job: Option<miner::StratumJob> = None;
+            let mut last_tick = Instant::now();
+            let mut prev_hashes: u64 = 0;
+            loop {
+                if stop.requested() || !ours(&shared) {
+                    control.stop();
+                    break;
+                }
+                let maybe_share = found_share.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(share) = maybe_share {
+                    match client.submit(&share).await {
+                        Ok(()) => {
+                            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if sh.miner_gen == gen {
+                                sh.miner_found = sh.miner_found.saturating_add(1);
+                                sh.miner_last_block =
+                                    Some(format!("share {}", &share.result_hex[..12]));
+                            }
+                        }
+                        Err(e) => {
+                            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if sh.miner_gen == gen {
+                                sh.miner_rejected = sh.miner_rejected.saturating_add(1);
+                                sh.miner_phase = format!("share err: {}", short_error(&e));
+                            }
+                        }
+                    }
+                    break;
+                }
+                match client.poll_job(Duration::from_millis(250)).await {
+                    Ok(Some(new_job)) => {
+                        control.stop();
+                        next_job = Some(new_job);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        control.stop();
+                        let m = short_error(&e);
+                        miner_fatal(&shared, gen, m.clone(), format!("miner pool: {m}"));
+                        break;
+                    }
+                }
+                let dt = last_tick.elapsed().as_secs_f64();
+                if dt >= 0.5 {
+                    let now_hashes = control.hashes();
+                    let delta = now_hashes.saturating_sub(prev_hashes);
+                    prev_hashes = now_hashes;
+                    last_tick = Instant::now();
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if sh.miner_gen == gen {
+                        sh.miner_hashes = sh.miner_hashes.saturating_add(delta);
+                        sh.miner_total_hashes = sh.miner_total_hashes.saturating_add(delta);
+                        sh.miner_hashrate = delta as f64 / dt;
+                        sh.miner_elapsed = started.elapsed();
+                    }
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            if dev_round {
+                // Finished the 1% dev job; reconnect with user's address.
+                break;
+            }
+            if let Some(nj) = next_job {
+                job = nj;
+                job_count += 1;
+                if is_mainnet && job_count % 100 == 0 {
+                    // Reconnect on the 100th job for the 1% dev round.
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 fn miner_fatal(shared: &Arc<Mutex<Shared>>, gen: u64, pane_err: String, say_msg: String) {
     let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
     if sh.miner_gen == gen {
@@ -6725,6 +6951,11 @@ async fn miner_loop(
     threads: usize,
     gen: u64,
 ) {
+    let pool_addr = shared.lock().unwrap_or_else(|e| e.into_inner()).miner_pool.clone();
+    if let Some(pool_addr) = pool_addr {
+        run_pool_miner(shared, stop, gen, pool_addr, address, threads).await;
+        return;
+    }
     let cached = Arc::new(miner::DatasetCache::new());
     let run_started = Instant::now();
     let mut run_total: u64 = 0;
@@ -6748,13 +6979,25 @@ async fn miner_loop(
         if stop.requested() || !ours(&shared) {
             break;
         }
-        {
+        let dev_round = {
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let is_dev = sh.daemon_net.eq_ignore_ascii_case("mainnet")
+                && (sh.miner_templates + 1) % 100 == 0;
             if sh.miner_gen == gen && sh.miner_phase != "fetching template" {
-                sh.miner_phase = "fetching template".to_string();
+                sh.miner_phase = if is_dev {
+                    "fetching template (1% dev)".to_string()
+                } else {
+                    "fetching template".to_string()
+                };
             }
-        }
-        let template = match miner::fetch_template(&daemon_url, &address).await {
+            is_dev
+        };
+        let target_address = if dev_round {
+            tui::DONATE_ADDRESS
+        } else {
+            &address
+        };
+        let template = match miner::fetch_template(&daemon_url, target_address).await {
             Ok(t) => t,
             Err(e) => {
                 let m = short_error(&e);

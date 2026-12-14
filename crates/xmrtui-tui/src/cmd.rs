@@ -237,6 +237,7 @@ pub enum Parsed {
     /// `/miner [threads]`: solo mining on its own screen. An optional
     /// thread count: a bare `/miner` just opens the pane, where Enter
     /// starts and stops the search.
+    MinerPool { addr: Option<String> },
     Miner {
         threads: Option<String>,
     },
@@ -420,7 +421,16 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "outputs" | "coins" => Some(Parsed::Outputs),
         "local" | "cuprate" => Some(Parsed::Local),
         "service" | "svc" => Some(Parsed::Service { action: arg(0) }),
-        "miner" | "mine" => Some(Parsed::Miner { threads: arg(0) }),
+        "miner" | "mine" => match args.as_slice() {
+            ["pool", addr, ..] => Some(Parsed::MinerPool {
+                addr: Some(addr.to_string()),
+            }),
+            ["pool"] => Some(Parsed::MinerPool {
+                addr: Some("127.0.0.1:3333".to_string()),
+            }),
+            ["solo"] => Some(Parsed::MinerPool { addr: None }),
+            _ => Some(Parsed::Miner { threads: arg(0) }),
+        },
         "check" => match args.as_slice() {
             [txid, tx_key, address] => Some(Parsed::Check {
                 txid: txid.to_string(),

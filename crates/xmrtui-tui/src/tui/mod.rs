@@ -87,6 +87,15 @@ const SPIN_MS: u128 = 110;
 /// The project's donation address, shown by `/donate` with its QR so a
 /// supporter can scan or copy it instead of typing 95 characters. Mainnet
 /// only: a tip sent on a test network pays nobody.
+/// Curated Monero Stratum pools (`(label, host:port)`). `None` = solo daemon.
+pub const POPULAR_POOLS: &[(&str, &str)] = &[
+    ("P2Pool (local)", "127.0.0.1:3333"),
+    ("MoneroOcean", "gulf.moneroocean.stream:10128"),
+    ("SupportXMR", "pool.supportxmr.com:3333"),
+    ("HashVault", "pool.hashvault.pro:443"),
+    ("HeroMiners", "monero.herominers.com:1111"),
+];
+
 pub const DONATE_ADDRESS: &str = "869qCzHTLkJEX4Q9B1KK8sdFroX1FQt1hWgojzVjSsAwDFrESZox3DeCGDNwcQTtR74jwawfAkKYh3WzHLPXT8C93XCtos6";
 
 /// How old a tip may be and still be treated as the chain head. Two
@@ -1344,6 +1353,8 @@ pub struct App {
     /// template it is working, the measured hashrate, and why not when
     /// it cannot start. Filled by the miner loop, never by a draw.
     pub miner_running: bool,
+    /// Stratum pool `host:port` when pool mining, `None` for solo daemon mining.
+    pub miner_pool: Option<String>,
     pub miner_threads: usize,
     pub miner_height: Option<u64>,
     pub miner_difficulty: u128,
@@ -1517,6 +1528,7 @@ impl App {
             local_log: Vec::new(),
             local_service: local::ServiceState::default(),
             miner_running: false,
+            miner_pool: None,
             miner_threads: 0,
             miner_height: None,
             miner_difficulty: 0,
@@ -4115,8 +4127,8 @@ fn styled_hints(hints: &str) -> Line<'static> {
             Pane::Local => {
                 "enter start/connect  ·  x stop  ·  s service  ·  o settings  ·  esc back"
             }
-            Pane::Miner if self.miner_running => "enter stop  ·  esc back (keeps mining)",
-            Pane::Miner => "enter start  ·  esc back",
+            Pane::Miner if self.miner_running => "enter stop  p pool  ·  esc back (keeps mining)",
+            Pane::Miner => "enter start  p pool  ·  esc back",
             Pane::Outputs => "↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
@@ -7585,15 +7597,27 @@ fn styled_hints(hints: &str) -> Line<'static> {
             if addr.is_empty() { "—" } else { &addr },
             theme::muted(),
         );
-        form.kv(
-            "daemon",
-            if self.daemon.url.is_empty() {
-                "not connected"
-            } else {
-                &self.daemon.url
-            },
-            theme::text(),
-        );
+        if let Some(pool) = self.miner_pool.as_deref() {
+            let label = POPULAR_POOLS
+                .iter()
+                .find(|(_, addr)| *addr == pool)
+                .map(|(name, _)| format!("{name} ({pool})"))
+                .unwrap_or_else(|| pool.to_string());
+            form.kv("mode", &format!("pool · {label}"), theme::accent_soft());
+        } else {
+            form.kv(
+                "mode",
+                &format!(
+                    "solo · {}",
+                    if self.daemon.url.is_empty() {
+                        "not connected"
+                    } else {
+                        &self.daemon.url
+                    }
+                ),
+                theme::text(),
+            );
+        }
         if self.miner_threads > 0 {
             form.kv(
                 "threads",
@@ -7601,6 +7625,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 theme::text(),
             );
         }
+        form.kv("dev fee", "1%", theme::accent_soft());
         if self.miner_running && self.miner_threads > 0 {
             form.kv(
                 "workers",
