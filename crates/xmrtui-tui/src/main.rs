@@ -124,6 +124,10 @@ pub struct Shared {
     pub swap_assets: Option<Vec<swap::Asset>>,
     pub swap_sell_price: Option<(String, price::Price)>,
     pub swap_sell_price_fetching: Option<(String, String)>,
+    /// Resolved OpenAlias `(monero_address, status_message)` ready to fill `app.s_addr`.
+    pub resolved_openalias: Option<(String, String)>,
+    pub send_fiat_price: Option<price::Price>,
+    pub send_fiat_fetching: Option<String>,
     /// A send whose fee has been quoted by the worker, with the built
     /// transaction that produced the quote. The UI takes both on the next
     /// refresh and turns them into the confirm screen, which is the only
@@ -282,6 +286,9 @@ impl Default for Shared {
             swap_assets: None,
             swap_sell_price: None,
             swap_sell_price_fetching: None,
+            resolved_openalias: None,
+            send_fiat_price: None,
+            send_fiat_fetching: None,
             send_draft: None,
             pending_file: None,
             fiat: None,
@@ -527,6 +534,7 @@ fn main() -> io::Result<()> {
     loop {
         refresh_view(&ctx.shared, &mut app);
         ensure_swap_sell_price(&ctx, &app);
+        ensure_send_fiat_price(&ctx, &app);
         // Between frames is the only place idle time can be measured:
         // nothing in a draw knows whether anyone is still watching.
         if app.unlocked && tui::lock_due(app.last_input, Instant::now(), app.lock_after) {
@@ -767,9 +775,16 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     // The catalogue replaces the built-in copy only when it arrived: an
     // empty or failed read leaves the list the picker already draws
     // from rather than blanking it.
+    if let Some((addr, msg)) = sh.resolved_openalias.take() {
+        app.s_addr = addr;
+        app.note(Severity::Ok, msg);
+    }
     if let Some(assets) = sh.swap_assets.take() {
         app.swap_assets = assets;
         app.swap_assets_fetched = true;
+    }
+    if sh.send_fiat_price.is_some() {
+        app.send_fiat_price = sh.send_fiat_price.clone();
     }
     if sh.swap_sell_price.is_some() {
         app.swap_sell_price = sh.swap_sell_price.clone();
@@ -4853,6 +4868,43 @@ async fn tip_heartbeat(shared: Arc<Mutex<Shared>>, gen: u64, stop: Arc<Stop>) {
 
 // --- send ---------------------------------------------------------------
 
+fn resolve_openalias_async(ctx: &Ctx, app: &mut App, alias: String, network: monero_address::Network) {
+    app.note(Severity::Info, format!("resolving OpenAlias {alias}…"));
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        match xmrtui_core::openalias::resolve(&alias).await {
+            Ok(rec) => {
+                if MoneroAddress::from_str(network, &rec.address).is_err() {
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).say(
+                        Severity::Err,
+                        format!("OpenAlias {alias} resolved to an address for another network"),
+                    );
+                    return;
+                }
+                let who = rec
+                    .recipient_name
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
+                let sec = if rec.dnssec_verified {
+                    " [DNSSEC]"
+                } else {
+                    " [no DNSSEC]"
+                };
+                let msg = format!("resolved {alias}{who}{sec} — press enter to review");
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.resolved_openalias = Some((rec.address, msg));
+            }
+            Err(e) => {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .say(Severity::Err, format!("OpenAlias: {e}"));
+            }
+        }
+    });
+}
+
 fn send_review(ctx: &Ctx, app: &mut App) {
     // A sweep is a send whose amount the wallet solves, so it shares the
     // review screen and nothing else: quoting it needs the inputs, not
@@ -4880,6 +4932,10 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         let dest = match MoneroAddress::from_str(network, addr_s) {
             Ok(a) => a,
             Err(_) => {
+                if xmrtui_core::openalias::looks_like_openalias(addr_s) {
+                    resolve_openalias_async(ctx, app, addr_s.clone(), network);
+                    return;
+                }
                 app.note(Severity::Err, "bad address (wrong network?)");
                 return;
             }
@@ -4887,7 +4943,7 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         // Fiat amounts (`$50`) convert at the quote the title shows;
         // the same helper the form validates with, so what previewed
         // is what is priced.
-        let quote = app.view.xmr_price.clone();
+        let quote = app.send_quote_for(amount_s).cloned();
         let amount = match tui::App::parse_send_amount(amount_s, quote.as_ref()) {
             Ok(a) if a > 0 => a,
             Err(e) => {
@@ -5060,6 +5116,10 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
     let dest = match MoneroAddress::from_str(network, &dest_s) {
         Ok(a) => a,
         Err(_) => {
+            if xmrtui_core::openalias::looks_like_openalias(&dest_s) {
+                resolve_openalias_async(ctx, app, dest_s, network);
+                return;
+            }
             app.note(Severity::Err, "bad address (wrong network?)");
             return;
         }
@@ -6147,6 +6207,56 @@ fn trim_num(v: f64) -> String {
 /// Pair and chain edits already drop the rate; the amount is the one
 /// field a user can change while the estimate stays up, and creating a
 /// swap from the old number would order a different trade.
+fn ensure_send_fiat_price(ctx: &Ctx, app: &App) {
+    if app.pane != Pane::Send {
+        return;
+    }
+    let Some(ccy) = price::detect_currency(&app.s_amount) else {
+        return;
+    };
+    if app
+        .view
+        .xmr_price
+        .as_ref()
+        .is_some_and(|p| p.currency.eq_ignore_ascii_case(ccy))
+        || app
+            .send_fiat_price
+            .as_ref()
+            .is_some_and(|p| p.currency.eq_ignore_ascii_case(ccy))
+    {
+        return;
+    }
+    let currency = ccy.to_string();
+    {
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.send_fiat_fetching.as_deref() == Some(currency.as_str()) {
+            return;
+        }
+        sh.send_fiat_fetching = Some(currency.clone());
+    }
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        if let Ok(rate) = price::rate_for("xmr", &currency).await {
+            let p = price::Price {
+                currency,
+                per_xmr: rate,
+                at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            };
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.send_fiat_price = Some(p);
+            sh.send_fiat_fetching = None;
+        } else {
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send_fiat_fetching = None;
+        }
+    });
+}
+
 fn ensure_swap_sell_price(ctx: &Ctx, app: &App) {
     if app.pane != Pane::Swap {
         return;

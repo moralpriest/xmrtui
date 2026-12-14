@@ -1271,6 +1271,8 @@ pub struct App {
     /// Cached fiat price for the current swap sell coin (lowercase ticker, price),
     /// so typing `$10` or `10 usd` works when selling BTC, ETH, LTC, USDT, etc.
     pub swap_sell_price: Option<(String, price::Price)>,
+    /// Cached XMR/<currency> quote when typing a non-default fiat currency in `/send`.
+    pub send_fiat_price: Option<price::Price>,
     /// Currencies pinned to the top of that list, in the order they were
     /// pinned. A preference, not wallet state: it is read from disk at
     /// startup and written back by `p`, like the theme.
@@ -1517,6 +1519,7 @@ impl App {
             swap_assets: swap::builtin_assets(),
             swap_assets_fetched: false,
             swap_sell_price: None,
+            send_fiat_price: None,
             fiat_favorites: Vec::new(),
             pw_change: None,
             seed_card: None,
@@ -1728,6 +1731,24 @@ impl App {
     /// when a quote is loaded. Plain numbers are XMR exactly as before;
     /// a fiat-looking amount with no quote is refused here so the form
     /// can say why, instead of `not a number`.
+    /// Pick the right XMR/fiat quote for a typed `/send` amount: prefers the
+    /// main `xmr_price` when its currency matches, otherwise falls back to
+    /// `send_fiat_price` (fetched on demand for `10 cad`, `15 usd`, `€20`, etc.).
+    pub fn send_quote_for(&self, text: &str) -> Option<&price::Price> {
+        let typed_ccy = price::detect_currency(text);
+        if let Some(p) = self.view.xmr_price.as_ref() {
+            if typed_ccy.map_or(true, |c| p.currency.eq_ignore_ascii_case(c)) {
+                return Some(p);
+            }
+        }
+        if let Some(p) = self.send_fiat_price.as_ref() {
+            if typed_ccy.map_or(true, |c| p.currency.eq_ignore_ascii_case(c)) {
+                return Some(p);
+            }
+        }
+        self.view.xmr_price.as_ref()
+    }
+
     pub fn parse_send_amount(text: &str, quote: Option<&price::Price>) -> Result<u64, String> {
         match quote {
             Some(p) => p.parse_amount(text),
@@ -6065,6 +6086,11 @@ impl App {
                 format!("{} {}", theme::TICK, crate::i18n::tr("valid")),
                 theme::ok(),
             ))
+        } else if xmrtui_core::openalias::looks_like_openalias(&self.s_addr) {
+            Some((
+                "OpenAlias — enter to resolve".to_string(),
+                theme::accent_soft(),
+            ))
         } else {
             Some((
                 format!(
@@ -6191,25 +6217,57 @@ impl App {
         let amt_end = if amt.is_empty() {
             None
         } else {
-            match Self::parse_send_amount(amt, v.xmr_price.as_ref()) {
-                Ok(0) => Some((
-                    format!("{} {}", theme::CROSS, crate::i18n::tr("zero")),
-                    theme::err(),
-                )),
-                Ok(p) if p > v.unlocked => Some((
+            let quote = self.send_quote_for(amt);
+            let typed_ccy = price::detect_currency(amt);
+            let quote_matches = quote.is_some_and(|q| {
+                typed_ccy.map_or(true, |c| q.currency.eq_ignore_ascii_case(c))
+            });
+            if v.xmr_price.is_some()
+                && price::Price::looks_fiat(amt)
+                && typed_ccy.is_some()
+                && !quote_matches
+            {
+                Some((
                     format!(
-                        "{} {} {} XMR",
-                        theme::CROSS,
-                        crate::i18n::tr("exceeds unlocked"),
-                        format_xmr_short(v.unlocked)
+                        "fetching XMR/{} price…",
+                        typed_ccy.unwrap().to_uppercase()
                     ),
-                    theme::err(),
-                )),
-                Ok(p) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
-                Err(_) => Some((
-                    format!("{} {}", theme::CROSS, crate::i18n::tr("not a number")),
-                    theme::err(),
-                )),
+                    theme::accent_soft(),
+                ))
+            } else {
+                match Self::parse_send_amount(amt, quote) {
+                    Ok(0) => Some((
+                        format!("{} {}", theme::CROSS, crate::i18n::tr("zero")),
+                        theme::err(),
+                    )),
+                    Ok(p) if p > v.unlocked => Some((
+                        format!(
+                            "{} {} {} XMR",
+                            theme::CROSS,
+                            crate::i18n::tr("exceeds unlocked"),
+                            format_xmr_short(v.unlocked)
+                        ),
+                        theme::err(),
+                    )),
+                    Ok(p) => {
+                        if !price::Price::looks_fiat(amt) {
+                            if let Some(q) = v.xmr_price.as_ref() {
+                                Some((
+                                    format!("= {} XMR · ≈ {}", format_xmr_short(p), q.value(p)),
+                                    theme::ok(),
+                                ))
+                            } else {
+                                Some((format!("= {} XMR", format_xmr_short(p)), theme::ok()))
+                            }
+                        } else {
+                            Some((format!("= {} XMR", format_xmr_short(p)), theme::ok()))
+                        }
+                    }
+                    Err(_) => Some((
+                        format!("{} {}", theme::CROSS, crate::i18n::tr("not a number")),
+                        theme::err(),
+                    )),
+                }
             }
         };
         if self.sweeping {

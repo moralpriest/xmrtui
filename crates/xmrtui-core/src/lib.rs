@@ -10,6 +10,7 @@
 pub mod contacts;
 pub mod miner;
 pub mod nodes;
+pub mod openalias;
 pub mod price;
 pub mod session;
 pub mod swap;
