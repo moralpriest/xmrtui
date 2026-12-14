@@ -276,7 +276,7 @@ the cryptosystem for a second proof format is not worth the audit.
 
 | Feature | CLI | Cake | xmrtui | TUI fit | Pri |
 | --- | --- | --- | --- | --- | --- |
-| Non-custodial swap | no | yes | yes (CypherGoat) | good | — |
+| Non-custodial swap | no | yes | yes (CypherGoat, GhostSwap) | good | — |
 | Several providers compared | no | yes | yes (aggregated quote) | good | — |
 | Swap status tracking | no | yes | yes (in-session) | good | — |
 | Swap history / resume an order | no | yes | **no** | good | P1 |
@@ -285,8 +285,9 @@ the cryptosystem for a second proof format is not worth the audit.
 | Recurring payment templates | no | yes | **no** | good | P2 |
 | Fiat price chart | no | yes | **no** | awkward (braille plot) | P2 |
 
-Notes: **swap status** is half-closed — the pane polls CypherGoat for the
-order it created, so a trade can be watched to completion in the session
+Notes: **swap status** is half-closed — the pane polls the rail that
+created the order (CypherGoat, or GhostSwap on that rail) so a trade can
+be watched to completion in the session
 that made it. What is still missing is the part that survives a restart:
 the order id is not saved, so persisting recent orders
 (`~/.xmrtui/swaps`) and adding a status tool for agents is what remains.

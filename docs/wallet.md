@@ -642,12 +642,21 @@ cannot read is one you cannot check.
 
 ## Swaps
 
-`/swap` is a non-custodial instant exchange through the CypherGoat
-aggregator, which quotes several exchanges and shows each one's
-identity-verification level: 0 says the provider does not routinely ask
-for ID, 1 that it asks infrequently, 2 that it may ask. That is a risk
+`/swap` is an instant exchange with a choice of rails. The default is
+the CypherGoat aggregator, which quotes several exchanges and shows each
+one's identity-verification level: 0 says the provider does not routinely
+ask for ID, 1 that it asks infrequently, 2 that it may ask. That is a risk
 rating, not a promise — any provider can still ask where its policy or
-the law requires.
+the law requires. The second rail, GhostSwap, is the direct
+counterparty: there is no provider ranking (it is the only counterparty,
+and its level is always `may ask`) and it holds the deposit itself while
+a swap runs — the opposite custody story to the aggregator, which holds
+nothing. `/set swap cyphergoat|ghostswap` picks the rail for new quotes
+(memory only; nothing about the choice is saved), and `g` on `/swap`
+toggles it while the pane is idle rather than typing in a form field.
+Switching rails drops any quote on screen, since rates are not
+comparable across services. A trade, once created, is always refreshed
+from the service that created it, whatever rail is selected now.
 The flow is:
 
 1. **Quote** — pick sell/buy tickers and an amount; the pane lists
@@ -691,10 +700,24 @@ the exchange named in the quote is the one that gets the deposit, so the
 pane says exactly that and nothing is marked up on the way through. There
 is no partner setting to configure, which is why `/set markup` is gone.
 
+GhostSwap is different in kind: it is the counterparty, so it does hold
+the deposit during the swap, and its quoted rate is already net of the
+network fee (the gross `amountTo` is never what is displayed). The
+partner commission — 35% of GhostSwap's own 0.7% service fee — is paid
+out of that fee at account level, decided by the partner credentials
+alone: the GhostSwap API has no per-request referral parameter, so
+there is nothing extra to send and the user's rate is the normal one.
+Because the service is the counterparty, a swap can also land in states
+the aggregator never produces: `hold` (held for review — poll slower and
+contact GhostSwap support; it is not terminal) and `overdue` (the float
+deposit window closed with no deposit; terminal).
+
 The API key is a credential, so it is read at run time instead of being
 compiled in: set `CYPHERGOAT_API_KEY`, or leave it in the `.env` at the
 directory the binary is launched from — `cargo run` picks that up
-without an export line, and only that one variable is read from the file.
+without an export line, and only the swap credential variables are read
+from the file (the CypherGoat key, plus `GHOSTSWAP_PUBLIC_KEY` and
+`GHOSTSWAP_SECRET` for the GhostSwap rail).
 When both exist the file wins, so a placeholder sitting in the
 environment cannot shadow the key a checkout is configured with.
 `/set key` refuses on purpose and says where the key belongs. Without
@@ -719,8 +742,8 @@ another coin needs an address this wallet cannot derive, so the field
 stays empty there and the swap refuses to start without one.
 
 After a swap is created the pane tracks it: `enter` refetches the status
-from CypherGoat and the trade line follows it until the exchange is
-done. The trade card shows the deposit address in full, a `you get` line
+from the service that created it and the trade line follows it until the
+exchange is done. The trade card shows the deposit address in full, a `you get` line
 with the quoted payout, and a QR of the deposit — the chain's own URI
 with the amount where the chain has one (`bitcoin:…?amount=`,
 `monero:…?tx_amount=`, `ethereum:…?value=` in wei), and the bare address
@@ -1010,9 +1033,11 @@ session only: locking clears it, because every line may name an address.
 
 `/set` keys: `theme`, `fiat` (any quoted code, or `off`), `lock` (seconds
 idle, 0 = off), `sound` (`on`/`off`, the bell that rings when a payment
-lands), `tor` (`off`, `on` or `only`; see Daemons). There is no `key`: the CypherGoat key comes from
-`CYPHERGOAT_API_KEY` or the `.env`, or from `XMRTUI_RELAY` pointing at a
-relay (see Swaps), and `/set key` explains that instead of accepting one.
+lands), `tor` (`off`, `on` or `only`; see Daemons), `swap` (`cyphergoat`
+or `ghostswap`; see Swaps). There is no `key`: the CypherGoat key comes
+from `CYPHERGOAT_API_KEY` or the `.env`, or from `XMRTUI_RELAY` pointing
+at a relay (see Swaps), and `/set key` explains that instead of accepting
+one.
 
 ## Donations
 
@@ -1053,6 +1078,8 @@ sees a command line anyone typed.
 | `XMRTUI_ALLOW_UNCAPPED_SEND` | `1` opts into sends with no caps at all (default: refuse-all when no caps are set) |
 | `XMRTUI_MCP_READS` | `1` enables the wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`); default off |
 | `CYPHERGOAT_API_KEY` | CypherGoat key; a `.env` in the launch directory wins |
+| `GHOSTSWAP_PUBLIC_KEY` | GhostSwap partner public key (ghostswap rail; a `.env` wins too) |
+| `GHOSTSWAP_SECRET` | GhostSwap partner secret; both halves are required |
 | `XMRTUI_RELAY` | relay base URL instead of a key (see Swaps); `direct` turns one off |
 
 A missing wallet is not fatal: the server starts and each tool explains

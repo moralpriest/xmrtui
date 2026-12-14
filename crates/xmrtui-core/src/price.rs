@@ -117,6 +117,39 @@ impl Price {
         Ok(pico as u64)
     }
 
+    /// Parse a typed amount in `self.currency` (e.g. `$10`, `10 USD`) and
+    /// convert it to coin units using `self.per_xmr` (fiat per 1 coin).
+    /// Plain numbers without a fiat marker parse directly as coin units.
+    pub fn parse_coin_amount(&self, text: &str) -> Result<f64, String> {
+        let text = text.trim();
+        let sym = symbol(&self.currency);
+        let body = if let Some(rest) = strip_prefix_ci(text, sym) {
+            rest.trim()
+        } else if let Some(rest) = strip_suffix_ci(text, &self.currency) {
+            rest.trim()
+        } else if let Some(rest) = strip_prefix_ci(text, &self.currency) {
+            rest.trim()
+        } else {
+            return text.parse::<f64>().map_err(|_| "not a number".to_string());
+        };
+        let fiat: f64 = body
+            .trim_matches(',')
+            .replace(',', "")
+            .parse()
+            .map_err(|_| format!("not an amount in {}", self.currency.to_uppercase()))?;
+        if !fiat.is_finite() || fiat <= 0.0 {
+            return Err("amount must be positive".to_string());
+        }
+        if !self.per_xmr.is_finite() || self.per_xmr <= 0.0 {
+            return Err("invalid quote rate".to_string());
+        }
+        let units = fiat / self.per_xmr;
+        if !units.is_finite() || units <= 0.0 {
+            return Err("amount converts to nothing".to_string());
+        }
+        Ok(units)
+    }
+
     /// Whether `text` is written as fiat rather than XMR — it carries
     /// a currency symbol or code at either end. Used to tell the user
     /// *why* an amount needs a quote when none is loaded, instead of
@@ -281,20 +314,89 @@ pub fn currency(wanted: &str) -> Option<&'static str> {
         .map(|(code, _, _)| *code)
 }
 
-/// Quote one currency from CoinGecko. Ten seconds is long enough for a
-/// slow mobile connection and short enough that the poll cannot pile up.
-pub async fn rate(currency: &str) -> Result<f64, String> {
+/// Detect a supported fiat currency code from a typed amount like `20 cad`,
+/// `€50`, `CA$20`, `50 EUR`, or `$10`. Longer prefixes (e.g. `CA$`) are checked
+/// before single-character symbols (e.g. `$`) so `CA$20` resolves to `cad`.
+pub fn detect_currency(text: &str) -> Option<&'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Check explicit currency codes at either end first (`20 cad`, `CAD 20`).
+    for &(code, _, _) in CURRENCIES {
+        if strip_suffix_ci(text, code).is_some() || strip_prefix_ci(text, code).is_some() {
+            return Some(code);
+        }
+    }
+    // Check multi-char symbols (e.g. `CA$`, `A$`, `CN¥`) before single-char symbols (`$`, `¥`).
+    for &(code, sym, _) in CURRENCIES {
+        let s = sym.trim();
+        if s.chars().count() > 1 && strip_prefix_ci(text, s).is_some() {
+            return Some(code);
+        }
+    }
+    for &(code, sym, _) in CURRENCIES {
+        let s = sym.trim();
+        if s.chars().count() == 1 && strip_prefix_ci(text, s).is_some() {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Whether a swap ticker is a 1:1 USD stablecoin.
+pub fn is_usd_stablecoin(ticker: &str) -> bool {
+    matches!(
+        ticker.trim().to_ascii_lowercase().as_str(),
+        "usdt" | "usdc" | "dai" | "busd" | "tusd" | "usdp" | "fdusd" | "pyusd"
+    )
+}
+
+/// CoinGecko asset id for common swap tickers.
+pub fn coingecko_id(ticker: &str) -> Option<&'static str> {
+    match ticker.trim().to_ascii_lowercase().as_str() {
+        "xmr" => Some("monero"),
+        "btc" => Some("bitcoin"),
+        "eth" => Some("ethereum"),
+        "ltc" => Some("litecoin"),
+        "sol" => Some("solana"),
+        "usdt" => Some("tether"),
+        "usdc" => Some("usd-coin"),
+        "dai" => Some("dai"),
+        "bch" => Some("bitcoin-cash"),
+        "doge" => Some("dogecoin"),
+        "trx" => Some("tron"),
+        "bnb" => Some("binancecoin"),
+        "matic" | "pol" => Some("matic-network"),
+        "avax" => Some("avalanche-2"),
+        "ada" => Some("cardano"),
+        "dot" => Some("polkadot"),
+        "xrp" => Some("ripple"),
+        "zec" => Some("zcash"),
+        "dash" => Some("dash"),
+        "ton" => Some("the-open-network"),
+        "sui" => Some("sui"),
+        "arb" => Some("arbitrum"),
+        "op" => Some("optimism"),
+        "link" => Some("chainlink"),
+        _ => None,
+    }
+}
+
+/// Quote one coin in `currency` from CoinGecko (or 1.0 immediately for USD
+/// stablecoins quoted in USD).
+pub async fn rate_for(ticker: &str, currency: &str) -> Result<f64, String> {
+    if is_usd_stablecoin(ticker) && currency.eq_ignore_ascii_case("usd") {
+        return Ok(1.0);
+    }
+    let id = coingecko_id(ticker)
+        .ok_or_else(|| format!("no fiat price feed for {}", ticker.to_uppercase()))?;
+    let currency = currency.to_ascii_lowercase();
     let url = format!(
-        "https://api.coingecko.com/api/v3/simple/price?ids=monero&vs_currencies={currency}"
+        "https://api.coingecko.com/api/v3/simple/price?ids={id}&vs_currencies={currency}"
     );
-    // A price poll reveals what the wallet is looking at; with Tor on it
-    // takes the same route as the daemon (and fails closed in `only`).
     let builder = crate::tor::proxy_builder_result(
         reqwest::Client::builder()
-            // CoinGecko answers 403 to a request that carries no
-            // User-Agent, and reqwest sends none by default. Without this
-            // the poll fails silently on every round, which looks exactly
-            // like a dead API.
             .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(10)),
     )?;
@@ -309,19 +411,30 @@ pub async fn rate(currency: &str) -> Result<f64, String> {
         .text()
         .await
         .map_err(|e| format!("price: {e}"))?;
-    parse(&body, currency)
+    parse_id(&body, id, &currency)
+}
+
+/// Quote one currency from CoinGecko. Ten seconds is long enough for a
+/// slow mobile connection and short enough that the poll cannot pile up.
+pub async fn rate(currency: &str) -> Result<f64, String> {
+    rate_for("xmr", currency).await
+}
+
+/// Pull `{"<id>":{"<currency>":123.4}}` apart.
+pub fn parse_id(body: &str, id: &str, currency: &str) -> Result<f64, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
+    v.get(id)
+        .and_then(|m| m.get(currency))
+        .and_then(|r| r.as_f64())
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .ok_or_else(|| format!("price: no {currency} rate in the answer"))
 }
 
 /// Pull `{"monero":{"usd":123.4}}` apart. Split out so the parsing can be
 /// tested without a network or an API key.
 pub fn parse(body: &str, currency: &str) -> Result<f64, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
-    v.get("monero")
-        .and_then(|m| m.get(currency))
-        .and_then(|r| r.as_f64())
-        .filter(|r| r.is_finite() && *r > 0.0)
-        .ok_or_else(|| format!("price: no {currency} rate in the answer"))
+    parse_id(body, "monero", currency)
 }
 
 fn age_text(secs: u64) -> String {

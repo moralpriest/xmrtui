@@ -1180,6 +1180,7 @@ fn usd_price(per_xmr: f64) -> xmrtui_core::price::Price {
 fn a_trade() -> xmrtui_core::swap::Trade {
     xmrtui_core::swap::Trade {
         trade_id: "CG-ABC123".to_string(),
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         status: xmrtui_core::swap::TradeStatus::Waiting,
         deposit_addr: "bc1qexampledepositaddress00000000000000".to_string(),
         deposit_memo: String::new(),
@@ -1254,6 +1255,7 @@ fn the_swap_prices_its_xmr_leg() {
     app.swap.to = "btc".to_string();
     app.swap.amount = "0.5".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         trade_id: "est".to_string(),
         min_from: 0.0,
         amount_from: 0.5,
@@ -1273,6 +1275,7 @@ fn the_swap_prices_its_xmr_leg() {
     app.swap.to = "xmr".to_string();
     app.swap.amount = "0.01".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         trade_id: "est".to_string(),
         min_from: 0.0,
         amount_from: 0.01,
@@ -1349,13 +1352,51 @@ fn the_swap_takes_a_fiat_amount_when_selling_xmr() {
         "$50 previews as 0.5 XMR sold:\n{out}"
     );
 
-    // Selling BTC for XMR, the same text is refused on the form itself.
+    // Selling BTC for XMR without a cached BTC quote shows fetching status;
+    // once cached, $50 converts cleanly to BTC units.
     app.swap.from = "btc".to_string();
     app.swap.to = "xmr".to_string();
     let out = draw(&app, 120, 40);
     assert!(
-        out.contains("flip the pair"),
-        "the refusal is on the form:\n{out}"
+        out.contains("fetching BTC/USD price"),
+        "shows fetching status before BTC quote arrives:\n{out}"
+    );
+    app.swap_sell_price = Some(("btc".to_string(), usd_price(50_000.0)));
+    assert!(
+        (crate::tui::App::parse_swap_amount_for(
+            "10 usd",
+            "btc",
+            app.swap_sell_price.as_ref(),
+            app.view.xmr_price.as_ref(),
+        )
+        .unwrap()
+            - 0.0002)
+            .abs()
+            < 1e-9
+    );
+    // Any other supported fiat currency (e.g. `20 cad`) resolves using its own quote.
+    let cad_quote = xmrtui_core::price::Price {
+        currency: "cad".to_string(),
+        per_xmr: 200.0,
+        at: 1_700_000_000,
+    };
+    assert!(
+        (crate::tui::App::parse_swap_amount_for(
+            "20 cad",
+            "xmr",
+            Some(&("xmr".to_string(), cad_quote)),
+            app.view.xmr_price.as_ref(),
+        )
+        .unwrap()
+            - 0.1)
+            .abs()
+            < 1e-9
+    );
+    // USD stablecoins convert 1:1 immediately without a network quote.
+    assert!(
+        (crate::tui::App::parse_swap_amount_for("10 usd", "usdt", None, None).unwrap() - 10.0)
+            .abs()
+            < 1e-9
     );
 }
 
@@ -1371,6 +1412,7 @@ fn a_below_minimum_amount_names_the_minimum() {
     app.swap.to = "btc".to_string();
     app.swap.amount = "0.01".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         trade_id: "est".to_string(),
         min_from: 0.01886,
         amount_from: 0.01,
@@ -1436,6 +1478,7 @@ fn a_trade_deposit_draws_a_chain_aware_qr() {
     // A quote left over from before the trade is stale: it must not take
     // rows from the deposit card, and it must not bring the form back.
     app.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         trade_id: "est".to_string(),
         min_from: 0.0,
         amount_from: 0.01,
@@ -4136,6 +4179,7 @@ mod keys {
         app.swap.to = "xmr".to_string();
         app.swap.amount = "0.5".to_string();
         app.swap.rate = Some(xmrtui_core::swap::Rate {
+            rail: xmrtui_core::swap::Rail::CypherGoat,
             trade_id: "est".to_string(),
             min_from: 0.0,
             amount_from: 0.5,
@@ -4169,6 +4213,7 @@ mod keys {
         trade.status = xmrtui_core::swap::TradeStatus::Finished;
         app.swap.trade = Some(trade);
         app.swap.rate = Some(xmrtui_core::swap::Rate {
+            rail: xmrtui_core::swap::Rail::CypherGoat,
             trade_id: "est".to_string(),
             min_from: 0.0,
             amount_from: 0.01,
@@ -4216,6 +4261,7 @@ mod keys {
         app.swap.payout_addr = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT".to_string();
         app.swap.amount = "0.01".to_string();
         app.swap.rate = Some(xmrtui_core::swap::Rate {
+            rail: xmrtui_core::swap::Rail::CypherGoat,
             trade_id: "est".to_string(),
             min_from: 0.01886,
             amount_from: 0.01,
@@ -4247,6 +4293,7 @@ mod keys {
 
         fn rate(id: &str, shows: &[&str]) -> xmrtui_core::swap::Rate {
             xmrtui_core::swap::Rate {
+                rail: xmrtui_core::swap::Rail::CypherGoat,
                 trade_id: id.to_string(),
                 min_from: 0.0,
                 amount_from: 0.5,
@@ -4884,6 +4931,7 @@ fn every_pane_and_card_draws_at_every_size() {
     quotes.swap.to = "btc".to_string();
     quotes.swap.amount = "0.5".to_string();
     quotes.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         trade_id: "est".to_string(),
         min_from: 0.0,
         amount_from: 0.5,

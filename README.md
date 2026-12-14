@@ -66,7 +66,7 @@ the welcome screen even with no wallet and no node yet.
 
 ```
 crates/xmrtui-core   keys, encrypted store, scanning, sends, daemon
-                     transport, curated nodes, CypherGoat swaps, headless
+                     transport, curated nodes, CypherGoat/GhostSwap swaps, headless
                      Session. No UI dependencies at all.
 crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
 crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, eight tools
@@ -238,6 +238,7 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
 | `XMRTUI_ALLOW_UNCAPPED_SEND` | `1` opts into sends with no caps (default: refuse-all when no caps are set) |
 | `XMRTUI_MCP_READS` | `1` enables wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`); default off |
 | `CYPHERGOAT_API_KEY` | CypherGoat swap key; a `.env` in the launch directory wins |
+| `GHOSTSWAP_PUBLIC_KEY` + `GHOSTSWAP_SECRET` | GhostSwap partner pair for the `ghostswap` rail (`/set swap ghostswap` or MCP `rail`); both required, `.env` wins |
 | `XMRTUI_RELAY` | swap relay base URL instead of a key; `direct` turns one off |
 
 A missing wallet is not fatal. The server still starts and every tool

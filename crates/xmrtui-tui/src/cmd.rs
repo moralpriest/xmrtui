@@ -63,7 +63,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "swap",
-        desc: "instant exchange via cyphergoat",
+        desc: "instant exchange — cyphergoat or ghostswap (g on /swap)",
         locked_ok: false,
     },
     MenuItem {
@@ -103,7 +103,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "set",
-        desc: "settings — /set theme|fiat|lock|sound|tor|local <value>",
+        desc: "settings — /set theme|fiat|lock|sound|tor|local|swap <value>",
         locked_ok: false,
     },
     MenuItem {

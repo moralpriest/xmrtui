@@ -19,9 +19,11 @@ use std::{
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
+    symbols,
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState,
+        Block, BorderType, Borders, Cell, Clear, LineGauge, Padding, Paragraph, Row, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, Sparkline, Table, TableState, Tabs,
     },
     Frame,
 };
@@ -40,6 +42,25 @@ use xmrtui_core::{
     wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
 };
 use zeroize::Zeroizing;
+
+mod pickers;
+
+/// Render a slim right-edge Ratatui scrollbar when `total` rows exceed the
+/// visible viewport height, safely skipping empty/collapsed areas.
+pub(super) fn render_scrollbar(f: &mut Frame, area: Rect, total: usize, pos: usize) {
+    if area.width == 0 || area.height == 0 || total <= area.height.saturating_sub(1) as usize {
+        return;
+    }
+    let mut sb_state = ScrollbarState::new(total).position(pos);
+    let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("┃")
+        .track_style(theme::rule())
+        .thumb_style(theme::accent_soft());
+    f.render_stateful_widget(sb, area, &mut sb_state);
+}
 
 const STATUS_SECS: u64 = 6;
 
@@ -292,6 +313,8 @@ pub enum Hit {
     NodeList,
     /// Row of the node list.
     Node(usize),
+    /// Top navigation tab: click switches pane.
+    Tab(Pane),
     /// Row of the swap pane's asset list (ticker + chain).
     Asset(usize),
     /// Row of the swap pane's receive-to list, including the row that
@@ -1198,6 +1221,9 @@ pub struct App {
     /// Whether the catalogue has been asked for already. One read per run
     /// is enough: the list of chains does not change by the minute.
     pub swap_assets_fetched: bool,
+    /// Cached fiat price for the current swap sell coin (lowercase ticker, price),
+    /// so typing `$10` or `10 usd` works when selling BTC, ETH, LTC, USDT, etc.
+    pub swap_sell_price: Option<(String, price::Price)>,
     /// Currencies pinned to the top of that list, in the order they were
     /// pinned. A preference, not wallet state: it is read from disk at
     /// startup and written back by `p`, like the theme.
@@ -1395,6 +1421,17 @@ pub struct App {
     hits: RefCell<Vec<(Rect, Hit)>>,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.u_password);
+        zeroize::Zeroize::zeroize(&mut self.u_passphrase);
+        zeroize::Zeroize::zeroize(&mut self.u_seed);
+        if let Some(ref mut words) = self.pending_backup {
+            zeroize::Zeroize::zeroize(words);
+        }
+    }
+}
+
 impl App {
     pub fn new() -> Self {
         Self {
@@ -1429,6 +1466,7 @@ impl App {
             payout_picker: None,
             swap_assets: swap::builtin_assets(),
             swap_assets_fetched: false,
+            swap_sell_price: None,
             fiat_favorites: Vec::new(),
             pw_change: None,
             seed_card: None,
@@ -1658,6 +1696,72 @@ impl App {
     /// the user never asked for. Selling anything else with a fiat
     /// amount is refused naming the reason, and a fiat amount with no
     /// quote loaded is refused like the send form refuses it.
+    /// Parse the swap form's amount, in the *sell* coin's units, for any
+    /// sell ticker. Uses the on-screen XMR quote when selling XMR, 1:1 USD
+    /// for USD stablecoins, or the cached sell-coin quote when available.
+    pub fn parse_swap_amount_for(
+        text: &str,
+        sell_ticker: &str,
+        sell_quote: Option<&(String, price::Price)>,
+        xmr_quote: Option<&price::Price>,
+    ) -> Result<f64, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(0.0);
+        }
+        if !price::Price::looks_fiat(text) {
+            return text.parse::<f64>().map_err(|_| "not a number".to_string());
+        }
+        let typed_ccy = price::detect_currency(text);
+        if let Some((ticker, p)) = sell_quote {
+            if ticker.eq_ignore_ascii_case(sell_ticker)
+                && typed_ccy.map_or(true, |c| p.currency.eq_ignore_ascii_case(c))
+            {
+                return p.parse_coin_amount(text);
+            }
+        }
+        if sell_ticker.eq_ignore_ascii_case("xmr") {
+            if let Some(p) = xmr_quote {
+                if typed_ccy.map_or(true, |c| p.currency.eq_ignore_ascii_case(c)) {
+                    let pico = p.parse_amount(text)?;
+                    return Ok(pico as f64 / wallet::PICO as f64);
+                }
+            }
+            if let Some(ccy) = typed_ccy {
+                return Err(format!(
+                    "fetching XMR/{} price — press enter to quote, or type XMR",
+                    ccy.to_uppercase()
+                ));
+            }
+            return Err(
+                "fiat amount with no quote loaded — /fiat usd first, or type XMR".to_string(),
+            );
+        }
+        if price::is_usd_stablecoin(sell_ticker) && typed_ccy == Some("usd") {
+            let usd = price::Price {
+                currency: "usd".to_string(),
+                per_xmr: 1.0,
+                at: 0,
+            };
+            if let Ok(units) = usd.parse_coin_amount(text) {
+                return Ok(units);
+            }
+        }
+        if price::coingecko_id(sell_ticker).is_some() {
+            let ccy = typed_ccy.unwrap_or("usd").to_uppercase();
+            Err(format!(
+                "fetching {}/{ccy} price — press enter to quote, or type the coin amount",
+                sell_ticker.to_uppercase()
+            ))
+        } else {
+            Err(format!(
+                "no fiat price feed for {} — type the coin amount",
+                sell_ticker.to_uppercase()
+            ))
+        }
+    }
+
+    #[cfg(test)]
     pub fn parse_swap_amount(
         text: &str,
         sell_xmr: bool,
@@ -1897,9 +2001,9 @@ impl App {
         self.log.clear();
         self.status.text.clear();
         self.status.last.clear();
-        self.u_password.clear();
-        self.u_passphrase.clear();
-        self.u_seed.clear();
+        zeroize::Zeroize::zeroize(&mut self.u_password);
+        zeroize::Zeroize::zeroize(&mut self.u_passphrase);
+        zeroize::Zeroize::zeroize(&mut self.u_seed);
         self.u_daemon = self.node_url.clone();
         // The shelf behind the form is what a fresh start would show, so
         // a wallet created or renamed in this session is already on it.
@@ -2766,6 +2870,10 @@ impl App {
                 self.node_sel = i;
                 Some(Click::Node)
             }
+            Hit::Tab(p) => {
+                self.set_pane(p);
+                None
+            }
             Hit::Asset(i) => {
                 self.asset_picker_goto(i);
                 Some(Click::Asset)
@@ -3535,10 +3643,10 @@ impl App {
         } else {
             0
         };
-        // Title, body, palette card, footer. No tab row: a feature the
-        // user has not asked for does not get a permanent place on screen.
+        let show_tabs = self.unlocked && area.height >= 26 && area.width >= 48;
         let rows = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(if show_tabs { 1 } else { 0 }),
             Constraint::Min(0),
             Constraint::Length(if palette_rows > 0 {
                 palette_rows + 2
@@ -3550,7 +3658,10 @@ impl App {
         .split(area);
 
         self.draw_title(f, rows[0]);
-        let body = rows[1];
+        if show_tabs {
+            self.draw_tabs(f, rows[1]);
+        }
+        let body = rows[2];
 
         let mut cursor = None;
         if self.pending_backup.is_some() {
@@ -3604,9 +3715,9 @@ impl App {
         }
 
         if palette_rows > 0 {
-            self.draw_palette(f, rows[2]);
+            self.draw_palette(f, rows[3]);
         }
-        let footer_cursor = self.draw_footer(f, rows[3]);
+        let footer_cursor = self.draw_footer(f, rows[4]);
         // One cursor, and it belongs to whatever owns the keyboard: the
         // focused field, else the `/` prompt.
         let cursor = if self.focus.is_some() {
@@ -3616,6 +3727,57 @@ impl App {
         };
         if let Some(pos) = cursor {
             f.set_cursor_position(pos);
+        }
+    }
+
+    fn draw_tabs(&self, f: &mut Frame, area: Rect) {
+        const TABS: [(&str, Pane); 7] = [
+            ("1 Wallet", Pane::Balance),
+            ("2 Send", Pane::Send),
+            ("3 Receive", Pane::Receive),
+            ("4 Swap", Pane::Swap),
+            ("5 Outputs", Pane::Outputs),
+            ("6 Node", Pane::Node),
+            ("7 Miner", Pane::Miner),
+        ];
+        let selected = TABS.iter().position(|(_, p)| *p == self.pane).unwrap_or(0);
+        let titles: Vec<Line> = TABS
+            .iter()
+            .enumerate()
+            .map(|(i, (label, _))| {
+                let (num, name) = label.split_once(' ').unwrap_or(("", label));
+                if i == selected {
+                    Line::from(vec![
+                        Span::styled(format!(" {num} "), theme::accent_bold()),
+                        Span::styled(format!("{name} "), theme::text().add_modifier(Modifier::BOLD)),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled(format!(" {num} "), theme::accent_soft()),
+                        Span::styled(format!("{name} "), theme::muted()),
+                    ])
+                }
+            })
+            .collect();
+        let tabs = Tabs::new(titles)
+            .select(selected)
+            .style(Style::default().bg(theme::palette().bg))
+            .highlight_style(Style::default().bg(theme::palette().surface))
+            .divider(Span::styled("·", theme::rule()))
+            .padding("", "");
+        f.render_widget(tabs, area);
+
+        // Register click targets matching each tab's rendered width.
+        let mut x = area.x;
+        for (i, (label, pane)) in TABS.iter().enumerate() {
+            let w = (label.chars().count() as u16 + 2).min(area.right().saturating_sub(x));
+            if w > 0 {
+                self.hit(Rect::new(x, area.y, w, 1), Hit::Tab(*pane));
+            }
+            x = x.saturating_add(w);
+            if i + 1 < TABS.len() {
+                x = x.saturating_add(1); // divider
+            }
         }
     }
 
@@ -3802,6 +3964,30 @@ impl App {
         }
     }
 
+/// Style a footer hint string (`"tab field  enter quote  ·  esc back"`) so
+/// key tokens stand out in accent bold while labels stay muted and `·`
+/// dividers stay subtle — preserving exact character positions.
+fn styled_hints(hints: &str) -> Line<'static> {
+    let mut spans = vec![Span::styled(" ".to_string(), theme::muted())];
+    for (gi, group) in hints.split("  ·  ").enumerate() {
+        if gi > 0 {
+            spans.push(Span::styled("  ·  ".to_string(), theme::rule()));
+        }
+        for (pi, part) in group.split("  ").enumerate() {
+            if pi > 0 {
+                spans.push(Span::styled("  ".to_string(), theme::muted()));
+            }
+            if let Some((key, rest)) = part.split_once(' ') {
+                spans.push(Span::styled(key.to_string(), theme::accent_bold()));
+                spans.push(Span::styled(format!(" {rest}"), theme::muted()));
+            } else {
+                spans.push(Span::styled(part.to_string(), theme::accent_bold()));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
     fn draw_footer(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let typing = !self.prompt.is_empty() || self.naming.is_some() || self.out_naming.is_some();
         let prefix = if self.naming.is_some() {
@@ -3813,11 +3999,11 @@ impl App {
         };
         let left = if typing {
             Line::from(vec![
-                Span::styled(prefix.clone(), theme::muted()),
+                Span::styled(prefix.clone(), theme::accent_bold()),
                 Span::styled(self.prompt.clone(), theme::text()),
             ])
         } else {
-            Line::styled(format!(" {}", self.hints()), theme::muted())
+            Self::styled_hints(self.hints())
         };
         f.render_widget(Paragraph::new(left).style(theme::bar()), area);
         // Right-aligned so a long scan status does not paint over the
@@ -3901,7 +4087,7 @@ impl App {
                 // the amount field `r` re-quotes, because a digit-only
                 // field has no use for the letter.
                 if self.focus == Some(Focus::SwAmount) {
-                    return "tab field  enter quote/create  r re-quote  ·  ^n new address";
+                    return "tab field  enter quote/create  r re-quote  g rail  ·  ^n new address";
                 }
                 return "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address";
             }
@@ -4294,12 +4480,63 @@ impl App {
                 theme::muted(),
             )));
         }
-        let h = (lines.len() as u16).min(inner.height);
-        let y = inner.y + inner.height.saturating_sub(h) / 2;
+        let syncing_bar = v.tip > 0 && v.scanned <= v.tip && inner.height >= (lines.len() as u16 + 2);
+        let spark_data = if !syncing_bar
+            && !self.stealth
+            && v.history.len() >= 2
+            && inner.height >= (lines.len() as u16 + 2)
+        {
+            let mut running: i128 = 0;
+            let mut pts: Vec<u64> = v
+                .history
+                .iter()
+                .rev()
+                .map(|h| {
+                    if h.kind == '+' {
+                        running = running.saturating_add(h.amount as i128);
+                    } else {
+                        running = running.saturating_sub(h.amount as i128);
+                    }
+                    running.max(0) as u64
+                })
+                .collect();
+            if pts.len() > 32 {
+                pts = pts.split_off(pts.len() - 32);
+            }
+            Some(pts)
+        } else {
+            None
+        };
+        let extra_row = u16::from(syncing_bar || spark_data.is_some());
+        let total_h = (lines.len() as u16 + extra_row).min(inner.height);
+        let y = inner.y + inner.height.saturating_sub(total_h) / 2;
+        let text_h = (lines.len() as u16).min(total_h);
         f.render_widget(
             Paragraph::new(lines).alignment(Alignment::Center),
-            Rect::new(inner.x, y, inner.width, h),
+            Rect::new(inner.x, y, inner.width, text_h),
         );
+        if syncing_bar && y + text_h < inner.y + inner.height {
+            let ratio = (v.scanned as f64 / v.tip as f64).clamp(0.0, 1.0);
+            let gauge_w = inner.width.min(44);
+            let gauge_x = inner.x + inner.width.saturating_sub(gauge_w) / 2;
+            let label = format!("{:>3.0}%", ratio * 100.0);
+            let gauge = LineGauge::default()
+                .filled_style(Style::default().fg(theme::palette().accent))
+                .unfilled_style(Style::default().fg(theme::palette().surface))
+                .line_set(symbols::line::THICK)
+                .label(Span::styled(label, theme::accent_soft()))
+                .ratio(ratio);
+            f.render_widget(gauge, Rect::new(gauge_x, y + text_h, gauge_w, 1));
+        } else if let Some(pts) = spark_data {
+            if y + text_h < inner.y + inner.height {
+                let spark_w = (pts.len() as u16).min(inner.width.min(36));
+                let spark_x = inner.x + inner.width.saturating_sub(spark_w) / 2;
+                let spark = Sparkline::default()
+                    .data(&pts)
+                    .style(Style::default().fg(theme::palette().accent_soft));
+                f.render_widget(spark, Rect::new(spark_x, y + text_h, spark_w, 1));
+            }
+        }
     }
 
     fn draw_address_card(&self, f: &mut Frame, area: Rect) {
@@ -4525,6 +4762,7 @@ impl App {
         let mut state = TableState::default();
         state.select(Some(self.hist_sel));
         f.render_stateful_widget(table, inner, &mut state);
+        render_scrollbar(f, inner, self.view.history.len(), self.hist_sel);
 
         // Targets come from what was actually drawn: the header sits on
         // the first row when there is room for it, and a click on a body
@@ -5966,6 +6204,7 @@ impl App {
             (!self.view.outputs.is_empty()).then(|| self.out_sel.min(self.view.outputs.len() - 1)),
         );
         f.render_stateful_widget(table, rows[0], &mut state);
+        render_scrollbar(f, rows[0], self.view.outputs.len(), self.out_sel);
 
         let mut form = Form::new(rows[1]);
         form.hairline();
@@ -6273,8 +6512,12 @@ impl App {
             // (`$50` at a $100 quote shows as 0.5 XMR sold), so the
             // priced leg and the quoted leg are the same number.
             let sell_is_xmr = s.from.eq_ignore_ascii_case("xmr");
-            let parsed_swap =
-                Self::parse_swap_amount(&s.amount, sell_is_xmr, self.view.xmr_price.as_ref());
+            let parsed_swap = Self::parse_swap_amount_for(
+                &s.amount,
+                &s.from,
+                self.swap_sell_price.as_ref(),
+                self.view.xmr_price.as_ref(),
+            );
             let sell_fiat = if sell_is_xmr {
                 self.xmr_fiat(parsed_swap.as_ref().ok().copied())
             } else {
@@ -6331,6 +6574,15 @@ impl App {
             if !pair_hint.is_empty() {
                 chain_row.push(Span::styled(format!("    {pair_hint}"), theme::muted()));
             }
+            // Which service a quote will be asked of, named on the line
+            // that says where the money moves. Always shown: the best
+            // line names a provider, but two rails can quote the same
+            // pair at different prices, and a stale quote from the other
+            // rail is exactly the confusion this line prevents.
+            chain_row.push(Span::styled(
+                format!("    via {}", s.rail.label()),
+                theme::muted(),
+            ));
             form.rows(chain_row);
             // An empty payout is the wallet's own address, so show which one
             // the swap will pay instead of an empty line that reads as "no
@@ -6379,18 +6631,15 @@ impl App {
                     format!("min {} {}", crate::trim_num(min), s.from.to_uppercase()),
                     theme::err(),
                 ))
-            } else if price::Price::looks_fiat(s.amount.trim()) && sell_is_xmr {
-                // The typed fiat and the XMR it becomes, in that order:
+            } else if price::Price::looks_fiat(s.amount.trim()) {
+                // The typed fiat and the sell-coin units it becomes:
                 // what was asked for, then what will actually be sold.
                 match &parsed_swap {
-                    Ok(xmr) => Some((format!("= {} XMR", crate::trim_num(*xmr)), theme::ok())),
+                    Ok(units) => Some((
+                        format!("= {} {}", crate::trim_num(*units), s.from.to_uppercase()),
+                        theme::ok(),
+                    )),
                     Err(e) => Some((format!("{}{}", theme::CROSS, e), theme::err())),
-                }
-            } else if let Err(e) = &parsed_swap {
-                if price::Price::looks_fiat(s.amount.trim()) {
-                    Some((format!("{}{}", theme::CROSS, e), theme::err()))
-                } else {
-                    sell_fiat.map(|f| (f, theme::muted()))
                 }
             } else {
                 sell_fiat.map(|f| (f, theme::muted()))
@@ -6504,6 +6753,7 @@ impl App {
             let mut state = TableState::default();
             state.select(Some(self.quote_sel.min(n_quotes - 1)));
             f.render_stateful_widget(table, table_area, &mut state);
+            render_scrollbar(f, table_area, n_quotes, self.quote_sel);
         }
         // The closing rule goes on the band's last row, but only when that
         // row is not the best line already drawn.
@@ -6716,9 +6966,18 @@ impl App {
             if n_quotes > 0 {
                 tail.dim("kyc level · 0 none  1 rare  2 may ask");
             }
-            // CypherGoat takes no cut and holds no funds: the partner
-            // named in the quote is the one that gets the deposit.
-            tail.dim("rates by CypherGoat — no fee of its own, no custody");
+            // The counterparty story differs by rail, so the line under
+            // the table says which one the visible quote belongs to.
+            // CypherGoat is an aggregator: it takes no cut and holds no
+            // funds. GhostSwap is the counterparty itself.
+            match s.rail {
+                swap::Rail::CypherGoat => {
+                    tail.dim("rates by CypherGoat — no fee of its own, no custody")
+                }
+                swap::Rail::GhostSwap => tail.dim(
+                    "rates by GhostSwap — direct counterparty, holds the deposit during the swap",
+                ),
+            }
         }
         let (tail_lines, _) = tail.finish();
         f.render_widget(Paragraph::new(tail_lines), text_area);
@@ -6926,6 +7185,7 @@ impl App {
             rows[0].height,
         );
         f.render_stateful_widget(table, table_area, &mut state);
+        render_scrollbar(f, table_area, self.node_rows().len(), self.node_sel);
         // The header takes the first line, then one line per node from
         // whichever row the table scrolled to.
         let offset = state.offset();
@@ -7586,478 +7846,6 @@ impl App {
         form.rows(spans);
     }
 
-    /// The `/themes` list. It sits centred over the pane rather than in
-    /// the log, because the point is the background: the rows are short,
-    /// the app behind them is the preview.
-    fn draw_theme_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.theme_picker else {
-            return;
-        };
-        let names: Vec<&str> = theme::names().collect();
-        // Never wider than the body it is drawn over: a card that starts
-        // past the last column panics inside ratatui when it writes a row.
-        let w = area.width.saturating_sub(4).clamp(24, 48).min(area.width);
-        // Two rows of chrome (title + hint) plus the names, capped so the
-        // card always fits the body it is drawn over.
-        let h = (names.len() as u16 + 4).min(area.height);
-        if names.is_empty() || area.height < 5 {
-            return;
-        }
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, "themes");
-        let mut form = Form::new(inner);
-        // Bottom row is the hint, so the list gets what is left.
-        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
-        let top = (picker.sel + 1)
-            .saturating_sub(list_rows)
-            .min(names.len().saturating_sub(list_rows.min(names.len())));
-        for (i, name) in names.iter().enumerate().skip(top).take(list_rows) {
-            let active = i == picker.sel;
-            let (row_st, swatch_gap) = if active {
-                (theme::chip(), theme::chip())
-            } else {
-                (theme::text(), theme::muted())
-            };
-            let mut spans = vec![Span::styled(
-                format!(" {} {name:<17}", if active { theme::SEL } else { " " }),
-                row_st,
-            )];
-            // Each row previews its own accent/ok/err, so the list is
-            // readable as colour before anything is applied.
-            if let Some(p) = theme::at(i) {
-                for (n, c) in [p.accent, p.ok, p.err].iter().enumerate() {
-                    if n > 0 {
-                        spans.push(Span::styled(" ", swatch_gap));
-                    }
-                    spans.push(Span::styled("██", Style::default().fg(*c)));
-                }
-            }
-            if active {
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
-                    theme::chip(),
-                ));
-            }
-            // One row per name: clicking it is the same as arrowing to
-            // it, and the next frame shows that palette as the preview.
-            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Theme(i));
-            form.rows(spans);
-        }
-        form.blank();
-        let hint = if names.len() > list_rows {
-            format!(
-                "{}/{}  ·  ↑↓ preview · enter apply · esc cancel",
-                picker.sel + 1,
-                names.len()
-            )
-        } else {
-            "↑↓ preview · enter apply · esc cancel".to_string()
-        };
-        form.dim(&hint);
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    /// The `/fiat` list: every currency the quote can be in, each shown
-    /// with the symbol it will actually print. A code alone says nothing
-    /// to most people about which dollar sign they will get, and `CA$`
-    /// beside `A$` is the only place that difference is free to see.
-    /// The swap form's asset list. Every row names the chain as well as
-    /// the ticker, because that is the choice a swap actually makes.
-    fn draw_asset_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.asset_picker.as_ref() else {
-            return;
-        };
-        let rows = self.asset_rows();
-        if area.height < 5 || area.width < 30 {
-            return;
-        }
-        let side = match picker.side {
-            SwapSide::Sell => "sell",
-            SwapSide::Buy => "buy",
-        };
-        let w = area.width.saturating_sub(4).clamp(30, 60);
-        // A window shorter than the card's minimum gets the window: a
-        // clamp whose floor is above the area panics outright.
-        let h = (rows.len() as u16 + 5).clamp(8.min(area.height), area.height);
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, &format!("{side} · asset and chain"));
-        let mut form = Form::new(inner);
-        let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
-        let mut filter = vec![
-            Span::styled(" filter  ", theme::muted()),
-            Span::styled("› ", theme::muted()),
-        ];
-        if picker.query.is_empty() {
-            filter.push(Span::styled("ticker, name or chain", theme::muted()));
-        } else {
-            filter.push(Span::styled(picker.query.clone(), theme::text()));
-        }
-        form.rows(filter);
-        if rows.is_empty() {
-            form.rows(vec![Span::styled(
-                "          nothing matches — cyphergoat does not trade it",
-                theme::muted(),
-            )]);
-        }
-        let top = picker
-            .sel
-            .saturating_sub(list_rows.saturating_sub(1))
-            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
-        for (i, asset) in rows.iter().enumerate().skip(top).take(list_rows) {
-            let active = i == picker.sel;
-            let row_st = if active { theme::chip() } else { theme::text() };
-            // The chain column is the one that changes between two rows
-            // of the same ticker, so it carries the accent that keeps it
-            // from reading as more of the name.
-            let net_st = if active {
-                theme::chip()
-            } else {
-                theme::accent()
-            };
-            let name_st = if active {
-                theme::chip()
-            } else {
-                theme::muted()
-            };
-            let ticker = asset.ticker.to_uppercase();
-            let tick_st = if active {
-                theme::chip()
-            } else {
-                asset_style(&asset.ticker)
-            };
-            let net = network_name(&asset.network);
-            let mut spans = vec![
-                Span::styled(
-                    format!(" {} ", if active { theme::SEL } else { " " }),
-                    row_st,
-                ),
-                Span::styled(format!("{:<6}", theme::clip(&ticker, 6)), tick_st),
-                Span::styled(format!("{:<20}", theme::clip(&asset.name, 20)), name_st),
-                // A single-chain asset says its chain anyway: the
-                // column is a column, and a gap there reads as
-                // "unknown network" rather than "not applicable".
-                Span::styled(theme::clip(&net, 14), net_st),
-            ];
-            if active {
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
-                    theme::chip(),
-                ));
-            }
-            // One row per asset: a click is Enter on the row under the
-            // pointer, the same as the arrow keys plus Enter.
-            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Asset(i));
-            form.rows(spans);
-        }
-        form.blank();
-        let esc = if picker.query.is_empty() {
-            "esc close"
-        } else {
-            "esc clear"
-        };
-        form.dim(&format!(
-            " {}/{} · enter take · ↑↓ move · {esc}",
-            if rows.is_empty() { 0 } else { picker.sel + 1 },
-            rows.len()
-        ));
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    /// The receive-to list: the wallet's own addresses and the row that
-    /// hands out a new one, so a subaddress is one Enter away from the
-    /// form that pays it.
-    fn draw_payout_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.payout_picker else {
-            return;
-        };
-        let rows = self.payout_rows();
-        if area.height < 5 || area.width < 30 {
-            return;
-        }
-        let w = area.width.saturating_sub(4).clamp(30, 60);
-        let h = (rows.len() as u16 + 4).clamp(6.min(area.height), area.height);
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, "receive to · own address");
-        let mut form = Form::new(inner);
-        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
-        let top = picker
-            .sel
-            .saturating_sub(list_rows.saturating_sub(1))
-            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
-        for (i, (label, choice)) in rows.iter().enumerate().skip(top).take(list_rows) {
-            let active = i == picker.sel;
-            let row_st = if active { theme::chip() } else { theme::text() };
-            let mark = if active { theme::SEL } else { " " };
-            let mut spans = vec![Span::styled(
-                match choice {
-                    PayoutChoice::Address(_) => format!(" {mark} {label}"),
-                    // The action row is set apart: it is the one row that
-                    // changes the wallet rather than picking from it.
-                    PayoutChoice::New => {
-                        format!(" {mark} {label}  ·  hands out 0/{}", self.view.known + 1)
-                    }
-                },
-                row_st,
-            )];
-            if active {
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
-                    theme::chip(),
-                ));
-            }
-            // A click takes the row, including `+ new subaddress`.
-            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Payout(i));
-            form.rows(spans);
-        }
-        form.dim(&format!(
-            " {}/{} · enter take · ↑↓ move · esc close",
-            picker.sel + 1,
-            rows.len()
-        ));
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    fn draw_fiat_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.fiat_picker.as_ref() else {
-            return;
-        };
-        let rows = self.fiat_rows();
-        if area.height < 5 || area.width < 30 {
-            return;
-        }
-        let w = area.width.saturating_sub(4).clamp(28, 54);
-        let h = (rows.len() as u16 + 6).min(area.height);
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, "fiat");
-        let mut form = Form::new(inner);
-        // A row to type into, then the list, then the hint. Fifty
-        // currencies do not fit a terminal, so the rows scroll with the
-        // highlight rather than shrinking to an unreadable height.
-        let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
-        let query = self.fiat_query();
-        let mut filter = vec![
-            Span::styled(" filter  ", theme::muted()),
-            Span::styled("› ", theme::muted()),
-        ];
-        if query.is_empty() {
-            filter.push(Span::styled("type a code or name", theme::muted()));
-        } else {
-            filter.push(Span::styled(query.to_string(), theme::text()));
-        }
-        form.rows(filter);
-        if rows.is_empty() {
-            form.rows(vec![Span::styled(
-                "          no currency matches",
-                theme::muted(),
-            )]);
-        }
-        let top = picker
-            .sel
-            .saturating_sub(list_rows.saturating_sub(1))
-            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
-        for (i, (code, prefix, name)) in rows.iter().enumerate().skip(top).take(list_rows) {
-            let active = i == picker.sel;
-            // A pinned row is the only thing about the order a reader
-            // cannot see for themselves, so it says so in the margin.
-            let pinned = self.fiat_favorites.contains(code);
-            let row_st = if active { theme::chip() } else { theme::text() };
-            // The prefix against a sample amount: what the label prints,
-            // rather than a symbol that has to be imagined.
-            // Right-aligned, because a prefix is one to four characters
-            // wide: flush left, `$` and `CHF ` would put the digits and
-            // every name after them in a different column per row.
-            let sample = format!("{prefix}1,234.56");
-            let mut spans = vec![Span::styled(
-                format!(
-                    " {} {}{} {code:<3}  {sample:>12}  {name}",
-                    if active { theme::SEL } else { " " },
-                    if pinned { "★" } else { "☆" },
-                    // The arrow already says which row Enter would take;
-                    // the dot keeps saying which one is in use once the
-                    // highlight has moved on.
-                    if !active && picker.current == Some(*code) {
-                        "•"
-                    } else {
-                        " "
-                    },
-                ),
-                row_st,
-            )];
-            if active {
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
-                    theme::chip(),
-                ));
-            }
-            // One row per currency: clicking it is Enter on that row.
-            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Fiat(i));
-            // The star is a second target on the same row, registered
-            // after the row so it wins where they overlap: clicking it
-            // pins without quoting, which is what a searched-for row is
-            // usually wanted for.
-            self.hit(Rect::new(inner.x + 2, form.y, 3, 1), Hit::FiatStar(i));
-            form.rows(spans);
-        }
-        form.blank();
-        // The sort and pin actions are also words on the hint row, so a
-        // mouse can do everything the keyboard can.
-        let esc = if query.is_empty() {
-            "esc close"
-        } else {
-            "esc clear"
-        };
-        let head = format!("{}/{} · enter · ", picker.sel + 1, rows.len());
-        // Name the key that works right now: the chord while typing, the
-        // plain letter once the search can no longer take it. A hint that
-        // says `p` while `p` is a search letter would be a lie.
-        let pin = if self.fiat_command_letter('p') {
-            "p pin"
-        } else {
-            "^p pin"
-        };
-        let sort = format!(
-            "{} sort {}",
-            if self.fiat_command_letter('s') {
-                "s"
-            } else {
-                "^s"
-            },
-            if self.fiat_alpha() { "a–z" } else { "pins" }
-        );
-        let pin_x = inner.x + head.chars().count() as u16;
-        let sort_x = pin_x + pin.chars().count() as u16 + 3;
-        let hint_y = form.y;
-        self.hit(
-            Rect::new(pin_x, hint_y, pin.chars().count() as u16, 1),
-            Hit::FiatPin,
-        );
-        self.hit(
-            Rect::new(sort_x, hint_y, sort.chars().count() as u16, 1),
-            Hit::FiatSort,
-        );
-        form.rows(vec![
-            Span::styled(head, theme::muted()),
-            Span::styled(pin, theme::muted()),
-            Span::styled(" · ", theme::muted()),
-            Span::styled(sort, theme::muted()),
-            Span::styled(format!(" · {esc}"), theme::muted()),
-        ]);
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    fn draw_contact_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.contact_picker else {
-            return;
-        };
-        if area.height < 5 || area.width < 30 {
-            return;
-        }
-        let w = area.width.saturating_sub(4).clamp(30, 62);
-        let h = (self.contacts.len() as u16 + 5).min(area.height);
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, "contacts");
-        let mut form = Form::new(inner);
-        if self.contacts.is_empty() {
-            form.dim("no contacts on this network yet");
-            form.blank();
-            form.hint("add one with /contact add <name> <address>");
-        } else {
-            let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
-            let top = picker.sel.saturating_sub(list_rows.saturating_sub(1)).min(
-                self.contacts
-                    .len()
-                    .saturating_sub(list_rows.min(self.contacts.len())),
-            );
-            // The address column starts after the longest name on screen,
-            // capped so one pasted paragraph cannot push every address
-            // off the card.
-            let name_w = self
-                .contacts
-                .iter()
-                .map(|c| c.name.chars().count())
-                .max()
-                .unwrap_or(0)
-                .min(24);
-            let addr_w = (inner.width as usize).saturating_sub(name_w + 7).max(8);
-            for (i, c) in self.contacts.iter().enumerate().skip(top).take(list_rows) {
-                let active = i == picker.sel;
-                form.rows(vec![Span::styled(
-                    format!(
-                        " {} {:<name_w$}  {}",
-                        if active { theme::SEL } else { " " },
-                        c.name,
-                        theme::clip(&c.address, addr_w),
-                    ),
-                    if active { theme::chip() } else { theme::text() },
-                )]);
-            }
-            form.blank();
-            form.hint(if self.pane == Pane::Send {
-                "↑↓ pick · enter fills the destination · esc close"
-            } else {
-                "↑↓ pick · enter copies the address · esc close"
-            });
-        }
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    fn draw_help(&self, f: &mut Frame, area: Rect) {
-        let inner = card(f, area, "keys");
-        let mut form = Form::new(inner);
-        for (k1, d1, k2, d2) in HELP {
-            form.help_row(k1, d1, k2, d2);
-        }
-        form.blank();
-        form.heading("Before a wallet is open");
-        for (k1, d1, k2, d2) in HELP_LOCK {
-            form.help_row(k1, d1, k2, d2);
-        }
-        form.blank();
-        form.dim("? or esc closes this");
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    fn hairline(&self, area: Rect) -> Paragraph<'static> {
-        Paragraph::new(Line::from(Span::styled(
-            theme::HAIRLINE.to_string().repeat(area.width as usize),
-            theme::rule(),
-        )))
-    }
 }
 
 /// Two key/description pairs per row — a help table reads faster than a
@@ -8130,12 +7918,14 @@ fn status_face(status: &swap::TradeStatus, born: Instant) -> (String, Style) {
     use swap::TradeStatus::*;
     match status {
         New | Waiting => ("●".to_string(), theme::accent_bold()),
-        Confirming | Sending => {
+        // `hold` is a review, not an ending: it spins like the other
+        // live states, and its label sends the reader to support.
+        Confirming | Sending | Held => {
             let i = (born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
             (theme::SPIN[i].to_string(), theme::accent())
         }
         Finished => (theme::TICK.to_string(), theme::ok()),
-        Failed | Halted | Expired => (theme::CROSS.to_string(), theme::err()),
+        Failed | Halted | Expired | Overdue => (theme::CROSS.to_string(), theme::err()),
         Refunded | Unknown => ("●".to_string(), theme::muted()),
     }
 }

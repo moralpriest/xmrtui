@@ -213,7 +213,7 @@ async fn dial_with(url: &str, mode: Mode, proxy: &str) -> Result<String, String>
         return Err("onion daemons are http, not https".to_string());
     }
     let key = format!("{host}:{port}");
-    if let Some(base) = bridges().lock().unwrap().get(&key) {
+    if let Some(base) = bridges().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(base.clone());
     }
     // A stopped proxy is the common failure, and it would otherwise show
@@ -230,7 +230,7 @@ async fn dial_with(url: &str, mode: Mode, proxy: &str) -> Result<String, String>
     // Four lanes dial the same daemon at once; the second check keeps one
     // bridge rather than four, and the loser's listener is dropped here.
     {
-        let mut map = bridges().lock().unwrap();
+        let mut map = bridges().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
             return Ok(existing.clone());
         }

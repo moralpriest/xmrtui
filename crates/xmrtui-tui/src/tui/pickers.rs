@@ -1,0 +1,489 @@
+//! Overlay pickers and help card rendering (`impl App`).
+
+use super::*;
+
+impl App {
+    pub(super) fn draw_theme_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.theme_picker else {
+            return;
+        };
+        let names: Vec<&str> = theme::names().collect();
+        // Never wider than the body it is drawn over: a card that starts
+        // past the last column panics inside ratatui when it writes a row.
+        let w = area.width.saturating_sub(4).clamp(24, 48).min(area.width);
+        // Two rows of chrome (title + hint) plus the names, capped so the
+        // card always fits the body it is drawn over.
+        let h = (names.len() as u16 + 4).min(area.height);
+        if names.is_empty() || area.height < 5 {
+            return;
+        }
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, "themes");
+        let mut form = Form::new(inner);
+        // Bottom row is the hint, so the list gets what is left.
+        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
+        let top = (picker.sel + 1)
+            .saturating_sub(list_rows)
+            .min(names.len().saturating_sub(list_rows.min(names.len())));
+        for (i, name) in names.iter().enumerate().skip(top).take(list_rows) {
+            let active = i == picker.sel;
+            let (row_st, swatch_gap) = if active {
+                (theme::chip(), theme::chip())
+            } else {
+                (theme::text(), theme::muted())
+            };
+            let mut spans = vec![Span::styled(
+                format!(" {} {name:<17}", if active { theme::SEL } else { " " }),
+                row_st,
+            )];
+            // Each row previews its own accent/ok/err, so the list is
+            // readable as colour before anything is applied.
+            if let Some(p) = theme::at(i) {
+                for (n, c) in [p.accent, p.ok, p.err].iter().enumerate() {
+                    if n > 0 {
+                        spans.push(Span::styled(" ", swatch_gap));
+                    }
+                    spans.push(Span::styled("██", Style::default().fg(*c)));
+                }
+            }
+            if active {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(
+                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    theme::chip(),
+                ));
+            }
+            // One row per name: clicking it is the same as arrowing to
+            // it, and the next frame shows that palette as the preview.
+            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Theme(i));
+            form.rows(spans);
+        }
+        form.blank();
+        let hint = if names.len() > list_rows {
+            format!(
+                "{}/{}  ·  ↑↓ preview · enter apply · esc cancel",
+                picker.sel + 1,
+                names.len()
+            )
+        } else {
+            "↑↓ preview · enter apply · esc cancel".to_string()
+        };
+        form.dim(&hint);
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        render_scrollbar(f, inner, names.len(), picker.sel);
+    }
+
+    /// The `/fiat` list: every currency the quote can be in, each shown
+    /// with the symbol it will actually print. A code alone says nothing
+    /// to most people about which dollar sign they will get, and `CA$`
+    /// beside `A$` is the only place that difference is free to see.
+    /// The swap form's asset list. Every row names the chain as well as
+    /// the ticker, because that is the choice a swap actually makes.
+    pub(super) fn draw_asset_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.asset_picker.as_ref() else {
+            return;
+        };
+        let rows = self.asset_rows();
+        if area.height < 5 || area.width < 30 {
+            return;
+        }
+        let side = match picker.side {
+            SwapSide::Sell => "sell",
+            SwapSide::Buy => "buy",
+        };
+        let w = area.width.saturating_sub(4).clamp(30, 60);
+        // A window shorter than the card's minimum gets the window: a
+        // clamp whose floor is above the area panics outright.
+        let h = (rows.len() as u16 + 5).clamp(8.min(area.height), area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, &format!("{side} · asset and chain"));
+        let mut form = Form::new(inner);
+        let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
+        let mut filter = vec![
+            Span::styled(" filter  ", theme::muted()),
+            Span::styled("› ", theme::muted()),
+        ];
+        if picker.query.is_empty() {
+            filter.push(Span::styled("ticker, name or chain", theme::muted()));
+        } else {
+            filter.push(Span::styled(picker.query.clone(), theme::text()));
+        }
+        form.rows(filter);
+        if rows.is_empty() {
+            form.rows(vec![Span::styled(
+                "          nothing matches — cyphergoat does not trade it",
+                theme::muted(),
+            )]);
+        }
+        let top = picker
+            .sel
+            .saturating_sub(list_rows.saturating_sub(1))
+            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
+        for (i, asset) in rows.iter().enumerate().skip(top).take(list_rows) {
+            let active = i == picker.sel;
+            let row_st = if active { theme::chip() } else { theme::text() };
+            // The chain column is the one that changes between two rows
+            // of the same ticker, so it carries the accent that keeps it
+            // from reading as more of the name.
+            let net_st = if active {
+                theme::chip()
+            } else {
+                theme::accent()
+            };
+            let name_st = if active {
+                theme::chip()
+            } else {
+                theme::muted()
+            };
+            let ticker = asset.ticker.to_uppercase();
+            let tick_st = if active {
+                theme::chip()
+            } else {
+                asset_style(&asset.ticker)
+            };
+            let net = network_name(&asset.network);
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {} ", if active { theme::SEL } else { " " }),
+                    row_st,
+                ),
+                Span::styled(format!("{:<6}", theme::clip(&ticker, 6)), tick_st),
+                Span::styled(format!("{:<20}", theme::clip(&asset.name, 20)), name_st),
+                // A single-chain asset says its chain anyway: the
+                // column is a column, and a gap there reads as
+                // "unknown network" rather than "not applicable".
+                Span::styled(theme::clip(&net, 14), net_st),
+            ];
+            if active {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(
+                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    theme::chip(),
+                ));
+            }
+            // One row per asset: a click is Enter on the row under the
+            // pointer, the same as the arrow keys plus Enter.
+            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Asset(i));
+            form.rows(spans);
+        }
+        form.blank();
+        let esc = if picker.query.is_empty() {
+            "esc close"
+        } else {
+            "esc clear"
+        };
+        form.dim(&format!(
+            " {}/{} · enter take · ↑↓ move · {esc}",
+            if rows.is_empty() { 0 } else { picker.sel + 1 },
+            rows.len()
+        ));
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        render_scrollbar(
+            f,
+            Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)),
+            rows.len(),
+            picker.sel,
+        );
+    }
+
+    /// The receive-to list: the wallet's own addresses and the row that
+    /// hands out a new one, so a subaddress is one Enter away from the
+    /// form that pays it.
+    pub(super) fn draw_payout_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.payout_picker else {
+            return;
+        };
+        let rows = self.payout_rows();
+        if area.height < 5 || area.width < 30 {
+            return;
+        }
+        let w = area.width.saturating_sub(4).clamp(30, 60);
+        let h = (rows.len() as u16 + 4).clamp(6.min(area.height), area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, "receive to · own address");
+        let mut form = Form::new(inner);
+        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
+        let top = picker
+            .sel
+            .saturating_sub(list_rows.saturating_sub(1))
+            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
+        for (i, (label, choice)) in rows.iter().enumerate().skip(top).take(list_rows) {
+            let active = i == picker.sel;
+            let row_st = if active { theme::chip() } else { theme::text() };
+            let mark = if active { theme::SEL } else { " " };
+            let mut spans = vec![Span::styled(
+                match choice {
+                    PayoutChoice::Address(_) => format!(" {mark} {label}"),
+                    // The action row is set apart: it is the one row that
+                    // changes the wallet rather than picking from it.
+                    PayoutChoice::New => {
+                        format!(" {mark} {label}  ·  hands out 0/{}", self.view.known + 1)
+                    }
+                },
+                row_st,
+            )];
+            if active {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(
+                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    theme::chip(),
+                ));
+            }
+            // A click takes the row, including `+ new subaddress`.
+            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Payout(i));
+            form.rows(spans);
+        }
+        form.dim(&format!(
+            " {}/{} · enter take · ↑↓ move · esc close",
+            picker.sel + 1,
+            rows.len()
+        ));
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    pub(super) fn draw_fiat_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.fiat_picker.as_ref() else {
+            return;
+        };
+        let rows = self.fiat_rows();
+        if area.height < 5 || area.width < 30 {
+            return;
+        }
+        let w = area.width.saturating_sub(4).clamp(28, 54);
+        let h = (rows.len() as u16 + 6).min(area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, "fiat");
+        let mut form = Form::new(inner);
+        // A row to type into, then the list, then the hint. Fifty
+        // currencies do not fit a terminal, so the rows scroll with the
+        // highlight rather than shrinking to an unreadable height.
+        let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
+        let query = self.fiat_query();
+        let mut filter = vec![
+            Span::styled(" filter  ", theme::muted()),
+            Span::styled("› ", theme::muted()),
+        ];
+        if query.is_empty() {
+            filter.push(Span::styled("type a code or name", theme::muted()));
+        } else {
+            filter.push(Span::styled(query.to_string(), theme::text()));
+        }
+        form.rows(filter);
+        if rows.is_empty() {
+            form.rows(vec![Span::styled(
+                "          no currency matches",
+                theme::muted(),
+            )]);
+        }
+        let top = picker
+            .sel
+            .saturating_sub(list_rows.saturating_sub(1))
+            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
+        for (i, (code, prefix, name)) in rows.iter().enumerate().skip(top).take(list_rows) {
+            let active = i == picker.sel;
+            // A pinned row is the only thing about the order a reader
+            // cannot see for themselves, so it says so in the margin.
+            let pinned = self.fiat_favorites.contains(code);
+            let row_st = if active { theme::chip() } else { theme::text() };
+            // The prefix against a sample amount: what the label prints,
+            // rather than a symbol that has to be imagined.
+            // Right-aligned, because a prefix is one to four characters
+            // wide: flush left, `$` and `CHF ` would put the digits and
+            // every name after them in a different column per row.
+            let sample = format!("{prefix}1,234.56");
+            let mut spans = vec![Span::styled(
+                format!(
+                    " {} {}{} {code:<3}  {sample:>12}  {name}",
+                    if active { theme::SEL } else { " " },
+                    if pinned { "★" } else { "☆" },
+                    // The arrow already says which row Enter would take;
+                    // the dot keeps saying which one is in use once the
+                    // highlight has moved on.
+                    if !active && picker.current == Some(*code) {
+                        "•"
+                    } else {
+                        " "
+                    },
+                ),
+                row_st,
+            )];
+            if active {
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(
+                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    theme::chip(),
+                ));
+            }
+            // One row per currency: clicking it is Enter on that row.
+            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Fiat(i));
+            // The star is a second target on the same row, registered
+            // after the row so it wins where they overlap: clicking it
+            // pins without quoting, which is what a searched-for row is
+            // usually wanted for.
+            self.hit(Rect::new(inner.x + 2, form.y, 3, 1), Hit::FiatStar(i));
+            form.rows(spans);
+        }
+        form.blank();
+        // The sort and pin actions are also words on the hint row, so a
+        // mouse can do everything the keyboard can.
+        let esc = if query.is_empty() {
+            "esc close"
+        } else {
+            "esc clear"
+        };
+        let head = format!("{}/{} · enter · ", picker.sel + 1, rows.len());
+        // Name the key that works right now: the chord while typing, the
+        // plain letter once the search can no longer take it. A hint that
+        // says `p` while `p` is a search letter would be a lie.
+        let pin = if self.fiat_command_letter('p') {
+            "p pin"
+        } else {
+            "^p pin"
+        };
+        let sort = format!(
+            "{} sort {}",
+            if self.fiat_command_letter('s') {
+                "s"
+            } else {
+                "^s"
+            },
+            if self.fiat_alpha() { "a–z" } else { "pins" }
+        );
+        let pin_x = inner.x + head.chars().count() as u16;
+        let sort_x = pin_x + pin.chars().count() as u16 + 3;
+        let hint_y = form.y;
+        self.hit(
+            Rect::new(pin_x, hint_y, pin.chars().count() as u16, 1),
+            Hit::FiatPin,
+        );
+        self.hit(
+            Rect::new(sort_x, hint_y, sort.chars().count() as u16, 1),
+            Hit::FiatSort,
+        );
+        form.rows(vec![
+            Span::styled(head, theme::muted()),
+            Span::styled(pin, theme::muted()),
+            Span::styled(" · ", theme::muted()),
+            Span::styled(sort, theme::muted()),
+            Span::styled(format!(" · {esc}"), theme::muted()),
+        ]);
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        render_scrollbar(
+            f,
+            Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)),
+            rows.len(),
+            picker.sel,
+        );
+    }
+
+    pub(super) fn draw_contact_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.contact_picker else {
+            return;
+        };
+        if area.height < 5 || area.width < 30 {
+            return;
+        }
+        let w = area.width.saturating_sub(4).clamp(30, 62);
+        let h = (self.contacts.len() as u16 + 5).min(area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, rect, "contacts");
+        let mut form = Form::new(inner);
+        if self.contacts.is_empty() {
+            form.dim("no contacts on this network yet");
+            form.blank();
+            form.hint("add one with /contact add <name> <address>");
+        } else {
+            let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
+            let top = picker.sel.saturating_sub(list_rows.saturating_sub(1)).min(
+                self.contacts
+                    .len()
+                    .saturating_sub(list_rows.min(self.contacts.len())),
+            );
+            // The address column starts after the longest name on screen,
+            // capped so one pasted paragraph cannot push every address
+            // off the card.
+            let name_w = self
+                .contacts
+                .iter()
+                .map(|c| c.name.chars().count())
+                .max()
+                .unwrap_or(0)
+                .min(24);
+            let addr_w = (inner.width as usize).saturating_sub(name_w + 7).max(8);
+            for (i, c) in self.contacts.iter().enumerate().skip(top).take(list_rows) {
+                let active = i == picker.sel;
+                form.rows(vec![Span::styled(
+                    format!(
+                        " {} {:<name_w$}  {}",
+                        if active { theme::SEL } else { " " },
+                        c.name,
+                        theme::clip(&c.address, addr_w),
+                    ),
+                    if active { theme::chip() } else { theme::text() },
+                )]);
+            }
+            form.blank();
+            form.hint(if self.pane == Pane::Send {
+                "↑↓ pick · enter fills the destination · esc close"
+            } else {
+                "↑↓ pick · enter copies the address · esc close"
+            });
+        }
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        render_scrollbar(f, inner, self.contacts.len(), picker.sel);
+    }
+
+    pub(super) fn draw_help(&self, f: &mut Frame, area: Rect) {
+        let inner = card(f, area, "keys");
+        let mut form = Form::new(inner);
+        for (k1, d1, k2, d2) in HELP {
+            form.help_row(k1, d1, k2, d2);
+        }
+        form.blank();
+        form.heading("Before a wallet is open");
+        for (k1, d1, k2, d2) in HELP_LOCK {
+            form.help_row(k1, d1, k2, d2);
+        }
+        form.blank();
+        form.dim("? or esc closes this");
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    pub(super) fn hairline(&self, area: Rect) -> Paragraph<'static> {
+        Paragraph::new(Line::from(Span::styled(
+            theme::HAIRLINE.to_string().repeat(area.width as usize),
+            theme::rule(),
+        )))
+    }
+}

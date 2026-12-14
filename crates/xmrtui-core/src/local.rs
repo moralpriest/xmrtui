@@ -247,11 +247,30 @@ pub fn set_setting(key: &str, raw: &str) -> Result<(), String> {
     set_setting_at(&config_path(), key, raw)
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn set_setting_at(path: &Path, key: &str, raw: &str) -> Result<(), String> {
     if is_overridden(key) {
         return Err(format!("{key} is set by xmrtui from the open wallet"));
     }
     let value = value_item(raw)?;
+    if key == "rpc.unrestricted.address" {
+        if let Some(host) = value.as_value().and_then(|v| v.as_str()) {
+            if !is_loopback_host(host) {
+                return Err(format!(
+                    "refusing to bind unrestricted RPC to non-loopback address {host:?}; use 127.0.0.1 or ::1"
+                ));
+            }
+        }
+    }
     let mut doc = read_doc_at(path)?;
     put(&mut doc, key, value)?;
     std::fs::write(path, doc.to_string()).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -286,13 +305,20 @@ pub fn rpc_url(network: &str) -> String {
 }
 
 fn url_from_doc(doc: Option<&toml_edit::DocumentMut>, network: &str) -> String {
-    let host = doc
+    let raw_host = doc
         .as_ref()
         .and_then(|doc| lookup(doc, &["rpc", "unrestricted", "address"]))
         .and_then(|item| item.as_value())
         .and_then(|v| v.as_str())
-        .unwrap_or("127.0.0.1")
-        .to_string();
+        .unwrap_or("127.0.0.1");
+    // Normalize wildcard bind addresses to loopback for the local client URL
+    // and bracket IPv6 literals.
+    let host = match raw_host.trim() {
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" | "[::]" | "::1" | "[::1]" => "[::1]".to_string(),
+        other if other.contains(':') && !other.starts_with('[') => format!("[{other}]"),
+        other => other.to_string(),
+    };
     let custom = doc
         .as_ref()
         .and_then(|doc| lookup(doc, &["rpc", "unrestricted", "port"]))

@@ -678,7 +678,7 @@ impl Control {
     }
 
     fn report_found(&self, found: Found) {
-        let mut slot = self.found.lock().unwrap();
+        let mut slot = self.found.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(found);
         }
@@ -688,7 +688,7 @@ impl Control {
     /// Record a worker failure for the pane (and the run's own error
     /// line). First failure wins; later ones add no information.
     pub fn report_error(&self, msg: String) {
-        let mut slot = self.error.lock().unwrap();
+        let mut slot = self.error.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(msg);
         }
@@ -696,12 +696,12 @@ impl Control {
 
     /// The first worker failure reported, if any.
     pub fn error(&self) -> Option<String> {
-        self.error.lock().unwrap().clone()
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The solution, once a worker has reported one.
     pub fn take_found(&self) -> Option<Found> {
-        self.found.lock().unwrap().take()
+        self.found.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn add_hashes(&self, n: u64) {
@@ -854,7 +854,7 @@ impl DatasetCache {
     /// different seed (or none).
     pub fn get(&self, seed: &[u8; 32]) -> Result<RandomXDataset, String> {
         {
-            let slot = self.slot.lock().unwrap();
+            let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((s, ds)) = &*slot {
                 if s == seed {
                     return Ok(ds.clone());
@@ -862,7 +862,7 @@ impl DatasetCache {
             }
         }
         let (ds, _flags) = dataset_for(seed)?;
-        *self.slot.lock().unwrap() = Some((*seed, ds.clone()));
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((*seed, ds.clone()));
         Ok(ds)
     }
 }

@@ -15,6 +15,12 @@
 //! A build can instead point at a relay (see [`RELAY_ENV`]): the relay holds
 //! the key and sets the referral, so the client sends neither. The choice is
 //! made once, in [`CypherGoat::from_env`].
+//!
+//! A second rail talks to GhostSwap directly (see [`GhostSwap`]): there the
+//! service is the counterparty and holds the deposit while a swap runs, so
+//! the custody story is the opposite of the aggregator's. Which rail a
+//! quote or a trade belongs to rides on [`Rate::rail`]/[`Trade::rail`] so a
+//! status refresh always asks the service that created the trade.
 
 use serde_json::Value;
 use std::time::Duration;
@@ -34,6 +40,69 @@ pub const NO_KEY: &str = "no swap access — set CYPHERGOAT_API_KEY, or XMRTUI_R
 
 /// What the caller is told about who takes a cut.
 pub const NOTE: &str = "Rates from CypherGoat, a non-custodial aggregator: it adds no fee of its own and holds no funds. The exchange named in the quote handles the swap.";
+
+/// Where GhostSwap partner swaps are quoted and created.
+pub const GHOST_API_BASE: &str = "https://partners-api.ghostswap.io";
+
+/// The environment variable holding the GhostSwap partner public key.
+pub const GHOST_PUBLIC_ENV: &str = "GHOSTSWAP_PUBLIC_KEY";
+
+/// The environment variable holding the GhostSwap partner secret.
+pub const GHOST_SECRET_ENV: &str = "GHOSTSWAP_SECRET";
+
+/// What the swap screen says when GhostSwap credentials are missing.
+pub const NO_KEY_GHOST: &str =
+    "no GhostSwap access — set GHOSTSWAP_PUBLIC_KEY and GHOSTSWAP_SECRET (both are required)";
+
+/// What the caller is told about who takes a cut on the GhostSwap rail.
+/// The partner commission is paid at account level out of GhostSwap's own
+/// fee, so there is no per-request referral to send — the credentials
+/// already say whose account a swap belongs to.
+pub const GHOST_NOTE: &str = "Rates from GhostSwap, the direct counterparty: it holds the deposit during the swap, unlike the CypherGoat aggregator which holds nothing. The rate shown is already net of the network fee.";
+
+/// Which service a quote or a trade belongs to. The tag travels with the
+/// [`Rate`]/[`Trade`] because a status refresh must ask the service that
+/// created the trade, never whichever rail is selected now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rail {
+    /// The CypherGoat aggregator: ranked partners, no custody.
+    #[default]
+    CypherGoat,
+    /// GhostSwap directly: one counterparty, holds the deposit mid-swap.
+    GhostSwap,
+}
+
+impl Rail {
+    /// The machine name for output (`cyphergoat`/`ghostswap`).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::CypherGoat => "cyphergoat",
+            Self::GhostSwap => "ghostswap",
+        }
+    }
+
+    /// The display name for a screen line.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::CypherGoat => "CypherGoat",
+            Self::GhostSwap => "GhostSwap",
+        }
+    }
+}
+
+/// Parse a rail choice. Absent or blank is the aggregator — the default
+/// every caller had before the second rail existed — and an unknown word
+/// is an error naming it, so a typo cannot silently route a swap.
+pub fn parse_rail(s: Option<&str>) -> Result<Rail, String> {
+    let v = s.unwrap_or("").trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" | "cyphergoat" => Ok(Rail::CypherGoat),
+        "ghostswap" | "ghost" => Ok(Rail::GhostSwap),
+        other => Err(format!(
+            "unknown swap rail {other:?} — use cyphergoat or ghostswap"
+        )),
+    }
+}
 
 /// The affiliate code sent with every created swap, so completed swaps
 /// pay this project's referral commission. It does not change a quote:
@@ -118,12 +187,12 @@ pub fn api_key() -> String {
     String::new()
 }
 
-/// Read the key out of `./.env`.
+/// Read the swap credentials out of `./.env`.
 ///
-/// Only the one variable is read: a `.env` is a file in whatever
-/// directory the binary was launched from, and handing it the power to
-/// redefine the whole environment would be a way to redirect a swap.
-/// A missing file or a missing line leaves the environment alone.
+/// Only the swap credential variables are read: a `.env` is a file in
+/// whatever directory the binary was launched from, and handing it the
+/// power to redefine the whole environment would be a way to redirect a
+/// swap. A missing file or a missing line leaves the environment alone.
 ///
 /// The file wins over a variable that is already set, unlike the usual
 /// dotenv rule: this file is the credential a checkout is configured
@@ -140,14 +209,16 @@ pub fn load_key_from_dotenv() {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        if k.trim() != KEY_ENV && k.trim() != KEY_ENV_ALT {
-            continue;
-        }
+        let target = match k.trim() {
+            KEY_ENV | KEY_ENV_ALT => KEY_ENV,
+            GHOST_PUBLIC_ENV => GHOST_PUBLIC_ENV,
+            GHOST_SECRET_ENV => GHOST_SECRET_ENV,
+            _ => continue,
+        };
         let v = v.split(" #").next().unwrap_or(v).trim();
         let v = v.trim_matches(|c| c == '"' || c == '\'');
         if !v.is_empty() {
-            std::env::set_var(KEY_ENV, v);
-            return;
+            std::env::set_var(target, v);
         }
     }
 }
@@ -163,6 +234,19 @@ pub fn ticker_net(t: &str) -> String {
         "usdc" => "eth".to_string(),
         other => other.to_string(),
     }
+}
+
+/// The ticker GhostSwap expects. Its ids encode the network in the name
+/// for multi-chain coins — USDT on Tron is `usdtrx` — where a separate
+/// network parameter does not exist. Only that one mapping is
+/// documented, so everything else passes through lowercased and the
+/// service's own `pair_unsupported` refusal says what it cannot do.
+pub fn ghost_ticker(ticker: &str, network: &str) -> String {
+    let t = ticker.trim().to_lowercase();
+    if t == "usdt" && network.trim().eq_ignore_ascii_case("tron") {
+        return "usdtrx".to_string();
+    }
+    t
 }
 
 /// The wallet URI for a deposit address, or the bare address when the
@@ -433,6 +517,9 @@ pub struct Rate {
     pub amount_to: f64,
     pub provider: String,
     pub quotes: Vec<Quote>,
+    /// Which rail produced this quote, so creating it goes back to the
+    /// same service even if the selected rail has since changed.
+    pub rail: Rail,
     /// The smallest order the pair accepts, from the quote. Creating
     /// below it is a guaranteed 400 whose body names no reason, so the
     /// client refuses first. Zero says the quote carried no minimum.
@@ -452,6 +539,11 @@ pub enum TradeStatus {
     Expired,
     Halted,
     Refunded,
+    /// Held for review (GhostSwap `hold`): conditional, not terminal —
+    /// the service may still complete or fail it, so polling continues.
+    Held,
+    /// The deposit window closed with no deposit (GhostSwap `overdue`).
+    Overdue,
 }
 
 impl TradeStatus {
@@ -468,6 +560,8 @@ impl TradeStatus {
             "expired" => Self::Expired,
             "halted" => Self::Halted,
             "refunded" => Self::Refunded,
+            "hold" => Self::Held,
+            "overdue" => Self::Overdue,
             _ => Self::Unknown,
         }
     }
@@ -484,13 +578,20 @@ impl TradeStatus {
             Self::Expired => "expired",
             Self::Halted => "halted — contact support",
             Self::Refunded => "refunded",
+            Self::Held => "on hold — contact GhostSwap support",
+            Self::Overdue => "overdue — no deposit in time",
         }
     }
 
     pub fn done(&self) -> bool {
         matches!(
             self,
-            Self::Finished | Self::Failed | Self::Expired | Self::Halted | Self::Refunded
+            Self::Finished
+                | Self::Failed
+                | Self::Expired
+                | Self::Halted
+                | Self::Refunded
+                | Self::Overdue
         )
     }
 }
@@ -500,6 +601,8 @@ pub struct Trade {
     /// CypherGoat's id for the transaction (`CG-…`), which is what
     /// `/transaction` is looked up by.
     pub trade_id: String,
+    /// Which rail created this trade; status refreshes go there.
+    pub rail: Rail,
     pub status: TradeStatus,
     pub deposit_addr: String,
     pub deposit_memo: String,
@@ -537,6 +640,7 @@ fn parse_trade(v: &Value) -> Trade {
         provider: str_field(t, "Provider"),
         ticker_from: str_field(t, "Coin1").to_lowercase(),
         ticker_to: str_field(t, "Coin2").to_lowercase(),
+        rail: Rail::CypherGoat,
     }
 }
 
@@ -748,6 +852,7 @@ impl CypherGoat {
             provider: best.provider,
             quotes,
             min_from: num(&v["min"]),
+            rail: Rail::CypherGoat,
         })
     }
 
@@ -825,10 +930,14 @@ impl CypherGoat {
 /// name the host and the route the request took instead. A quote that
 /// worked before usually fails because Tor is the route and it is not up.
 fn unreachable(e: reqwest::Error, url: &str) -> String {
+    unreachable_label(e, url, "cyphergoat")
+}
+
+fn unreachable_label(e: reqwest::Error, url: &str, label: &str) -> String {
     // A request this build could not even construct is our bug, not a
     // network symptom; its own text is the useful part.
     if e.is_builder() {
-        return format!("cyphergoat: {e}");
+        return format!("{label}: {e}");
     }
     let host = url
         .split("://")
@@ -843,12 +952,285 @@ fn unreachable(e: reqwest::Error, url: &str) -> String {
         "could not reach"
     };
     match crate::tor::mode() {
-        crate::tor::Mode::Off => format!("cyphergoat: {what} {host} — check the network"),
+        crate::tor::Mode::Off => format!("{label}: {what} {host} — check the network"),
         _ => format!(
-            "cyphergoat: {what} {host} via tor socks {} — is tor running?",
+            "{label}: {what} {host} via tor socks {} — is tor running?",
             crate::tor::socks_addr()
         ),
     }
+}
+
+/// A `GhostSwap` partner client: one counterparty, quoted and created
+/// directly, holding the deposit while the swap runs.
+///
+/// Auth is a bearer credential pair joined by a single colon
+/// (`public:secret`); which partner account a swap belongs to — and so
+/// whose commission it pays — is decided by the credentials alone,
+/// with no per-request referral parameter to set.
+#[derive(Clone)]
+pub struct GhostSwap {
+    client: reqwest::Client,
+    /// The API base, with no trailing slash.
+    pub base: String,
+    /// The partner public key credential.
+    pub public_key: String,
+    /// The partner secret credential.
+    pub secret: String,
+}
+
+impl GhostSwap {
+    /// A client for the partner API with the given credentials.
+    #[must_use]
+    pub fn new(public_key: String, secret: String) -> Self {
+        Self::build(
+            GHOST_API_BASE.to_string(),
+            public_key.trim().to_string(),
+            secret.trim().to_string(),
+        )
+    }
+
+    /// The client the environment asks for: whatever
+    /// [`GHOST_PUBLIC_ENV`]/[`GHOST_SECRET_ENV`] hold, blank when unset.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let grab = |name: &str| std::env::var(name).unwrap_or_default();
+        Self::new(grab(GHOST_PUBLIC_ENV), grab(GHOST_SECRET_ENV))
+    }
+
+    fn build(base: String, public_key: String, secret: String) -> Self {
+        Self {
+            // Without a timeout reqwest waits indefinitely, which leaves
+            // the pane on "quoting…" instead of saying the rate is late.
+            client: crate::tor::proxy_builder(
+                reqwest::Client::builder().timeout(Duration::from_secs(20)),
+            )
+            .build()
+            .unwrap_or_default(),
+            base,
+            public_key,
+            secret,
+        }
+    }
+
+    /// Whether a quote or a swap can be attempted: both halves of the
+    /// credential pair are required.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        !self.public_key.is_empty() && !self.secret.is_empty()
+    }
+
+    /// Fail before a swap request when Tor is the route and its SOCKS port
+    /// is not up, as in [`CypherGoat::preflight`].
+    pub async fn preflight(&self) -> Result<(), String> {
+        crate::tor::reachable().await
+    }
+
+    fn auth_header(&self) -> String {
+        format!("Bearer {}:{}", self.public_key, self.secret)
+    }
+
+    async fn post(
+        &self,
+        path: &str,
+        body: Value,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let url = format!("{}{}", self.base, path);
+        let mut req = self
+            .client
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .json(&body);
+        if let Some(key) = idempotency_key {
+            req = req.header("Idempotency-Key", key);
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|e| unreachable_label(e, &url, "ghostswap"))?;
+        ghost_body(res).await
+    }
+
+    async fn get(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{}{}", self.base, path);
+        let res = self
+            .client
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await
+            .map_err(|e| unreachable_label(e, &url, "ghostswap"))?;
+        ghost_body(res).await
+    }
+
+    /// A float quote. The amount shown is what the user receives after
+    /// the network fee, never the gross figure.
+    pub async fn quote(
+        &self,
+        ticker_from: &str,
+        ticker_to: &str,
+        network_from: &str,
+        network_to: &str,
+        amount_from: f64,
+    ) -> Result<Rate, String> {
+        let body = serde_json::json!({
+            "from": ghost_ticker(ticker_from, network_from),
+            "to": ghost_ticker(ticker_to, network_to),
+            "amountFrom": amount_from.to_string(),
+        });
+        let v = self.post("/v1/quotes", body, None).await?;
+        parse_ghost_quote(&v, amount_from)
+    }
+
+    /// Create the swap. Returns deposit details: send funds there.
+    ///
+    /// Never retried automatically: a swap created despite a lost answer
+    /// must not be created a second time. A fresh idempotency key is
+    /// minted per call, so asking again after a refusal is a new order;
+    /// the service dedupes a repeat of the same attempt for 24 hours.
+    pub async fn create(
+        &self,
+        ticker_from: &str,
+        ticker_to: &str,
+        network_from: &str,
+        network_to: &str,
+        amount_from: f64,
+        address: &str,
+    ) -> Result<Trade, String> {
+        let from = ghost_ticker(ticker_from, network_from);
+        let to = ghost_ticker(ticker_to, network_to);
+        let body = serde_json::json!({
+            "from": from,
+            "to": to,
+            "amountFrom": amount_from.to_string(),
+            "address": address,
+        });
+        let key = idempotency_key();
+        let v = self
+            .post("/v1/swaps", body, Some(&key))
+            .await
+            .map_err(|e| format!("{e} — {from}→{to} {amount_from}"))?;
+        let trade = parse_ghost_trade(&v);
+        if trade.deposit_addr.is_empty() {
+            return Err("ghostswap: swap created without a deposit address".to_string());
+        }
+        Ok(trade)
+    }
+
+    /// Track a swap by the id `GhostSwap` gave it.
+    pub async fn status(&self, id: &str) -> Result<Trade, String> {
+        let v = self.get(&format!("/v1/swaps/{id}")).await?;
+        Ok(parse_ghost_trade(&v))
+    }
+}
+
+/// Read a GhostSwap response: the error envelope names its reason, and
+/// anything else is the HTTP status. The URL and headers never ride
+/// along — they carry the credential pair and the payout address.
+async fn ghost_body(res: reqwest::Response) -> Result<Value, String> {
+    let status = res.status();
+    let body = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ghost_error(&body, status.as_u16()));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("ghostswap: json: {e}"))
+}
+
+/// The envelope is `{"error": {"type", "code", "message", "param"}}`;
+/// the message is the part worth showing, with its code beside it.
+fn ghost_error(body: &str, status: u16) -> String {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let err = parsed.as_ref().and_then(|v| v.get("error"));
+    let message = err.map_or_else(String::new, |e| str_field(e, "message"));
+    if message.is_empty() {
+        return format!("ghostswap: HTTP {status}");
+    }
+    let code = err.map_or_else(String::new, |e| str_field(e, "code"));
+    if code.is_empty() {
+        format!("ghostswap: {}", message.trim())
+    } else {
+        format!("ghostswap: {} ({})", message.trim(), code.trim())
+    }
+}
+
+/// A quote becomes a one-row [`Rate`]: the counterparty is the only
+/// provider, and its received amount is already net of the network fee.
+fn parse_ghost_quote(v: &Value, amount_from: f64) -> Result<Rate, String> {
+    let q = v.get("quote").filter(|x| x.is_object()).unwrap_or(v);
+    let mut amount_to = num(&q["amountUserReceives"]);
+    if amount_to <= 0.0 {
+        amount_to = num(&q["amountTo"]);
+    }
+    if amount_to <= 0.0 {
+        return Err("ghostswap: quote without an amount".to_string());
+    }
+    let quoted_from = num(&q["amountFrom"]);
+    Ok(Rate {
+        trade_id: String::new(),
+        amount_from: if quoted_from > 0.0 {
+            quoted_from
+        } else {
+            amount_from
+        },
+        amount_to,
+        provider: "GhostSwap".to_string(),
+        quotes: vec![Quote {
+            provider: "GhostSwap".to_string(),
+            amount_to,
+            // No verification level is published for the counterparty
+            // itself; claiming "none" would be a promise nobody made.
+            kyc_level: 2,
+        }],
+        min_from: num(&q["min"]),
+        rail: Rail::GhostSwap,
+    })
+}
+
+/// `/v1/swaps` answers `{"swap": {…}}`; a bare swap object is accepted
+/// too, as with [`parse_trade`]. The received amount is the expected
+/// payout minus the network fee the quote already accounted for.
+fn parse_ghost_trade(v: &Value) -> Trade {
+    let s = v.get("swap").filter(|x| x.is_object()).unwrap_or(v);
+    let id = str_field(s, "id");
+    let expected = num(&s["amountExpectedTo"]);
+    let fee = num(&s["networkFee"]);
+    let amount_to = if expected > 0.0 && fee > 0.0 && fee < expected {
+        expected - fee
+    } else {
+        expected
+    };
+    Trade {
+        trade_id: if id.is_empty() {
+            str_field(s, "providerSwapId")
+        } else {
+            id
+        },
+        rail: Rail::GhostSwap,
+        status: TradeStatus::parse(&str_field(s, "status").to_lowercase()),
+        deposit_addr: str_field(s, "payinAddress"),
+        deposit_memo: String::new(),
+        payout_addr: str_field(s, "payoutAddress"),
+        amount_from: num(&s["amountFrom"]),
+        amount_to,
+        provider: "GhostSwap".to_string(),
+        ticker_from: str_field(s, "from").to_lowercase(),
+        ticker_to: str_field(s, "to").to_lowercase(),
+    }
+}
+
+/// A fresh UUID v4 per create attempt, minted from the OS-seeded RNG:
+/// the service dedupes a repeat of the same attempt for 24 hours, and a
+/// new attempt is a new order by definition.
+fn idempotency_key() -> String {
+    use rand::RngCore as _;
+    let mut b = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
 }
 
 /// TUI-side swap state (no network here; main.rs drives the client).
@@ -869,6 +1251,9 @@ pub struct SwapState {
     pub show_payout_addr: bool,
     pub rate: Option<Rate>,
     pub trade: Option<Trade>,
+    /// The rail new quotes are asked of this session. In memory only:
+    /// which counterparty someone traded with is not persisted.
+    pub rail: Rail,
     pub message: String,
 }
 
@@ -1365,5 +1750,203 @@ mod tests {
         assert_eq!(ticker_net("usdt"), "tron", "the Tether people mean");
         assert_eq!(ticker_net("usdc"), "eth");
         assert_eq!(ticker_net("btc"), "btc");
+    }
+
+    #[test]
+    fn a_ghost_quote_shows_the_net_received_amount() {
+        // The shape the public endpoint really returns: the gross
+        // amountTo is never what the user receives.
+        let v: Value = serde_json::from_str(
+            r#"{"quote":{"from":"xmr","to":"btc","amountFrom":"0.1","amountTo":"0.00069682","networkFee":"0.00001007","amountUserReceives":"0.00068675","min":"0.09185156"}}"#,
+        )
+        .expect("json");
+        let r = parse_ghost_quote(&v, 0.1).expect("quote");
+        assert_eq!(r.amount_to, 0.00068675, "net of the network fee, not gross");
+        assert_eq!(r.amount_from, 0.1);
+        assert_eq!(r.min_from, 0.09185156);
+        assert_eq!(r.provider, "GhostSwap");
+        assert_eq!(r.rail, Rail::GhostSwap);
+        assert_eq!(r.quotes.len(), 1, "one counterparty, one row");
+        assert_eq!(r.quotes[0].kyc_label(), "may ask", "no level is promised");
+        assert!(r.trade_id.is_empty(), "float quotes carry no estimate id");
+    }
+
+    #[test]
+    fn a_ghost_swap_parses_to_a_deposit_instruction() {
+        let v: Value = serde_json::from_str(
+            r#"{"swap":{"id":"gs-1","status":"waiting","from":"xmr","to":"btc","amountFrom":"0.1","amountExpectedTo":"0.00069682","networkFee":"0.00001007","payinAddress":"bc1qdep","payoutAddress":"4payout"}}"#,
+        )
+        .expect("json");
+        let t = parse_ghost_trade(&v);
+        assert_eq!(t.trade_id, "gs-1");
+        assert_eq!(t.deposit_addr, "bc1qdep");
+        assert_eq!(t.payout_addr, "4payout");
+        assert_eq!(t.provider, "GhostSwap");
+        assert_eq!(t.rail, Rail::GhostSwap);
+        assert_eq!(t.status, TradeStatus::Waiting);
+        assert!(
+            (t.amount_to - 0.00068675).abs() < 1e-9,
+            "expected payout minus network fee, got {}",
+            t.amount_to
+        );
+        // A bare swap object parses too, id falling back to the
+        // deprecated provider id.
+        let bare: Value = serde_json::from_str(
+            r#"{"providerSwapId":"gs-2","status":"hold","from":"xmr","to":"btc","payinAddress":"bc1qdep"}"#,
+        )
+        .expect("json");
+        let t2 = parse_ghost_trade(&bare);
+        assert_eq!(t2.trade_id, "gs-2");
+        assert_eq!(t2.status, TradeStatus::Held);
+        assert!(!t2.status.done(), "hold is conditional, polling continues");
+    }
+
+    #[test]
+    fn ghost_status_words_map_to_the_shared_vocabulary() {
+        assert_eq!(TradeStatus::parse("exchanging"), TradeStatus::Sending);
+        assert_eq!(TradeStatus::parse("hold"), TradeStatus::Held);
+        assert!(!TradeStatus::Held.done());
+        assert_eq!(TradeStatus::parse("overdue"), TradeStatus::Overdue);
+        assert!(
+            TradeStatus::Overdue.done(),
+            "no deposit in time is terminal"
+        );
+        assert!(TradeStatus::Overdue.label().contains("overdue"));
+    }
+
+    #[test]
+    fn ghost_tickers_encode_only_the_documented_network() {
+        assert_eq!(ghost_ticker("usdt", "tron"), "usdtrx");
+        assert_eq!(ghost_ticker("USDT", "TRON"), "usdtrx");
+        assert_eq!(ghost_ticker("usdt", "eth"), "usdt");
+        assert_eq!(ghost_ticker(" XMR ", "xmr"), "xmr");
+    }
+
+    #[test]
+    fn rail_names_parse_with_the_aggregator_as_default() {
+        assert_eq!(parse_rail(None).unwrap(), Rail::CypherGoat);
+        assert_eq!(parse_rail(Some("")).unwrap(), Rail::CypherGoat);
+        assert_eq!(parse_rail(Some("cyphergoat")).unwrap(), Rail::CypherGoat);
+        assert_eq!(parse_rail(Some(" GhostSwap ")).unwrap(), Rail::GhostSwap);
+        assert_eq!(parse_rail(Some("ghost")).unwrap(), Rail::GhostSwap);
+        let e = parse_rail(Some("bogus")).unwrap_err();
+        assert!(e.contains("bogus"), "the bad value is named: {e}");
+        assert_eq!(Rail::GhostSwap.name(), "ghostswap");
+        assert_eq!(Rail::CypherGoat.label(), "CypherGoat");
+    }
+
+    #[test]
+    fn a_ghost_error_envelope_surfaces_its_message() {
+        let body = r#"{"error":{"type":"validation_error","code":"pair_unsupported","message":"Pair not supported"}}"#;
+        assert_eq!(
+            ghost_error(body, 400),
+            "ghostswap: Pair not supported (pair_unsupported)"
+        );
+        assert_eq!(ghost_error("not json", 503), "ghostswap: HTTP 503");
+        assert_eq!(
+            ghost_error(r#"{"error":{"message":"boom"}}"#, 500),
+            "ghostswap: boom",
+            "a codeless envelope still says its message"
+        );
+    }
+
+    #[test]
+    fn idempotency_keys_are_uuid_v4_shaped_and_fresh() {
+        let a = idempotency_key();
+        let b = idempotency_key();
+        assert_ne!(a, b, "each create attempt is its own order");
+        assert_eq!(a.len(), 36);
+        let lens: Vec<usize> = a.split('-').map(str::len).collect();
+        assert_eq!(lens, [8, 4, 4, 4, 12], "hyphen shape: {a}");
+        assert_eq!(&a[14..15], "4", "version nibble: {a}");
+        assert!(
+            ["8", "9", "a", "b"].contains(&&a[19..20]),
+            "variant nibble: {a}"
+        );
+    }
+
+    /// The create request itself is checked against a local listener:
+    /// the colon-joined bearer credential, the idempotency key and the
+    /// payout in the body are the parts a real trade would depend on.
+    #[tokio::test]
+    async fn a_ghost_create_sends_its_credentials_and_idempotency_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut seen = String::new();
+            let mut buf = [0u8; 1024];
+            // Read the headers, then the body they announce.
+            while !seen.contains("\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            let want = seen
+                .lines()
+                .find_map(|l| {
+                    l.to_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            while seen
+                .len()
+                .saturating_sub(seen.find("\r\n\r\n").unwrap_or(0) + 4)
+                < want
+            {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            let body = r#"{"swap":{"id":"gs-1","status":"waiting","from":"xmr","to":"btc","amountFrom":"0.1","amountExpectedTo":"0.00069682","networkFee":"0.00001007","payinAddress":"bc1qdep","payoutAddress":"4payout"}}"#;
+            let res = format!(
+                "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(res.as_bytes()).await.unwrap();
+            seen
+        });
+
+        let ghost = GhostSwap {
+            client: reqwest::Client::new(),
+            base: format!("http://{addr}"),
+            public_key: "pk".to_string(),
+            secret: "sk".to_string(),
+        };
+        let trade = ghost
+            .create("xmr", "btc", "xmr", "btc", 0.1, "4payout")
+            .await
+            .expect("create against the listener");
+        assert_eq!(trade.deposit_addr, "bc1qdep");
+        assert_eq!(trade.rail, Rail::GhostSwap);
+
+        let request = server.await.unwrap();
+        let line = request.lines().next().unwrap_or_default();
+        assert!(line.starts_with("POST /v1/swaps"), "{line}");
+        let lower = request.to_lowercase();
+        assert!(
+            lower.contains("authorization: bearer pk:sk"),
+            "the credential pair rides as one bearer token: {request}"
+        );
+        let key_line = request
+            .lines()
+            .find(|l| l.to_lowercase().starts_with("idempotency-key:"))
+            .expect("an idempotency key header");
+        let key = key_line.split(':').nth(1).unwrap_or("").trim();
+        assert_eq!(key.len(), 36, "uuid v4 shape: {key}");
+        assert_eq!(&key[14..15], "4", "version nibble: {key}");
+        assert!(request.contains("\"address\":\"4payout\""), "{request}");
+        assert!(request.contains("\"amountFrom\":\"0.1\""), "{request}");
+        assert!(!request.contains("extraId"), "{request}");
     }
 }

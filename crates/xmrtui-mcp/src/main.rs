@@ -14,6 +14,8 @@
 //!   XMRTUI_NETWORK        mainnet | stagenet | testnet
 //!   XMRTUI_DAEMON         daemon URL (default http://127.0.0.1:18081)
 //!   CYPHERGOAT_API_KEY    CypherGoat aggregator key (or `.env`)
+//!   GHOSTSWAP_PUBLIC_KEY  GhostSwap partner public key (only with the
+//!   GHOSTSWAP_SECRET      ghostswap rail; both are required)
 //!   XMRTUI_MAX_SEND       per-send cap in XMR (0 = refuse all)
 //!   XMRTUI_DAILY_CAP      rolling-24h cap in XMR over broadcast sends
 //!   XMRTUI_ALLOW_UNCAPPED_SEND  set to 1 to allow sends with no caps
@@ -37,7 +39,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use xmrtui_core::{
     session::{self, Session},
-    swap::{self, CypherGoat},
+    swap::{self, CypherGoat, GhostSwap, Rail},
     wallet,
 };
 
@@ -70,6 +72,7 @@ struct State {
     /// it, rather than silently running uncapped.
     caps: Result<wallet::SpendCaps, String>,
     cyphergoat: CypherGoat,
+    ghostswap: GhostSwap,
 }
 
 #[derive(Clone)]
@@ -91,6 +94,11 @@ struct QuoteParams {
     to: Option<String>,
     /// Amount of `from` to sell.
     amount: f64,
+    /// Swap rail: "cyphergoat" (default, a non-custodial aggregator
+    /// ranking partners) or "ghostswap" (the direct counterparty,
+    /// which holds the deposit during the swap). "ghost" also works.
+    #[serde(default)]
+    rail: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -102,11 +110,16 @@ struct CreateSwapParams {
     to: Option<String>,
     /// Amount of `from` to sell.
     amount: f64,
+    /// Swap rail: "cyphergoat" (default) or "ghostswap".
+    #[serde(default)]
+    rail: Option<String>,
     /// Where the bought coin is paid out. Defaults to this wallet's
     /// address, which is the whole point of swapping here.
     #[serde(default)]
     payout_address: Option<String>,
-    /// Pin a provider from `quote_swap`. Omitted = best rate.
+    /// Pin a provider from `quote_swap`. CypherGoat rail only:
+    /// GhostSwap is a single counterparty, so there is no choice to
+    /// pin, and setting this on that rail is refused.
     #[serde(default)]
     provider: Option<String>,
 }
@@ -255,6 +268,9 @@ impl XmrForAgents {
         swap::load_key_from_dotenv();
         // A relay needs no key; a direct client needs the one just loaded.
         let cyphergoat = CypherGoat::from_env();
+        // Read after the dotenv load above: only from `.env` or the
+        // environment, never a literal in the binary.
+        let ghostswap = GhostSwap::from_env();
         let session = Session::from_env().await;
         let caps = wallet::SpendCaps::from_env();
         let reads = reads_enabled();
@@ -264,6 +280,7 @@ impl XmrForAgents {
                 reads,
                 caps,
                 cyphergoat,
+                ghostswap,
             })),
         }
     }
@@ -509,7 +526,7 @@ impl XmrForAgents {
     }
 
     #[tool(
-        description = "Quote a non-custodial swap into or out of XMR and list the providers behind the best rate with each one's identity-verification level, so the caller can weigh KYC risk before committing. A level is a rating, not a promise. Read-only: creates nothing."
+        description = "Quote a swap into or out of XMR. Default rail cyphergoat: a non-custodial aggregator — lists the providers behind the best rate with each one's identity-verification level, so the caller can weigh KYC risk before committing. Rail ghostswap: GhostSwap directly, a single counterparty that holds the deposit during the swap; its one quote is the answer and its level is 'may ask'. A level is a rating, not a promise. Read-only: creates nothing."
     )]
     async fn quote_swap(
         &self,
@@ -526,27 +543,56 @@ impl XmrForAgents {
         if !p.amount.is_finite() || p.amount <= 0.0 {
             return failed("amount must be a positive number");
         }
+        let rail = match swap::parse_rail(p.rail.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return failed(e),
+        };
         let st = self.state.lock().await;
-        if !st.cyphergoat.ready() {
-            return failed(swap::NO_KEY);
+        // The rail decides which credential and which service a quote
+        // comes from; a missing GhostSwap pair names its own variables.
+        let ready = match rail {
+            Rail::CypherGoat => st.cyphergoat.ready(),
+            Rail::GhostSwap => st.ghostswap.ready(),
+        };
+        if !ready {
+            return failed(match rail {
+                Rail::CypherGoat => swap::NO_KEY,
+                Rail::GhostSwap => swap::NO_KEY_GHOST,
+            });
         }
-        // Fail in milliseconds when Tor is the route and is not running,
-        // instead of spending the request timeout on a bare connect error.
-        if let Err(e) = st.cyphergoat.preflight().await {
+        let preflight = match rail {
+            Rail::CypherGoat => st.cyphergoat.preflight().await,
+            Rail::GhostSwap => st.ghostswap.preflight().await,
+        };
+        if let Err(e) = preflight {
             return failed(e);
         }
 
-        let rate = match st
-            .cyphergoat
-            .quote(
-                &from,
-                &to,
-                &swap::ticker_net(&from),
-                &swap::ticker_net(&to),
-                p.amount,
-            )
-            .await
-        {
+        let rate = match rail {
+            Rail::CypherGoat => {
+                st.cyphergoat
+                    .quote(
+                        &from,
+                        &to,
+                        &swap::ticker_net(&from),
+                        &swap::ticker_net(&to),
+                        p.amount,
+                    )
+                    .await
+            }
+            Rail::GhostSwap => {
+                st.ghostswap
+                    .quote(
+                        &from,
+                        &to,
+                        &swap::ticker_net(&from),
+                        &swap::ticker_net(&to),
+                        p.amount,
+                    )
+                    .await
+            }
+        };
+        let rate = match rate {
             Ok(r) => r,
             Err(e) => return failed(format!("quote failed: {e}")),
         };
@@ -572,13 +618,17 @@ impl XmrForAgents {
             "amount_from": rate.amount_from,
             "amount_to_best": rate.amount_to,
             "best_provider": rate.provider,
+            "rail": rail.name(),
             "quotes": quotes,
-            "note": swap::NOTE,
+            "note": match rail {
+                Rail::CypherGoat => swap::NOTE,
+                Rail::GhostSwap => swap::GHOST_NOTE,
+            },
         }))
     }
 
     #[tool(
-        description = "Create a swap and return the deposit address and the exact amount to send. The swap only advances once funds are sent to that address, so the result is an instruction, not a completed trade."
+        description = "Create a swap on the chosen rail (default cyphergoat) and return the deposit address and the exact amount to send. The swap only advances once funds are sent to that address, so the result is an instruction, not a completed trade. On the ghostswap rail, provider must be omitted: GhostSwap is the single counterparty, there is no provider to pin."
     )]
     async fn create_swap(
         &self,
@@ -595,13 +645,35 @@ impl XmrForAgents {
         if !p.amount.is_finite() || p.amount <= 0.0 {
             return failed("amount must be a positive number");
         }
-        let st = self.state.lock().await;
-        if !st.cyphergoat.ready() {
-            return failed(swap::NO_KEY);
+        let rail = match swap::parse_rail(p.rail.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return failed(e),
+        };
+        // GhostSwap is one counterparty: a provider pin would be asking
+        // for a choice that does not exist, so refuse it here — before
+        // the lock and before any network call — rather than silently
+        // ignoring it once a quote is already half-made.
+        if rail == Rail::GhostSwap && p.provider.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return failed(
+                "provider only applies to the cyphergoat rail — ghostswap is a single counterparty, omit provider",
+            );
         }
-        // Fail in milliseconds when Tor is the route and is not running,
-        // instead of spending the request timeout on a bare connect error.
-        if let Err(e) = st.cyphergoat.preflight().await {
+        let st = self.state.lock().await;
+        let ready = match rail {
+            Rail::CypherGoat => st.cyphergoat.ready(),
+            Rail::GhostSwap => st.ghostswap.ready(),
+        };
+        if !ready {
+            return failed(match rail {
+                Rail::CypherGoat => swap::NO_KEY,
+                Rail::GhostSwap => swap::NO_KEY_GHOST,
+            });
+        }
+        let preflight = match rail {
+            Rail::CypherGoat => st.cyphergoat.preflight().await,
+            Rail::GhostSwap => st.ghostswap.preflight().await,
+        };
+        if let Err(e) = preflight {
             return failed(e);
         }
 
@@ -620,17 +692,31 @@ impl XmrForAgents {
             return failed("no payout address — pass payout_address, or open a wallet");
         }
 
-        let rate = match st
-            .cyphergoat
-            .quote(
-                &from,
-                &to,
-                &swap::ticker_net(&from),
-                &swap::ticker_net(&to),
-                p.amount,
-            )
-            .await
-        {
+        let rate = match rail {
+            Rail::CypherGoat => {
+                st.cyphergoat
+                    .quote(
+                        &from,
+                        &to,
+                        &swap::ticker_net(&from),
+                        &swap::ticker_net(&to),
+                        p.amount,
+                    )
+                    .await
+            }
+            Rail::GhostSwap => {
+                st.ghostswap
+                    .quote(
+                        &from,
+                        &to,
+                        &swap::ticker_net(&from),
+                        &swap::ticker_net(&to),
+                        p.amount,
+                    )
+                    .await
+            }
+        };
+        let rate = match rate {
             Ok(r) => r,
             Err(e) => return failed(format!("quote failed: {e}")),
         };
@@ -642,20 +728,35 @@ impl XmrForAgents {
             .map(str::to_string)
             .unwrap_or_else(|| rate.provider.clone());
 
-        let trade = match st
-            .cyphergoat
-            .create(
-                &rate.trade_id,
-                &from,
-                &to,
-                &swap::ticker_net(&from),
-                &swap::ticker_net(&to),
-                rate.amount_from,
-                &payout,
-                &provider,
-            )
-            .await
-        {
+        let trade = match rail {
+            Rail::CypherGoat => {
+                st.cyphergoat
+                    .create(
+                        &rate.trade_id,
+                        &from,
+                        &to,
+                        &swap::ticker_net(&from),
+                        &swap::ticker_net(&to),
+                        rate.amount_from,
+                        &payout,
+                        &provider,
+                    )
+                    .await
+            }
+            Rail::GhostSwap => {
+                st.ghostswap
+                    .create(
+                        &from,
+                        &to,
+                        &swap::ticker_net(&from),
+                        &swap::ticker_net(&to),
+                        rate.amount_from,
+                        &payout,
+                    )
+                    .await
+            }
+        };
+        let trade = match trade {
             Ok(t) => t,
             Err(e) => return failed(format!("create failed: {e}")),
         };
@@ -669,7 +770,11 @@ impl XmrForAgents {
             "payout_address": trade.payout_addr,
             "you_receive": format!("{} {}", trade.amount_to, trade.ticker_to),
             "provider": trade.provider,
-            "note": swap::NOTE,
+            "rail": rail.name(),
+            "note": match rail {
+                Rail::CypherGoat => swap::NOTE,
+                Rail::GhostSwap => swap::GHOST_NOTE,
+            },
         }))
     }
 
@@ -741,7 +846,7 @@ impl XmrForAgents {
 #[tool_handler(
     name = "xmrtui",
     version = "0.1.1",
-    instructions = "A private Monero wallet and a non-custodial swap rail. Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; quote_swap is read-only and needs no such opt-in. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
+    instructions = "A private Monero wallet and a non-custodial CypherGoat swap rail, plus a GhostSwap rail (rail: \"ghostswap\" on quote_swap/create_swap, needs GHOSTSWAP_PUBLIC_KEY and GHOSTSWAP_SECRET; GhostSwap is the counterparty and holds the deposit mid-swap, unlike CypherGoat which holds nothing). Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; quote_swap is read-only and needs no such opt-in. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
 )]
 impl ServerHandler for XmrForAgents {}
 
@@ -851,7 +956,10 @@ mod tests {
                 session: Ok(session),
                 reads: true,
                 caps: Ok(wallet::SpendCaps::default()),
+                // Deterministic and keyless, so the ghost refusals below
+                // are testable whatever the developer's environment holds.
                 cyphergoat: CypherGoat::from_env(),
+                ghostswap: GhostSwap::new(String::new(), String::new()),
             })),
         };
         (server, dir)
@@ -1148,6 +1256,59 @@ mod tests {
         // history row, so it consumed none of the allowance.
         let msg = try_send(&server, "0.00000000005").await;
         assert!(msg.contains("sync before send failed"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ghost rail refuses before any network work: an unknown rail
+    /// names itself, a provider pin on the single-counterparty rail is
+    /// refused, and a keyless client names the two environment
+    /// variables — all as tool-level errors an agent can read.
+    #[tokio::test]
+    async fn ghost_swap_refusals_happen_before_the_network() {
+        let (server, dir) = agent().await;
+
+        let bad = server
+            .quote_swap(Parameters(QuoteParams {
+                from: "xmr".to_string(),
+                to: Some("btc".to_string()),
+                amount: 0.1,
+                rail: Some("bogus".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert!(bad.is_error.unwrap_or(false));
+        assert!(text(&bad).contains("bogus"), "{}", text(&bad));
+
+        let no_key = server
+            .quote_swap(Parameters(QuoteParams {
+                from: "xmr".to_string(),
+                to: Some("btc".to_string()),
+                amount: 0.1,
+                rail: Some("ghostswap".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert!(no_key.is_error.unwrap_or(false));
+        assert!(
+            text(&no_key).contains("GHOSTSWAP_PUBLIC_KEY"),
+            "{}",
+            text(&no_key)
+        );
+
+        let pinned = server
+            .create_swap(Parameters(CreateSwapParams {
+                from: "xmr".to_string(),
+                to: Some("btc".to_string()),
+                amount: 0.1,
+                rail: Some("ghost".to_string()),
+                payout_address: None,
+                provider: Some("ChangeNow".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert!(pinned.is_error.unwrap_or(false));
+        assert!(text(&pinned).contains("provider"), "{}", text(&pinned));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
