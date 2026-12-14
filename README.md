@@ -1,5 +1,7 @@
 # xmrtui
 
+![xmrtui demo](assets/demo.gif)
+
 A Monero wallet for the terminal, plus an MCP server that hands the same
 wallet to an AI agent.
 
