@@ -16,7 +16,7 @@ rand = "0.8"
 zeroize = "1"
 libc = "0.2"
 chacha20poly1305 = "0.10"
-argon2 = "0.5"
+argon2 = "0.6"
 # Pinned: crates.io 0.0.1 is an empty placeholder; real code lives here.
 monero-seed = { git = "https://github.com/kayabaNerve/monero-wallet-util", rev = "797fe701a6f9e99ae614c49479bb981de1afe8ec", package = "monero-seed" }
 monero-wallet = "0.2"
