@@ -3159,14 +3159,20 @@ impl App {
 
     pub fn take_lang_picker(&mut self) -> Option<crate::i18n::Lang> {
         let p = self.lang_picker.take()?;
-        let lang = crate::i18n::ALL.get(p.sel).copied().unwrap_or(crate::i18n::Lang::En);
+        let lang = crate::i18n::ALL
+            .get(p.sel)
+            .copied()
+            .unwrap_or(crate::i18n::Lang::En);
         crate::i18n::set(lang);
         Some(lang)
     }
 
     pub fn cancel_lang_picker(&mut self) {
         if let Some(p) = self.lang_picker.take() {
-            let orig = crate::i18n::ALL.get(p.original).copied().unwrap_or(crate::i18n::Lang::En);
+            let orig = crate::i18n::ALL
+                .get(p.original)
+                .copied()
+                .unwrap_or(crate::i18n::Lang::En);
             crate::i18n::set(orig);
         }
     }
@@ -3950,7 +3956,11 @@ impl App {
                     .tip_age_text()
                     .unwrap_or_else(|| crate::i18n::tr("a while").to_string());
                 left.push(Span::styled(
-                    format!("● {} {age} {}", crate::i18n::tr("tip"), crate::i18n::tr("old")),
+                    format!(
+                        "● {} {age} {}",
+                        crate::i18n::tr("tip"),
+                        crate::i18n::tr("old")
+                    ),
                     theme::muted(),
                 ));
             }
@@ -3970,7 +3980,11 @@ impl App {
                         .trim_start_matches("http://")
                         .trim_start_matches("https://");
                     left.push(Span::styled(
-                        format!("… {} {}", crate::i18n::tr("connecting"), theme::clip(host, 32)),
+                        format!(
+                            "… {} {}",
+                            crate::i18n::tr("connecting"),
+                            theme::clip(host, 32)
+                        ),
                         theme::muted(),
                     ));
                 }
@@ -4015,7 +4029,11 @@ impl App {
                     right.push(format!("eta {}", eta_text(eta)));
                 }
             }
-            right.push(crate::trf!("{} {}", crate::i18n::tr("tip"), theme::num(v.tip)));
+            right.push(crate::trf!(
+                "{} {}",
+                crate::i18n::tr("tip"),
+                theme::num(v.tip)
+            ));
             if !self.tip_fresh() {
                 if let Some(age) = self.tip_age_text() {
                     right.push(format!("{age} {}", crate::i18n::tr("old")));
@@ -4027,7 +4045,11 @@ impl App {
                 theme::num(v.scanned)
             ));
         } else if v.tip > 0 {
-            right.push(crate::trf!("{} {}", crate::i18n::tr("tip"), theme::num(v.tip)));
+            right.push(crate::trf!(
+                "{} {}",
+                crate::i18n::tr("tip"),
+                theme::num(v.tip)
+            ));
         } else {
             right.push(crate::i18n::tr("waiting for a daemon").to_string());
         }
@@ -4095,29 +4117,29 @@ impl App {
         }
     }
 
-/// Style a footer hint string (`"tab field  enter quote  ·  esc back"`) so
-/// key tokens stand out in accent bold while labels stay muted and `·`
-/// dividers stay subtle — preserving exact character positions.
-fn styled_hints(hints: &str) -> Line<'static> {
-    let mut spans = vec![Span::styled(" ".to_string(), theme::muted())];
-    for (gi, group) in hints.split("  ·  ").enumerate() {
-        if gi > 0 {
-            spans.push(Span::styled("  ·  ".to_string(), theme::rule()));
-        }
-        for (pi, part) in group.split("  ").enumerate() {
-            if pi > 0 {
-                spans.push(Span::styled("  ".to_string(), theme::muted()));
+    /// Style a footer hint string (`"tab field  enter quote  ·  esc back"`) so
+    /// key tokens stand out in accent bold while labels stay muted and `·`
+    /// dividers stay subtle — preserving exact character positions.
+    fn styled_hints(hints: &str) -> Line<'static> {
+        let mut spans = vec![Span::styled(" ".to_string(), theme::muted())];
+        for (gi, group) in hints.split("  ·  ").enumerate() {
+            if gi > 0 {
+                spans.push(Span::styled("  ·  ".to_string(), theme::rule()));
             }
-            if let Some((key, rest)) = part.split_once(' ') {
-                spans.push(Span::styled(key.to_string(), theme::accent_bold()));
-                spans.push(Span::styled(format!(" {rest}"), theme::muted()));
-            } else {
-                spans.push(Span::styled(part.to_string(), theme::accent_bold()));
+            for (pi, part) in group.split("  ").enumerate() {
+                if pi > 0 {
+                    spans.push(Span::styled("  ".to_string(), theme::muted()));
+                }
+                if let Some((key, rest)) = part.split_once(' ') {
+                    spans.push(Span::styled(key.to_string(), theme::accent_bold()));
+                    spans.push(Span::styled(format!(" {rest}"), theme::muted()));
+                } else {
+                    spans.push(Span::styled(part.to_string(), theme::accent_bold()));
+                }
             }
         }
+        Line::from(spans)
     }
-    Line::from(spans)
-}
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let typing = !self.prompt.is_empty() || self.naming.is_some() || self.out_naming.is_some();
@@ -4524,7 +4546,10 @@ fn styled_hints(hints: &str) -> Line<'static> {
         };
         let inner = card_border(f, area, crate::i18n::t("card.wallet"), border);
         let mut lines = vec![
-            Line::from(Span::styled(crate::i18n::t("hero.available"), theme::muted())),
+            Line::from(Span::styled(
+                crate::i18n::t("hero.available"),
+                theme::muted(),
+            )),
             Line::from(balance_spans(&self.xmr(v.balance))),
         ];
         // The worth line goes entirely under stealth rather than turning
@@ -4614,7 +4639,8 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 theme::muted(),
             )));
         }
-        let syncing_bar = v.tip > 0 && v.scanned <= v.tip && inner.height >= (lines.len() as u16 + 2);
+        let syncing_bar =
+            v.tip > 0 && v.scanned <= v.tip && inner.height >= (lines.len() as u16 + 2);
         let spark_data = if !syncing_bar
             && !self.stealth
             && v.history.len() >= 2
@@ -4809,7 +4835,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     head("±", HistSort::Direction),
                     Cell::from(format!(
                         "{:>amount_w$}",
-                        format!("{}{}", crate::i18n::tr("amount XMR"), mark(HistSort::Amount).0),
+                        format!(
+                            "{}{}",
+                            crate::i18n::tr("amount XMR"),
+                            mark(HistSort::Amount).0
+                        ),
                         amount_w = amount_w
                     ))
                     .style(mark(HistSort::Amount).1),
@@ -5224,7 +5254,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
         let mut spans = form.lead();
         spans.push(form.label(crate::i18n::tr("node")));
         if d.url.is_empty() {
-            let text = format!("{} · {}", crate::i18n::tr("not connected"), self.network_name());
+            let text = format!(
+                "{} · {}",
+                crate::i18n::tr("not connected"),
+                self.network_name()
+            );
             spans.push(Span::styled(theme::clip(&text, field_w), theme::muted()));
         } else {
             let (state, st) = self.node_state();
@@ -5483,11 +5517,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 if rows.len() > code.height as usize {
                     let mut short = Form::new(code);
                     short.dim(crate::i18n::tr("no room for the QR"));
-                    short.dim(&crate::trf!(
-                        "{} rows, {} needed",
-                        code.height,
-                        rows.len()
-                    ));
+                    short.dim(&crate::trf!("{} rows, {} needed", code.height, rows.len()));
                     let (lines, _) = short.finish();
                     f.render_widget(Paragraph::new(lines), code);
                 } else {
@@ -5601,8 +5631,8 @@ fn styled_hints(hints: &str) -> Line<'static> {
             };
             if rows.len() > code.height as usize {
                 let mut short = Form::new(code);
-                                    short.dim(crate::i18n::tr("no room for the QR here"));
-                    short.dim(crate::i18n::tr("c copies the address"));
+                short.dim(crate::i18n::tr("no room for the QR here"));
+                short.dim(crate::i18n::tr("c copies the address"));
                 let (lines, _) = short.finish();
                 f.render_widget(Paragraph::new(lines), code);
             } else {
@@ -5742,7 +5772,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 if !tight {
                     form.blank();
                 }
-                form.hint(crate::i18n::tr("c copies  ·  enter or esc puts the words away"));
+                form.hint(crate::i18n::tr(
+                    "c copies  ·  enter or esc puts the words away",
+                ));
             }
         }
         let (lines, cursor) = form.finish();
@@ -5832,10 +5864,10 @@ fn styled_hints(hints: &str) -> Line<'static> {
             .border_type(BorderType::Rounded)
             .border_style(theme::accent())
             .style(theme::card())
-                        .title(Span::styled(
+            .title(Span::styled(
                 format!(" {} ", crate::i18n::tr("seed backup")),
                 theme::err().add_modifier(Modifier::BOLD),
-            )) 
+            ))
             .padding(Padding::horizontal(2));
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -6195,8 +6227,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
                         "outputs up to {} XMR — this empties the wallet",
                         format_xmr_short(b)
                     ),
-                    None => crate::i18n::tr("everything unlocked — this empties the wallet")
-                        .to_string(),
+                    None => {
+                        crate::i18n::tr("everything unlocked — this empties the wallet").to_string()
+                    }
                 },
                 theme::err(),
             );
@@ -6360,7 +6393,9 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     crate::i18n::tr("fill both fields, then [enter] to review")
                 });
             } else if self.sweeping {
-                form.hint(crate::i18n::tr("sweeps every unlocked output · enter review"));
+                form.hint(crate::i18n::tr(
+                    "sweeps every unlocked output · enter review",
+                ));
             } else if self.s_multi {
                 form.hint(crate::i18n::tr(
                     "^A add row · ^D remove row · ↑↓ select · enter review",
@@ -6937,7 +6972,13 @@ fn styled_hints(hints: &str) -> Line<'static> {
             } else {
                 sell_fiat.map(|f| (f, theme::muted()))
             };
-            form.field_end(crate::i18n::t("field.sell_amount"), Focus::SwAmount, &s.amount, false, note);
+            form.field_end(
+                crate::i18n::t("field.sell_amount"),
+                Focus::SwAmount,
+                &s.amount,
+                false,
+                note,
+            );
             let (lines, cursor) = form.finish();
             f.render_widget(Paragraph::new(lines), rows[0]);
             cursor
@@ -7330,10 +7371,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 let connected =
                     !d.url.is_empty() && d.url == r.url() && d.status != ConnStatus::Failed;
                 let (state, st) = if connected {
-                    (
-                        format!("● {}", crate::i18n::tr("connected")),
-                        theme::ok(),
-                    )
+                    (format!("● {}", crate::i18n::tr("connected")), theme::ok())
                 } else if r.onion() {
                     // The host ending in .onion already says it; this says
                     // that the app knows what that means.
@@ -7433,12 +7471,12 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     None => ("cuprate".to_string(), theme::muted()),
                 };
                 let (state, st) = if local_connected {
-                    (
-                        format!("● {}", crate::i18n::tr("connected")),
-                        theme::ok(),
-                    )
+                    (format!("● {}", crate::i18n::tr("connected")), theme::ok())
                 } else {
-                    (crate::i18n::tr("starting").to_string(), theme::accent_soft())
+                    (
+                        crate::i18n::tr("starting").to_string(),
+                        theme::accent_soft(),
+                    )
                 };
                 (state, st, detail, detail_st)
             }
@@ -7785,11 +7823,7 @@ fn styled_hints(hints: &str) -> Line<'static> {
                     }
                     // No target known: a height on its own is still worth
                     // saying, but a percentage of nothing is not.
-                    None => form.kv(
-                        crate::i18n::tr("height"),
-                        &theme::num(tip),
-                        theme::text(),
-                    ),
+                    None => form.kv(crate::i18n::tr("height"), &theme::num(tip), theme::text()),
                 }
             } else if let Some(err) = &self.local_error {
                 // A node whose RPC answers nothing is not still starting: say
@@ -7807,7 +7841,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
             }
             if let Some(i) = info {
                 if i.db_bytes > 0 {
-                    form.kv(crate::i18n::tr("disk"), &size_text(i.db_bytes), theme::muted());
+                    form.kv(
+                        crate::i18n::tr("disk"),
+                        &size_text(i.db_bytes),
+                        theme::muted(),
+                    );
                 }
                 if i.tx_pool > 0 {
                     form.kv("tx pool", &theme::num(i.tx_pool), theme::muted());
@@ -7861,7 +7899,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 }
             }
         } else {
-            form.kv(crate::i18n::tr("state"), crate::i18n::tr("stopped"), theme::muted());
+            form.kv(
+                crate::i18n::tr("state"),
+                crate::i18n::tr("stopped"),
+                theme::muted(),
+            );
             form.dim(crate::i18n::tr(
                 "enter starts cuprate here, as a child of this process",
             ));
@@ -7936,7 +7978,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
                 .find(|(_, addr)| *addr == pool)
                 .map(|(name, _)| format!("{name} ({pool})"))
                 .unwrap_or_else(|| pool.to_string());
-            form.kv(crate::i18n::t("field.mode"), &format!("pool · {label}"), theme::accent_soft());
+            form.kv(
+                crate::i18n::t("field.mode"),
+                &format!("pool · {label}"),
+                theme::accent_soft(),
+            );
         } else {
             form.kv(
                 crate::i18n::t("field.mode"),
@@ -7967,7 +8013,11 @@ fn styled_hints(hints: &str) -> Line<'static> {
             );
         }
         if let Some(height) = self.miner_height {
-            form.kv(crate::i18n::t("field.height"), &theme::num(height), theme::text());
+            form.kv(
+                crate::i18n::t("field.height"),
+                &theme::num(height),
+                theme::text(),
+            );
         }
         if self.miner_difficulty > 0 {
             // Full wide difficulty, not a u64 truncation: a difficulty
@@ -8229,7 +8279,6 @@ fn styled_hints(hints: &str) -> Line<'static> {
         spans.push(Span::styled(format!(" {pct}%"), theme::text()));
         form.rows(spans);
     }
-
 }
 
 /// Two key/description pairs per row — a help table reads faster than a

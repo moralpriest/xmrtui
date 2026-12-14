@@ -106,8 +106,8 @@ pub const FETCH_CHUNK: u64 = 250;
 const MAGIC: &[u8; 8] = b"XMRWAL01";
 
 mod keys;
-pub use keys::{key_image, Keys};
 use keys::{fold_balances, register_subaddresses, widened_range};
+pub use keys::{key_image, Keys};
 
 // --- restore height -----------------------------------------------------
 //

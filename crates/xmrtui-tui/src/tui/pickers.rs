@@ -33,10 +33,8 @@ impl App {
                     theme::accent_bold().bg(theme::palette().surface),
                 )));
             } else {
-                form.lines.push(Line::from(Span::styled(
-                    format!(" {line}"),
-                    theme::text(),
-                )));
+                form.lines
+                    .push(Line::from(Span::styled(format!(" {line}"), theme::text())));
             }
         }
         form.blank();
@@ -152,19 +150,12 @@ impl App {
         let inner = card(
             f,
             rect,
-            &format!(
-                "{} · {}",
-                side,
-                crate::i18n::tr("asset and chain")
-            ),
+            &format!("{} · {}", side, crate::i18n::tr("asset and chain")),
         );
         let mut form = Form::new(inner);
         let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
         let mut filter = vec![
-            Span::styled(
-                format!(" {}  ", crate::i18n::tr("filter")),
-                theme::muted(),
-            ),
+            Span::styled(format!(" {}  ", crate::i18n::tr("filter")), theme::muted()),
             Span::styled("› ", theme::muted()),
         ];
         if picker.query.is_empty() {
@@ -252,7 +243,12 @@ impl App {
         f.render_widget(Paragraph::new(lines), inner);
         render_scrollbar(
             f,
-            Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)),
+            Rect::new(
+                inner.x,
+                inner.y,
+                inner.width,
+                inner.height.saturating_sub(1),
+            ),
             rows.len(),
             picker.sel,
         );
@@ -343,10 +339,7 @@ impl App {
         let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
         let query = self.fiat_query();
         let mut filter = vec![
-            Span::styled(
-                format!(" {}  ", crate::i18n::tr("filter")),
-                theme::muted(),
-            ),
+            Span::styled(format!(" {}  ", crate::i18n::tr("filter")), theme::muted()),
             Span::styled("› ", theme::muted()),
         ];
         if query.is_empty() {
@@ -460,7 +453,12 @@ impl App {
         f.render_widget(Paragraph::new(lines), inner);
         render_scrollbar(
             f,
-            Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)),
+            Rect::new(
+                inner.x,
+                inner.y,
+                inner.width,
+                inner.height.saturating_sub(1),
+            ),
             rows.len(),
             picker.sel,
         );
@@ -486,7 +484,9 @@ impl App {
         if self.contacts.is_empty() {
             form.dim(crate::i18n::tr("no contacts on this network yet"));
             form.blank();
-            form.hint(crate::i18n::tr("add one with /contact add <name> <address>"));
+            form.hint(crate::i18n::tr(
+                "add one with /contact add <name> <address>",
+            ));
         } else {
             let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
             let top = picker.sel.saturating_sub(list_rows.saturating_sub(1)).min(
@@ -533,22 +533,12 @@ impl App {
         let inner = card(f, area, crate::i18n::tr("keys"));
         let mut form = Form::new(inner);
         for (k1, d1, k2, d2) in HELP {
-            form.help_row(
-                k1,
-                crate::i18n::tr(d1),
-                k2,
-                crate::i18n::tr(d2),
-            );
+            form.help_row(k1, crate::i18n::tr(d1), k2, crate::i18n::tr(d2));
         }
         form.blank();
         form.heading(crate::i18n::tr("Before a wallet is open"));
         for (k1, d1, k2, d2) in HELP_LOCK {
-            form.help_row(
-                k1,
-                crate::i18n::tr(d1),
-                k2,
-                crate::i18n::tr(d2),
-            );
+            form.help_row(k1, crate::i18n::tr(d1), k2, crate::i18n::tr(d2));
         }
         form.blank();
         form.dim(crate::i18n::tr("? or esc closes this"));

@@ -392,9 +392,8 @@ pub async fn rate_for(ticker: &str, currency: &str) -> Result<f64, String> {
     let id = coingecko_id(ticker)
         .ok_or_else(|| format!("no fiat price feed for {}", ticker.to_uppercase()))?;
     let currency = currency.to_ascii_lowercase();
-    let url = format!(
-        "https://api.coingecko.com/api/v3/simple/price?ids={id}&vs_currencies={currency}"
-    );
+    let url =
+        format!("https://api.coingecko.com/api/v3/simple/price?ids={id}&vs_currencies={currency}");
     let builder = crate::tor::proxy_builder_result(
         reqwest::Client::builder()
             .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))

@@ -343,4 +343,3 @@ pub fn key_image(keys: &Keys, output: &WalletOutput) -> [u8; 32] {
     let hp: EdwardsPoint = Point::biased_hash(output.key().compress().to_bytes()).into();
     (priv_key * hp).compress().to_bytes()
 }
-

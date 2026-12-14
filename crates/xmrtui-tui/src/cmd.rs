@@ -242,7 +242,9 @@ pub enum Parsed {
     /// `/miner [threads]`: solo mining on its own screen. An optional
     /// thread count: a bare `/miner` just opens the pane, where Enter
     /// starts and stops the search.
-    MinerPool { addr: Option<String> },
+    MinerPool {
+        addr: Option<String>,
+    },
     Miner {
         threads: Option<String>,
     },
@@ -265,7 +267,9 @@ pub enum Parsed {
     Network {
         arg: Option<String>,
     },
-    Lang { name: Option<String> },
+    Lang {
+        name: Option<String>,
+    },
     Theme {
         name: Option<String>,
     },

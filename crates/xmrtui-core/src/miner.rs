@@ -1238,14 +1238,18 @@ pub fn spawn_pool_workers(
                 };
                 local_hashes += 1;
                 if local_hashes >= 32 {
-                    control.hashes.fetch_add(local_hashes, AtomicOrdering::Relaxed);
+                    control
+                        .hashes
+                        .fetch_add(local_hashes, AtomicOrdering::Relaxed);
                     local_hashes = 0;
                 }
                 if hash_vec.len() == 32 {
                     let mut hash = [0u8; 32];
                     hash.copy_from_slice(&hash_vec);
                     if hash_le_target(&hash, &job.target) {
-                        control.hashes.fetch_add(local_hashes, AtomicOrdering::Relaxed);
+                        control
+                            .hashes
+                            .fetch_add(local_hashes, AtomicOrdering::Relaxed);
                         let share = StratumShare {
                             job_id: job.job_id.clone(),
                             nonce_hex: hex::encode(nonce.to_le_bytes()),
@@ -1265,7 +1269,9 @@ pub fn spawn_pool_workers(
                 }
             }
             if local_hashes > 0 {
-                control.hashes.fetch_add(local_hashes, AtomicOrdering::Relaxed);
+                control
+                    .hashes
+                    .fetch_add(local_hashes, AtomicOrdering::Relaxed);
             }
         });
         handles.push(handle);
