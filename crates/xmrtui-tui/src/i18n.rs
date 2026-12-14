@@ -88,7 +88,7 @@ pub fn t(key: &str) -> &'static str {
 
 /// The same lookup for an explicit language, so tests never have to move
 /// the process-global setting other tests are drawing with.
-fn t_for(lang: Lang, key: &str) -> &'static str {
+pub(crate) fn t_for(lang: Lang, key: &str) -> &'static str {
     match (lang, key) {
         // Tabs
         (Lang::En, "tab.wallet") => "Wallet",
@@ -144,6 +144,15 @@ fn t_for(lang: Lang, key: &str) -> &'static str {
         (Lang::Ru, "tab.node") => "Узел",
         (Lang::Zh, "tab.node") => "节点",
         (Lang::Ja, "tab.node") => "ノード",
+
+        (Lang::En, "tab.local") => "Local",
+        (Lang::Es, "tab.local") => "Local",
+        (Lang::Fr, "tab.local") => "Local",
+        (Lang::De, "tab.local") => "Lokal",
+        (Lang::Pt, "tab.local") => "Local",
+        (Lang::Ru, "tab.local") => "Локальный",
+        (Lang::Zh, "tab.local") => "本地",
+        (Lang::Ja, "tab.local") => "ローカル",
 
         (Lang::En, "tab.miner") => "Miner",
         (Lang::Es, "tab.miner") => "Minero",
@@ -858,6 +867,7 @@ mod tests {
             "tab.swap",
             "tab.outputs",
             "tab.node",
+            "tab.local",
             "tab.miner",
             "card.wallet",
             "card.address",

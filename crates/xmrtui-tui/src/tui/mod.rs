@@ -704,6 +704,33 @@ pub enum Pane {
     Debug,
 }
 
+/// The tab row: number key, screen name in `lang`, screen. One list for the
+/// draw, the click targets and the width the row needs.
+pub(crate) fn tab_spec(lang: crate::i18n::Lang) -> [(&'static str, &'static str, Pane); 8] {
+    [
+        ("1", crate::i18n::t_for(lang, "tab.wallet"), Pane::Balance),
+        ("2", crate::i18n::t_for(lang, "tab.send"), Pane::Send),
+        ("3", crate::i18n::t_for(lang, "tab.receive"), Pane::Receive),
+        ("4", crate::i18n::t_for(lang, "tab.swap"), Pane::Swap),
+        ("5", crate::i18n::t_for(lang, "tab.outputs"), Pane::Outputs),
+        ("6", crate::i18n::t_for(lang, "tab.node"), Pane::Node),
+        ("7", crate::i18n::t_for(lang, "tab.local"), Pane::Local),
+        ("8", crate::i18n::t_for(lang, "tab.miner"), Pane::Miner),
+    ]
+}
+
+/// Display width the whole tab row needs, dividers included. A tab is drawn
+/// as `" {num} {name} "`; the width comes from the rendered line, not from
+/// `chars().count()`, because a CJK name is two cells per character.
+pub(crate) fn tabs_width(lang: crate::i18n::Lang) -> u16 {
+    let spec = tab_spec(lang);
+    let tabs: u16 = spec
+        .iter()
+        .map(|(num, name, _)| Line::from(format!(" {num} {name} ")).width() as u16)
+        .sum();
+    tabs + spec.len() as u16 - 1
+}
+
 /// Longest paste an input field accepts. A 25-word seed is ~200 chars;
 /// anything past this is a clipboard accident, not a value.
 const PASTE_MAX: usize = 8 * 1024;
@@ -3709,7 +3736,11 @@ impl App {
         } else {
             0
         };
-        let show_tabs = self.unlocked && area.height >= 26 && area.width >= 48;
+        // The tab row is drawn only when every tab fits whole: a row cut at
+        // the last tab hides the newest screen from the one place that names
+        // it, and the names change width with the language.
+        let show_tabs =
+            self.unlocked && area.height >= 26 && area.width >= tabs_width(crate::i18n::current());
         let rows = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(if show_tabs { 1 } else { 0 }),
@@ -3799,15 +3830,15 @@ impl App {
     }
 
     fn draw_tabs(&self, f: &mut Frame, area: Rect) {
-        let tabs_spec: [(&str, &str, Pane); 7] = [
-            ("1", crate::i18n::t("tab.wallet"), Pane::Balance),
-            ("2", crate::i18n::t("tab.send"), Pane::Send),
-            ("3", crate::i18n::t("tab.receive"), Pane::Receive),
-            ("4", crate::i18n::t("tab.swap"), Pane::Swap),
-            ("5", crate::i18n::t("tab.outputs"), Pane::Outputs),
-            ("6", crate::i18n::t("tab.node"), Pane::Node),
-            ("7", crate::i18n::t("tab.miner"), Pane::Miner),
-        ];
+        let lang = crate::i18n::current();
+        self.draw_tabs_for(f, area, lang);
+    }
+
+    /// `draw_tabs` with the language as an argument, so a test can draw the
+    /// row in every language without moving the process-global setting the
+    /// other render tests draw with.
+    pub(crate) fn draw_tabs_for(&self, f: &mut Frame, area: Rect, lang: crate::i18n::Lang) {
+        let tabs_spec = tab_spec(lang);
         let selected = tabs_spec
             .iter()
             .position(|(_, _, p)| *p == self.pane)
@@ -3843,7 +3874,7 @@ impl App {
         // Register click targets matching each tab's rendered width.
         let mut x = area.x;
         for (i, (num, name, pane)) in tabs_spec.iter().enumerate() {
-            let w = (num.chars().count() as u16 + name.chars().count() as u16 + 3)
+            let w = (Line::from(format!(" {num} {name} ")).width() as u16)
                 .min(area.right().saturating_sub(x));
             if w > 0 {
                 self.hit(Rect::new(x, area.y, w, 1), Hit::Tab(*pane));

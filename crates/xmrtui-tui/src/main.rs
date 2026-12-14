@@ -1753,7 +1753,7 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                 toast(ctx, &msg);
             } else if app.unlocked
                 && app.prompt.is_empty()
-                && matches!(c, '1' | '2' | '3' | '4' | '5' | '6' | '7')
+                && matches!(c, '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8')
             {
                 let target = match c {
                     '1' => Pane::Balance,
@@ -1762,7 +1762,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                     '4' => Pane::Swap,
                     '5' => Pane::Outputs,
                     '6' => Pane::Node,
-                    '7' => Pane::Miner,
+                    '7' => Pane::Local,
+                    '8' => Pane::Miner,
                     _ => unreachable!(),
                 };
                 app.set_pane(target);

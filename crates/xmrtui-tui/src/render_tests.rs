@@ -5054,3 +5054,39 @@ fn every_pane_and_card_draws_at_every_size() {
         }
     }
 }
+
+#[test]
+fn the_tab_row_puts_local_at_7_and_miner_at_8_in_every_language() {
+    let app = unlocked();
+    for &lang in crate::i18n::ALL {
+        let mut term = Terminal::new(TestBackend::new(120, 1)).expect("terminal");
+        term.draw(|f| app.draw_tabs_for(f, f.area(), lang))
+            .expect("draw");
+        // A CJK glyph fills two cells and the frame pads the second one
+        // with a space, so compare with the padding removed.
+        let row: String = buffer_text(term.backend().buffer())
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let local = format!("7{}", crate::i18n::t_for(lang, "tab.local"));
+        let miner = format!("8{}", crate::i18n::t_for(lang, "tab.miner"));
+        let at_local = row.find(&local);
+        let at_miner = row.find(&miner);
+        assert!(at_local.is_some(), "{lang:?}: {row}");
+        assert!(at_miner.is_some(), "{lang:?}: {row}");
+        assert!(at_local < at_miner, "{lang:?}: {row}");
+    }
+}
+
+#[test]
+fn the_tab_row_is_hidden_when_a_tab_would_not_fit() {
+    let app = unlocked();
+    let need = crate::tui::tabs_width(crate::i18n::current());
+    let flat = |s: String| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    let full = flat(draw(&app, need, 30));
+    assert!(full.contains("1Wallet"), "{full}");
+    assert!(full.contains("8Miner"), "{full}");
+    let short = flat(draw(&app, need - 1, 30));
+    assert!(!short.contains("1Wallet"), "{short}");
+    assert!(!short.contains("8Miner"), "{short}");
+}
