@@ -85,13 +85,13 @@ Notes:
 | Batch send (one tx, many payees) | `transfer_split` | partial | yes (`/send +`) | good | — |
 | Send all / sweep | yes | yes | yes (`/sweep`) | good | — |
 | Sweep dust below a size | yes | no | yes | good | — |
-| Sweep one output by txid | yes | no | **no** | good | P2 |
+| ~~Sweep one output by txid~~ | yes | no | yes (`/sweep … tx <txid>`) | good | — |
 | Choose fee priority | yes | yes | yes (4 levels) | good | — |
 | Custom fee (multiplier / absolute) | partial | yes | **no** | good | P2 |
 | Freeze / thaw outputs | yes | yes | yes (`/outputs`, `f`) | good | — |
 | Pick which outputs fund a send | `unspent_outputs`+manual | yes (coin control) | yes (`/outputs`, `s`) | good | — |
 | Label an output | no | yes | yes (`/outputs`, `r`) | good | — |
-| Send from a chosen subaddress | yes | no | **no** (aggregate only) | good | P2 |
+| ~~Send from a chosen subaddress~~ | yes | no | yes (`/send … from <source>`, form `from`) | good | — |
 | Locked transfer (`unlock` height) | yes | no | **no** | awkward | P2 |
 | Payment ID / integrated address | yes | no | **no** | good | P2 |
 | OpenAlias recipient | yes | yes | yes (DoH lookup before parsing) | good | — |
@@ -109,6 +109,18 @@ Notes:
   by automatic selection and by sweeps, and `/outputs` lists every
   unspent coin with `f` to freeze/thaw and `s` to pick. Picks are
   session state, freezes are saved.
+- ~~**Send from a chosen subaddress**~~ — shipped: `wallet::SendSource`
+  (`Aggregate` default, or `Address(account, minor)`) restricts input
+  selection and picked outputs to that address and returns change there.
+  `/send … from <source>`, `/sweep … from <source>`, the send form's
+  `from` field and MCP `send`'s optional `from` share the syntax `main`,
+  `N`, or `account/minor`; `SendSource::parse` and
+  `validate_send_source` guard the parsed source at the edges and against
+  the scanned range.
+- ~~**Sweep one output by txid**~~ — shipped: `/sweep <address> tx <txid>`
+  (and `from <source>`) selects only unspent, unlocked, unfrozen outputs
+  created by that transaction via `sweep_tx_candidates_from` /
+  `draft_sweep_tx_from`.
 - ~~**Output labels**~~ — shipped: append-only section 16 holds
   `key image -> name`, `r` on `/outputs` edits the highlighted coin in
   place (empty clears), and the pane has a `name` column. Keyed by key
@@ -311,7 +323,7 @@ browser, and a TUI that pretends otherwise is a link with extra steps.
 | --- | --- | --- |
 | Balance (bounded sync) | `get_balance` | — |
 | Swap quote / create | `quote_swap`, `create_swap` | — |
-| Send | `send` | — |
+| Send | `send` (optional `from` source address) | — |
 | Address / subaddress, new subaddress | `get_address`, `list_addresses`, `new_subaddress` | — |
 | Transaction list with notes | `list_transactions` | — |
 | Swap status | `swap_status` — saved orders, or live by order id | — |

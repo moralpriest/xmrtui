@@ -152,6 +152,11 @@ struct SendParams {
     address: String,
     /// Amount in XMR as a decimal string, e.g. "0.5".
     amount: String,
+    /// Optional source address: empty/`all` spends every address (change
+    /// to main), `main` spends only main, `3` is account 0 subaddress 3,
+    /// `1/12` is account 1 subaddress 12. Change returns to the source.
+    #[serde(default)]
+    from: Option<String>,
 }
 
 // --- helpers ------------------------------------------------------------
@@ -885,7 +890,7 @@ impl XmrForAgents {
     }
 
     #[tool(
-        description = "Send XMR from this wallet. The amount is checked against the server's spend caps (see the caps field of get_balance; a refusal names the cap) before anything is synced, then the wallet syncs so the 10-block spend lock is evaluated against the current tip, and the transaction is built, signed, published and persisted. Returns the transaction hash."
+        description = "Send XMR from this wallet. Optional from selects the source (empty/all = whole wallet with change to main; main = main address only; N = account 0 subaddress N; account/minor for another account); change returns to the source. The amount is checked against the server's spend caps (see the caps field of get_balance; a refusal names the cap) before anything is synced, then the wallet syncs so the 10-block spend lock is evaluated against the current tip, and the transaction is built, signed, published and persisted. Returns the transaction hash."
     )]
     async fn send(
         &self,
@@ -896,6 +901,13 @@ impl XmrForAgents {
         let amount = match wallet::parse_xmr(&p.amount) {
             Ok(a) => a,
             Err(e) => return failed(format!("bad amount: {e}")),
+        };
+        let source = match p.from.as_deref() {
+            None => wallet::SendSource::Aggregate,
+            Some(spec) => match wallet::SendSource::parse(spec) {
+                Ok(s) => s,
+                Err(e) => return failed(format!("bad from: {e}")),
+            },
         };
         let dest = p.address.trim().to_string();
 
@@ -925,8 +937,11 @@ impl XmrForAgents {
         // lock (and every other tool) forever. A timeout here cannot
         // have broadcast — publishing is the daemon call that answers
         // last — so the agent can simply retry.
-        let sent =
-            tokio::time::timeout(std::time::Duration::from_secs(120), s.send(&dest, amount)).await;
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            s.send_from(&dest, amount, source),
+        )
+        .await;
         let res = match sent {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => return failed(format!("send failed: {e}")),
@@ -945,6 +960,7 @@ impl XmrForAgents {
             "change_plus_fee_xmr": wallet::format_xmr_short(
                 res.inputs_sum.saturating_sub(amount)
             ),
+            "source": source.label(),
         }))
     }
 }
@@ -1270,6 +1286,7 @@ mod tests {
             .send(Parameters(SendParams {
                 address: "somewhere".to_string(),
                 amount: amount.to_string(),
+                from: None,
             }))
             .await
             .unwrap();
@@ -1280,6 +1297,19 @@ mod tests {
     #[tokio::test]
     async fn spend_caps_refuse_before_any_sync() {
         let (server, dir) = agent().await;
+
+        // A malformed source is caller-controlled and refused before the
+        // state lock or any sync, like a bad amount.
+        let bad = server
+            .send(Parameters(SendParams {
+                address: "somewhere".to_string(),
+                amount: "1".to_string(),
+                from: Some("nope".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert!(bad.is_error.unwrap_or(false), "{bad:?}");
+        assert!(text(&bad).contains("bad from"), "{}", text(&bad));
 
         // The caps are advertised the way an agent reads them.
         let shown = caps_json(&Ok(wallet::SpendCaps {

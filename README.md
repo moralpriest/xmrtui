@@ -283,7 +283,7 @@ Example client entry:
 | `list_transactions` | read-only. Newest first (pending sends first), with notes and fees. `limit` (default 50, cap 500) and `kind` (`in`/`out`) narrow it. Syncs first, bounded. |
 | `quote_swap` | read-only. Best rate plus the provider list with each provider's identity-verification level. |
 | `create_swap` | **creates an order** and returns the deposit address. Nothing moves until funds are sent there. |
-| `send` | **moves real XMR.** Checked against the caps, then syncs so the 10-block lock uses the current tip. Irreversible. |
+| `send` | **moves real XMR.** Optional `from` picks one source address (`all`, `main`, `N`, `account/minor`) and returns change there. Checked against the caps, then syncs so the 10-block lock uses the current tip. Irreversible. |
 
 `create_swap` and `send` have no confirmation step. The owner-set
 spend caps (`XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`) bound what `send`
@@ -328,22 +328,25 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
 
 ## Known gaps
 
-- **Subaddresses are for receiving, not for paying out of.** The receive
-  screen hands out one subaddress per payer (`n`, or `/receive new`) and
-  remembers which ones it gave away, so two payers can be told apart; each
-  payment is tagged with its `0/n` in the activity list and counted on
-  that address in the holdings list. `↑↓` (or the wheel) walks main and
-  every address that exists — including ones a CLI wallet used before
-  this app ever ran — and `c` copies the one on screen, so an address
-  with history can be handed out again instead of a new one minted next
-  to it. Each address can carry a name: `r` on the receive pane opens an
-  inline bar to type it (`/name rent` also works), kept in front of
-  its index so `sub 3 rent` still says which one it is. `a` opens a
-  request card — amount, address, and the QR they produce — so the code
-  carries a `monero:…?tx_amount=` link a payer's wallet fills in rather
-  than a bare address. What is missing
-  is the rest of what a full wallet does with them: change and spends
-  come out of the aggregate balance, not the address chosen.
+- **Subaddresses receive and can pay out, but only account 0 can be
+  created here.** The receive screen hands out one subaddress per payer
+  (`n`, or `/receive new`) and remembers which ones it gave away, so two
+  payers can be told apart; each payment is tagged with its `0/n` in the
+  activity list and counted on that address in the holdings list. `↑↓`
+  (or the wheel) walks main and every address that exists — including
+  ones a CLI wallet used before this app ever ran — and `c` copies the
+  one on screen, so an address with history can be handed out again
+  instead of a new one minted next to it. Each address can carry a name:
+  `r` on the receive pane opens an inline bar to type it (`/name rent`
+  also works), kept in front of its index so `sub 3 rent` still says
+  which one it is. `a` opens a request card — amount, address, and the
+  QR they produce — so the code carries a `monero:…?tx_amount=` link a
+  payer's wallet fills in rather than a bare address. Sends default to the
+  aggregate wallet and change to main; use the send form's `from` field,
+  `/send … from <source>` / `/sweep … from <source>`, or MCP `send`'s
+  optional `from` to spend only from `main`, `N` (account 0 subaddress N)
+  or `account/minor` and return change there. Other accounts a CLI wallet
+  created are scanned and spendable, but creating them is still CLI-only.
 - **A handed-out address past the lookahead costs a rescan.** Issuing
   index 201 on a wallet that has only scanned 200 deep widens the range
   and re-reads the chain from the restore height, because payments to
@@ -422,10 +425,18 @@ shows those keys while the list is open, since the dashboard's are not live
 under it. It quotes USD
 by default; `/fiat off` makes no
 request at all, since a price API learns who is asking. The command
-works on the welcome screen too, before a wallet is open. A quote older
+works on the welcome screen too, before a wallet is open. Quotes are
+cached for a minute in memory and the last successful rate per currency
+in `~/.xmrtui/price-cache`, so a restart or currency switch shows the
+previous quote at once while one shared client refreshes it; failed
+refreshes retry from 15 seconds up to five minutes, and XMR/USD/EUR fall
+back to Kraken if CoinGecko is unavailable. A quote older
 than 15 minutes says how old it is, on both labels, and an unreachable
 API changes nothing — the last quote stays with its age rather than
-turning into an error. Neither number is ever used to size a send. `f`
+turning into an error. Activity rows use the historical rate at block
+time where CoinGecko's public 365-day window reaches (older USD/EUR rows
+fall back to Kraken daily candles); rows neither source covers stay
+blank. Neither number is ever used to size a send. `f`
 turns the quote off and back on with one key, for this session only;
 `/fiat off` is the setting that outlives it.
 
@@ -513,24 +524,30 @@ on the network the child would run on.
 
 `/send +` opens the batch form: one row per recipient, `^A` adds a row,
 `^D` removes the selected one, and ↑↓ walk the rows. `/send amount
-address` stays the one-payee form. A batch is one transaction, so it has
-one fee and one change output; the review lists every recipient, the
-total they get, and the fee, and it says how many there are. Rows are
-refused rather than half-sent: nothing is built until every address parses
-and every amount is above zero, no address may appear twice, and change
-always returns to the wallet's main address.
+address [from <source>]` stays the one-payee form, and the form's `from`
+field picks the source for either form (blank/`all`/`auto` = whole wallet,
+`main`, `N` = account 0 subaddress N, `account/minor`); change returns
+to the main address by default or to the chosen source. A batch is one
+transaction, so it has one fee and one change output; the review lists
+every recipient, the total they get, and the fee, and it says how many
+there are. Rows are refused rather than half-sent: nothing is built until
+every address parses and every amount is above zero, no address may appear
+twice, and change returns to the source.
 
-`/sweep <address>` empties the wallet: every unlocked output goes to one
+`/sweep <address> [from <source>]` empties the wallet or one source
+address: every unlocked output (on that source, if given) goes to one
 address, and the amount is solved by the wallet rather than typed, because
 it is whatever the inputs leave after the fee. The fee and the amount
 depend on each other, so the quote rebuilds until the two add up to the
-inputs to the piconero — there is no change to send back. The review says
-so in its heading, and shows the amount, the inputs and the fee; Enter
-signs the very build that was reviewed. `/sweep <address> below 0.01`
-sweeps only outputs up to that size, which is how dust gets consolidated.
-A sweep is refused while the wallet is still backfilling (an output the
-scan has not reached would be missing from the input set), and to the
-wallet's own address (the change output already does that for free).
+inputs to the piconero — there is no value left as change. The review
+says so in its heading, and shows the amount, the inputs and the fee;
+Enter signs the very build that was reviewed. `/sweep <address> below
+0.01` sweeps only outputs up to that size, which is how dust gets
+consolidated; `/sweep <address> tx <txid>` sweeps only the unspent,
+unlocked, unfrozen outputs created by that transaction. A sweep is
+refused while the wallet is still backfilling (an output the scan has
+not reached would be missing from the input set), and to the wallet's
+own address (the change output already does that for free).
 
 `/outputs` is the coin list: every unspent output with its amount, block,
 name, address and state. `r` names the highlighted coin (kept by key

@@ -836,8 +836,9 @@ fn title_names_the_connection_state() {
     assert!(title.contains("syncing 99%"), "real progress:\n{title}");
 }
 
-/// The fiat rate is public data on the right of the title, and the first
-/// thing a narrow row gives up: the chain's own numbers matter more.
+/// The fiat rate is public data on the right of the title and survives a
+/// narrow row: chain counters can yield, but the rate should not vanish
+/// just because `tip`/`scanned` are long.
 #[test]
 fn the_title_quotes_a_fiat_rate_when_one_is_known() {
     let mut app = unlocked();
@@ -854,12 +855,8 @@ fn the_title_quotes_a_fiat_rate_when_one_is_known() {
 
     let narrow = draw(&app, 80, 24);
     assert!(
-        !narrow.contains("1 XMR ≈"),
-        "the price yields first:\n{narrow}"
-    );
-    assert!(
-        narrow.lines().next().unwrap().contains("tip 2,845,102"),
-        "the tip does not:\n{narrow}"
+        narrow.contains("1 XMR ≈ $123.40"),
+        "the price stays on a narrow title:\n{narrow}"
     );
 }
 
@@ -2623,7 +2620,10 @@ fn send_review_shows_the_quoted_fee_and_the_change_separately() {
         change: 1_499_970_000_000,
         priority: xmrtui_core::wallet::FeeLevel::Elevated,
         sweep: false,
+        sweep_tx: None,
+        sweep_below: None,
         picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Aggregate,
     });
     let out = draw(&app, 100, 24);
     assert!(out.contains("0.00003 XMR · elevated"), "quoted fee:\n{out}");
@@ -2674,7 +2674,10 @@ fn a_batch_review_lists_every_recipient_and_the_total() {
         change: 199_970_000_000,
         priority: xmrtui_core::wallet::FeeLevel::Normal,
         sweep: false,
+        sweep_tx: None,
+        sweep_below: None,
         picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Aggregate,
     });
     let out = draw(&app, 110, 32);
     assert!(out.contains("3 recipients"), "count:\n{out}");
@@ -2732,7 +2735,10 @@ fn a_sweep_review_says_it_empties_the_wallet() {
         change: 0,
         priority: xmrtui_core::wallet::FeeLevel::Normal,
         sweep: true,
+        sweep_tx: None,
+        sweep_below: None,
         picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Aggregate,
     });
     let out = draw(&app, 100, 26);
     assert!(
@@ -2745,6 +2751,114 @@ fn a_sweep_review_says_it_empties_the_wallet() {
     );
     assert!(out.contains("nothing left"), "no change:\n{out}");
     assert!(out.contains("3 · 2 XMR"), "inputs:\n{out}");
+}
+
+/// A single-transaction sweep says which transaction is being spent and
+/// does not claim the whole wallet is emptied.
+#[test]
+fn a_tx_sweep_review_names_the_transaction() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    let dest = "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY".to_string();
+    app.sweeping = true;
+    app.s_addr = dest.clone();
+    app.s_from = "3".to_string();
+    app.sweep_tx = Some([0xab; 32]);
+    let out = draw(&app, 100, 28);
+    assert!(out.contains("outputs from tx"), "tx on form:\n{out}");
+    assert!(out.contains("on sub 3"), "source on form:\n{out}");
+    assert!(
+        out.contains("sweeps one transaction's outputs"),
+        "hint says what it spends:\n{out}"
+    );
+
+    app.send_confirm = Some(crate::tui::SendConfirm {
+        request: app.send_request(),
+        recipients: vec![(dest, 2_000_000_000_000)],
+        total: 2_000_000_000_000,
+        inputs_sum: 2_000_030_000_000,
+        n_inputs: 2,
+        fee: 30_000_000,
+        change: 0,
+        priority: xmrtui_core::wallet::FeeLevel::Normal,
+        sweep: true,
+        sweep_tx: Some(hex::encode([0xab; 32])),
+        sweep_below: None,
+        picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Address(0, 3),
+    });
+    let out = draw(&app, 100, 28);
+    assert!(
+        out.contains("Sweep — this spends one transaction's outputs"),
+        "heading:\n{out}"
+    );
+    assert!(
+        out.contains("from") && out.contains("sub 3"),
+        "source named:\n{out}"
+    );
+    assert!(
+        out.contains("only that transaction's outputs are spent"),
+        "no claim about the whole wallet:\n{out}"
+    );
+    assert!(
+        !out.contains("the wallet is emptied"),
+        "not a wallet-wide sweep:\n{out}"
+    );
+}
+
+/// Sending from a subaddress names the source on the form and review,
+/// validates a bad spec live, and keeps change on that same address.
+#[test]
+fn a_send_from_a_subaddress_shows_the_source_and_returns_change_there() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    let dest = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9xY".to_string();
+    app.s_addr = dest.clone();
+    app.s_amount = "0.5".to_string();
+    app.s_from = "3".to_string();
+    let out = draw(&app, 100, 28);
+    assert!(out.contains("from"), "source field:\n{out}");
+    assert!(out.contains("✓ sub 3"), "parsed source:\n{out}");
+
+    app.s_from = "nope".to_string();
+    let out = draw(&app, 100, 28);
+    assert!(out.contains("bad source"), "bad source marked:\n{out}");
+    assert!(
+        out.contains("expected main, N or account/minor"),
+        "the parse error is explained:\n{out}"
+    );
+
+    app.s_from = "3".to_string();
+    app.send_confirm = Some(crate::tui::SendConfirm {
+        request: app.send_request(),
+        recipients: vec![(dest, 500_000_000_000)],
+        total: 500_000_000_000,
+        inputs_sum: 2_000_000_000_000,
+        n_inputs: 1,
+        fee: 30_000_000,
+        change: 1_499_970_000_000,
+        priority: xmrtui_core::wallet::FeeLevel::Normal,
+        sweep: false,
+        sweep_tx: None,
+        sweep_below: None,
+        picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Address(0, 3),
+    });
+    let out = draw(&app, 100, 28);
+    assert!(
+        out.contains("sub 3") && out.contains("back to sub 3"),
+        "review names source and change destination:\n{out}"
+    );
+
+    // A sweep from one address says which address it empties.
+    app.send_confirm = None;
+    app.sweeping = true;
+    app.s_from = "main".to_string();
+    let out = draw(&app, 100, 26);
+    assert!(out.contains("empties main"), "sweep source:\n{out}");
+    app.s_from = "3".to_string();
+    let out = draw(&app, 100, 26);
+    assert!(out.contains("empties sub 3"), "sweep subaddress:\n{out}");
 }
 
 /// The idle clock fires at the limit and nowhere before it; zero is off
@@ -3594,6 +3708,7 @@ mod keys {
             rt: tokio::runtime::Runtime::new().expect("rt"),
             shared: Arc::new(Mutex::new(Shared::default())),
             stop: crate::Stop::new(),
+            price_wake: Arc::new(tokio::sync::Notify::new()),
             local_on_open: std::sync::atomic::AtomicBool::new(false),
             local_off: false,
         }
@@ -4598,6 +4713,141 @@ mod keys {
             KeyCode::Char('c'),
             KeyModifiers::CONTROL
         ));
+    }
+
+    #[test]
+    fn q_quits_when_idle_and_never_eats_typing() {
+        let ctx = ctx();
+        // Locked welcome screen: idle `q` quits.
+        let mut app = App::new();
+        assert!(press(&ctx, &mut app, KeyCode::Char('q')));
+
+        // Unlocked dashboard and idle panes: `q` quits.
+        let mut app = unlocked();
+        app.unlocked = true;
+        assert!(press(&ctx, &mut app, KeyCode::Char('q')));
+
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Receive);
+        assert!(press(&ctx, &mut app, KeyCode::Char('q')));
+
+        // Focused field: `q` types into the buffer rather than quitting.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SAddr);
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.s_addr, "q");
+
+        // Slash prompt open: `/q` types into the prompt rather than quitting early.
+        let mut app = unlocked();
+        app.unlocked = true;
+        press(&ctx, &mut app, KeyCode::Char('/'));
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.prompt, "/q");
+
+        // Naming a subaddress: `q` types into the name.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.begin_name(1, None);
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.prompt, "q");
+
+        // Modal picker (fiat): `q` filters currencies rather than quitting.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.open_fiat_picker(None);
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert!(app.fiat_picker.is_some());
+
+        // Debug console: plain text input stays on screen.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Debug);
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.prompt, "q");
+    }
+
+    #[test]
+    fn slash_palette_scrolls_through_all_commands() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        press(&ctx, &mut app, KeyCode::Char('/'));
+        assert!(app.menu_open());
+        let total = app.menu_matches().len();
+        assert!(total > 20, "expected full command list, got {total}");
+
+        // On a 24-row terminal, the palette indicates total count and scrolls.
+        let out = super::draw(&app, 100, 24);
+        assert!(
+            out.contains(&format!("1/{total}")),
+            "palette shows position and total count:\n{out}"
+        );
+
+        // Up from 0 wraps straight to the final command (`/exit`).
+        press(&ctx, &mut app, KeyCode::Up);
+        assert_eq!(app.menu_sel, total - 1);
+        let scrolled = super::draw(&app, 100, 24);
+        assert!(
+            scrolled.contains("/exit"),
+            "scrolling reaches the last command:\n{scrolled}"
+        );
+        assert!(
+            scrolled.contains(&format!("{total}/{total}")),
+            "palette header updates to last item:\n{scrolled}"
+        );
+
+        // Clicking a scrolled row targets that command's real index, not row 0.
+        let (x, y) =
+            super::find_hit(&app, 100, 24, |h| h == Hit::Menu(total - 1)).expect("last row hit");
+        assert_eq!(app.click(x, y), Some(crate::tui::Click::Menu));
+        assert_eq!(app.menu_sel, total - 1);
+
+        // Home/End jump cleanly to the ends; wheel scrolls the palette.
+        press(&ctx, &mut app, KeyCode::Home);
+        assert_eq!(app.menu_sel, 0);
+        app.wheel(false);
+        assert_eq!(app.menu_sel, 1);
+        press(&ctx, &mut app, KeyCode::End);
+        assert_eq!(app.menu_sel, total - 1);
+
+        // Tall terminal fits all commands at once without truncation.
+        let tall = super::draw(&app, 100, 60);
+        assert!(tall.contains("/send"), "first command shown:\n{tall}");
+        assert!(tall.contains("/exit"), "last command shown:\n{tall}");
+    }
+
+    #[test]
+    fn slash_opens_palette_from_empty_unlocked_field_and_locked_node_pane() {
+        let ctx = ctx();
+        // Empty field on unlocked Send pane gives up `/` to the palette.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SFrom);
+        press(&ctx, &mut app, KeyCode::Char('/'));
+        assert!(app.menu_open());
+        assert_eq!(app.prompt, "/");
+        assert!(app.s_from.is_empty());
+
+        // Non-empty `from` field keeps `/` for `account/minor` syntax.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SFrom);
+        type_str(&ctx, &mut app, "0/1");
+        assert!(!app.menu_open());
+        assert_eq!(app.s_from, "0/1");
+
+        // Locked node picker still displays the `/` palette when opened.
+        let mut app = App::new();
+        app.lock_pane = Some(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Char('/'));
+        assert!(app.menu_open());
+        let out = super::draw(&app, 100, 30);
+        assert!(out.contains("/exit"), "locked palette renders:\n{out}");
     }
 
     /// The local node starts at unlock when this machine chose it, when

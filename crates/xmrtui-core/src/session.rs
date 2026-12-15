@@ -289,6 +289,18 @@ impl Session {
 
     /// Build, sign, publish and persist. Sends `amount` piconero.
     pub async fn send(&mut self, dest: &str, amount: u64) -> Result<SendResult, String> {
+        self.send_from(dest, amount, wallet::SendSource::Aggregate)
+            .await
+    }
+
+    /// [`Session::send`] from a chosen address (or subaddress), with
+    /// change returning to that address.
+    pub async fn send_from(
+        &mut self,
+        dest: &str,
+        amount: u64,
+        source: wallet::SendSource,
+    ) -> Result<SendResult, String> {
         if amount == 0 {
             return Err("amount is zero".to_string());
         }
@@ -301,15 +313,23 @@ impl Session {
         if addr.to_string() == self.wallet.address() {
             return Err("refusing self-send — change handles that".to_string());
         }
+        if let Some(index) = source.address() {
+            if let Some(own) = self.wallet.address_for(Some(index)) {
+                if addr.to_string() == own {
+                    return Err("refusing self-send — change handles that".to_string());
+                }
+            }
+        }
         if self.tip == 0 {
             self.refresh_tip().await?;
         }
-        let res = wallet::build_and_send(
+        let res = wallet::build_and_send_from(
             &self.daemon,
             &mut self.wallet,
             &[(addr, amount)],
             self.tip,
             wallet::FeeLevel::Normal.priority(),
+            source,
         )
         .await?;
         wallet::save(&self.wallet)?;

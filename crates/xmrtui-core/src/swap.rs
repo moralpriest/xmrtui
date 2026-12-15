@@ -722,7 +722,13 @@ pub fn set_swap_save(on: bool) {
 fn render_orders(orders: &[SavedOrder]) -> String {
     let clean = |s: &str| {
         s.chars()
-            .map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c })
+            .map(|c| {
+                if matches!(c, '\t' | '\n' | '\r') {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect::<String>()
     };
     let mut out = String::new();
@@ -1590,10 +1596,7 @@ mod tests {
         let row = orders.iter().find(|o| o.trade_id == "CG-10").unwrap();
         assert_eq!(row.created_at, created, "update keeps the original time");
         assert_eq!(row.status, TradeStatus::Finished);
-        assert_eq!(
-            orders.iter().filter(|o| o.trade_id == "CG-10").count(),
-            1
-        );
+        assert_eq!(orders.iter().filter(|o| o.trade_id == "CG-10").count(), 1);
     }
 
     #[test]

@@ -765,6 +765,7 @@ pub enum Focus {
     // send pane
     SAddr,
     SAmount,
+    SFrom,
     // swap pane
     SwFrom,
     SwTo,
@@ -1194,9 +1195,19 @@ pub struct SendConfirm {
     /// This is a sweep: the amount was solved from the inputs, there is
     /// no change, and broadcasting it empties the wallet.
     pub sweep: bool,
+    /// Set when the sweep is limited to the outputs of one transaction
+    /// (`/sweep <address> tx <txid>`): the wallet is not emptied then.
+    pub sweep_tx: Option<String>,
+    /// `/sweep … below <xmr>` the quote was priced with, so a quote for a
+    /// different bound is not mistaken for the form on screen.
+    pub sweep_below: Option<u64>,
     /// How many outputs were picked on `/outputs` to fund this quote.
     /// Zero means automatic selection, which is what the review says.
     pub picked_inputs: usize,
+    /// Which address funded the quote. Aggregate keeps the original
+    /// wallet-wide selection; an Address restricts inputs and change to
+    /// that subaddress (or the main address).
+    pub source: wallet::SendSource,
 }
 
 /// One line of the debug console. Notices used to overwrite each
@@ -1344,6 +1355,9 @@ pub struct App {
     // send buffers
     pub s_addr: String,
     pub s_amount: String,
+    /// `/send … from <subaddress>` or the send form's from field: empty
+    /// means the aggregate wallet, otherwise `main`, `N`, or `account/minor`.
+    pub s_from: String,
     /// The batch form: one row per recipient, entered with `/send +`.
     /// The single form above stays the default, so one payee reads the
     /// same as it always has.
@@ -1355,6 +1369,9 @@ pub struct App {
     /// `/sweep … below <xmr>`: only outputs at or below this size. `None`
     /// sweeps everything unlocked.
     pub sweep_below: Option<u64>,
+    /// `/sweep … tx <txid>`: only the outputs created by this transaction.
+    /// `None` sweeps every unlocked output (within `sweep_below`).
+    pub sweep_tx: Option<[u8; 32]>,
     /// Row the cursor is on. Only the selected row takes typing, which
     /// is what makes a batch editable line by line.
     pub s_row: usize,
@@ -1575,10 +1592,12 @@ impl App {
             network_idx: 0,
             s_addr: String::new(),
             s_amount: String::new(),
+            s_from: String::new(),
             s_multi: false,
             s_rows: vec![SendRow::default()],
             sweeping: false,
             sweep_below: None,
+            sweep_tx: None,
             s_row: 0,
             out_sel: 0,
             out_picked: std::collections::HashSet::new(),
@@ -2045,6 +2064,7 @@ impl App {
             // as the one-recipient form unless asked otherwise.
             self.sweeping = false;
             self.sweep_below = None;
+            self.sweep_tx = None;
             self.s_multi = false;
             self.s_rows.clear();
             self.s_rows.push(SendRow::default());
@@ -2078,8 +2098,10 @@ impl App {
         self.send_prebuilt = None;
         self.s_addr.clear();
         self.s_amount.clear();
+        self.s_from.clear();
         self.sweeping = false;
         self.sweep_below = None;
+        self.sweep_tx = None;
         self.s_multi = false;
         self.s_rows = vec![SendRow::default()];
         self.s_row = 0;
@@ -2242,6 +2264,7 @@ impl App {
         // one, so asking for rows leaves sweep mode.
         self.sweeping = false;
         self.sweep_below = None;
+        self.sweep_tx = None;
         if !self.s_multi {
             let first = SendRow {
                 addr: self.s_addr.trim().to_string(),
@@ -2274,6 +2297,28 @@ impl App {
         }
         self.s_rows.remove(self.s_row);
         self.s_row = self.s_row.min(self.s_rows.len() - 1);
+    }
+
+    /// The send source parsed from the form's from field.
+    pub fn send_source(&self) -> Result<wallet::SendSource, String> {
+        wallet::SendSource::parse(&self.s_from)
+    }
+
+    /// Unlocked balance the chosen source can spend. Aggregate uses the
+    /// wallet total; an address sums only that address's unlocked coins.
+    fn source_available(&self, v: &WalletView, source: wallet::SendSource) -> u64 {
+        if source == wallet::SendSource::Aggregate {
+            return v.unlocked;
+        }
+        v.outputs
+            .iter()
+            .filter(|o| {
+                source.matches_tag(o.subaddress)
+                    && !o.frozen
+                    && o.height + wallet::UNLOCK_WINDOW <= v.tip
+            })
+            .map(|o| o.amount)
+            .sum()
     }
 
     /// Rows that carry a payment. A blank row at the end is where the
@@ -2420,7 +2465,7 @@ impl App {
             return fields;
         }
         match self.pane {
-            Pane::Send => vec![Focus::SAddr, Focus::SAmount],
+            Pane::Send => vec![Focus::SAddr, Focus::SAmount, Focus::SFrom],
             // The amount comes last: Enter is how a quote is fetched, so
             // the field Tab lands on at the end has to be the one that
             // submits, not the payout, whose Enter opens a list.
@@ -2468,10 +2513,12 @@ impl App {
         }
     }
 
-    /// Whether the focused field has nothing typed yet. The lock screen
-    /// uses it to tell a `/` that starts a command from one that is a
-    /// character in a password: an empty field has no character to lose.
+    /// Whether the focused field has nothing typed yet. Used to tell a
+    /// `/` that starts a command from one that is a character inside a
+    /// password, subaddress spec (`0/1`), or URL: an empty field has no
+    /// character to lose.
     pub fn field_empty(&self) -> bool {
+        let row = self.s_row.min(self.s_rows.len().saturating_sub(1));
         match self.focus {
             None => true,
             Some(Focus::UName) => self.u_name.is_empty(),
@@ -2480,6 +2527,20 @@ impl App {
             Some(Focus::USeed) => self.u_seed.is_empty(),
             Some(Focus::UHeight) => self.u_height.is_empty(),
             Some(Focus::UDaemon) => self.u_daemon.is_empty(),
+            Some(Focus::SAddr) if self.s_multi => {
+                self.s_rows.get(row).is_some_and(|r| r.addr.is_empty())
+            }
+            Some(Focus::SAmount) if self.s_multi => {
+                self.s_rows.get(row).is_some_and(|r| r.amount.is_empty())
+            }
+            Some(Focus::SAddr) => self.s_addr.is_empty(),
+            Some(Focus::SAmount) => self.s_amount.is_empty(),
+            Some(Focus::SFrom) => self.s_from.is_empty(),
+            Some(Focus::SwFrom) => self.swap.from.is_empty(),
+            Some(Focus::SwTo) => self.swap.to.is_empty(),
+            Some(Focus::SwAmount) => self.swap.amount.is_empty(),
+            Some(Focus::SwPayout) => self.swap.payout_addr.is_empty(),
+            Some(Focus::NodeUrl) => self.node_url.is_empty(),
             Some(_) => false,
         }
     }
@@ -2561,6 +2622,7 @@ impl App {
             Focus::SAmount if self.s_multi => &mut self.s_rows[row].amount,
             Focus::SAddr => &mut self.s_addr,
             Focus::SAmount => &mut self.s_amount,
+            Focus::SFrom => &mut self.s_from,
             Focus::SwFrom => &mut self.swap.from,
             Focus::SwTo => &mut self.swap.to,
             Focus::SwAmount => &mut self.swap.amount,
@@ -3022,10 +3084,14 @@ impl App {
         }
     }
 
-    /// Wheel over the dashboard walks the activity list; over the debug
-    /// console it walks the log. Elsewhere it does nothing rather than
-    /// scrolling something that is not a list.
+    /// Wheel over the open `/` palette scrolls its commands; otherwise
+    /// over the dashboard it walks the activity list, over the debug
+    /// console it walks the log, and over receive it walks subaddresses.
     pub fn wheel(&mut self, up: bool) {
+        if self.menu_open() {
+            self.menu_move(if up { -1 } else { 1 });
+            return;
+        }
         match self.pane {
             Pane::Balance if self.unlocked && !self.show_tx => {
                 let n = self.view.history.len();
@@ -3124,10 +3190,7 @@ impl App {
     // -- palette ---------------------------------------------------------
 
     pub fn menu_open(&self) -> bool {
-        self.lock_pane.is_none()
-            && self.naming.is_none()
-            && self.out_naming.is_none()
-            && self.prompt.starts_with('/')
+        self.naming.is_none() && self.out_naming.is_none() && self.prompt.starts_with('/')
     }
 
     // -- naming ----------------------------------------------------------
@@ -3187,12 +3250,16 @@ impl App {
     }
 
     pub fn menu_move(&mut self, delta: i32) {
-        let n = self.menu_matches().len().min(MENU_MAX);
+        let n = self.menu_matches().len();
         if n == 0 {
             self.menu_sel = 0;
             return;
         }
-        self.menu_sel = (self.menu_sel as i32 + delta).rem_euclid(n as i32) as usize;
+        if delta.abs() == 1 {
+            self.menu_sel = (self.menu_sel as i32 + delta).rem_euclid(n as i32) as usize;
+        } else {
+            self.menu_sel = clamp(self.menu_sel as i32 + delta, n);
+        }
     }
 
     // -- themes ----------------------------------------------------------
@@ -3836,16 +3903,25 @@ impl App {
             area,
         );
 
-        let palette_rows = if self.menu_open() {
-            self.menu_matches().len().min(MENU_MAX) as u16
-        } else {
-            0
-        };
         // The tab row is drawn only when every tab fits whole: a row cut at
         // the last tab hides the newest screen from the one place that names
         // it, and the names change width with the language.
         let show_tabs =
             self.unlocked && area.height >= 26 && area.width >= tabs_width(crate::i18n::current());
+        // Let the `/` palette expand with the terminal height while leaving
+        // room for the header, tabs, hero/body, borders and footer; when more
+        // commands match than fit, `draw_palette` scrolls through all of them.
+        let chrome = 1 + u16::from(show_tabs) + 1 + 2;
+        let max_palette = area
+            .height
+            .saturating_sub(chrome + 8)
+            .max((MENU_MAX as u16).min(area.height.saturating_sub(chrome)))
+            as usize;
+        let palette_rows = if self.menu_open() {
+            self.menu_matches().len().min(max_palette) as u16
+        } else {
+            0
+        };
         let rows = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(if show_tabs { 1 } else { 0 }),
@@ -3864,17 +3940,17 @@ impl App {
             self.draw_tabs(f, rows[1]);
         }
         let body = rows[2];
-        let (pane_body, drawer_area) =
-            if self.unlocked && self.debug_drawer && self.pane != Pane::Debug && body.height >= 12 {
-                let split = Layout::vertical([
-                    Constraint::Percentage(55),
-                    Constraint::Percentage(45),
-                ])
+        let (pane_body, drawer_area) = if self.unlocked
+            && self.debug_drawer
+            && self.pane != Pane::Debug
+            && body.height >= 12
+        {
+            let split = Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)])
                 .split(body);
-                (split[0], Some(split[1]))
-            } else {
-                (body, None)
-            };
+            (split[0], Some(split[1]))
+        } else {
+            (body, None)
+        };
         let body = pane_body;
 
         let mut cursor = None;
@@ -4171,24 +4247,36 @@ impl App {
         } else {
             right.push(crate::i18n::tr("waiting for a daemon").to_string());
         }
-        // Truly last, so a narrow terminal sacrifices the price before the
-        // chain: rows are trimmed from the end of this list.
-        if let Some(fiat) = &v.fiat {
-            right.push(fiat.clone());
-        }
+        // The fiat quote is kept ahead of the chain's counters when the
+        // row is narrow: losing the rate is the user-visible failure, while
+        // tip/scanned can be read in the balance card. Chain segments are
+        // trimmed from the end first; only if the quote alone still does
+        // not fit does it yield.
+        let fiat = v.fiat.as_deref();
         let left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
         let mut right_text = right.join(" · ");
-        // Trim from the end until the two halves leave a space between.
-        while left_w + right_text.chars().count() + 3 > area.width as usize {
-            match right.pop() {
-                Some(_) => right_text = right.join(" · "),
-                None => break,
+        let with_fiat = |chain: &str, fiat: Option<&str>| -> String {
+            match (chain.is_empty(), fiat) {
+                (true, Some(f)) => f.to_string(),
+                (false, Some(f)) => format!("{chain} · {f}"),
+                (_, None) => chain.to_string(),
+            }
+        };
+        while left_w + with_fiat(&right_text, fiat).chars().count() + 3 > area.width as usize {
+            if right.pop().is_some() {
+                right_text = right.join(" · ");
+            } else {
+                break;
             }
         }
+        let mut final_right = with_fiat(&right_text, fiat);
+        if fiat.is_some() && left_w + final_right.chars().count() + 3 > area.width as usize {
+            final_right = right_text.clone();
+        }
         f.render_widget(Paragraph::new(Line::from(left)).style(theme::bar()), area);
-        if !right_text.is_empty() {
+        if !final_right.is_empty() {
             f.render_widget(
-                Paragraph::new(Line::styled(format!(" {right_text} "), theme::muted()))
+                Paragraph::new(Line::styled(format!(" {final_right} "), theme::muted()))
                     .style(theme::bar())
                     .alignment(Alignment::Right),
                 area,
@@ -4197,18 +4285,36 @@ impl App {
     }
 
     fn draw_palette(&self, f: &mut Frame, area: Rect) {
-        let inner = card(f, area, crate::i18n::tr("commands"));
         let matches = self.menu_matches();
         let sel = self.menu_sel.min(matches.len().saturating_sub(1));
-        for (i, m) in matches.iter().take(MENU_MAX).enumerate() {
-            if i as u16 >= inner.height {
-                break;
-            }
+        let visible = area.height.saturating_sub(2) as usize;
+        let scrollable = matches.len() > visible && visible > 0;
+        let title = if scrollable {
+            format!(
+                "{} · {}/{} · ↑↓",
+                crate::i18n::tr("commands"),
+                sel + 1,
+                matches.len()
+            )
+        } else {
+            crate::i18n::tr("commands").to_string()
+        };
+        let inner = card(f, area, &title);
+        let visible = inner.height as usize;
+        if visible == 0 || matches.is_empty() {
+            return;
+        }
+        let top = sel
+            .saturating_sub(visible.saturating_sub(1))
+            .min(matches.len().saturating_sub(visible.min(matches.len())));
+        let scrollable = matches.len() > visible;
+        let row_w = inner.width.saturating_sub(u16::from(scrollable));
+        for (i, m) in matches.iter().enumerate().skip(top).take(visible) {
             let active = i == sel;
             let name = format!("/{}", m.name);
             let desc = theme::clip(
                 crate::i18n::tr(m.desc),
-                (inner.width as usize).saturating_sub(name.chars().count() + 8),
+                (row_w as usize).saturating_sub(name.chars().count().max(11) + 3),
             );
             let (name_st, desc_st) = if active {
                 (theme::chip(), theme::chip())
@@ -4225,13 +4331,16 @@ impl App {
                 // chip reads as a solid bar.
                 let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
                 spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    " ".repeat((row_w as usize).saturating_sub(used)),
                     theme::chip(),
                 ));
             }
-            let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+            let row = Rect::new(inner.x, inner.y + (i - top) as u16, row_w, 1);
             self.hit(row, Hit::Menu(i));
             f.render_widget(Paragraph::new(Line::from(spans)), row);
+        }
+        if scrollable {
+            render_scrollbar(f, inner, matches.len(), sel);
         }
     }
 
@@ -4383,10 +4492,10 @@ impl App {
         // The shelf is the whole screen here, so its one-key actions are
         // named where they are used rather than only in the help card.
         if !self.unlocked && !self.wallet_files.is_empty() {
-            return "↑↓ pick  enter unlock  ·  c create  r rename  d delete";
+            return "↑↓ pick  enter unlock  ·  c create  r rename  d delete  ·  q quit";
         }
         if !self.unlocked {
-            return "c create  ·  / commands";
+            return "c create  ·  / commands  ·  q quit";
         }
         if self.focus.is_some() {
             // The swap's three address actions are chords, so they work
@@ -4412,12 +4521,12 @@ impl App {
             // The detail is its own screen: the dashboard toggles would
             // read as if they acted on it, and the way out is the one
             // key the card already names.
-            Pane::Balance if self.show_tx => {
-                "c copy  ·  o explorer  ·  enter / esc back"
+            Pane::Balance if self.show_tx => "c copy  ·  o explorer  ·  enter / esc back",
+            Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  q quit",
+            Pane::Balance if self.view.fiat.is_none() => {
+                "type /  ·  f fiat on  ·  s stealth  ·  q quit"
             }
-            Pane::Balance if self.stealth => "type /  ·  s stealth off",
-            Pane::Balance if self.view.fiat.is_none() => "type /  ·  f fiat on  ·  s stealth",
-            Pane::Balance => "type /  ·  f fiat off  ·  s stealth",
+            Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  q quit",
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap if self.swap.trade.as_ref().is_some_and(|t| t.status.done()) => {
@@ -4712,7 +4821,11 @@ impl App {
         };
         let card_title = if v.active_account > 0 {
             match v.account_label.as_deref() {
-                Some(l) => format!("{} · #{} {l}", crate::i18n::t("card.wallet"), v.active_account),
+                Some(l) => format!(
+                    "{} · #{} {l}",
+                    crate::i18n::t("card.wallet"),
+                    v.active_account
+                ),
                 None => format!("{} · #{}", crate::i18n::t("card.wallet"), v.active_account),
             }
         } else {
@@ -5085,9 +5198,7 @@ impl App {
                 if !compact {
                     if fiat {
                         match &h.fiat {
-                            Some(v) => {
-                                cells.push(Cell::from(Span::styled(v.as_str(), mark_style)))
-                            }
+                            Some(v) => cells.push(Cell::from(Span::styled(v.as_str(), mark_style))),
                             // No price for that block: blank, never zero.
                             None => cells.push(Cell::from("")),
                         }
@@ -6244,6 +6355,11 @@ impl App {
         let inner = card(f, area, crate::i18n::t("card.send"));
         let mut form = Form::new(inner);
         form.set_focus(self.focus);
+        let source = self.send_source();
+        let available = match &source {
+            Ok(s) => self.source_available(v, *s),
+            Err(_) => v.unlocked,
+        };
 
         // Live checks reuse the broadcast path's parsers, so the pane
         // can never disagree with what actually gets signed.
@@ -6313,11 +6429,11 @@ impl App {
                 }
                 let amt_end = match (amt.is_empty(), paid) {
                     (true, _) => None,
-                    (_, Some(p)) if p > v.unlocked => Some((
+                    (_, Some(p)) if p > available => Some((
                         format!(
                             "{} {}",
                             theme::CROSS,
-                            crate::trf!("exceeds unlocked {}", format_xmr_short(v.unlocked))
+                            crate::trf!("exceeds unlocked {}", format_xmr_short(available))
                         ),
                         theme::err(),
                     )),
@@ -6347,7 +6463,7 @@ impl App {
                 &format!(
                     "{} XMR{}{}",
                     format_xmr_short(total),
-                    if total > v.unlocked {
+                    if total > available {
                         crate::i18n::tr(" — exceeds unlocked")
                     } else {
                         ""
@@ -6358,7 +6474,7 @@ impl App {
                         String::new()
                     }
                 ),
-                if total > v.unlocked {
+                if total > available {
                     theme::err()
                 } else {
                     theme::text()
@@ -6388,19 +6504,15 @@ impl App {
         } else {
             let quote = self.send_quote_for(amt);
             let typed_ccy = price::detect_currency(amt);
-            let quote_matches = quote.is_some_and(|q| {
-                typed_ccy.map_or(true, |c| q.currency.eq_ignore_ascii_case(c))
-            });
+            let quote_matches = quote
+                .is_some_and(|q| typed_ccy.map_or(true, |c| q.currency.eq_ignore_ascii_case(c)));
             if v.xmr_price.is_some()
                 && price::Price::looks_fiat(amt)
                 && typed_ccy.is_some()
                 && !quote_matches
             {
                 Some((
-                    format!(
-                        "fetching XMR/{} price…",
-                        typed_ccy.unwrap().to_uppercase()
-                    ),
+                    format!("fetching XMR/{} price…", typed_ccy.unwrap().to_uppercase()),
                     theme::accent_soft(),
                 ))
             } else {
@@ -6409,12 +6521,12 @@ impl App {
                         format!("{} {}", theme::CROSS, crate::i18n::tr("zero")),
                         theme::err(),
                     )),
-                    Ok(p) if p > v.unlocked => Some((
+                    Ok(p) if p > available => Some((
                         format!(
                             "{} {} {} XMR",
                             theme::CROSS,
                             crate::i18n::tr("exceeds unlocked"),
-                            format_xmr_short(v.unlocked)
+                            format_xmr_short(available)
                         ),
                         theme::err(),
                     )),
@@ -6439,22 +6551,42 @@ impl App {
                 }
             }
         };
+        let sweep_target = match &source {
+            Ok(s) if s.address().is_some() => s.label(),
+            _ => "the wallet".to_string(),
+        };
         if self.sweeping {
             // No amount field: a sweep pays whatever the inputs leave
             // after the fee, and a number typed here would be a lie.
-            form.kv(
-                crate::i18n::tr("sweep"),
-                &match self.sweep_below {
-                    Some(b) => crate::trf!(
-                        "outputs up to {} XMR — this empties the wallet",
-                        format_xmr_short(b)
+            let sweep_msg = match (self.sweep_tx, self.sweep_below) {
+                (Some(tx), _) => match &source {
+                    Ok(wallet::SendSource::Address(..)) => crate::trf!(
+                        "outputs from tx {} on {}",
+                        theme::clip(&hex::encode(tx), 16),
+                        sweep_target
                     ),
-                    None => {
-                        crate::i18n::tr("everything unlocked — this empties the wallet").to_string()
-                    }
+                    _ => crate::trf!("outputs from tx {}", theme::clip(&hex::encode(tx), 16)),
                 },
-                theme::err(),
-            );
+                (None, Some(b)) if sweep_target == "the wallet" => crate::trf!(
+                    "outputs up to {} XMR — this empties the wallet",
+                    format_xmr_short(b)
+                ),
+                (None, Some(b)) => crate::trf!(
+                    "outputs up to {} XMR on {} — this empties {}",
+                    format_xmr_short(b),
+                    sweep_target,
+                    sweep_target
+                ),
+                (None, None) if sweep_target == "the wallet" => {
+                    crate::i18n::tr("everything unlocked — this empties the wallet").to_string()
+                }
+                (None, None) => crate::trf!(
+                    "everything unlocked on {} — this empties {}",
+                    sweep_target,
+                    sweep_target
+                ),
+            };
+            form.kv(crate::i18n::tr("sweep"), &sweep_msg, theme::err());
         } else if !self.s_multi {
             form.field_end(
                 crate::i18n::tr("amount"),
@@ -6464,6 +6596,25 @@ impl App {
                 amt_end,
             );
         }
+        let from_end = match &source {
+            Ok(wallet::SendSource::Aggregate) => {
+                Some((crate::i18n::tr("all addresses").to_string(), theme::muted()))
+            }
+            Ok(s) => Some((format!("{} {}", theme::TICK, s.label()), theme::ok())),
+            Err(_) => Some((format!("{} {}", theme::CROSS, "bad source"), theme::err())),
+        };
+        form.field_end(
+            crate::i18n::tr("from"),
+            Focus::SFrom,
+            &self.s_from,
+            false,
+            from_end,
+        );
+        if self.focus == Some(Focus::SFrom) {
+            form.dim(crate::i18n::tr(
+                "main, N or account/minor — empty spends every address",
+            ));
+        }
         form.hairline();
 
         if let Some(c) = &self.send_confirm {
@@ -6472,6 +6623,9 @@ impl App {
                     "Review — {} recipients · [enter] broadcasts",
                     c.recipients.len()
                 ));
+                if c.source.address().is_some() {
+                    form.kv(crate::i18n::tr("from"), &c.source.label(), theme::text());
+                }
                 for (i, (addr, amount)) in c.recipients.iter().enumerate() {
                     form.kv_end(
                         &format!("{}. {}", i + 1, crate::i18n::tr("to")),
@@ -6498,11 +6652,28 @@ impl App {
                     }
                 }
             } else {
-                form.heading(if c.sweep {
-                    crate::i18n::tr("Sweep — this empties the wallet · [enter] broadcasts")
+                let heading: String = if c.sweep {
+                    if c.sweep_tx.is_some() {
+                        crate::i18n::tr(
+                            "Sweep — this spends one transaction's outputs · [enter] broadcasts",
+                        )
+                        .to_string()
+                    } else if c.source.address().is_some() {
+                        crate::trf!(
+                            "Sweep — this empties {} · [enter] broadcasts",
+                            c.source.label()
+                        )
+                    } else {
+                        crate::i18n::tr("Sweep — this empties the wallet · [enter] broadcasts")
+                            .to_string()
+                    }
                 } else {
-                    crate::i18n::tr("Review — [enter] broadcasts")
-                });
+                    crate::i18n::tr("Review — [enter] broadcasts").to_string()
+                };
+                form.heading(&heading);
+                if c.source.address().is_some() {
+                    form.kv(crate::i18n::tr("from"), &c.source.label(), theme::text());
+                }
                 let dest = c.recipients.first().map(|r| r.0.as_str()).unwrap_or("");
                 form.kv(crate::i18n::tr("to"), &theme::clip(dest, 62), theme::text());
                 if let Some(fp) = address_fingerprint(dest) {
@@ -6534,22 +6705,34 @@ impl App {
                 theme::text(),
             );
             if c.sweep {
-                form.kv(
-                    crate::i18n::tr("change"),
-                    crate::i18n::tr("nothing left — the wallet is emptied"),
-                    theme::muted(),
-                );
+                let change_msg: String = if c.sweep_tx.is_some() {
+                    crate::i18n::tr("nothing left — only that transaction's outputs are spent")
+                        .to_string()
+                } else if c.source.address().is_some() {
+                    crate::trf!("nothing left — {} is emptied", c.source.label())
+                } else {
+                    crate::i18n::tr("nothing left — the wallet is emptied").to_string()
+                };
+                form.kv(crate::i18n::tr("change"), &change_msg, theme::muted());
             } else {
+                let back = match c.source {
+                    wallet::SendSource::Aggregate => "main".to_string(),
+                    s => s.label(),
+                };
                 form.kv(
                     crate::i18n::tr("change"),
-                    &crate::trf!("{} XMR back to main", format_xmr_short(c.change)),
+                    &crate::trf!("{} XMR back to {}", format_xmr_short(c.change), back),
                     theme::muted(),
                 );
             }
         } else {
+            let available_on = match &source {
+                Ok(s) if s.address().is_some() => format!(" on {}", s.label()),
+                _ => String::new(),
+            };
             form.kv(
                 crate::i18n::tr("unlocked"),
-                &format!("{} XMR", format_xmr_short(v.unlocked)),
+                &format!("{} XMR{}", format_xmr_short(available), available_on),
                 theme::muted(),
             );
             if !self.out_picked.is_empty() {
@@ -6589,7 +6772,7 @@ impl App {
                     ok &= wallet::addr_valid(net, row.addr.trim()) && paid > 0;
                     total = total.saturating_add(paid);
                 }
-                ok && total <= v.unlocked
+                ok && total <= available
             } else {
                 if self.sweeping {
                     !addr.is_empty() && wallet::addr_valid(net, addr)
@@ -6597,15 +6780,19 @@ impl App {
                     !addr.is_empty()
                         && wallet::addr_valid(net, addr)
                         && Self::parse_send_amount(amt, v.xmr_price.as_ref())
-                            .is_ok_and(|p| p > 0 && p <= v.unlocked)
+                            .is_ok_and(|p| p > 0 && p <= available)
                 }
-            } && !v.partial;
+            } && source.is_ok()
+                && !v.partial;
+            let source_err = source.as_ref().err().cloned();
             if v.partial {
                 // The inputs this would pick are chosen from a balance
                 // that may be missing an old output.
                 form.hint(crate::i18n::tr(
                     "still backfilling — sends unlock when history is complete",
                 ));
+            } else if let Some(e) = source_err {
+                form.hint(&e);
             } else if !ready {
                 form.hint(if self.s_multi {
                     crate::i18n::tr("fill every row, then [enter] to review")
@@ -6615,9 +6802,11 @@ impl App {
                     crate::i18n::tr("fill both fields, then [enter] to review")
                 });
             } else if self.sweeping {
-                form.hint(crate::i18n::tr(
-                    "sweeps every unlocked output · enter review",
-                ));
+                form.hint(if self.sweep_tx.is_some() {
+                    crate::i18n::tr("sweeps one transaction's outputs · enter review")
+                } else {
+                    crate::i18n::tr("sweeps every unlocked output · enter review")
+                });
             } else if self.s_multi {
                 form.hint(crate::i18n::tr(
                     "^A add row · ^D remove row · ↑↓ select · enter review",
@@ -8523,7 +8712,7 @@ const HELP: &[(&str, &str, &str, &str)] = &[
     ("tab", "next field", "shift-tab", "previous field"),
     ("↑↓", "move selection", "pgup/pgdn", "page"),
     ("enter", "act on selection", "c", "copy address / hash"),
-    ("esc", "back to balance", "⌃c", "quit"),
+    ("esc", "back to balance", "q / ⌃c", "quit"),
     ("click", "select · again opens", "wheel", "scroll the list"),
     (
         "header",
@@ -8556,6 +8745,7 @@ const HELP_LOCK: &[(&str, &str, &str, &str)] = &[
     ("/restore", "recover from seed", "/node", "pick a daemon"),
     ("↑↓", "pick a wallet", "enter", "unlock it"),
     ("tab", "next field", "esc", "back"),
+    ("q / ⌃c", "quit", "/", "commands and panes"),
 ];
 
 fn clock() -> String {

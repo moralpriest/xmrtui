@@ -38,12 +38,12 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "send",
-        desc: "pay someone — /send [amount] [address], /send + for several",
+        desc: "pay someone — /send [amount] [address] [from <subaddress>], /send + for several",
         locked_ok: false,
     },
     MenuItem {
         name: "sweep",
-        desc: "empty the wallet to one address — /sweep <address> [below <xmr>]",
+        desc: "empty an address to one address — /sweep <address> [below <xmr>] [tx <txid>] [from <subaddress>]",
         locked_ok: false,
     },
     MenuItem {
@@ -218,7 +218,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "exit",
-        desc: "save + leave",
+        desc: "save + leave — q",
         locked_ok: true,
     },
 ];
@@ -227,15 +227,22 @@ pub enum Parsed {
     Send {
         amount: Option<String>,
         dest: Option<String>,
+        /// `/send … from <subaddress>`: spend only from that address and
+        /// return change there. Absent means the aggregate wallet.
+        from: Option<String>,
         /// `/send +` opens the multi-recipient form instead of taking
         /// arguments: a batch is not a command line.
         multi: bool,
     },
-    /// `/sweep <address>` or `/sweep <address> below <xmr>`. The amount
-    /// is the wallet's, not the typist's: a sweep has none to give.
+    /// `/sweep <address> [below <xmr>] [tx <txid>] [from <subaddress>]`.
+    /// The amount is the wallet's, not the typist's: a sweep has none to
+    /// give. `tx` narrows the sweep to the outputs one transaction
+    /// created; `from` narrows it to one address.
     Sweep {
         dest: String,
         below: Option<String>,
+        tx: Option<String>,
+        from: Option<String>,
     },
     /// A `/sweep` line of the wrong shape. Named rather than `None` so
     /// the handler can show the usage instead of "unknown command".
@@ -422,27 +429,75 @@ pub fn parse(input: &str) -> Option<Parsed> {
     // only command whose argument is prose.
     let rest = body.get(cmd.len()..).unwrap_or("").trim_start().to_string();
     match cmd {
-        "send" if args.len() == 1 && args[0] == "+" => Some(Parsed::Send {
-            amount: None,
-            dest: None,
-            multi: true,
-        }),
-        "send" => Some(Parsed::Send {
-            amount: arg(0),
-            dest: arg(1),
-            multi: false,
-        }),
-        "sweep" => match args.as_slice() {
-            [dest] => Some(Parsed::Sweep {
+        "send" => {
+            // `from <spec>` may lead or trail (`/send 1 <addr> from 3` or
+            // `/send from 3 1 <addr>`), so a copy-pasted line works either
+            // way. A dangling keyword is not a source.
+            let mut from = None;
+            let mut rest = args.clone();
+            if let Some(pos) = rest.iter().position(|a| *a == "from") {
+                if pos + 1 >= rest.len() {
+                    return Some(Parsed::Send {
+                        amount: None,
+                        dest: None,
+                        from: None,
+                        multi: false,
+                    });
+                }
+                from = Some(rest[pos + 1].to_string());
+                rest.drain(pos..=pos + 1);
+            }
+            if rest.len() == 1 && rest[0] == "+" {
+                Some(Parsed::Send {
+                    amount: None,
+                    dest: None,
+                    from,
+                    multi: true,
+                })
+            } else {
+                Some(Parsed::Send {
+                    amount: rest.first().map(|s| s.to_string()),
+                    dest: rest.get(1).map(|s| s.to_string()),
+                    from,
+                    multi: false,
+                })
+            }
+        }
+        "sweep" => {
+            let Some(dest) = args.first() else {
+                return Some(Parsed::SweepUsage);
+            };
+            let mut below = None;
+            let mut tx = None;
+            let mut from = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i] {
+                    "below" if below.is_none() && i + 1 < args.len() => {
+                        below = Some(args[i + 1].to_string());
+                        i += 2;
+                    }
+                    "tx" if tx.is_none() && i + 1 < args.len() => {
+                        tx = Some(args[i + 1].to_string());
+                        i += 2;
+                    }
+                    "from" if from.is_none() && i + 1 < args.len() => {
+                        from = Some(args[i + 1].to_string());
+                        i += 2;
+                    }
+                    _ => return Some(Parsed::SweepUsage),
+                }
+            }
+            if below.is_some() && tx.is_some() {
+                return Some(Parsed::SweepUsage);
+            }
+            Some(Parsed::Sweep {
                 dest: dest.to_string(),
-                below: None,
-            }),
-            [dest, "below", xmr] => Some(Parsed::Sweep {
-                dest: dest.to_string(),
-                below: Some(xmr.to_string()),
-            }),
-            _ => Some(Parsed::SweepUsage),
-        },
+                below,
+                tx,
+                from,
+            })
+        }
         "outputs" | "coins" => Some(Parsed::Outputs),
         "account" | "acct" | "accounts" => {
             let action = arg(0);
@@ -666,19 +721,84 @@ mod tests {
     #[test]
     fn a_sweep_is_an_address_and_an_optional_bound() {
         match parse("/sweep 4AdUnd").unwrap() {
-            Parsed::Sweep { dest, below } => {
+            Parsed::Sweep {
+                dest,
+                below,
+                tx,
+                from,
+            } => {
                 assert_eq!(dest, "4AdUnd");
                 assert_eq!(below, None);
+                assert_eq!(tx, None);
+                assert_eq!(from, None);
             }
             _ => panic!("/sweep"),
         }
         match parse("/sweep 4AdUnd below 0.01").unwrap() {
-            Parsed::Sweep { dest, below } => {
+            Parsed::Sweep {
+                dest,
+                below,
+                tx,
+                from,
+            } => {
                 assert_eq!(dest, "4AdUnd");
                 assert_eq!(below.as_deref(), Some("0.01"));
+                assert_eq!(tx, None);
+                assert_eq!(from, None);
             }
             _ => panic!("/sweep below"),
         }
+        match parse("/sweep 4AdUnd tx abcd").unwrap() {
+            Parsed::Sweep {
+                dest,
+                below,
+                tx,
+                from,
+            } => {
+                assert_eq!(dest, "4AdUnd");
+                assert_eq!(below, None);
+                assert_eq!(tx.as_deref(), Some("abcd"));
+                assert_eq!(from, None);
+            }
+            _ => panic!("/sweep tx"),
+        }
+        match parse("/sweep 4AdUnd from 3").unwrap() {
+            Parsed::Sweep { dest, from, .. } => {
+                assert_eq!(dest, "4AdUnd");
+                assert_eq!(from.as_deref(), Some("3"));
+            }
+            _ => panic!("/sweep from"),
+        }
+        match parse("/sweep 4AdUnd tx abcd from 1/2").unwrap() {
+            Parsed::Sweep { tx, from, .. } => {
+                assert_eq!(tx.as_deref(), Some("abcd"));
+                assert_eq!(from.as_deref(), Some("1/2"));
+            }
+            _ => panic!("/sweep tx from"),
+        }
+        // A txid already picks the outputs; a dust bound on top of it
+        // would silently be ignored.
+        assert!(matches!(
+            parse("/sweep 4AdUnd tx abcd below 0.01"),
+            Some(Parsed::SweepUsage)
+        ));
+        // A repeated or dangling keyword is a usage error, not a guess.
+        assert!(matches!(
+            parse("/sweep 4AdUnd tx"),
+            Some(Parsed::SweepUsage)
+        ));
+        assert!(matches!(
+            parse("/sweep 4AdUnd from"),
+            Some(Parsed::SweepUsage)
+        ));
+        assert!(matches!(
+            parse("/sweep 4AdUnd tx a tx b"),
+            Some(Parsed::SweepUsage)
+        ));
+        assert!(matches!(
+            parse("/sweep 4AdUnd from 1 from 2"),
+            Some(Parsed::SweepUsage)
+        ));
         // Anything else is the usage line, not a sweep with a word
         // silently dropped.
         assert!(matches!(parse("/sweep"), Some(Parsed::SweepUsage)));
@@ -840,13 +960,35 @@ mod tests {
             Parsed::Send {
                 amount,
                 dest,
+                from,
                 multi,
             } => {
                 assert_eq!(amount.as_deref(), Some("0.5"));
                 assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from, None);
                 assert!(!multi, "one recipient is the plain form");
             }
             _ => panic!(),
+        }
+        match parse("/send 0.5 4AGJ from 3").unwrap() {
+            Parsed::Send {
+                amount, dest, from, ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("0.5"));
+                assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from.as_deref(), Some("3"));
+            }
+            _ => panic!("trailing from"),
+        }
+        match parse("/send from 1/2 0.5 4AGJ").unwrap() {
+            Parsed::Send {
+                amount, dest, from, ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("0.5"));
+                assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from.as_deref(), Some("1/2"));
+            }
+            _ => panic!("leading from"),
         }
         // `/send +` is the only way into the batch form: a `+` cannot be
         // an amount or an address, so it is unambiguous.
@@ -854,10 +996,12 @@ mod tests {
             Parsed::Send {
                 amount,
                 dest,
+                from,
                 multi,
             } => {
                 assert!(multi);
                 assert!(amount.is_none() && dest.is_none());
+                assert_eq!(from, None);
             }
             _ => panic!("bare +"),
         }

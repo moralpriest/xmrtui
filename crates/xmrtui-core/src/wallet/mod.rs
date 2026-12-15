@@ -3,11 +3,12 @@
 //! Keys, encrypted store, background scanning, sends. CLSAG only, so
 //! pre-RingCT outputs can't be spent. Payments to the wallet's
 //! subaddresses — account 0's and those of the other accounts a CLI
-//! wallet may have created — are scanned and count toward the balance;
-//! the address handed out for receiving and the change address are still
-//! the main one. The scanned range grows past the highest subaddress the
-//! chain has used, and [`OpenWallet::rescan_from`] re-reads from a height
-//! on demand.
+//! wallet may have created — are scanned and count toward the balance.
+//! Sends pick inputs from the whole wallet and return change to the main
+//! address by default; a [`SendSource::Address`] restricts both the
+//! spend and its change to that one address. The scanned range grows past
+//! the highest subaddress the chain has used, and
+//! [`OpenWallet::rescan_from`] re-reads from a height on demand.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -106,8 +107,8 @@ pub const FETCH_CHUNK: u64 = 250;
 const MAGIC: &[u8; 8] = b"XMRWAL01";
 
 mod keys;
-use keys::{fold_balances, register_subaddresses, widened_range};
 pub use keys::seed_language_from_code;
+use keys::{fold_balances, register_subaddresses, widened_range};
 pub use keys::{key_image, Keys};
 
 // --- restore height -----------------------------------------------------
@@ -573,6 +574,90 @@ pub fn sub_label_named(subaddress: Option<(u32, u32)>, name: Option<&str>) -> St
     }
 }
 
+/// Which address a send spends from.
+///
+/// `Aggregate` is the original wallet-wide behaviour: every unlocked
+/// output is eligible and change comes back to the main address. An
+/// `Address` restricts automatic selection (and explicit picks) to that
+/// one address and returns change there, so a spend out of a subaddress
+/// does not leak its remainder into the main address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SendSource {
+    #[default]
+    Aggregate,
+    /// `(account, minor)`; `(0, 0)` is the main address.
+    Address(u32, u32),
+}
+
+impl SendSource {
+    /// Parse a source written on the command line or in the send form:
+    /// empty/`auto`/`all` is the aggregate wallet, `main`/`0`/`0/0` is
+    /// the main address, `3` is account 0 subaddress 3, and `1/12` is
+    /// account 1 subaddress 12. `sub 3` is accepted too.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        let s = trimmed
+            .strip_prefix("sub ")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if s.is_empty() || s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("all") {
+            return Ok(Self::Aggregate);
+        }
+        if s.eq_ignore_ascii_case("main") {
+            return Ok(Self::Address(0, 0));
+        }
+        if let Some((account, minor)) = s.split_once('/') {
+            let account = account
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("bad send source {spec:?}: expected account/minor"))?;
+            let minor = minor
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("bad send source {spec:?}: expected account/minor"))?;
+            return Ok(Self::Address(account, minor));
+        }
+        let minor = s
+            .parse::<u32>()
+            .map_err(|_| format!("bad send source {spec:?}: expected main, N or account/minor"))?;
+        Ok(Self::Address(0, minor))
+    }
+
+    /// The address as every screen names it: `all`, `main`, `sub 3`, or
+    /// `1/12`.
+    pub fn label(self) -> String {
+        match self {
+            Self::Aggregate => "all".to_string(),
+            Self::Address(account, minor) => sub_label(Some((account, minor))),
+        }
+    }
+
+    /// The chosen `(account, minor)`, or `None` for the aggregate wallet.
+    pub fn address(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Aggregate => None,
+            Self::Address(account, minor) => Some((account, minor)),
+        }
+    }
+
+    /// Whether an output on `tag` belongs to this source.
+    pub fn matches_tag(self, tag: Option<(u32, u32)>) -> bool {
+        match self {
+            Self::Aggregate => true,
+            Self::Address(0, 0) => tag.is_none() || tag == Some((0, 0)),
+            Self::Address(account, minor) => tag == Some((account, minor)),
+        }
+    }
+
+    /// The change output's subaddress index; `None` is the main address.
+    fn change_index(self) -> Option<SubaddressIndex> {
+        match self {
+            Self::Aggregate | Self::Address(0, 0) => None,
+            Self::Address(account, minor) => SubaddressIndex::new(account, minor),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct StoredOutput {
     pub output: WalletOutput,
@@ -831,12 +916,7 @@ impl OpenWallet {
         self.outputs
             .iter()
             .filter(|o| {
-                !o.spent
-                    && o.output
-                        .subaddress()
-                        .map(|s| s.account())
-                        .unwrap_or(0)
-                        == account
+                !o.spent && o.output.subaddress().map(|s| s.account()).unwrap_or(0) == account
             })
             .map(|o| o.amount)
             .sum()
@@ -848,11 +928,7 @@ impl OpenWallet {
             .iter()
             .filter(|o| {
                 !o.spent
-                    && o.output
-                        .subaddress()
-                        .map(|s| s.account())
-                        .unwrap_or(0)
-                        == account
+                    && o.output.subaddress().map(|s| s.account()).unwrap_or(0) == account
                     && tip.saturating_sub(o.seen_height) >= 10
             })
             .map(|o| o.amount)
@@ -908,6 +984,29 @@ impl OpenWallet {
     pub fn known_subaddresses(&self) -> u32 {
         self.issued_subaddresses()
             .max(self.highest_used_subaddress())
+    }
+
+    /// Refuse a send source the scan does not cover: spending from an
+    /// unscanned subaddress would silently ignore its outputs.
+    pub fn validate_send_source(&self, source: SendSource) -> Result<(), String> {
+        let SendSource::Address(account, minor) = source else {
+            return Ok(());
+        };
+        if (account, minor) == (0, 0) {
+            return Ok(());
+        }
+        if SubaddressIndex::new(account, minor).is_none() {
+            return Err(format!("{} is not a spendable address", source.label()));
+        }
+        if account >= self.subaddress_accounts || minor > self.subaddress_lookahead {
+            return Err(format!(
+                "{} is outside the scanned range (accounts 0..{}, subaddresses up to {})",
+                source.label(),
+                self.subaddress_accounts,
+                self.subaddress_lookahead
+            ));
+        }
+        Ok(())
     }
 
     /// The name this wallet has for an address, if any.
@@ -3014,19 +3113,66 @@ pub fn sweep_takes(
 /// to spend. Frozen outputs stay behind: freezing is how a person keeps
 /// a coin out of every automatic spend, a sweep included.
 pub fn sweep_candidates(wallet: &OpenWallet, tip: u64, below: Option<u64>) -> Vec<usize> {
+    sweep_candidates_from(wallet, tip, below, SendSource::Aggregate)
+}
+
+/// The same candidate list narrowed to outputs on `source`.
+pub fn sweep_candidates_from(
+    wallet: &OpenWallet,
+    tip: u64,
+    below: Option<u64>,
+    source: SendSource,
+) -> Vec<usize> {
     let mut idxs: Vec<usize> = wallet
         .outputs
         .iter()
         .enumerate()
         .filter(|(_, o)| {
-            sweep_takes(
-                o.amount,
-                o.seen_height,
-                o.spent,
-                wallet.is_frozen(&o.key_image),
-                tip,
-                below,
-            )
+            source.matches_tag(o.subaddress_tag())
+                && sweep_takes(
+                    o.amount,
+                    o.seen_height,
+                    o.spent,
+                    wallet.is_frozen(&o.key_image),
+                    tip,
+                    below,
+                )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    idxs.sort_by_key(|&i| wallet.outputs[i].seen_height);
+    idxs
+}
+
+/// The outputs a one-transaction sweep may draw on: unspent, unlocked,
+/// not frozen, and created by `tx_hash`. All outputs of that transaction
+/// go together — a payment split across outputs is still one payment.
+pub fn sweep_tx_candidates(wallet: &OpenWallet, tx_hash: &[u8; 32], tip: u64) -> Vec<usize> {
+    sweep_tx_candidates_from(wallet, tx_hash, tip, SendSource::Aggregate)
+}
+
+/// The one-transaction sweep narrowed to outputs on `source`.
+pub fn sweep_tx_candidates_from(
+    wallet: &OpenWallet,
+    tx_hash: &[u8; 32],
+    tip: u64,
+    source: SendSource,
+) -> Vec<usize> {
+    let mut idxs: Vec<usize> = wallet
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            source.matches_tag(o.subaddress_tag())
+                && o.output.transaction() == *tx_hash
+                && sweep_takes(
+                    o.amount,
+                    o.seen_height,
+                    o.spent,
+                    wallet.is_frozen(&o.key_image),
+                    tip,
+                    None,
+                )
         })
         .map(|(i, _)| i)
         .collect();
@@ -3122,6 +3268,10 @@ async fn build_with(
 /// one [`build_and_send`] would pick under the same tip, so the fee this
 /// reports is the fee that will be paid — the size of a transaction does
 /// not depend on which decoys were drawn.
+fn source_change(wallet: &OpenWallet, source: SendSource) -> Change {
+    Change::new(wallet.keys.view_pair(), source.change_index())
+}
+
 async fn signable_for(
     daemon: &Daemon,
     wallet: &OpenWallet,
@@ -3129,17 +3279,31 @@ async fn signable_for(
     tip: u64,
     priority: FeePriority,
     picked: Option<&[[u8; 32]]>,
+    source: SendSource,
 ) -> Result<(SignableTransaction, Vec<usize>), String> {
     let unlocked = wallet
         .outputs
         .iter()
-        .filter(|o| !o.spent && o.seen_height + UNLOCK_WINDOW <= tip)
+        .filter(|o| {
+            !o.spent
+                && source.matches_tag(o.subaddress_tag())
+                && o.seen_height + UNLOCK_WINDOW <= tip
+        })
         .count();
     let mut candidates: Vec<usize> = match picked {
         // An explicit pick is the whole input set: adding another output
         // would be the coin control the user just turned down.
         Some(keys) => {
             let idxs = picked_indexes(wallet, keys, tip)?;
+            if idxs
+                .iter()
+                .any(|&i| !source.matches_tag(wallet.outputs[i].subaddress_tag()))
+            {
+                return Err(format!(
+                    "a picked output is not on {} — pick coins on that address or clear the source",
+                    source.label()
+                ));
+            }
             let fee_rate = daemon
                 .fee_rate(priority)
                 .await
@@ -3149,7 +3313,7 @@ async fn signable_for(
                 wallet,
                 &idxs,
                 payments,
-                Change::new(wallet.keys.view_pair(), None),
+                source_change(wallet, source),
                 tip,
                 fee_rate,
             )
@@ -3162,7 +3326,10 @@ async fn signable_for(
             .iter()
             .enumerate()
             .filter(|(_, o)| {
-                !o.spent && !wallet.is_frozen(&o.key_image) && o.seen_height + UNLOCK_WINDOW <= tip
+                !o.spent
+                    && source.matches_tag(o.subaddress_tag())
+                    && !wallet.is_frozen(&o.key_image)
+                    && o.seen_height + UNLOCK_WINDOW <= tip
             })
             .map(|(i, _)| i)
             .collect(),
@@ -3171,8 +3338,13 @@ async fn signable_for(
     if candidates.is_empty() {
         return Err(if unlocked > 0 {
             format!("all {unlocked} unlocked outputs are frozen — press f on /outputs to thaw one")
-        } else {
+        } else if source == SendSource::Aggregate {
             "no unlocked outputs (wait 10 blocks after receiving)".to_string()
+        } else {
+            format!(
+                "no unlocked outputs on {} (wait 10 blocks after receiving)",
+                source.label()
+            )
         });
     }
 
@@ -3181,7 +3353,7 @@ async fn signable_for(
         .await
         .map_err(|e| format!("fee rate: {e}"))?;
 
-    let change = Change::new(wallet.keys.view_pair(), None);
+    let change = source_change(wallet, source);
     let mut n = 2.min(candidates.len());
     loop {
         let idxs = &candidates[..n];
@@ -3228,11 +3400,36 @@ pub async fn draft_send(
     priority: FeePriority,
     picked: Option<&[[u8; 32]]>,
 ) -> Result<SendDraft, String> {
+    draft_send_from(
+        daemon,
+        wallet,
+        payments,
+        tip,
+        priority,
+        picked,
+        SendSource::Aggregate,
+    )
+    .await
+}
+
+/// [`draft_send`] from a chosen address: only outputs on `source` fund
+/// the transaction and change returns to that same address.
+pub async fn draft_send_from(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    payments: &[(MoneroAddress, u64)],
+    tip: u64,
+    priority: FeePriority,
+    picked: Option<&[[u8; 32]]>,
+    source: SendSource,
+) -> Result<SendDraft, String> {
     if wallet.is_partial() {
         return Err("wallet is still backfilling history — wait for it to finish".to_string());
     }
+    wallet.validate_send_source(source)?;
     check_payments(payments)?;
-    let (signable, idxs) = signable_for(daemon, wallet, payments, tip, priority, picked).await?;
+    let (signable, idxs) =
+        signable_for(daemon, wallet, payments, tip, priority, picked, source).await?;
     let fee = signable.necessary_fee();
     let total = payment_total(payments);
     let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
@@ -3260,6 +3457,29 @@ pub async fn draft_sweep(
     priority: FeePriority,
     below: Option<u64>,
 ) -> Result<SendDraft, String> {
+    draft_sweep_from(
+        daemon,
+        wallet,
+        dest,
+        tip,
+        priority,
+        below,
+        SendSource::Aggregate,
+    )
+    .await
+}
+
+/// [`draft_sweep`] from a chosen address: only that address's outputs
+/// are swept and the zero-amount change output stays on it.
+pub async fn draft_sweep_from(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    dest: MoneroAddress,
+    tip: u64,
+    priority: FeePriority,
+    below: Option<u64>,
+    source: SendSource,
+) -> Result<SendDraft, String> {
     if wallet.is_partial() {
         // An output the backfill has not reached yet would not be in the
         // input set, and a sweep that misses one either fails on the
@@ -3269,15 +3489,112 @@ pub async fn draft_sweep(
                 .to_string(),
         );
     }
-    let idxs = sweep_candidates(wallet, tip, below);
+    wallet.validate_send_source(source)?;
+    let idxs = sweep_candidates_from(wallet, tip, below, source);
     if idxs.is_empty() {
         let frozen = wallet.frozen_balance();
+        let on = if source == SendSource::Aggregate {
+            String::new()
+        } else {
+            format!(" on {}", source.label())
+        };
         return Err(match (below, frozen > 0) {
-            (Some(b), _) => format!("nothing unlocked at or below {}", format_xmr(b)),
-            (None, true) => format!("no outputs to sweep — {} XMR is frozen", format_xmr(frozen)),
-            (None, false) => "no unlocked outputs to sweep (10-block lock)".to_string(),
+            (Some(b), _) => format!("nothing unlocked at or below {}{on}", format_xmr(b)),
+            (None, true) if source == SendSource::Aggregate => {
+                format!("no outputs to sweep — {} XMR is frozen", format_xmr(frozen))
+            }
+            (None, true) => format!(
+                "no outputs to sweep{on} — {} XMR is frozen",
+                format_xmr(frozen)
+            ),
+            (None, false) => format!("no unlocked outputs to sweep{on} (10-block lock)"),
         });
     }
+    draft_sweep_idxs(daemon, wallet, dest, tip, priority, idxs, source).await
+}
+
+/// Sweep only the outputs created by one transaction to `dest`, with no
+/// change. The same solver as [`draft_sweep`], with the input set chosen
+/// by the payment that funded it instead of the whole wallet.
+pub async fn draft_sweep_tx(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    dest: MoneroAddress,
+    tx_hash: &[u8; 32],
+    tip: u64,
+    priority: FeePriority,
+) -> Result<SendDraft, String> {
+    draft_sweep_tx_from(
+        daemon,
+        wallet,
+        dest,
+        tx_hash,
+        tip,
+        priority,
+        SendSource::Aggregate,
+    )
+    .await
+}
+
+/// [`draft_sweep_tx`] from a chosen address.
+pub async fn draft_sweep_tx_from(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    dest: MoneroAddress,
+    tx_hash: &[u8; 32],
+    tip: u64,
+    priority: FeePriority,
+    source: SendSource,
+) -> Result<SendDraft, String> {
+    if wallet.is_partial() {
+        return Err(
+            "wallet is still backfilling history — a sweep now could miss an old output"
+                .to_string(),
+        );
+    }
+    wallet.validate_send_source(source)?;
+    let idxs = sweep_tx_candidates_from(wallet, tx_hash, tip, source);
+    if idxs.is_empty() {
+        let mine: Vec<&StoredOutput> = wallet
+            .outputs
+            .iter()
+            .filter(|o| {
+                o.output.transaction() == *tx_hash && source.matches_tag(o.subaddress_tag())
+            })
+            .collect();
+        let on = if source == SendSource::Aggregate {
+            String::new()
+        } else {
+            format!(" on {}", source.label())
+        };
+        let msg = if mine.is_empty() {
+            format!("no output from that transaction is in this wallet{on}")
+        } else if mine.iter().all(|o| o.spent) {
+            format!("the output from that transaction{on} is already spent")
+        } else if mine.iter().any(|o| wallet.is_frozen(&o.key_image)) {
+            format!(
+                "the output from that transaction{on} is frozen — press f on /outputs to thaw it"
+            )
+        } else {
+            format!("the output from that transaction{on} is still locked (10-block lock)")
+        };
+        return Err(msg);
+    }
+    draft_sweep_idxs(daemon, wallet, dest, tip, priority, idxs, source).await
+}
+
+/// Solve a sweep for a fixed input set: price the set with a build that
+/// has change, then pay `inputs − fee` and rebuild until nothing is left
+/// over. Shared by the whole-wallet and single-transaction sweeps.
+async fn draft_sweep_idxs(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    dest: MoneroAddress,
+    tip: u64,
+    priority: FeePriority,
+    idxs: Vec<usize>,
+    source: SendSource,
+) -> Result<SendDraft, String> {
     let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
     let fee_rate = daemon
         .fee_rate(priority)
@@ -3291,7 +3608,7 @@ pub async fn draft_sweep(
         wallet,
         &idxs,
         &[(dest, inputs_sum / 2)],
-        Change::new(wallet.keys.view_pair(), None),
+        source_change(wallet, source),
         tip,
         fee_rate,
     )
@@ -3311,7 +3628,7 @@ pub async fn draft_sweep(
             wallet,
             &idxs,
             &[(dest, amount)],
-            Change::new(wallet.keys.view_pair(), None),
+            source_change(wallet, source),
             tip,
             fee_rate,
         )
@@ -3365,7 +3682,27 @@ pub async fn build_and_send(
     tip: u64,
     priority: FeePriority,
 ) -> Result<SendResult, String> {
-    let draft = draft_send(daemon, wallet, payments, tip, priority, None).await?;
+    build_and_send_from(
+        daemon,
+        wallet,
+        payments,
+        tip,
+        priority,
+        SendSource::Aggregate,
+    )
+    .await
+}
+
+/// [`build_and_send`] from a chosen address.
+pub async fn build_and_send_from(
+    daemon: &Daemon,
+    wallet: &mut OpenWallet,
+    payments: &[(MoneroAddress, u64)],
+    tip: u64,
+    priority: FeePriority,
+    source: SendSource,
+) -> Result<SendResult, String> {
+    let draft = draft_send_from(daemon, wallet, payments, tip, priority, None, source).await?;
     send_draft(daemon, wallet, draft, payments).await
 }
 
@@ -4531,6 +4868,161 @@ mod tests {
         // Another account needs the prefix: that is the one thing that
         // tells it apart from an account-0 address with the same index.
         assert_eq!(sub_label(Some((1, 3))), "1/3");
+    }
+
+    #[test]
+    fn a_send_source_names_one_address_or_the_whole_wallet() {
+        for spec in ["", "  ", "auto", "all", "ALL"] {
+            let s = SendSource::parse(spec).unwrap();
+            assert_eq!(s, SendSource::Aggregate);
+            assert_eq!(s.label(), "all");
+            assert_eq!(s.address(), None);
+            assert!(s.matches_tag(None));
+            assert!(s.matches_tag(Some((0, 3))));
+            assert_eq!(s.change_index(), None);
+        }
+        for spec in ["main", "0", "0/0", "MAIN"] {
+            let s = SendSource::parse(spec).unwrap();
+            assert_eq!(s, SendSource::Address(0, 0));
+            assert_eq!(s.label(), "main");
+            assert_eq!(s.address(), Some((0, 0)));
+            assert!(s.matches_tag(None));
+            assert!(s.matches_tag(Some((0, 0))));
+            assert!(!s.matches_tag(Some((0, 3))));
+            assert_eq!(s.change_index(), None);
+        }
+        for spec in ["3", "sub 3", "sub   3"] {
+            let s = SendSource::parse(spec).unwrap();
+            assert_eq!(s, SendSource::Address(0, 3));
+            assert_eq!(s.label(), "sub 3");
+            assert_eq!(s.address(), Some((0, 3)));
+            assert!(!s.matches_tag(None));
+            assert!(!s.matches_tag(Some((0, 2))));
+            assert!(s.matches_tag(Some((0, 3))));
+            let index = s.change_index().expect("subaddress change");
+            assert_eq!((index.account(), index.address()), (0, 3));
+        }
+        let account = SendSource::parse("1/12").unwrap();
+        assert_eq!(account, SendSource::Address(1, 12));
+        assert_eq!(account.label(), "1/12");
+        assert!(account.matches_tag(Some((1, 12))));
+        assert!(!account.matches_tag(Some((0, 12))));
+        let index = account.change_index().expect("subaddress change");
+        assert_eq!((index.account(), index.address()), (1, 12));
+
+        for bad in ["x", "1/", "/2", "sub", "sub x", "1/2/3"] {
+            assert!(SendSource::parse(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_send_source_must_be_within_the_scanned_range() {
+        let w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            1_000,
+        );
+        assert!(w.validate_send_source(SendSource::Aggregate).is_ok());
+        assert!(w.validate_send_source(SendSource::Address(0, 0)).is_ok());
+        assert!(w.validate_send_source(SendSource::Address(0, 1)).is_ok());
+        assert!(w.validate_send_source(SendSource::Address(1, 0)).is_ok());
+        let past = w
+            .validate_send_source(SendSource::Address(0, SUBADDRESS_LOOKAHEAD + 1))
+            .unwrap_err();
+        assert!(past.contains("outside the scanned range"), "{past}");
+        let account = w
+            .validate_send_source(SendSource::Address(SUBADDRESS_ACCOUNTS, 1))
+            .unwrap_err();
+        assert!(account.contains("outside the scanned range"), "{account}");
+    }
+
+    /// Build a stored output with no chain scan: `WalletOutput` is only
+    /// constructible through its serialized form, so encode the minimal
+    /// valid record and read it back.
+    fn test_output(
+        tx: [u8; 32],
+        subaddress: Option<(u32, u32)>,
+        amount: u64,
+        seen_height: u64,
+        spent: bool,
+        key_image: [u8; 32],
+    ) -> StoredOutput {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&tx);
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // index in transaction
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // index on chain
+                                                      // Identity point and zero scalar are canonical output data.
+        bytes.extend_from_slice(&{
+            let mut p = [0u8; 32];
+            p[0] = 1;
+            p
+        });
+        bytes.extend_from_slice(&[0u8; 32]);
+        // Commitment mask = 1, amount = 0.
+        bytes.extend_from_slice(&{
+            let mut s = [0u8; 32];
+            s[0] = 1;
+            s
+        });
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(0); // no extra timelock
+        match subaddress {
+            Some((account, minor)) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&account.to_le_bytes());
+                bytes.extend_from_slice(&minor.to_le_bytes());
+            }
+            None => bytes.push(0),
+        }
+        bytes.push(0); // no payment id
+        bytes.push(0); // no arbitrary data
+        let output = WalletOutput::read(&mut &bytes[..]).expect("synthetic output");
+        StoredOutput {
+            output,
+            amount,
+            seen_height,
+            spent,
+            key_image,
+        }
+    }
+
+    #[test]
+    fn a_tx_sweep_takes_only_that_transactions_spendable_coins() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000);
+        let tx = [7u8; 32];
+        let other = [8u8; 32];
+        let ki = |n: u8| [n; 32];
+        w.outputs = vec![
+            // Eligible on main.
+            test_output(tx, None, 1_000, 100, false, ki(1)),
+            // Eligible on sub 3, and younger than the higher-sorted one.
+            test_output(tx, Some((0, 3)), 2_000, 110, false, ki(2)),
+            // Still inside the 10-block lock.
+            test_output(tx, None, 3_000, 115, false, ki(3)),
+            // Already spent.
+            test_output(tx, None, 4_000, 100, true, ki(4)),
+            // Frozen: stays out of every sweep.
+            test_output(tx, None, 5_000, 100, false, ki(5)),
+            // A different transaction.
+            test_output(other, None, 6_000, 100, false, ki(6)),
+        ];
+        w.frozen.insert([5u8; 32]);
+
+        let tip = 120;
+        assert_eq!(sweep_tx_candidates(&w, &tx, tip), vec![0, 1]);
+        assert_eq!(
+            sweep_tx_candidates_from(&w, &tx, tip, SendSource::Address(0, 0)),
+            vec![0]
+        );
+        assert_eq!(
+            sweep_tx_candidates_from(&w, &tx, tip, SendSource::Address(0, 3)),
+            vec![1]
+        );
+        assert!(sweep_tx_candidates_from(&w, &tx, tip, SendSource::Address(1, 2)).is_empty());
+        assert_eq!(sweep_tx_candidates(&w, &other, tip), vec![5]);
+        // An unknown txid finds nothing.
+        assert!(sweep_tx_candidates(&w, &[9u8; 32], tip).is_empty());
     }
 
     #[test]

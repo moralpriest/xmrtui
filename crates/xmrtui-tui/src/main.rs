@@ -21,6 +21,7 @@ use crossterm::{
 };
 use ratatui::prelude::*;
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     io::{self, Write},
     path::PathBuf,
@@ -39,7 +40,7 @@ use ratatui_image::protocol::Protocol;
 use theme::Severity;
 use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane};
 use wallet::{
-    apply_batch, build_and_send, change_password, default_file, draft_send, fetch_batch,
+    apply_batch, build_and_send_from, change_password, default_file, draft_send_from, fetch_batch,
     next_batch, open_locked, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet, ScanPhase,
     FETCH_LANES,
 };
@@ -147,10 +148,10 @@ pub struct Shared {
     /// The last quote, with the currency it is in and when it arrived.
     /// Kept through a failed poll so an outage dims to an age, not a gap.
     pub price: Option<price::Price>,
-    /// Historical XMR/fiat points for the activity rows, fetched once
-    /// per currency and covered range. An `Arc` so one request can serve
-    /// every frame without copying the series.
-    pub hist_prices: Option<Arc<price::HistSeries>>,
+    /// Historical XMR/fiat points for the activity rows, cached per
+    /// currency so switching `/fiat` back and forth does not refetch a
+    /// range that is already in memory.
+    pub hist_prices: HashMap<String, Arc<price::HistSeries>>,
     /// The last historical fetch started: `(currency, from, to, when)`.
     /// Stops the frame loop from starting a request every frame while
     /// one runs or after one failed.
@@ -302,7 +303,7 @@ impl Default for Shared {
             fiat: None,
             fiat_last: None,
             price: None,
-            hist_prices: None,
+            hist_prices: HashMap::new(),
             hist_fetch: None,
             node_health: Vec::new(),
             node_testing: false,
@@ -353,6 +354,9 @@ struct Ctx {
     rt: Runtime,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<Stop>,
+    /// Wakes the price worker immediately when the currency changes (or
+    /// fiat is turned off) instead of waiting out the current sleep.
+    price_wake: Arc<tokio::sync::Notify>,
     /// `--local-node` was passed: start the local node once a wallet is open,
     /// then switch to it after it catches up. Consumed on the first unlock.
     local_on_open: AtomicBool,
@@ -485,6 +489,7 @@ fn main() -> io::Result<()> {
         rt,
         shared: Arc::new(Mutex::new(Shared::default())),
         stop: Stop::new(),
+        price_wake: Arc::new(tokio::sync::Notify::new()),
         local_on_open: AtomicBool::new(local_on_open),
         local_off,
     };
@@ -507,13 +512,21 @@ fn main() -> io::Result<()> {
         .find(|o| !o.status.done())
         .map(|o| o.to_trade());
     if let Some(trade) = resumed_swap.clone() {
-        ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).swap_trade = Some(trade);
+        ctx.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .swap_trade = Some(trade);
     }
     // The title bar quotes in USD unless a saved choice says otherwise.
+    // Paint the last cached quote first so a launch is not blank while
+    // the network answer is in flight.
     {
+        let fiat = load_fiat();
+        let cached = fiat.as_deref().and_then(price::cached_quote);
         let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        sh.fiat = load_fiat();
+        sh.fiat = fiat;
         sh.fiat_last = sh.fiat.clone();
+        sh.price = cached;
     }
     // Terminal query must run before raw mode / alternate screen.
     let (logo, logo_sm, gfx) = init_logo();
@@ -742,8 +755,12 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     // only if the form still says what was quoted: an amount edited while
     // the worker was building makes the draft describe a different send.
     if let Some((c, draft)) = sh.send_draft.take() {
-        let still_wanted =
-            app.pane == Pane::Send && app.send_confirm.is_none() && app.send_request() == c.request;
+        let still_wanted = app.pane == Pane::Send
+            && app.send_confirm.is_none()
+            && app.send_request() == c.request
+            && app.send_source().ok() == Some(c.source)
+            && app.sweep_tx.map(hex::encode) == c.sweep_tx
+            && app.sweep_below == c.sweep_below;
         if still_wanted {
             app.send_confirm = Some(c);
             app.send_prebuilt = Some(draft);
@@ -768,7 +785,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     let hist = sh
         .fiat
         .as_ref()
-        .and_then(|c| sh.hist_prices.clone().filter(|s| s.currency == *c));
+        .and_then(|c| sh.hist_prices.get(c).cloned());
     let tip_fresh = app.tip_fresh();
     app.daemon.tip_stale = app.view.tip > 0 && !tip_fresh;
     // A re-quote re-ranks the partner list, so an index picked against
@@ -839,8 +856,10 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             app.swap_paid_for = Some(t.trade_id.clone());
             app.s_addr = t.deposit_addr.clone();
             app.s_amount = format!("{:.12}", t.amount_from);
+            app.s_from.clear();
             app.sweeping = false;
             app.sweep_below = None;
+            app.sweep_tx = None;
             app.send_confirm = None;
             app.send_prebuilt = None;
             app.flash(
@@ -922,17 +941,17 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     // Priced at the historical rate at that transaction's
                     // block time, never today's rate. No price found means
                     // blank, never a guessed zero.
-                    fiat: hist
-                        .as_ref()
-                        .and_then(|s| s.rate_at(h.time))
-                        .map(|r| {
-                            price::Price {
-                                currency: hist.as_ref().map(|s| s.currency.clone()).unwrap_or_default(),
-                                per_xmr: r,
-                                at: 0,
-                            }
-                            .value(h.amount)
-                        }),
+                    fiat: hist.as_ref().and_then(|s| s.rate_at(h.time)).map(|r| {
+                        price::Price {
+                            currency: hist
+                                .as_ref()
+                                .map(|s| s.currency.clone())
+                                .unwrap_or_default(),
+                            per_xmr: r,
+                            at: 0,
+                        }
+                        .value(h.amount)
+                    }),
                     fiat_value: hist
                         .as_ref()
                         .and_then(|s| s.rate_at(h.time))
@@ -1613,6 +1632,13 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             app.menu_sel = 0;
             false
         }
+        // `q` quits cleanly (saving first) when nothing is being typed into
+        // and the debug console is not waiting for a plain command.
+        KeyCode::Char('q')
+            if idle(app) && !mods.intersects(KeyModifiers::ALT) && app.pane != Pane::Debug =>
+        {
+            true
+        }
         // `o` is the detail view's way out to a block explorer, and only
         // there: on a form it is a letter in an address.
         KeyCode::Char('o') if idle(app) && app.pane == Pane::Balance && app.show_tx => {
@@ -1844,11 +1870,11 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             if swap_amount_digit(app, c) {
                 app.focus = Some(tui::Focus::SwAmount);
                 app.type_char(c);
-            // `esc` closes the unlock form, so a `/` typed into an empty
-            // field is the only way to reach `/nodes`, `/theme` and
-            // `/network` from the card. A field with text in it keeps the
-            // character: a password may contain a slash.
-            } else if c == '/' && !app.unlocked && app.prompt.is_empty() && app.field_empty() {
+            // A `/` typed into an empty field opens the command palette
+            // from any form (unlock, send, swap, node). A field with text
+            // in it keeps the character: passwords, `account/minor` specs,
+            // and daemon URLs may all contain slashes.
+            } else if c == '/' && app.prompt.is_empty() && app.field_empty() {
                 app.focus = None;
                 app.prompt.push(c);
                 app.menu_sel = 0;
@@ -2209,8 +2235,10 @@ fn submit_donate(ctx: &Ctx, app: &mut App) {
     app.set_pane(Pane::Send);
     app.s_addr = tui::DONATE_ADDRESS.to_string();
     app.s_amount = text;
+    app.s_from.clear();
     app.sweeping = false;
     app.sweep_below = None;
+    app.sweep_tx = None;
     send_review(ctx, app);
 }
 
@@ -3226,8 +3254,25 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Send {
             amount,
             dest,
+            from,
             multi,
         } => {
+            if let Some(spec) = from.as_deref() {
+                match wallet::SendSource::parse(spec) {
+                    Ok(s) => {
+                        app.s_from = match s {
+                            wallet::SendSource::Aggregate => String::new(),
+                            s => s.label(),
+                        };
+                    }
+                    Err(e) => {
+                        toast_err(ctx, e);
+                        return false;
+                    }
+                }
+            } else if !multi && (amount.is_some() || dest.is_some()) {
+                app.s_from.clear();
+            }
             if let Some(a) = amount {
                 app.s_amount = a;
             }
@@ -3237,6 +3282,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             // A typed send is not a sweep, even if the last one was.
             app.sweeping = false;
             app.sweep_below = None;
+            app.sweep_tx = None;
             app.set_pane(Pane::Send);
             if multi {
                 // `/send +`: a batch is opened rather than guessed at
@@ -3250,7 +3296,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         }
         cmd::Parsed::SweepUsage => toast_err(
             ctx,
-            "usage: /sweep <address> [below <xmr>] — empties the wallet",
+            "usage: /sweep <address> [below <xmr>] [tx <txid>] [from <source>] — empties the wallet or one address",
         ),
         cmd::Parsed::Outputs => app.set_pane(Pane::Outputs),
         cmd::Parsed::Account { action, label } => account_cmd(ctx, app, action, label),
@@ -3294,7 +3340,12 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             "usage: /check <txid> <tx key> <address> — p in a send copies all three",
         ),
         cmd::Parsed::Donate { amount } => app.open_donate_card(amount.as_deref()),
-        cmd::Parsed::Sweep { dest, below } => {
+        cmd::Parsed::Sweep {
+            dest,
+            below,
+            tx,
+            from,
+        } => {
             // The bound is parsed here, where the network is known and a
             // usage message can be shown; the core takes piconero.
             let below = match below.as_deref() {
@@ -3302,7 +3353,35 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                 Some(xmr) => match wallet::parse_xmr(xmr) {
                     Ok(p) if p > 0 => Some(p),
                     _ => {
-                        toast_err(ctx, "usage: /sweep <address> [below <xmr>]");
+                        toast_err(
+                            ctx,
+                            "usage: /sweep <address> [below <xmr>] [tx <txid>] [from <source>]",
+                        );
+                        return false;
+                    }
+                },
+            };
+            let tx = match tx.as_deref() {
+                None => None,
+                Some(raw) => {
+                    let s = raw.trim().trim_start_matches("0x");
+                    let mut bytes = [0u8; 32];
+                    if s.len() != 64
+                        || !s.chars().all(|c| c.is_ascii_hexdigit())
+                        || hex::decode_to_slice(s, &mut bytes).is_err()
+                    {
+                        toast_err(ctx, "tx must be a 64-character hex txid");
+                        return false;
+                    }
+                    Some(bytes)
+                }
+            };
+            let source = match from.as_deref() {
+                None => wallet::SendSource::Aggregate,
+                Some(spec) => match wallet::SendSource::parse(spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        toast_err(ctx, e);
                         return false;
                     }
                 },
@@ -3322,6 +3401,11 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             // panes.
             app.sweeping = true;
             app.sweep_below = below;
+            app.sweep_tx = tx;
+            app.s_from = match source {
+                wallet::SendSource::Aggregate => String::new(),
+                s => s.label(),
+            };
             let network = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).network;
             if wallet::addr_valid(network, &app.s_addr) {
                 send_review(ctx, app);
@@ -3718,39 +3802,66 @@ fn unix_now() -> u64 {
 /// one: a `/set fiat` typed while the request was in flight must not land
 /// a euro rate under a dollar label. Failure is deliberately silent —
 /// a price is a nicety, and the last quote (if any) stays on screen with
-/// its age rather than being replaced by an error.
-async fn refresh_price(shared: Arc<Mutex<Shared>>, currency: String) {
-    let Ok(rate) = price::rate(&currency).await else {
-        return;
+/// its age rather than being replaced by an error. Returns whether the
+/// fetch produced a quote so the worker can reset or back off its retry.
+async fn refresh_price(shared: Arc<Mutex<Shared>>, currency: String) -> bool {
+    let Ok(quote) = price::quote("xmr", &currency).await else {
+        return false;
     };
+    // Remembered even if the currency changed mid-flight: it is still a
+    // valid public quote, and switching back paints it immediately.
+    price::remember_quote(&quote);
     let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
     if sh.fiat.as_deref() == Some(currency.as_str()) {
-        sh.price = Some(price::Price {
-            currency,
-            per_xmr: rate,
-            at: unix_now(),
-        });
+        sh.price = Some(quote);
     }
+    true
 }
 
-/// One poll for the whole process. It re-reads the currency each round,
+/// Wait before retrying a failed quote: 15s, 30s, 60s, 120s, 240s, then
+/// the normal five-minute poll. A transient error recovers quickly without
+/// hammering the price API when it is rate-limiting or unreachable.
+fn price_retry_wait(attempt: u32) -> Duration {
+    let secs = 15u64.saturating_mul(1u64 << attempt.min(5));
+    Duration::from_secs(secs.min(price::POLL_SECS))
+}
+
+/// One worker for the whole process. It re-reads the currency each round,
 /// so `/set fiat` changes what is polled without stacking a second task;
-/// with no currency it makes no request at all.
+/// with no currency it makes no request at all. A currency change wakes
+/// it immediately instead of waiting out the current sleep, and a failure
+/// retries with exponential backoff rather than waiting the full poll.
 fn spawn_price_poll(ctx: &Ctx) {
     let shared = ctx.shared.clone();
     let stop = ctx.stop.clone();
+    let wake = ctx.price_wake.clone();
     ctx.rt.spawn(async move {
+        let mut failures: u32 = 0;
         loop {
             let wanted = shared
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .fiat
                 .clone();
-            if let Some(currency) = wanted {
-                refresh_price(shared.clone(), currency).await;
-            }
+            let wait = match wanted {
+                Some(currency) => {
+                    if refresh_price(shared.clone(), currency).await {
+                        failures = 0;
+                        Duration::from_secs(price::POLL_SECS)
+                    } else {
+                        let w = price_retry_wait(failures);
+                        failures = failures.saturating_add(1);
+                        w
+                    }
+                }
+                None => {
+                    failures = 0;
+                    Duration::from_secs(price::POLL_SECS)
+                }
+            };
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(price::POLL_SECS)) => {}
+                _ = tokio::time::sleep(wait) => {}
+                _ = wake.notified() => {}
                 // Quitting should not wait out a five-minute sleep.
                 _ = stop.wait() => return,
             }
@@ -3798,7 +3909,7 @@ fn ensure_hist_prices(ctx: &Ctx, app: &App) {
     let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
     if sh
         .hist_prices
-        .as_ref()
+        .get(&currency)
         .is_some_and(|s| s.covers(&currency, from, to))
     {
         return;
@@ -3822,14 +3933,15 @@ fn ensure_hist_prices(ctx: &Ctx, app: &App) {
     ctx.rt.spawn(async move {
         if let Ok(points) = price::historical_series(&cur, from, to).await {
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if sh.fiat.as_deref() == Some(cur.as_str()) {
-                sh.hist_prices = Some(Arc::new(price::HistSeries {
+            sh.hist_prices.insert(
+                cur.clone(),
+                Arc::new(price::HistSeries {
                     currency: cur,
                     from,
                     to,
                     points,
-                }));
-            }
+                }),
+            );
         }
     });
 }
@@ -3861,6 +3973,7 @@ fn fiat_cmd(ctx: &Ctx, app: &mut App, value: Option<&str>) {
             sh.price = None;
         }
         let _ = std::fs::write(&path, "off");
+        ctx.price_wake.notify_one();
         toast(ctx, "fiat off — no price requests");
         return;
     }
@@ -3874,18 +3987,20 @@ fn fiat_cmd(ctx: &Ctx, app: &mut App, value: Option<&str>) {
         return;
     };
     {
+        // Paint the last known quote for this currency immediately; the
+        // worker refreshes it right away instead of leaving the title
+        // blank for a network round trip.
+        let cached = price::cached_quote(currency);
         let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        sh.price = None;
+        sh.price = cached;
         sh.fiat = Some(currency.to_string());
         // Remembered even when this session later turns the quote off, so
         // the `f` key has something to come back to.
         sh.fiat_last = Some(currency.to_string());
     }
     let _ = std::fs::write(&path, currency);
+    ctx.price_wake.notify_one();
     toast(ctx, quoting(currency));
-    // Fetch now instead of waiting for the next five-minute round.
-    ctx.rt
-        .spawn(refresh_price(ctx.shared.clone(), currency.to_string()));
 }
 
 /// `/stealth [on|off]`, and the command behind the `s` key.
@@ -3948,6 +4063,7 @@ fn toggle_fiat(ctx: &Ctx, app: &mut App) {
                 sh.fiat = None;
                 sh.price = None;
             }
+            ctx.price_wake.notify_one();
             toast(ctx, "fiat off — f brings it back, /fiat off keeps it off");
         }
         None => {
@@ -4154,8 +4270,7 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                 Err("wallet file exists — use open mode".to_string())
             } else {
                 let seed_lang = wallet::seed_language_from_code(i18n::current().code());
-                let (keys, words) = match Keys::generate_mnemonic_in(seed_lang, &app.u_passphrase)
-                {
+                let (keys, words) = match Keys::generate_mnemonic_in(seed_lang, &app.u_passphrase) {
                     Ok(pair) => pair,
                     Err(e) => return app.note(Severity::Err, e),
                 };
@@ -5111,7 +5226,12 @@ async fn tip_heartbeat(shared: Arc<Mutex<Shared>>, gen: u64, stop: Arc<Stop>) {
 
 // --- send ---------------------------------------------------------------
 
-fn resolve_openalias_async(ctx: &Ctx, app: &mut App, alias: String, network: monero_address::Network) {
+fn resolve_openalias_async(
+    ctx: &Ctx,
+    app: &mut App,
+    alias: String,
+    network: monero_address::Network,
+) {
     app.note(Severity::Info, format!("resolving OpenAlias {alias}…"));
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
@@ -5170,6 +5290,13 @@ fn send_review(ctx: &Ctx, app: &mut App) {
             return;
         }
     }
+    let source = match app.send_source() {
+        Ok(s) => s,
+        Err(e) => {
+            app.note(Severity::Err, e);
+            return;
+        }
+    };
     // Every row is parsed before anything is built, so a batch is either
     // wholly reviewable or refused with the row that is wrong — never
     // half-priced. Nothing here needs the wallet, so a typo is reported
@@ -5257,8 +5384,19 @@ fn send_review(ctx: &Ctx, app: &mut App) {
             );
             return;
         }
+        if let Err(e) = w.validate_send_source(source) {
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .say(Severity::Err, e);
+            return;
+        }
         let own = w.address();
-        if payments.iter().any(|(a, _)| a.to_string() == own) {
+        let own_source = source.address().and_then(|i| w.address_for(Some(i)));
+        if payments.iter().any(|(a, _)| {
+            let s = a.to_string();
+            s == own || own_source.as_deref() == Some(s.as_str())
+        }) {
             shared
                 .lock()
                 .unwrap()
@@ -5270,6 +5408,7 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                 .iter()
                 .filter(|o| {
                     !o.spent
+                        && source.matches_tag(o.subaddress_tag())
                         && !w.is_frozen(&o.key_image)
                         && o.seen_height + wallet::UNLOCK_WINDOW <= tip
                 })
@@ -5279,7 +5418,22 @@ fn send_review(ctx: &Ctx, app: &mut App) {
             // Resolve the picks now so a stale one is reported before a
             // build, not as a confusing sign error.
             match wallet::picked_indexes(&w, &picked, tip) {
-                Ok(idxs) => idxs.iter().map(|&i| w.outputs[i].amount).collect(),
+                Ok(idxs) => {
+                    if idxs
+                        .iter()
+                        .any(|&i| !source.matches_tag(w.outputs[i].subaddress_tag()))
+                    {
+                        shared.lock().unwrap_or_else(|e| e.into_inner()).say(
+                            Severity::Err,
+                            format!(
+                                "a picked output is not on {} — pick coins on that address or clear the source",
+                                source.label()
+                            ),
+                        );
+                        return;
+                    }
+                    idxs.iter().map(|&i| w.outputs[i].amount).collect()
+                }
                 Err(e) => {
                     shared
                         .lock()
@@ -5291,10 +5445,18 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         };
         cands.sort_unstable();
         if cands.is_empty() {
-            shared.lock().unwrap_or_else(|e| e.into_inner()).say(
-                Severity::Err,
-                "no unlocked outputs (10-block lock, or all frozen)",
-            );
+            let msg = if source == wallet::SendSource::Aggregate {
+                "no unlocked outputs (10-block lock, or all frozen)".to_string()
+            } else {
+                format!(
+                    "no unlocked outputs on {} (10-block lock, or all frozen)",
+                    source.label()
+                )
+            };
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .say(Severity::Err, msg);
             return;
         }
         let take = if picked.is_empty() {
@@ -5314,13 +5476,14 @@ fn send_review(ctx: &Ctx, app: &mut App) {
             );
             return;
         }
-        let quote = draft_send(
+        let quote = draft_send_from(
             &daemon,
             &w,
             &payments,
             tip,
             priority.priority(),
             (!picked.is_empty()).then_some(picked.as_slice()),
+            source,
         )
         .await;
         drop(w);
@@ -5339,7 +5502,10 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                         change: q.change,
                         priority,
                         sweep: false,
+                        sweep_tx: None,
+                        sweep_below: None,
                         picked_inputs: picked.len(),
+                        source,
                     },
                     draft,
                 ))
@@ -5367,6 +5533,14 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
             return;
         }
     }
+    let source = match app.send_source() {
+        Ok(s) => s,
+        Err(e) => {
+            app.note(Severity::Err, e);
+            return;
+        }
+    };
+    let sweep_tx = app.sweep_tx;
     let dest_s = app.s_addr.trim().to_string();
     let dest = match MoneroAddress::from_str(network, &dest_s) {
         Ok(a) => a,
@@ -5403,9 +5577,18 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
         // Wait for a scanning batch rather than calling the wallet busy:
         // the lock is only held while a batch is applied.
         let w = wallet.lock().await;
+        if let Err(e) = w.validate_send_source(source) {
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .say(Severity::Err, e);
+            return;
+        }
         // Sweeping to yourself pays a fee to move coins between your own
         // outputs; the change address already does that for free.
-        if dest.to_string() == w.address() {
+        let dest_str = dest.to_string();
+        let own_source = source.address().and_then(|i| w.address_for(Some(i)));
+        if dest_str == w.address() || own_source.as_deref() == Some(dest_str.as_str()) {
             shared
                 .lock()
                 .unwrap()
@@ -5419,18 +5602,24 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
             );
             return;
         }
-        if wallet::sweep_candidates(&w, tip, below).is_empty() {
-            let msg = match below {
-                Some(_) => "no unlocked outputs small enough to sweep",
-                None => "no unlocked outputs (10-block lock)",
-            };
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .say(Severity::Err, msg);
-            return;
-        }
-        let quote = wallet::draft_sweep(&daemon, &w, dest, tip, priority.priority(), below).await;
+        let quote = match sweep_tx {
+            Some(tx) => {
+                wallet::draft_sweep_tx_from(
+                    &daemon,
+                    &w,
+                    dest,
+                    &tx,
+                    tip,
+                    priority.priority(),
+                    source,
+                )
+                .await
+            }
+            None => {
+                wallet::draft_sweep_from(&daemon, &w, dest, tip, priority.priority(), below, source)
+                    .await
+            }
+        };
         drop(w);
         let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         match quote {
@@ -5447,7 +5636,10 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
                         change: q.change,
                         priority,
                         sweep: true,
+                        sweep_tx: sweep_tx.map(hex::encode),
+                        sweep_below: below,
                         picked_inputs: 0,
+                        source,
                     },
                     draft,
                 ));
@@ -5503,7 +5695,17 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
         let mut w = wallet.lock().await;
         let sent = match prebuilt {
             Some(draft) => wallet::send_draft(&daemon, &mut w, draft, &payments).await,
-            None => build_and_send(&daemon, &mut w, &payments, tip, c.priority.priority()).await,
+            None => {
+                build_and_send_from(
+                    &daemon,
+                    &mut w,
+                    &payments,
+                    tip,
+                    c.priority.priority(),
+                    c.source,
+                )
+                .await
+            }
         };
         match sent {
             Ok(res) => {
@@ -6596,15 +6798,8 @@ fn ensure_send_fiat_price(ctx: &Ctx, app: &App) {
     }
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
-        if let Ok(rate) = price::rate_for("xmr", &currency).await {
-            let p = price::Price {
-                currency,
-                per_xmr: rate,
-                at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-            };
+        if let Ok(p) = price::quote("xmr", &currency).await {
+            price::remember_quote(&p);
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.send_fiat_price = Some(p);
             sh.send_fiat_fetching = None;
@@ -6656,15 +6851,10 @@ fn ensure_swap_sell_price(ctx: &Ctx, app: &App) {
     }
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
-        if let Ok(rate) = price::rate_for(&ticker, &currency).await {
-            let p = price::Price {
-                currency,
-                per_xmr: rate,
-                at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-            };
+        if let Ok(p) = price::quote(&ticker, &currency).await {
+            if ticker == "xmr" {
+                price::remember_quote(&p);
+            }
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.swap_sell_price = Some((ticker, p));
             sh.swap_sell_price_fetching = None;
@@ -6764,16 +6954,11 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
     ctx.rt.spawn(async move {
         let amount = match resolved_amount {
             Some(a) => a,
-            None => match price::rate_for(&from, &fiat_currency).await {
-                Ok(rate) => {
-                    let p = price::Price {
-                        currency: fiat_currency.clone(),
-                        per_xmr: rate,
-                        at: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0),
-                    };
+            None => match price::quote(&from, &fiat_currency).await {
+                Ok(p) => {
+                    if from == "xmr" {
+                        price::remember_quote(&p);
+                    }
                     let converted = p.parse_coin_amount(&raw_amount);
                     shared
                         .lock()
@@ -8059,6 +8244,23 @@ mod node_file_tests {
 }
 
 #[cfg(test)]
+mod fiat_poll_tests {
+    use super::price_retry_wait;
+    use std::time::Duration;
+
+    #[test]
+    fn failed_quote_retries_back_off_to_the_normal_poll() {
+        assert_eq!(price_retry_wait(0), Duration::from_secs(15));
+        assert_eq!(price_retry_wait(1), Duration::from_secs(30));
+        assert_eq!(price_retry_wait(2), Duration::from_secs(60));
+        assert_eq!(price_retry_wait(3), Duration::from_secs(120));
+        assert_eq!(price_retry_wait(4), Duration::from_secs(240));
+        assert_eq!(price_retry_wait(5), Duration::from_secs(300));
+        assert_eq!(price_retry_wait(50), Duration::from_secs(300));
+    }
+}
+
+#[cfg(test)]
 mod service_key_tests {
     use super::*;
     use std::sync::mpsc;
@@ -8076,6 +8278,7 @@ mod service_key_tests {
                 rt: Runtime::new().expect("tokio runtime"),
                 shared: Arc::new(Mutex::new(Shared::default())),
                 stop: Stop::new(),
+                price_wake: Arc::new(tokio::sync::Notify::new()),
                 local_on_open: AtomicBool::new(false),
                 local_off: true,
             };

@@ -290,16 +290,31 @@ than the quote, is refused with the reason named.
 
 ## Sending
 
-`/send [amount] [address]` is one payee; `/send +` opens the batch form
-(one row per recipient, `^A` adds, `^D` removes, `↑↓` walk rows). A batch
-is a single transaction: one fee, one change output back to the main
-address.
+`/send [amount] [address] [from <source>]` is one payee; `/send +`
+opens the batch form (one row per recipient, `^A` adds, `^D` removes,
+`↑↓` walk rows). A batch is a single transaction: one fee, one change
+output back to the source address. On the single-send form, `from`
+accepts the same source syntax:
+
+- empty, `all` or `auto` — the whole wallet (the default), change to the
+  main address;
+- `main`, `0` or `0/0` — outputs on the main address only, change to
+  main;
+- `3` (or `sub 3`) — account 0 subaddress 3 only, change back to sub 3;
+- `1/12` — account 1 subaddress 12, change back to `1/12`.
+
+The chosen source must be inside the scanned range. An explicit `from`
+on the command line sets the source, and `/send` with a typed amount or
+address but no `from` resets it to the whole wallet so an earlier source
+does not linger silently. The send form shows the parsed source beside
+the `from` field and refuses a malformed one before building.
 
 The flow is build → review → sign:
 
 1. Enter on the form builds and prices the transaction but does not sign
    it. The review shows the recipients, total, the fee the build
-   actually reported, and the change returned.
+   actually reported, the source when one address was chosen, and the
+   change returned (naming the source it goes back to).
 2. Enter on the review signs **that exact build** and publishes it. The
    fee shown is the fee paid; it is not re-quoted between the two steps.
 
@@ -309,9 +324,11 @@ Guards:
   fingerprint to lend it false confidence,
 - every amount must be above zero; no address may appear twice,
 - a partial wallet is refused (an unseen output could be the one spent),
-- sending to the wallet's own main address is refused,
-- change always returns to the main address; subaddresses are for
-  receiving,
+- sending to the wallet's own main address, or to the chosen source
+  address, is refused,
+- with no source chosen, inputs come from the whole wallet and change
+  returns to the main address; with a source chosen, only that address's
+  outputs are spent (including explicit picks) and change returns there,
 - only CLSAG inputs are spendable; outputs from before RingCT are
   reported as unspendable rather than failed obscurely.
 
@@ -329,22 +346,30 @@ characters once parsed, and the copy toast repeats them.
 
 ### Sweep
 
-`/sweep <address>` sends everything: every unlocked output becomes an
-input, and the amount is whatever is left after the fee. Because fee
-depends on the input count and the amount depends on the fee, the build
-iterates until the two add to the inputs sum exactly — no change back to
-the wallet.
+`/sweep <address> [from <source>]` sends everything: every unlocked
+output becomes an input, and the amount is whatever is left after the
+fee. Because fee depends on the input count and the amount depends on
+the fee, the build iterates until the two add to the inputs sum exactly —
+no value is left as change.
 
+- `from <source>` narrows the sweep and its zero-amount change output to
+  one address using the same syntax as `/send` (`main`, `3`, `1/12`);
+  without it, every unlocked output in the wallet is swept. A sweep
+  without `from` resets any earlier source to the whole wallet.
 - `/sweep <address> below 0.01` takes only outputs up to that size, which
   is how dust gets consolidated without emptying the wallet.
+- `/sweep <address> tx <txid>` takes only the unspent, unlocked, unfrozen
+  outputs created by that transaction (64 hex characters, optional `0x`
+  prefix), optionally narrowed further by `from`. All outputs of that
+  transaction go together so a split payment is still one sweep.
 - Candidates are chosen oldest-first.
 - `monero-wallet` refuses a transaction with one output and no change, so
-  the sweep keeps a zero-amount change output; `amount + fee == inputs`
-  still holds exactly.
+  the sweep keeps a zero-amount change output (at the source's address);
+  `amount + fee == inputs` still holds exactly.
 - The fee must stay within a tenth of the quoted fee, or the sweep is
   refused rather than paying a surprise.
 - Refused while the wallet is partial, and refused to the wallet's own
-  address.
+  main address or chosen source address.
 
 ### Coin control
 
@@ -415,8 +440,12 @@ is not a reason to pay for it. Issuing an index past the covered range
 widens the range and re-reads from the restore height, because a payment
 to that address may already be on chain.
 
-Subaddresses receive only. Spends and change come out of the aggregate
-balance and go to the main address.
+By default spends come out of the aggregate balance and change goes to
+the main address. To spend from one address instead, set the send form's
+`from` field or pass `from <source>` to `/send` or `/sweep` — `main`,
+`N` for account 0 subaddress N, or `account/minor`. Only that address's
+outputs are spent and change returns there, so a subaddress's remainder
+does not leak into the main address.
 
 A payment that arrives while the wallet is already at the tip announces
 itself: the balance card flickers green for a second and a half, holds
@@ -610,12 +639,29 @@ screen before a wallet is open, and it is remembered in `~/.xmrtui/fiat`
 (`off` included) across restarts.
 
 The quote comes from CoinGecko every five minutes, and once immediately
-when the setting changes rather than at the next round. If the API cannot be
-reached nothing changes — the last quote stays, and once it is older than
-15 minutes both labels say how old it is — a balance priced with an
-hour-old rate is a guess, and the number alone does not admit it. A price
-is a display figure; it is never used to size a send, and a wrong one
-cannot move funds.
+when the setting changes rather than at the next round. If CoinGecko
+fails, XMR/USD and XMR/EUR fall back to Kraken's public ticker so a rate
+limit or outage does not blank the title. One background worker handles
+the title, the send form and swap lookups, so they share one HTTP client
+and an in-process quote cache (60 seconds) instead of each building a
+fresh TLS connection. The last successful rate for each
+currency is also kept in `~/.xmrtui/price-cache` (public numbers and
+timestamps only), so the next launch or a currency switch paints the last
+known quote at once and refreshes it in the background. If the API cannot
+be reached nothing changes — the last quote stays, and once it is older
+than 15 minutes both labels say how old it is — a balance priced with an
+hour-old rate is a guess, and the number alone does not admit it. A failed
+refresh retries after 15s, then 30s, 60s, 120s, 240s and finally the
+normal five-minute poll, so a transient error recovers quickly without
+hammering a rate-limited API. A price is a display figure; it is never
+used to size a send, and a wrong one cannot move funds.
+
+Activity rows are priced at their block time from one historical range
+request per currency, cached in memory while the app runs. CoinGecko's
+public endpoint only serves the past 365 days, so the request asks for
+that window; older USD/EUR rows fall back to Kraken's daily candles, and
+rows neither source can cover stay blank rather than retrying a range
+that will always be refused.
 
 `f` turns the quote off and on with one key, without touching the file:
 the request stops for this session, and pressing it again returns to the
@@ -988,7 +1034,7 @@ row hides later in a language with long words.
 | `r` | name the address on screen (Receive pane); re-test nodes (Node pane) |
 | `f` | fiat quote on / off |
 | `s` | stealth: hide amounts, balances and addresses |
-| `^C` | quit (saves first) |
+| `q` / `^C` | quit (saves first) |
 | `?` | help |
 | mouse | click to select, again to open, wheel to scroll |
 
@@ -1014,8 +1060,8 @@ session only: locking clears it, because every line may name an address.
 | `/rm <name>` | delete a wallet file (the name typed twice) |
 | `/rename <old> <new>` | rename a wallet file |
 | `/lang [code]` | UI language: `en`, `es`, `fr`, `de`, `pt`, `ru`, `zh`, `ja`; bare for a picker |
-| `/send [amount] [address]` | one payment; `/send +` for several |
-| `/sweep <address> [below <xmr>]` | empty the wallet, or its small outputs |
+| `/send [amount] [address] [from <source>]` | one payment; `/send +` for several |
+| `/sweep <address> [below <xmr>] [tx <txid>] [from <source>]` | empty the wallet or one source, small outputs, or one transaction's outputs |
 | `/outputs` | coins: name one, freeze one, pick the ones a send spends (alias `/coins`) |
 | `/check <txid> <tx key> <address>` | verify a payment proof against the chain |
 | `/receive [new\|main\|N]` | show or mint an address |
@@ -1110,7 +1156,7 @@ why it cannot work.
 | `list_transactions` | `limit` (default 50, cap 500), `kind` (`in`/`out`) | rows newest first (pending first): direction, amount, height, time (null when unknown), tx hash, label, note, fee when this wallet built the send, subaddress label; plus `total`, `returned`, `partial`, heights and `sync_error` if any |
 | `quote_swap` | `from`, `to` (default `xmr`), `amount` | best rate plus the provider list with each provider's KYC level and risk note |
 | `create_swap` | `from`, `to`, `amount`, `payout_address` (default: this wallet), `provider` | deposit address and exact amount to send |
-| `send` | `address`, `amount` | tx hash, inputs count and total, change plus fee |
+| `send` | `address`, `amount`, optional `from` (`all`, `main`, `N`, `account/minor`) | tx hash, inputs count and total, change plus fee, `source` label |
 
 `get_balance`, `list_addresses`, `new_subaddress`,
 `list_transactions` and `send` sync first, bounded by `SCAN_BATCH ×
@@ -1120,6 +1166,12 @@ stale balances with a `sync_error` beat no answer, and the list calls
 exist so an agent can report on a wallet, not only spend from it.
 `new_subaddress` syncs so an index another wallet already used on
 chain is never reissued, then saves the cursor at once.
+
+`send` defaults to the aggregate wallet with change to main; its
+optional `from` selects one source address (`main`, `N`, or
+`account/minor`), restricting inputs and returning change there. A
+malformed source is refused before syncing, and the result reports the
+`source` label used.
 
 `create_swap` and `send` have no confirmation step. `send` is bounded
 by the owner-set spend caps (`XMRTUI_MAX_SEND` per send,
@@ -1215,8 +1267,9 @@ needed fails as a test instead of as a mistyped address.
 
 ## Known limits
 
-- Subaddresses receive but do not pay: spends and change use the
-  aggregate balance and the main address.
+- Only account 0 subaddresses can be created from the UI; other accounts
+  a CLI wallet created are scanned and can be used as send sources
+  (`account/minor`).
 - Issuing an address past the lookahead re-reads from the restore height;
   inside the range it is free.
 - A scan that looks short is redone by hand with `/rescan <height>` or
