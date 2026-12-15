@@ -3,6 +3,36 @@
 use super::*;
 
 impl App {
+    pub(super) fn draw_keys_card(&self, f: &mut Frame, area: Rect) {
+        let Some(card_data) = self.keys_card.as_ref() else {
+            return;
+        };
+        let w = 78u16.min(area.width);
+        let h = 13u16.min(area.height);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+        let inner = card(f, rect, "keys");
+        let mut form = Form::new(inner);
+        let max_w = inner.width.saturating_sub(14) as usize;
+        form.kv("address", &theme::clip(&card_data.address, max_w), theme::text());
+        form.blank();
+        form.kv("view key", &*card_data.view_hex, theme::accent_soft());
+        match card_data.spend_hex.as_deref() {
+            Some(spend) => form.kv("spend key", spend, theme::err()),
+            None => form.kv("spend key", "none (watch-only)", theme::muted()),
+        }
+        form.blank();
+        form.dim("never share your spend key — closing wipes it from screen");
+        form.dim("v copy view key  ·  s copy spend key  ·  esc close");
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     pub(super) fn draw_account_picker(&self, f: &mut Frame, area: Rect) {
         let Some(picker) = self.account_picker.as_ref() else {
             return;

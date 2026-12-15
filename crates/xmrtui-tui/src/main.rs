@@ -1470,6 +1470,39 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     // The theme picker is a modal: every palette it walks past is on
     // screen, so Enter is the only key that may keep one and esc is the
     // only way out without.
+    if app.keys_card.is_some() {
+        match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                app.keys_card = None;
+            }
+            KeyCode::Char('v') => {
+                if let Some(k) = app.keys_card.as_ref() {
+                    copy_osc52(&k.view_hex);
+                    toast(ctx, "copied private view key (auto-clears in 30s)");
+                    ctx.rt.spawn(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        copy_osc52("");
+                    });
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(k) = app.keys_card.as_ref() {
+                    if let Some(spend) = k.spend_hex.as_deref() {
+                        copy_osc52(spend);
+                        toast(ctx, "copied private spend key (auto-clears in 30s)");
+                        ctx.rt.spawn(async {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            copy_osc52("");
+                        });
+                    } else {
+                        toast_err(ctx, "watch-only wallet has no spend key");
+                    }
+                }
+            }
+            _ => {}
+        }
+        return false;
+    }
     if app.account_picker.is_some() {
         match code {
             KeyCode::Esc => app.cancel_account_picker(),
@@ -1798,6 +1831,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                     }
                 };
                 toast(ctx, &msg);
+            } else if app.unlocked && app.prompt.is_empty() && c == '`' {
+                app.debug_drawer = !app.debug_drawer;
             } else if app.unlocked
                 && app.prompt.is_empty()
                 && matches!(c, '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8')
@@ -6085,22 +6120,15 @@ fn export_keys_cmd(ctx: &Ctx, app: &mut App) {
         toast_err(ctx, "wallet busy scanning — try again");
         return;
     };
-    let addr = w.address();
-    let view = w.keys.view_hex();
-    let spend = if w.keys.is_view_only() {
-        "none (watch-only)".to_string()
-    } else {
-        w.keys.spend_hex().to_string()
-    };
+    let address = w.address();
+    let view_hex = w.keys.view_hex();
+    let spend_hex = (!w.keys.is_view_only()).then(|| w.keys.spend_hex());
     drop(w);
-    {
-        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        sh.say(Severity::Info, format!("address:   {addr}"));
-        sh.say(Severity::Info, format!("view key:  {}", &*view));
-        sh.say(Severity::Info, format!("spend key: {spend}"));
-    }
-    app.set_pane(Pane::Debug);
-    toast(ctx, "exported keys to /debug — guard your spend key");
+    app.keys_card = Some(tui::KeysCard {
+        address,
+        view_hex,
+        spend_hex,
+    });
 }
 
 fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<String>) {

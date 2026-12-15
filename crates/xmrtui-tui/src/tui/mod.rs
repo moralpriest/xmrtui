@@ -784,6 +784,13 @@ pub enum Focus {
 /// `/themes`: a modal list where moving the highlight re-skins the whole
 /// app behind it. Only Enter keeps the palette, because a preview the
 /// user walked past should not survive as their setting.
+#[derive(Clone)]
+pub struct KeysCard {
+    pub address: String,
+    pub view_hex: Zeroizing<String>,
+    pub spend_hex: Option<Zeroizing<String>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AccountRow {
     pub index: u32,
@@ -1268,6 +1275,10 @@ pub struct App {
     pub theme_picker: Option<ThemePicker>,
     pub lang_picker: Option<LangPicker>,
     pub account_picker: Option<AccountPicker>,
+    pub keys_card: Option<KeysCard>,
+    /// Bottom-up split debug drawer (toggled with `` ` ``) so live logs
+    /// stay visible beneath the active pane.
+    pub debug_drawer: bool,
     /// Open `/fiat` list, if any. Takes the arrows and Enter.
     pub fiat_picker: Option<FiatPicker>,
     /// The address book for this network, as last read from disk. It is
@@ -1532,6 +1543,8 @@ impl App {
             theme_picker: None,
             lang_picker: None,
             account_picker: None,
+            keys_card: None,
+            debug_drawer: false,
             fiat_picker: None,
             contacts: Vec::new(),
             contact_picker: None,
@@ -3837,6 +3850,18 @@ impl App {
             self.draw_tabs(f, rows[1]);
         }
         let body = rows[2];
+        let (pane_body, drawer_area) =
+            if self.unlocked && self.debug_drawer && self.pane != Pane::Debug && body.height >= 12 {
+                let split = Layout::vertical([
+                    Constraint::Percentage(55),
+                    Constraint::Percentage(45),
+                ])
+                .split(body);
+                (split[0], Some(split[1]))
+            } else {
+                (body, None)
+            };
+        let body = pane_body;
 
         let mut cursor = None;
         if self.pending_backup.is_some() {
@@ -3847,6 +3872,8 @@ impl App {
             self.draw_lang_picker(f, body);
         } else if self.account_picker.is_some() {
             self.draw_account_picker(f, body);
+        } else if self.keys_card.is_some() {
+            self.draw_keys_card(f, body);
         } else if self.fiat_picker.is_some() {
             self.draw_fiat_picker(f, body);
         } else if self.contact_picker.is_some() {
@@ -3893,6 +3920,9 @@ impl App {
             };
         }
 
+        if let Some(drawer) = drawer_area {
+            let _ = self.draw_debug(f, drawer);
+        }
         if palette_rows > 0 {
             self.draw_palette(f, rows[3]);
         }
@@ -4268,6 +4298,9 @@ impl App {
             } else {
                 "type filter  ↑↓ pick  enter quote  ·  esc"
             };
+        }
+        if self.keys_card.is_some() {
+            return "v copy view key  s copy spend key  ·  esc close";
         }
         if self.account_picker.is_some() {
             return "↑↓ pick  enter switch/create  esc close";
