@@ -395,7 +395,7 @@ pub async fn rate_for(ticker: &str, currency: &str) -> Result<f64, String> {
     let url =
         format!("https://api.coingecko.com/api/v3/simple/price?ids={id}&vs_currencies={currency}");
     let builder = crate::tor::proxy_builder_result(
-        reqwest::Client::builder()
+        crate::tor::client_builder()
             .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(10)),
     )?;

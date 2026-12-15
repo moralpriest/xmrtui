@@ -24,7 +24,7 @@ use argon2::Argon2;
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
 use curve25519_dalek::{EdwardsPoint, Scalar as DalekScalar};
 use monero_seed::{Language, Seed};
-use rand::{rngs::OsRng, RngCore};
+use rand_core::{OsRng, RngCore};
 use tokio::task::JoinSet;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -107,6 +107,7 @@ const MAGIC: &[u8; 8] = b"XMRWAL01";
 
 mod keys;
 use keys::{fold_balances, register_subaddresses, widened_range};
+pub use keys::seed_language_from_code;
 pub use keys::{key_image, Keys};
 
 // --- restore height -----------------------------------------------------
@@ -305,7 +306,7 @@ fn http_client() -> Result<reqwest::Client, String> {
     // falling back to clearnet) and loopback URLs stay direct via the
     // proxy's no-proxy list, so this is a shield, not a detour.
     let builder = crate::tor::proxy_builder_result(
-        reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)),
+        crate::tor::client_builder().timeout(std::time::Duration::from_secs(20)),
     )?;
     builder.build().map_err(|e| format!("http: {e}"))
 }
@@ -3865,13 +3866,13 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
-    use rand::RngCore as _;
+    use rand_core::RngCore as _;
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce);
     let mut key = argon_key(&wallet.password, &salt)?;
     let ct = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|e| format!("cipher: {e}"))?
-        .encrypt(Nonce::from_slice(&nonce), p.as_slice())
+        .encrypt(&Nonce::from(nonce), p.as_slice())
         .map_err(|e| format!("encrypt: {e}"))?;
     key.zeroize();
     p.zeroize();
@@ -3905,7 +3906,7 @@ fn decrypt_file(path: &Path, password: &str) -> Result<Vec<u8>, String> {
     let mut key = argon_key(password, &salt)?;
     let pt = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|e| format!("cipher: {e}"))?
-        .decrypt(Nonce::from_slice(&nonce), &raw[36..])
+        .decrypt(&Nonce::from(nonce), &raw[36..])
         .map_err(|_| "wrong password or corrupt file".to_string());
     key.zeroize();
     pt

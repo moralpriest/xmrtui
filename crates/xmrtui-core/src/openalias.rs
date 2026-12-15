@@ -78,7 +78,7 @@ pub async fn resolve(input: &str) -> Result<OpenAliasRecord, String> {
     }
     let url = format!("https://cloudflare-dns.com/dns-query?name={domain}&type=TXT");
     let builder = crate::tor::proxy_builder_result(
-        reqwest::Client::builder()
+        crate::tor::client_builder()
             .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(10)),
     )?;

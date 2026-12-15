@@ -81,6 +81,34 @@ pub fn set(lang: Lang) {
     CURRENT.store(lang as usize, Ordering::Relaxed);
 }
 
+fn lang_file() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::PathBuf::from(home).join(".xmrtui").join("lang"))
+}
+
+/// Load the saved UI language from `~/.xmrtui/lang` if present.
+pub fn load_saved() {
+    let Some(path) = lang_file() else {
+        return;
+    };
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Some(lang) = Lang::parse(&raw) {
+            set(lang);
+        }
+    }
+}
+
+/// Persist the current UI language to `~/.xmrtui/lang`.
+pub fn save_current() {
+    let Some(path) = lang_file() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("{}\n", current().code()));
+}
+
 /// Look up a UI string in the currently active language.
 pub fn t(key: &str) -> &'static str {
     t_for(current(), key)

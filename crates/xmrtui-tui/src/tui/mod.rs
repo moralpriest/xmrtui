@@ -4768,7 +4768,8 @@ impl App {
             let gauge = LineGauge::default()
                 .filled_style(Style::default().fg(theme::palette().accent))
                 .unfilled_style(Style::default().fg(theme::palette().surface))
-                .line_set(symbols::line::THICK)
+                .filled_symbol(symbols::line::THICK.horizontal)
+                .unfilled_symbol(symbols::line::THICK.horizontal)
                 .label(Span::styled(label, theme::accent_soft()))
                 .ratio(ratio);
             f.render_widget(gauge, Rect::new(gauge_x, y + text_h, gauge_w, 1));

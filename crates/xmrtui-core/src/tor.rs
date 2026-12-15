@@ -164,9 +164,28 @@ pub fn proxy_builder_result(
 pub fn proxy_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     match proxy_builder_result(builder) {
         Ok(b) => b,
-        Err(_) => reqwest::Client::builder()
+        Err(_) => client_builder()
             .proxy(reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static proxy")),
     }
+}
+
+/// A client builder with rustls' process-wide crypto provider installed.
+///
+/// reqwest 0.13 no longer picks a TLS provider on its own when the
+/// `rustls-no-provider` feature is used, and the Monero crates already
+/// pull in `ring`, so that is the one to install: one provider keeps
+/// rustls from refusing to start. `install_default` fails harmlessly when
+/// it is already set, which is why the result is dropped.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // `ring` is deprecated in rustls only for lacking post-quantum
+        // algorithms. It is what the Monero transport is built against,
+        // so using it keeps a single provider in the process.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    reqwest::Client::builder()
 }
 
 /// True for a daemon URL that can only be reached through Tor.

@@ -432,9 +432,9 @@ pub async fn build_template_local(
     // templates would link them. Random bytes are fine — the key is
     // never spent from.
     let miner_key: [u8; 32] = {
-        use rand::RngCore as _;
+        use rand_core::{OsRng, RngCore as _};
         let mut k = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut k);
+        OsRng.fill_bytes(&mut k);
         k
     };
     let data = rpc_call(daemon_url, "get_miner_data", serde_json::json!([])).await?;
@@ -606,7 +606,7 @@ async fn post_json(
     // first) or loopback, so going through the proxy helper is a no-op
     // for it — but a clearnet daemon with Tor `only` must fail closed
     // here too, not just at dial time.
-    let client = crate::tor::proxy_builder_result(reqwest::Client::builder())?
+    let client = crate::tor::proxy_builder_result(crate::tor::client_builder())?
         .build()
         .map_err(|e| format!("{what}: {e}"))?;
     let resp = client

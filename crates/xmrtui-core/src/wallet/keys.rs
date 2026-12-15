@@ -81,33 +81,75 @@ fn normalize_seed(words: &str) -> Zeroizing<String> {
     out
 }
 
+/// Map a 2-letter UI language code to the matching Monero mnemonic language.
+pub fn seed_language_from_code(code: &str) -> Language {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "es" => Language::Spanish,
+        "fr" => Language::French,
+        "de" => Language::German,
+        "pt" => Language::Portuguese,
+        "ru" => Language::Russian,
+        "zh" => Language::Chinese,
+        "ja" => Language::Japanese,
+        "nl" => Language::Dutch,
+        "it" => Language::Italian,
+        _ => Language::English,
+    }
+}
+
 impl Keys {
+    /// Whether this wallet has no private spend key (watch-only / view-only).
+    pub fn is_view_only(&self) -> bool {
+        *self.spend == DalekScalar::ZERO
+    }
+
+    /// Private spend key as 64 lowercase hex chars (`Zeroizing`).
+    pub fn spend_hex(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex::encode(self.spend.to_bytes()))
+    }
+
+    /// Private view key as 64 lowercase hex chars (`Zeroizing`).
+    pub fn view_hex(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex::encode(self.view.to_bytes()))
+    }
+
+    /// Construct a watch-only key pair from a 64-char hex private view key.
+    pub fn from_view_only_hex(view_hex: &str) -> Result<Self, String> {
+        let bytes =
+            hex::decode(view_hex.trim()).map_err(|e| format!("invalid view key hex: {e}"))?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "view key must be 32 bytes (64 hex chars)".to_string())?;
+        let view = DalekScalar::from_canonical_bytes(arr)
+            .into_option()
+            .ok_or("view key is not a canonical ed25519 scalar")?;
+        Ok(Self {
+            spend: Zeroizing::new(DalekScalar::ZERO),
+            view: Zeroizing::new(view),
+        })
+    }
+
     /// Fresh wallet: random 25-word English mnemonic. Returns the keys plus
     /// the words, shown once for backup.
     pub fn generate_mnemonic() -> (Self, Zeroizing<String>) {
         Self::generate_mnemonic_with_passphrase("").expect("an empty passphrase cannot fail")
     }
 
-    /// Fresh wallet whose words only restore together with `passphrase`.
-    ///
-    /// wallet2 encodes `spend + cn_slow_hash(passphrase)` in the words and
-    /// keeps the unoffset spend key in memory, so the words on paper are
-    /// useless on their own. The empty passphrase is the plain seed.
-    pub fn generate_mnemonic_with_passphrase(
+    /// Fresh wallet in a chosen mnemonic `language` with optional `passphrase`.
+    pub fn generate_mnemonic_in(
+        language: Language,
         passphrase: &str,
     ) -> Result<(Self, Zeroizing<String>), String> {
         if passphrase.is_empty() {
             let mut rng = OsRng;
-            let seed = Seed::new(&mut rng, Language::English);
+            let seed = Seed::new(&mut rng, language);
             let words = seed.to_string();
             let keys = Self::from_seed_words(&words).expect("fresh seed parses");
             return Ok((keys, words));
         }
         let spend = random_spend();
         let encoded = Zeroizing::new(spend + *passphrase_offset(passphrase)?);
-        // The seed is only a container for 32 bytes; `from_entropy` is
-        // the only public way to name an arbitrary (canonical) scalar.
-        let seed = Seed::from_entropy(Language::English, Zeroizing::new(encoded.to_bytes()))
+        let seed = Seed::from_entropy(language, Zeroizing::new(encoded.to_bytes()))
             .expect("a sum of two scalars is canonical");
         let words = seed.to_string();
         Ok((
@@ -117,6 +159,13 @@ impl Keys {
             },
             words,
         ))
+    }
+
+    /// Fresh wallet whose words only restore together with `passphrase`.
+    pub fn generate_mnemonic_with_passphrase(
+        passphrase: &str,
+    ) -> Result<(Self, Zeroizing<String>), String> {
+        Self::generate_mnemonic_in(Language::English, passphrase)
     }
 
     /// Restore from 25 (or 24) mnemonic words.

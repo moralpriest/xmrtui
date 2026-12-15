@@ -700,7 +700,7 @@ impl CypherGoat {
             // Without a timeout reqwest waits indefinitely, which leaves
             // the pane on "quoting…" instead of saying the rate is late.
             client: crate::tor::proxy_builder(
-                reqwest::Client::builder().timeout(Duration::from_secs(20)),
+                crate::tor::client_builder().timeout(Duration::from_secs(20)),
             )
             .build()
             .unwrap_or_default(),
@@ -1002,7 +1002,7 @@ impl GhostSwap {
             // Without a timeout reqwest waits indefinitely, which leaves
             // the pane on "quoting…" instead of saying the rate is late.
             client: crate::tor::proxy_builder(
-                reqwest::Client::builder().timeout(Duration::from_secs(20)),
+                crate::tor::client_builder().timeout(Duration::from_secs(20)),
             )
             .build()
             .unwrap_or_default(),
@@ -1222,9 +1222,9 @@ fn parse_ghost_trade(v: &Value) -> Trade {
 /// the service dedupes a repeat of the same attempt for 24 hours, and a
 /// new attempt is a new order by definition.
 fn idempotency_key() -> String {
-    use rand::RngCore as _;
+    use rand_core::{OsRng, RngCore as _};
     let mut b = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut b);
+    OsRng.fill_bytes(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(

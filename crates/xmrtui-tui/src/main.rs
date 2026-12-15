@@ -502,6 +502,7 @@ fn main() -> io::Result<()> {
     app.logo_sm = logo_sm;
     app.flash(Severity::Info, &gfx);
 
+    i18n::load_saved();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     // Bracketed paste turns a paste into one `Event::Paste` instead of a
@@ -1090,7 +1091,7 @@ fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
     let encode = |w, h| {
         ratatui_image::protocol::halfblocks::Halfblocks::new(
             composited.clone(),
-            ratatui::layout::Rect::new(0, 0, w, h),
+            ratatui::layout::Size::new(w, h),
         )
         .ok()
         .map(Protocol::Halfblocks)
@@ -1490,6 +1491,7 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             KeyCode::End => app.lang_picker_move(PAGE_JUMP),
             KeyCode::Enter => {
                 if let Some(lang) = app.take_lang_picker() {
+                    i18n::save_current();
                     toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
                 }
             }
@@ -1848,6 +1850,7 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
             Some(Click::Lang(i)) => {
                 app.lang_picker_goto(i);
                 if let Some(lang) = app.take_lang_picker() {
+                    i18n::save_current();
                     toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
                 }
             }
@@ -2667,6 +2670,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             Some(n) => match i18n::Lang::parse(n) {
                 Some(lang) => {
                     i18n::set(lang);
+                    i18n::save_current();
                     toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
                 }
                 None => toast_err(
@@ -3278,6 +3282,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             Some(n) => match i18n::Lang::parse(n) {
                 Some(lang) => {
                     i18n::set(lang);
+                    i18n::save_current();
                     toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
                 }
                 None => toast_err(
@@ -3332,6 +3337,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Password => app.open_password_change(),
         cmd::Parsed::Seed => app.open_seed_card(),
+        cmd::Parsed::Keys => export_keys_cmd(ctx, app),
         cmd::Parsed::Lock => lock_wallet(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::Rescan { height } => rescan(ctx, height),
@@ -3965,7 +3971,8 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             if file.exists() {
                 Err("wallet file exists — use open mode".to_string())
             } else {
-                let (keys, words) = match Keys::generate_mnemonic_with_passphrase(&app.u_passphrase)
+                let seed_lang = wallet::seed_language_from_code(i18n::current().code());
+                let (keys, words) = match Keys::generate_mnemonic_in(seed_lang, &app.u_passphrase)
                 {
                     Ok(pair) => pair,
                     Err(e) => return app.note(Severity::Err, e),
@@ -4006,7 +4013,15 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                 );
             }
             // Auto-detect: spaces = mnemonic, colon = legacy hex pair.
-            let keys = if app.u_seed.contains(':') {
+            let keys = if let Some(view_hex) = app.u_seed.trim().strip_prefix("viewonly:") {
+                match Keys::from_view_only_hex(view_hex) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        app.note(Severity::Err, e);
+                        return;
+                    }
+                }
+            } else if app.u_seed.contains(':') {
                 // A raw key pair is already the offset spend key, so a
                 // passphrase here would be silently ignored — say so.
                 if !app.u_passphrase.is_empty() {
@@ -4941,9 +4956,15 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         (sh.wallet.clone(), sh.network)
     };
-    if wallet.is_none() {
+    let Some(w_arc) = wallet else {
         app.note(Severity::Err, "no wallet");
         return;
+    };
+    if let Ok(w) = w_arc.try_lock() {
+        if w.keys.is_view_only() {
+            app.note(Severity::Err, "watch-only wallet — cannot spend");
+            return;
+        }
     }
     // Every row is parsed before anything is built, so a batch is either
     // wholly reviewable or refused with the row that is wrong — never
@@ -5132,9 +5153,15 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
         let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         (sh.wallet.clone(), sh.network)
     };
-    if wallet.is_none() {
+    let Some(w_arc) = wallet else {
         app.note(Severity::Err, "no wallet");
         return;
+    };
+    if let Ok(w) = w_arc.try_lock() {
+        if w.keys.is_view_only() {
+            app.note(Severity::Err, "watch-only wallet — cannot spend");
+            return;
+        }
     }
     let dest_s = app.s_addr.trim().to_string();
     let dest = match MoneroAddress::from_str(network, &dest_s) {
@@ -6041,6 +6068,39 @@ fn apply_account_picker(ctx: &Ctx, app: &mut App) {
         Some(idx) => account_cmd(ctx, app, Some(idx.to_string()), None),
         None => account_cmd(ctx, app, Some("new".to_string()), None),
     }
+}
+
+fn export_keys_cmd(ctx: &Ctx, app: &mut App) {
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(w) = wallet.try_lock() else {
+        toast_err(ctx, "wallet busy scanning — try again");
+        return;
+    };
+    let addr = w.address();
+    let view = w.keys.view_hex();
+    let spend = if w.keys.is_view_only() {
+        "none (watch-only)".to_string()
+    } else {
+        w.keys.spend_hex().to_string()
+    };
+    drop(w);
+    {
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.say(Severity::Info, format!("address:   {addr}"));
+        sh.say(Severity::Info, format!("view key:  {}", &*view));
+        sh.say(Severity::Info, format!("spend key: {spend}"));
+    }
+    app.set_pane(Pane::Debug);
+    toast(ctx, "exported keys to /debug — guard your spend key");
 }
 
 fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<String>) {

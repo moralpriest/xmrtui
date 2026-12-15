@@ -10,13 +10,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Edits one line of the node's config without touching the docs around it.
 toml_edit = "0.25"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+# `rustls-no-provider` only wires the TLS stack in; the provider is picked
+# below. `ring` is the one already in the tree through the Monero crates,
+# and having exactly one provider keeps rustls from refusing to start.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "socks", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 hex = "0.4"
-rand = "0.8"
+# The monero crates take `rand_core` 0.6 RNGs, so this is the version
+# that interoperates with them; no separate `rand` crate is needed.
+rand_core = { version = "0.6", features = ["getrandom"] }
 zeroize = "1"
 libc = "0.2"
-chacha20poly1305 = "0.10"
-argon2 = "0.5"
+chacha20poly1305 = "0.11"
+argon2 = "0.6"
 # Pinned: crates.io 0.0.1 is an empty placeholder; real code lives here.
 monero-seed = { git = "https://github.com/kayabaNerve/monero-wallet-util", rev = "797fe701a6f9e99ae614c49479bb981de1afe8ec", package = "monero-seed" }
 monero-wallet = "0.2"

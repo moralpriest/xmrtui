@@ -142,6 +142,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "keys",
+        desc: "export private view & spend key hex — /keys",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "password",
         desc: "re-encrypt the wallet file — /password",
         locked_ok: false,
@@ -356,6 +361,7 @@ pub enum Parsed {
     Password,
     /// `/seed`: show the 25 words the open wallet restores from.
     Seed,
+    Keys,
     /// `/lock`. Same as `^L`: drop the wallet and ask for the password
     /// again.
     Lock,
@@ -478,6 +484,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "theme" | "themes" => Some(Parsed::Theme { name: arg(0) }),
         "lang" | "language" => Some(Parsed::Lang { name: arg(0) }),
         "seed" => Some(Parsed::Seed),
+        "keys" | "viewkey" | "spendkey" => Some(Parsed::Keys),
         "sound" => Some(Parsed::Sound),
         // The whole rest of the line: a currency may be named in words
         // (`/fiat canadian dollar`), which is not an argument list.

@@ -72,6 +72,8 @@ fn unlocked() -> App {
     app.view = WalletView {
         loaded: true,
         address: "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY".to_string(),
+        active_account: 0,
+        account_label: None,
         balance: 14_483_100_000_000,
         unlocked: 2_000_000_000_000,
         scanned: 2_845_100,
