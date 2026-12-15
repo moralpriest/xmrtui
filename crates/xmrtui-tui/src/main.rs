@@ -1794,6 +1794,10 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                 app.focus = None;
                 app.prompt.push(c);
                 app.menu_sel = 0;
+            } else if app.unlocked && app.prompt.is_empty() && c == '`' {
+                // The debug drawer is a global toggle: it works even while
+                // a field owns the keys, and no field accepts a backtick.
+                app.debug_drawer = !app.debug_drawer;
             } else if app.focus.is_some() {
                 app.type_char(c);
             } else if app.unlocked
@@ -1831,8 +1835,6 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                     }
                 };
                 toast(ctx, &msg);
-            } else if app.unlocked && app.prompt.is_empty() && c == '`' {
-                app.debug_drawer = !app.debug_drawer;
             } else if app.unlocked
                 && app.prompt.is_empty()
                 && matches!(c, '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8')
@@ -4137,6 +4139,7 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             app.unlocked = true;
             app.last_input = Instant::now();
             app.view.address = addr;
+            app.form_open = false;
             app.focus = None;
             app.prompt.clear();
             app.clear_note();

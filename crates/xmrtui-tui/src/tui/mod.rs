@@ -4260,7 +4260,15 @@ impl App {
                 Span::styled(self.prompt.clone(), theme::text()),
             ])
         } else {
-            Self::styled_hints(crate::i18n::tr(self.hints()))
+            let base = crate::i18n::tr(self.hints());
+            let hint = if self.footer_has_debug_hint() {
+                // Lead with the drawer toggle so the right-aligned status
+                // cannot cover it on panes with a long hint row.
+                format!("` debug  ·  {base}")
+            } else {
+                base.to_string()
+            };
+            Self::styled_hints(&hint)
         };
         f.render_widget(Paragraph::new(left).style(theme::bar()), area);
         // Right-aligned so a long scan status does not paint over the
@@ -4278,6 +4286,34 @@ impl App {
         } else {
             None
         }
+    }
+
+    /// Whether the `` ` `` debug-drawer toggle may act while the current
+    /// hint row is showing: unlocked, on a pane (not the debug console
+    /// itself) and with no overlay, form or focused field owning the keys.
+    fn footer_has_debug_hint(&self) -> bool {
+        self.unlocked
+            && self.pane != Pane::Debug
+            && self.prompt.is_empty()
+            && self.naming.is_none()
+            && self.out_naming.is_none()
+            && self.pending_backup.is_none()
+            && !self.show_help
+            && self.lock_pane.is_none()
+            && !self.form_open
+            && self.fiat_picker.is_none()
+            && self.keys_card.is_none()
+            && self.account_picker.is_none()
+            && self.theme_picker.is_none()
+            && self.lang_picker.is_none()
+            && self.asset_picker.is_none()
+            && self.payout_picker.is_none()
+            && self.contact_picker.is_none()
+            && self.node_opts.is_none()
+            && self.donate_card.is_none()
+            && self.seed_card.is_none()
+            && self.pw_change.is_none()
+            && self.request_card.is_none()
     }
 
     /// Context-aware key hints. Kept short so the status on the right of

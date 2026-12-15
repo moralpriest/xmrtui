@@ -635,6 +635,11 @@ impl App {
             form.help_row(k1, crate::i18n::tr(d1), k2, crate::i18n::tr(d2));
         }
         form.blank();
+        form.heading(crate::i18n::tr("Quick shortcuts & new tools"));
+        form.help_row("1-8", "switch pane", "`", "toggle debug drawer");
+        form.help_row("/account", "account picker", "/keys", "view & spend keys");
+        form.help_row("/lang", "language picker", "/miner", "solo / pool (p)");
+        form.blank();
         form.heading(crate::i18n::tr("Before a wallet is open"));
         for (k1, d1, k2, d2) in HELP_LOCK {
             form.help_row(k1, crate::i18n::tr(d1), k2, crate::i18n::tr(d2));
