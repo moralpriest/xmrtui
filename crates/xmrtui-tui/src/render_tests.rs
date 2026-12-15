@@ -144,6 +144,7 @@ fn unlocked() -> App {
         labels: Default::default(),
         outputs: Vec::new(),
         frozen_balance: 0,
+        fiat_on: false,
         fiat: None,
         fiat_balance: None,
         xmr_price: None,
@@ -858,6 +859,34 @@ fn the_title_quotes_a_fiat_rate_when_one_is_known() {
         narrow.contains("1 XMR ≈ $123.40"),
         "the price stays on a narrow title:\n{narrow}"
     );
+
+    // Even with a long unlisted node host and an aged quote at 80 cols,
+    // the title drops the node suffix before sacrificing the fiat quote.
+    app.daemon.url = "http://very-long-monero-daemon-host.example.com:18081".to_string();
+    app.view.fiat = Some("1 XMR ≈ $123.40 (22m)".to_string());
+    let long_node = draw(&app, 80, 24);
+    assert!(
+        long_node.contains("1 XMR ≈ $123.40 (22m)"),
+        "the price survives a long node name:\n{long_node}"
+    );
+}
+
+/// Enabling fiat flips the footer hint to `f fiat off` immediately, even
+/// before the first quote arrives, so pressing `f` never contradicts the hint.
+#[test]
+fn footer_shows_fiat_off_while_enabled_and_waiting_for_quote() {
+    let mut app = unlocked();
+    app.view.fiat_on = true;
+    app.view.fiat = None;
+    let out = draw(&app, 100, 24);
+    assert!(
+        out.contains("f fiat off"),
+        "enabled fiat shows off toggle even before first quote:\n{out}"
+    );
+    assert!(
+        !out.contains("f fiat on"),
+        "must not tell user to turn fiat on when already on:\n{out}"
+    );
 }
 
 #[test]
@@ -894,6 +923,14 @@ fn activity_rows_quote_what_each_payment_was_worth() {
     assert!(out.contains("CA$500.00"), "spent worth:\n{out}");
     assert!(out.contains("fiat"), "fiat column head:\n{out}");
     assert!(!out.contains("hash"), "the hash column gave way:\n{out}");
+
+    // Standard 80-column terminals stack the cards so the activity table keeps
+    // enough width to display the fiat column too.
+    let cols80 = draw(&app, 80, 40);
+    assert!(
+        cols80.contains("CA$2,000.00"),
+        "80-col terminal keeps activity fiat column:\n{cols80}"
+    );
 
     // A narrow card has no room for a fifth column, so it shows the four
     // that always fit rather than a half-cut number.
@@ -4848,6 +4885,76 @@ mod keys {
         assert!(app.menu_open());
         let out = super::draw(&app, 100, 30);
         assert!(out.contains("/exit"), "locked palette renders:\n{out}");
+    }
+
+    #[test]
+    fn send_review_shows_fiat_conversion_for_single_recipient() {
+        let mut app = unlocked();
+        app.set_pane(Pane::Send);
+        app.view.xmr_price = Some(super::usd_price(200.0));
+        app.send_confirm = Some(crate::tui::SendConfirm {
+            request: vec![(app.view.address.clone(), "0.5".to_string())],
+            recipients: vec![(app.view.address.clone(), 500_000_000_000)],
+            total: 500_000_000_000,
+            inputs_sum: 2_000_000_000_000,
+            n_inputs: 1,
+            fee: 30_000_000,
+            change: 1_499_970_000_000,
+            priority: xmrtui_core::wallet::FeeLevel::Normal,
+            sweep: false,
+            sweep_tx: None,
+            sweep_below: None,
+            picked_inputs: 0,
+            source: xmrtui_core::wallet::SendSource::Aggregate,
+        });
+        let out = super::draw(&app, 100, 30);
+        assert!(
+            out.contains("≈ $100.00"),
+            "single-recipient send review shows fiat conversion:\n{out}"
+        );
+    }
+
+    #[test]
+    fn refresh_view_updates_fiat_while_wallet_lock_is_held() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
+        let w = std::sync::Arc::new(tokio::sync::Mutex::new(
+            xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0),
+        ));
+        {
+            let mut sh = ctx.shared.lock().unwrap();
+            sh.wallet = Some(w.clone());
+            sh.fiat = Some("usd".to_string());
+            sh.price = Some(super::usd_price(100.0));
+            sh.hist_prices.insert(
+                "usd".to_string(),
+                std::sync::Arc::new(xmrtui_core::price::HistSeries {
+                    currency: "usd".to_string(),
+                    from: 1_699_000_000,
+                    to: 1_701_000_000,
+                    points: vec![(1_700_000_000, 150.0)],
+                }),
+            );
+        }
+        // Hold the wallet lock to simulate an active background scan.
+        let _guard = w.try_lock().expect("lock wallet");
+        crate::refresh_view(&ctx.shared, &mut app);
+        assert!(app.view.fiat_on, "fiat_on tracks sh.fiat");
+        assert!(
+            app.view
+                .fiat_balance
+                .as_deref()
+                .is_some_and(|s| s.contains("$1,448.31")),
+            "hero fiat_balance updates even while scan holds wallet lock: {:?}",
+            app.view.fiat_balance
+        );
+        assert_eq!(
+            app.view.history[0].fiat.as_deref(),
+            Some("$300.00"),
+            "history row fiat updates even while scan holds wallet lock"
+        );
     }
 
     /// The local node starts at unlock when this machine chose it, when

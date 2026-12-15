@@ -227,6 +227,11 @@ pub struct WalletView {
     /// What the frozen outputs are worth, so the pane can say it without
     /// summing rows the renderer already has.
     pub frozen_balance: u64,
+    /// Whether fiat quoting is currently enabled (`sh.fiat.is_some()`),
+    /// even before the first quote arrives from the network. Used by the
+    /// footer hint so `f` never advertises `f fiat on` while fiat is already
+    /// enabled and fetching.
+    pub fiat_on: bool,
     /// `1 XMR ≈ $123.40`, already formatted. Display only: a fiat number
     /// never sizes a send, so it is a string here rather than money.
     pub fiat: Option<String>,
@@ -4200,9 +4205,11 @@ impl App {
         }
         // A failed dial already has a sentence; the node name would make it
         // longer without answering which host failed (the error names it).
+        let mut node_appended = false;
         if show_node && !named_in_status && self.daemon.status != ConnStatus::Failed {
             left.push(Span::styled(" · ", theme::rule()));
             left.push(Span::styled(node, theme::muted()));
+            node_appended = true;
         }
         // `scanned` only exists once a wallet is open; before that it
         // is a permanent 0 that reads as stuck progress. Speed is pushed
@@ -4253,7 +4260,7 @@ impl App {
         // trimmed from the end first; only if the quote alone still does
         // not fit does it yield.
         let fiat = v.fiat.as_deref();
-        let left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
+        let mut left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
         let mut right_text = right.join(" · ");
         let with_fiat = |chain: &str, fiat: Option<&str>| -> String {
             match (chain.is_empty(), fiat) {
@@ -4268,6 +4275,17 @@ impl App {
             } else {
                 break;
             }
+        }
+        // If a long node name on the left still crowds out the fiat quote,
+        // drop the node suffix from the title bar first: the hero card right
+        // below already names the node, whereas losing the quote leaves no
+        // rate on screen.
+        if fiat.is_some()
+            && node_appended
+            && left_w + with_fiat(&right_text, fiat).chars().count() + 3 > area.width as usize
+        {
+            left.truncate(left.len().saturating_sub(2));
+            left_w = left.iter().map(|s| s.content.chars().count()).sum();
         }
         let mut final_right = with_fiat(&right_text, fiat);
         if fiat.is_some() && left_w + final_right.chars().count() + 3 > area.width as usize {
@@ -4523,7 +4541,7 @@ impl App {
             // key the card already names.
             Pane::Balance if self.show_tx => "c copy  ·  o explorer  ·  enter / esc back",
             Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  q quit",
-            Pane::Balance if self.view.fiat.is_none() => {
+            Pane::Balance if !self.view.fiat_on && self.view.fiat.is_none() => {
                 "type /  ·  f fiat on  ·  s stealth  ·  q quit"
             }
             Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  q quit",
@@ -4573,8 +4591,10 @@ impl App {
             return;
         }
         // Wide terminals read the address and the activity side by side;
-        // narrow ones stack them so the balance is never pushed off.
-        if area.width >= 78 {
+        // narrower ones (including 80-column windows, where side-by-side
+        // would squeeze the activity card below the 56-col threshold and drop
+        // its fiat column) stack them so every column survives.
+        if area.width >= 90 {
             let side = (area.width / 3).clamp(30, 44);
             let cols = Layout::horizontal([
                 Constraint::Length(side),
@@ -6639,18 +6659,6 @@ impl App {
                     &format!("{} XMR", format_xmr_short(c.total)),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
-                // When the row was typed as fiat, the review says both
-                // numbers: the XMR that will move, and the fiat it was
-                // converted from at the quote on the title.
-                if let Some(p) = &v.xmr_price {
-                    if c.recipients.len() == 1
-                        && c.request
-                            .first()
-                            .is_some_and(|(_, a)| price::Price::looks_fiat(a))
-                    {
-                        form.kv("fiat", &p.value(c.total), theme::muted());
-                    }
-                }
             } else {
                 let heading: String = if c.sweep {
                     if c.sweep_tx.is_some() {
@@ -6683,6 +6691,15 @@ impl App {
                     crate::i18n::tr("amount"),
                     &format!("{} XMR", format_xmr_short(c.total)),
                     theme::err().add_modifier(Modifier::BOLD),
+                );
+            }
+            // Show the fiat equivalent of the total on review whenever a quote
+            // is active, for both single and batch sends/sweeps.
+            if let Some(p) = &v.xmr_price {
+                form.kv(
+                    crate::i18n::tr("fiat"),
+                    &format!("≈ {}", p.value(c.total)),
+                    theme::muted(),
                 );
             }
             form.kv(

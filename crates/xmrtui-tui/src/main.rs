@@ -778,6 +778,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     // Formatting lives here: the title row should not need to know what a
     // currency is, and a quote's age is only meaningful at draw time.
     let price = sh.price.clone();
+    app.view.fiat_on = sh.fiat.is_some();
     app.view.fiat = price.as_ref().map(|p| p.label(unix_now()));
     app.view.xmr_price.clone_from(&price);
     // Historical points only apply while their currency is the one on
@@ -895,13 +896,6 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                 w.account_balance(acct)
             };
             app.view.unlocked = w.unlocked_balance(app.view.tip);
-            // Priced from the same quote as the title, so the hero and the
-            // chrome cannot quote different rates. Zero stays blank: the
-            // XMR zero above is the whole truth about an empty wallet.
-            app.view.fiat_balance = price
-                .as_ref()
-                .filter(|_| app.view.balance > 0)
-                .map(|p| p.amount_label(app.view.balance, unix_now()));
             // Percent is of the region being scanned: the near-tip pass
             // is 1% of the chain, so a whole-chain percent would sit at
             // 0% for its entire run.
@@ -1007,7 +1001,36 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                 .history
                 .get(app.hist_sel)
                 .and_then(|h| w.address_for(h.subaddress));
+        } else {
+            // Even when the background scan currently holds the wallet lock,
+            // keep historical fiat columns in sync with newly arrived rates
+            // or a `/fiat off` toggle so the screen updates on the next frame.
+            for row in &mut app.view.history {
+                let rate = hist.as_ref().and_then(|s| s.rate_at(row.time));
+                row.fiat = rate.map(|r| {
+                    price::Price {
+                        currency: hist
+                            .as_ref()
+                            .map(|s| s.currency.clone())
+                            .unwrap_or_default(),
+                        per_xmr: r,
+                        at: 0,
+                    }
+                    .value(row.amount)
+                });
+                row.fiat_value = rate.map(|r| r * row.amount as f64 / wallet::PICO as f64);
+            }
         }
+        // Priced from the same quote as the title, outside `try_lock` so a
+        // running scan cannot stall the hero's fiat figure or leave an old
+        // currency on screen after `/fiat` changes. Zero stays blank: the
+        // XMR zero above is the whole truth about an empty wallet.
+        app.view.fiat_balance = price
+            .as_ref()
+            .filter(|_| app.view.balance > 0)
+            .map(|p| p.amount_label(app.view.balance, unix_now()));
+    } else {
+        app.view.fiat_balance = None;
     }
 }
 
