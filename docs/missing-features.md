@@ -338,7 +338,7 @@ reviewing the confirm screen needs no cap.
 | Mouse | no | yes | yes | good | — |
 | 20 colour palettes | no | themes | yes | good | — |
 | Fiat display on balance | no | yes | yes | good | — |
-| Fiat per transaction | no | yes | **no** | good | P2 |
+| Fiat per transaction | no | yes | yes (block-time rate) | good | — |
 | Hidden balances | no | yes | yes (`s`, `/stealth`, session only) | good | — |
 | History charts / sparkline | no | yes | **no** | awkward | P2 |
 | UI translations | no | yes | yes (8 languages, English fallback) | good | — |
@@ -347,9 +347,11 @@ reviewing the confirm screen needs no cap.
 
 Notes: hidden balances (`/set hide on`) is ten lines and belongs with
 the auto-lock work — a locked screen already hides everything; a
-shoulder-surfing screen does not. Per-transaction fiat needs a
-historical price at the block time; CoinGecko's range endpoint is the
-cheapest source, and an absent price must render blank, never zero.
+shoulder-surfing screen does not. ~~**Per-transaction fiat**~~ —
+shipped: one CoinGecko range request covers the wallet's history, each
+row is priced at the rate nearest its block time, and the detail view
+shows the same figure. A row with no price stays blank, never zero.
+The fiat column sorts by that worth, not by XMR amount.
 
 ## Plan
 
@@ -449,8 +451,8 @@ have to undo earlier file-format decisions.
 
 ### M5 — Long tail (optional, each `M`/`L`)
 
-Offline signing, custom fees, payment IDs, locked transfers, per-tx
-fiat, TUI swap history list, price chart, recurring templates.
+Offline signing, custom fees, payment IDs, locked transfers, TUI swap
+history list, price chart, recurring templates.
 
 ## What we will not build
 

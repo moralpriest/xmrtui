@@ -419,6 +419,121 @@ pub async fn rate(currency: &str) -> Result<f64, String> {
     rate_for("xmr", currency).await
 }
 
+/// A run of historical XMR/fiat prices, one fetch covering a whole
+/// wallet history. Timestamps are Unix seconds, sorted ascending.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HistSeries {
+    /// Currency the points are quoted in, lowercase (`usd`, `eur`).
+    pub currency: String,
+    /// The range the series was fetched for, Unix seconds.
+    pub from: u64,
+    pub to: u64,
+    /// `(Unix seconds, fiat units per 1 XMR)`.
+    pub points: Vec<(u64, f64)>,
+}
+
+impl HistSeries {
+    /// Whether this series is for `currency` and spans a wider range
+    /// than `from..=to`: a series that only covers half the list would
+    /// leave the oldest rows blank forever.
+    pub fn covers(&self, currency: &str, from: u64, to: u64) -> bool {
+        self.currency.eq_ignore_ascii_case(currency) && self.from <= from && self.to >= to
+    }
+
+    /// The rate at or nearest to `at`, never more than two days away.
+    /// `None` is an honest "no price for that block" — the screen must
+    /// render blank rather than zero or the nearest week-old rate.
+    pub fn rate_at(&self, at: u64) -> Option<f64> {
+        if at == 0 || self.points.is_empty() {
+            return None;
+        }
+        let i = self.points.partition_point(|(t, _)| *t <= at);
+        let before = i.checked_sub(1).and_then(|j| self.points.get(j));
+        let after = self.points.get(i);
+        let nearest = match (before, after) {
+            (Some(a), Some(b)) => {
+                if at - a.0 <= b.0 - at {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }?;
+        let gap = at.abs_diff(nearest.0);
+        (gap <= 2 * 86_400 && nearest.1.is_finite() && nearest.1 > 0.0).then_some(nearest.1)
+    }
+}
+
+/// Historical XMR price points in `code` (a currency code like `usd`)
+/// between `from` and `to`
+/// (Unix seconds), from CoinGecko's range endpoint. One request covers
+/// the whole activity list, so a wallet with years of history is not
+/// one API call per row.
+pub async fn historical_series(
+    code: &str,
+    from: u64,
+    to: u64,
+) -> Result<Vec<(u64, f64)>, String> {
+    let cur = code.to_ascii_lowercase();
+    if currency(&cur).is_none() {
+        return Err(format!("price: unknown currency {cur}"));
+    }
+    let from = from.min(to);
+    let to = to.max(from);
+    let url = format!(
+        "https://api.coingecko.com/api/v3/coins/monero/market_chart/range?vs_currency={cur}&from={from}&to={to}"
+    );
+    let builder = crate::tor::proxy_builder_result(
+        crate::tor::client_builder()
+            .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(10)),
+    )?;
+    let client = builder.build().map_err(|e| format!("price client: {e}"))?;
+    let body = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("price: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("price: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("price: {e}"))?;
+    parse_range(&body)
+}
+
+/// Pull `{"prices":[[ms,rate],…]}` apart. Split out so the parsing can be
+/// tested without a network or an API key.
+pub fn parse_range(body: &str) -> Result<Vec<(u64, f64)>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
+    let mut out = Vec::new();
+    for p in v
+        .get("prices")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let (Some(ms), Some(rate)) = (
+            p.get(0).and_then(|x| x.as_f64()),
+            p.get(1).and_then(|x| x.as_f64()),
+        ) else {
+            continue;
+        };
+        if ms > 0.0 && rate.is_finite() && rate > 0.0 {
+            out.push(((ms / 1000.0) as u64, rate));
+        }
+    }
+    if out.is_empty() {
+        return Err("price: no history in the answer".to_string());
+    }
+    out.sort_by_key(|(t, _)| *t);
+    Ok(out)
+}
+
 /// Pull `{"<id>":{"<currency>":123.4}}` apart.
 pub fn parse_id(body: &str, id: &str, currency: &str) -> Result<f64, String> {
     let v: serde_json::Value =
@@ -572,6 +687,31 @@ mod tests {
         };
         assert!(chf.parse_amount("CHF 110").is_ok());
         assert!(chf.parse_amount("110 chf").is_ok());
+    }
+
+    #[test]
+    fn a_history_series_is_read_and_matched_to_a_time() {
+        let body = r#"{"prices":[[1704067200000,120.5],[1704153600000,130.0],[1704240000000,125.0]]}"#;
+        let pts = parse_range(body).unwrap();
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[0], (1_704_067_200, 120.5));
+        let s = HistSeries {
+            currency: "usd".to_string(),
+            from: 1_704_000_000,
+            to: 1_704_300_000,
+            points: pts,
+        };
+        assert_eq!(s.rate_at(1_704_067_200 + 60), Some(120.5), "nearest point");
+        assert_eq!(s.rate_at(1_704_153_600), Some(130.0));
+        assert_eq!(s.rate_at(0), None, "no time, no price");
+        assert_eq!(s.rate_at(1_704_067_200 + 5 * 86_400), None, "too far away");
+        assert!(s.covers("usd", 1_704_100_000, 1_704_200_000));
+        assert!(!s.covers("eur", 1_704_100_000, 1_704_200_000), "other currency");
+        assert!(!s.covers("usd", 1_703_000_000, 1_704_200_000), "range not covered");
+        assert!(parse_range(r#"{"prices":[]}"#).is_err(), "empty is an error");
+        assert!(parse_range("not json").is_err());
+        let skipped = parse_range(r#"{"prices":[[1704067200000,0],[1704153600000,5]]}"#).unwrap();
+        assert_eq!(skipped, vec![(1_704_153_600, 5.0)], "zero rates are dropped");
     }
 
     #[test]

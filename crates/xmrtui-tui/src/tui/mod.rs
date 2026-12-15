@@ -371,10 +371,13 @@ pub struct HistoryRow {
     pub kind: char, // '+' in, '-' out
     pub height: u64,
     pub amount: u64,
-    /// This transaction's worth at the quote on screen, already formatted
-    /// (`CA$144.32`). `None` when the price is off, so a row says nothing
-    /// rather than guessing at a rate nobody asked for.
+    /// This transaction's worth at the historical rate at its block
+    /// time, already formatted (`CA$144.32`). `None` when the price is
+    /// off or no rate was found, so a row says nothing rather than
+    /// guessing at a rate or printing zero.
     pub fiat: Option<String>,
+    /// The same worth as a number, for sorting the `fiat` column.
+    pub fiat_value: Option<f64>,
     pub tx_hash: String,
     pub label: String,
     /// `(account, minor)` of the subaddress involved, or None for the
@@ -2817,14 +2820,25 @@ impl App {
                     .then(b.height.cmp(&a.height))
                     .then(a.tx_hash.cmp(&b.tx_hash))
             }),
-            // Worth is amount times a rate every row shares, so the two
-            // orders are the same list; only the label and the arrow in
-            // the header differ.
-            HistSort::Amount | HistSort::Fiat => rows.sort_by(|a, b| {
+            HistSort::Amount => rows.sort_by(|a, b| {
                 b.amount
                     .cmp(&a.amount)
                     .then(b.time.cmp(&a.time))
                     .then(a.tx_hash.cmp(&b.tx_hash))
+            }),
+            // Worth per row uses its own block-time rate, so it is not
+            // the amount order any more: rows with no price sort last.
+            HistSort::Fiat => rows.sort_by(|a, b| {
+                let key = |r: &HistoryRow| r.fiat_value;
+                match (key(a), key(b)) {
+                    (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+                .then(b.amount.cmp(&a.amount))
+                .then(b.time.cmp(&a.time))
+                .then(a.tx_hash.cmp(&b.tx_hash))
             }),
             HistSort::Address => rows.sort_by(|a, b| {
                 a.sub_label()
@@ -4395,6 +4409,12 @@ impl App {
         // Stealth and the fiat quote are one key each, named here because
         // a toggle nobody can find is a toggle nobody turns off.
         match self.pane {
+            // The detail is its own screen: the dashboard toggles would
+            // read as if they acted on it, and the way out is the one
+            // key the card already names.
+            Pane::Balance if self.show_tx => {
+                "c copy  ·  o explorer  ·  enter / esc back"
+            }
             Pane::Balance if self.stealth => "type /  ·  s stealth off",
             Pane::Balance if self.view.fiat.is_none() => "type /  ·  f fiat on  ·  s stealth",
             Pane::Balance => "type /  ·  f fiat off  ·  s stealth",
@@ -5063,11 +5083,16 @@ impl App {
                     Cell::from(Span::styled(addr, addr_style)),
                 ];
                 if !compact {
-                    match &h.fiat {
-                        Some(v) if fiat => {
-                            cells.push(Cell::from(Span::styled(v.as_str(), mark_style)))
+                    if fiat {
+                        match &h.fiat {
+                            Some(v) => {
+                                cells.push(Cell::from(Span::styled(v.as_str(), mark_style)))
+                            }
+                            // No price for that block: blank, never zero.
+                            None => cells.push(Cell::from("")),
                         }
-                        _ => cells.push(Cell::from(theme::clip(&h.tx_hash, 18))),
+                    } else {
+                        cells.push(Cell::from(theme::clip(&h.tx_hash, 18)));
                     }
                 }
                 Row::new(cells).style(theme::text())
@@ -6068,6 +6093,11 @@ impl App {
             ),
             theme::text(),
         );
+        if !self.stealth {
+            if let Some(fiat) = &h.fiat {
+                form.kv(crate::i18n::tr("fiat"), fiat, theme::muted());
+            }
+        }
         if h.pending() {
             // Broadcast, not mined. A height and a confirmation count
             // would both be invented: there is no block to count from.
@@ -9198,6 +9228,7 @@ mod tests {
             tx_key: None,
             note: note.map(str::to_string),
             fiat: None,
+            fiat_value: None,
         }
     }
 

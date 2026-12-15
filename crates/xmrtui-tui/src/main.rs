@@ -147,6 +147,14 @@ pub struct Shared {
     /// The last quote, with the currency it is in and when it arrived.
     /// Kept through a failed poll so an outage dims to an age, not a gap.
     pub price: Option<price::Price>,
+    /// Historical XMR/fiat points for the activity rows, fetched once
+    /// per currency and covered range. An `Arc` so one request can serve
+    /// every frame without copying the series.
+    pub hist_prices: Option<Arc<price::HistSeries>>,
+    /// The last historical fetch started: `(currency, from, to, when)`.
+    /// Stops the frame loop from starting a request every frame while
+    /// one runs or after one failed.
+    pub hist_fetch: Option<(String, u64, u64, Instant)>,
     /// Results of the Node pane's re-test, replaced as one round when all
     /// probes finish. A per-row stream would draw half a round as if it
     /// were the answer.
@@ -294,6 +302,8 @@ impl Default for Shared {
             fiat: None,
             fiat_last: None,
             price: None,
+            hist_prices: None,
+            hist_fetch: None,
             node_health: Vec::new(),
             node_testing: false,
             tor_state: tui::TorState::default(),
@@ -548,6 +558,7 @@ fn main() -> io::Result<()> {
         refresh_view(&ctx.shared, &mut app);
         ensure_swap_sell_price(&ctx, &app);
         ensure_send_fiat_price(&ctx, &app);
+        ensure_hist_prices(&ctx, &app);
         // Between frames is the only place idle time can be measured:
         // nothing in a draw knows whether anyone is still watching.
         if app.unlocked && tui::lock_due(app.last_input, Instant::now(), app.lock_after) {
@@ -752,6 +763,12 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     let price = sh.price.clone();
     app.view.fiat = price.as_ref().map(|p| p.label(unix_now()));
     app.view.xmr_price.clone_from(&price);
+    // Historical points only apply while their currency is the one on
+    // screen; a `/fiat` change must never price a row in the old one.
+    let hist = sh
+        .fiat
+        .as_ref()
+        .and_then(|c| sh.hist_prices.clone().filter(|s| s.currency == *c));
     let tip_fresh = app.tip_fresh();
     app.daemon.tip_stale = app.view.tip > 0 && !tip_fresh;
     // A re-quote re-ranks the partner list, so an index picked against
@@ -902,9 +919,24 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     },
                     height: h.height,
                     amount: h.amount,
-                    // Priced at the quote the title and hero already show,
-                    // so a row can never carry a rate of its own.
-                    fiat: price.as_ref().map(|p| p.value(h.amount)),
+                    // Priced at the historical rate at that transaction's
+                    // block time, never today's rate. No price found means
+                    // blank, never a guessed zero.
+                    fiat: hist
+                        .as_ref()
+                        .and_then(|s| s.rate_at(h.time))
+                        .map(|r| {
+                            price::Price {
+                                currency: hist.as_ref().map(|s| s.currency.clone()).unwrap_or_default(),
+                                per_xmr: r,
+                                at: 0,
+                            }
+                            .value(h.amount)
+                        }),
+                    fiat_value: hist
+                        .as_ref()
+                        .and_then(|s| s.rate_at(h.time))
+                        .map(|r| r * h.amount as f64 / wallet::PICO as f64),
                     tx_hash: hex::encode(h.tx_hash),
                     label: h.label.clone(),
                     subaddress: h.subaddress,
@@ -3721,6 +3753,82 @@ fn spawn_price_poll(ctx: &Ctx) {
                 _ = tokio::time::sleep(Duration::from_secs(price::POLL_SECS)) => {}
                 // Quitting should not wait out a five-minute sleep.
                 _ = stop.wait() => return,
+            }
+        }
+    });
+}
+
+/// How long a failed historical price request waits before the frame
+/// loop tries again: one fetch covers the whole list, and a failing
+/// price API must not turn into a request per frame.
+const HIST_FETCH_BACKOFF: Duration = Duration::from_secs(300);
+
+/// Keep the activity list's historical fiat prices in step with the
+/// wallet: one range request per currency covering every known block
+/// time. Skipped when fiat is off, when the series already covers the
+/// history, or while a recent attempt covers the same range.
+fn ensure_hist_prices(ctx: &Ctx, app: &App) {
+    let currency = match ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .fiat
+        .clone()
+    {
+        Some(c) => c,
+        None => return,
+    };
+    let mut bounds: Option<(u64, u64)> = None;
+    for h in &app.view.history {
+        if h.pending() || h.time == 0 {
+            continue;
+        }
+        bounds = Some(match bounds {
+            Some((lo, hi)) => (lo.min(h.time), hi.max(h.time)),
+            None => (h.time, h.time),
+        });
+    }
+    let Some((min_t, max_t)) = bounds else {
+        return;
+    };
+    // Pad by a day on each side so the nearest point is always inside
+    // the range, even for a transaction mined just after midnight UTC.
+    let from = (min_t / 86_400).saturating_sub(1) * 86_400;
+    let to = (max_t / 86_400 + 2) * 86_400;
+    let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+    if sh
+        .hist_prices
+        .as_ref()
+        .is_some_and(|s| s.covers(&currency, from, to))
+    {
+        return;
+    }
+    if let Some((c, f, t, at)) = &sh.hist_fetch {
+        if *c == currency {
+            // One is still in flight, or a failed attempt covers this
+            // same range and its backoff has not run out.
+            if at.elapsed() < Duration::from_secs(30) {
+                return;
+            }
+            if *f <= from && *t >= to && at.elapsed() < HIST_FETCH_BACKOFF {
+                return;
+            }
+        }
+    }
+    sh.hist_fetch = Some((currency.clone(), from, to, Instant::now()));
+    drop(sh);
+    let shared = ctx.shared.clone();
+    let cur = currency;
+    ctx.rt.spawn(async move {
+        if let Ok(points) = price::historical_series(&cur, from, to).await {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.fiat.as_deref() == Some(cur.as_str()) {
+                sh.hist_prices = Some(Arc::new(price::HistSeries {
+                    currency: cur,
+                    from,
+                    to,
+                    points,
+                }));
             }
         }
     });

@@ -93,6 +93,7 @@ fn unlocked() -> App {
                 height: 2_845_098,
                 amount: 2_000_000_000_000,
                 fiat: None,
+                fiat_value: None,
                 tx_hash: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
                     .to_string(),
                 label: "received".to_string(),
@@ -109,6 +110,7 @@ fn unlocked() -> App {
                 height: 2_840_010,
                 amount: 500_000_000_000,
                 fiat: None,
+                fiat_value: None,
                 tx_hash: "0f9e8d7c6b5a493827160f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0"
                     .to_string(),
                 label: "spent".to_string(),
@@ -2441,6 +2443,34 @@ fn tx_detail_shows_a_sends_fee_and_raw_bytes() {
     let out = draw(&app, 110, 26);
     assert!(!out.contains("0.00003 XMR"), "no invented fee:\n{out}");
     assert!(out.contains("c copy hash"), "hash affordance:\n{out}");
+}
+
+/// A transaction's fiat worth comes from its block-time rate: the detail
+/// shows it beside the amount, and a row with no price stays blank.
+#[test]
+fn tx_detail_shows_the_fiat_worth_at_the_block_time() {
+    let mut app = unlocked();
+    app.hist_sel = 0;
+    app.show_tx = true;
+    app.view.history[0].fiat = Some("CA$270.00".to_string());
+    app.view.history[0].fiat_value = Some(270.0);
+    let out = draw(&app, 110, 30);
+    assert!(out.contains("CA$270.00"), "fiat row:\n{out}");
+    assert!(out.contains("fiat"), "fiat label:\n{out}");
+
+    app.view.history[0].fiat = None;
+    app.view.history[0].fiat_value = None;
+    let out = draw(&app, 110, 30);
+    assert!(!out.contains("CA$270.00"), "no guessed worth:\n{out}");
+
+    // The fiat column sorts by that worth, not by the XMR amount.
+    app.hist_sort = HistSort::Fiat;
+    app.hist_desc = true;
+    let mut rows = app.view.history.clone();
+    rows[0].fiat_value = Some(10.0);
+    rows[1].fiat_value = Some(50.0);
+    app.order_history(&mut rows);
+    assert_eq!(rows[0].fiat_value, Some(50.0), "largest worth first");
 }
 
 /// The tx key belongs to a send this wallet built: the detail shows it,
