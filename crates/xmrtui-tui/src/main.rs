@@ -490,6 +490,15 @@ fn main() -> io::Result<()> {
     app.local_auto = local_auto_on();
     // Currencies pinned to the top of `/fiat` last session.
     app.fiat_favorites = load_fiat_favorites();
+    // Resume the newest unfinished swap saved by a previous session. The
+    // stored row has no addresses; the first status refresh fills them in.
+    let resumed_swap = swap::load_saved_orders()
+        .into_iter()
+        .find(|o| !o.status.done())
+        .map(|o| o.to_trade());
+    if let Some(trade) = resumed_swap.clone() {
+        ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).swap_trade = Some(trade);
+    }
     // The title bar quotes in USD unless a saved choice says otherwise.
     {
         let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -530,6 +539,9 @@ fn main() -> io::Result<()> {
     // One that already answers is left alone, quietly.
     if app.tor != tor::Mode::Off {
         start_tor(&ctx, true);
+    }
+    if resumed_swap.is_some() {
+        swap_refresh(&ctx);
     }
 
     loop {
@@ -763,11 +775,22 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     // A new trade makes the deposit card the subject. Leaving the amount
     // field focused would send `c` into it instead of copying the
     // address the card tells the user to copy.
-    let old_trade = app.swap.trade.as_ref().map(|t| t.trade_id.clone());
+    let old_trade = app
+        .swap
+        .trade
+        .as_ref()
+        .map(|t| (t.trade_id.clone(), t.status.clone(), t.rail));
     app.swap.trade.clone_from(&sh.swap_trade);
     if let Some(t) = &app.swap.trade {
-        if old_trade.as_deref() != Some(t.trade_id.as_str()) {
+        if old_trade.as_ref().map(|o| o.0.as_str()) != Some(t.trade_id.as_str()) {
             app.focus = None;
+        }
+        let now = (t.trade_id.clone(), t.status.clone(), t.rail);
+        if old_trade.as_ref() != Some(&now)
+            && !t.trade_id.trim().is_empty()
+            && swap::swap_save_enabled()
+        {
+            swap::save_swap_order(&swap::SavedOrder::from_trade(t, unix_now()));
         }
     }
     if app.swap.message != sh.swap_msg {
@@ -792,7 +815,10 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     }
     // Auto-fill the send form when an xmr-funded swap is created.
     if let Some(t) = &app.swap.trade {
-        if t.ticker_from == "xmr" && app.swap_paid_for.as_deref() != Some(&t.trade_id) {
+        if t.ticker_from == "xmr"
+            && !t.deposit_addr.is_empty()
+            && app.swap_paid_for.as_deref() != Some(&t.trade_id)
+        {
             app.swap_paid_for = Some(t.trade_id.clone());
             app.s_addr = t.deposit_addr.clone();
             app.s_amount = format!("{:.12}", t.amount_from);
@@ -2798,9 +2824,20 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
         "tor" => set_tor(ctx, app, Some(value)),
         "local" => set_local(ctx, app, Some(value)),
         "swap" => set_swap(ctx, app, value),
+        "swap-save" => match value.trim() {
+            "on" => {
+                swap::set_swap_save(true);
+                toast(ctx, "swap order saving on");
+            }
+            "off" => {
+                swap::set_swap_save(false);
+                toast(ctx, "swap order saving off — saved orders cleared");
+            }
+            _ => toast_err(ctx, "usage: /set swap-save on|off"),
+        },
         _ => toast_err(
             ctx,
-            "usage: /set theme|fiat|lock|sound|tor|local|swap <value>",
+            "usage: /set theme|fiat|lock|sound|tor|local|swap|swap-save <value>",
         ),
     }
 }
@@ -4337,6 +4374,9 @@ fn short_error(e: &str) -> String {
     if e.contains("refused") {
         return "connection refused".to_string();
     }
+    if stale_channel(e) {
+        return "connection closed".to_string();
+    }
     if e.contains("timed out") || e.contains("timeout") {
         return "timed out".to_string();
     }
@@ -4844,6 +4884,14 @@ async fn scan_loop(
     }
 }
 
+/// A node that drops an idle keep-alive channel makes the next read fail
+/// with hyper's "ChannelClosed" error. The node is still up: a second
+/// read opens a fresh connection, so this is retried, not reported.
+fn stale_channel(e: &str) -> bool {
+    let e = e.to_ascii_lowercase();
+    e.contains("channelclosed") || e.contains("channel closed")
+}
+
 /// Re-read the node tip after a pass finishes.
 ///
 /// The tip is the yardstick every "synced" claim uses, so it has to be
@@ -4858,7 +4906,12 @@ async fn refresh_tip(
     url: &str,
 ) -> Option<u64> {
     use monero_wallet::interface::ProvidesBlockchainMeta;
-    let read = tokio::time::timeout(TIP_WAIT, lanes.primary().latest_block_number()).await;
+    let mut read = tokio::time::timeout(TIP_WAIT, lanes.primary().latest_block_number()).await;
+    if let Ok(Err(e)) = &read {
+        if stale_channel(&e.to_string()) {
+            read = tokio::time::timeout(TIP_WAIT, lanes.primary().latest_block_number()).await;
+        }
+    }
     let why = match read {
         Ok(Ok(t)) => {
             let t = t as u64;
@@ -4909,7 +4962,12 @@ async fn tip_heartbeat(shared: Arc<Mutex<Shared>>, gen: u64, stop: Arc<Stop>) {
             sh.daemon.clone()
         };
         let Some(daemon) = daemon else { return };
-        let read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
+        let mut read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
+        if let Ok(Err(e)) = &read {
+            if stale_channel(&e.to_string()) {
+                read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
+            }
+        }
         let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         if sh.gen != gen {
             return;
@@ -6692,7 +6750,7 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         String::new()
     };
     if payout.is_empty() {
-        app.swap.message = format!("a {} payout address is needed", to.to_uppercase());
+        app.swap.message = crate::trf!("a {} payout address is needed", to.to_uppercase());
         return;
     }
     // The pair's minimum rides with the quote. Creating below it is a
@@ -6701,7 +6759,7 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     // spent. Partner minimums above the pair's own are still the
     // service's to refuse; the refusal now at least names the order.
     if rate.min_from > 0.0 && rate.amount_from < rate.min_from {
-        app.swap.message = format!(
+        app.swap.message = crate::trf!(
             "{} is below the {} {} minimum",
             trim_num(rate.amount_from),
             trim_num(rate.min_from),
@@ -6802,6 +6860,28 @@ fn swap_refresh(ctx: &Ctx) {
                 let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.swap_trade = Some(trade);
                 sh.swap_msg.clear();
+            }
+            Err(e) if swap::order_not_found(&e) => {
+                // The service has forgotten this order. Keeping the stub
+                // on screen and in the saved list would only bring the
+                // same error back at every launch, so drop both.
+                swap::remove_saved_order(rail, &id);
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh
+                    .swap_trade
+                    .as_ref()
+                    .is_some_and(|t| t.rail == rail && t.trade_id == id)
+                {
+                    sh.swap_trade = None;
+                }
+                sh.swap_msg.clear();
+                sh.say(
+                    Severity::Info,
+                    format!(
+                        "order {id} not found by {} — removed from saved orders",
+                        rail.name()
+                    ),
+                );
             }
             Err(e) => {
                 shared.lock().unwrap_or_else(|e| e.into_inner()).swap_msg = e;

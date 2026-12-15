@@ -7016,6 +7016,12 @@ impl App {
         ];
 
         let buy_xmr = s.to.eq_ignore_ascii_case("xmr");
+        // Work in progress is not an error: only a failed quote gets red.
+        let msg_sev = if matches!(s.message.as_str(), "quoting…" | "creating swap…") {
+            Severity::Info
+        } else {
+            Severity::Err
+        };
         let cursor = if form_h > 0 {
             let mut form = Form::new(rows[0]);
             form.set_focus(self.focus);
@@ -7192,9 +7198,9 @@ impl App {
             let mut best = Form::new(row(mid_area.y + 1, 1));
             match &s.rate {
                 Some(r) => {
-                    let mut text = format!(
-                        "best · you get {:.4} {} via {}",
-                        r.amount_to,
+                    let mut text = crate::trf!(
+                        "best · you get {} {} via {}",
+                        format!("{:.4}", r.amount_to),
                         s.to.to_uppercase(),
                         r.provider
                     );
@@ -7243,8 +7249,8 @@ impl App {
                         .take(6)
                         .map(|q| {
                             let kyc_st = match q.kyc_level {
-                                0 => theme::muted(),
-                                1 => theme::text(),
+                                0 => theme::ok(),
+                                1 => theme::warn(),
                                 _ => theme::err(),
                             };
                             let mut got = format!("{:.4} {}", q.amount_to, s.to.to_uppercase());
@@ -7255,7 +7261,11 @@ impl App {
                                 Cell::from(theme::clip(&q.provider, 15)),
                                 Cell::from(format!("{got:>12}")),
                                 Cell::from(Span::styled(
-                                    format!("{} · {}", q.kyc_level, q.kyc_label()),
+                                    format!(
+                                        "{} · {}",
+                                        q.kyc_level,
+                                        crate::i18n::tr_str(q.kyc_label())
+                                    ),
                                     kyc_st,
                                 )),
                             ])
@@ -7360,7 +7370,7 @@ impl App {
                         theme::clip(&t.trade_id, 18),
                         via,
                         mark,
-                        t.status.label()
+                        crate::i18n::tr(t.status.label())
                     ),
                     style,
                 );
@@ -7369,7 +7379,7 @@ impl App {
             // when no trade was on screen, which is exactly when a trade
             // is not. It sits under the status line now.
             if !s.message.is_empty() {
-                tail.note(Severity::Err, &s.message);
+                tail.note(msg_sev, crate::i18n::tr_str(&s.message));
             }
             if done {
                 // A closed trade is a record, not an instruction. The
@@ -7464,7 +7474,7 @@ impl App {
             }
         } else if !s.message.is_empty() {
             tail.blank();
-            tail.note(Severity::Err, &s.message);
+            tail.note(msg_sev, crate::i18n::tr_str(&s.message));
         } else {
             tail.blank();
             // What the selected row's level actually means, said in full
@@ -7476,17 +7486,20 @@ impl App {
                     .get(self.quote_sel.min(r.quotes.len().saturating_sub(1)))
                 {
                     let st = match q.kyc_level {
-                        0 => theme::muted(),
-                        1 => theme::text(),
+                        0 => theme::ok(),
+                        1 => theme::warn(),
                         _ => theme::err(),
                     };
                     tail.wrap(
                         &format!(
-                            "{} · kyc {} {} — {}",
+                            "{} · {}",
                             q.provider,
-                            q.kyc_level,
-                            q.kyc_label(),
-                            q.kyc_note()
+                            crate::trf!(
+                                "kyc {} {} — {}",
+                                q.kyc_level,
+                                crate::i18n::tr_str(q.kyc_label()),
+                                crate::i18n::tr_str(q.kyc_note())
+                            )
                         ),
                         st,
                     );
@@ -7502,12 +7515,12 @@ impl App {
             // CypherGoat is an aggregator: it takes no cut and holds no
             // funds. GhostSwap is the counterparty itself.
             match s.rail {
-                swap::Rail::CypherGoat => {
-                    tail.dim("rates by CypherGoat — no fee of its own, no custody")
-                }
-                swap::Rail::GhostSwap => tail.dim(
+                swap::Rail::CypherGoat => tail.dim(crate::i18n::tr(
+                    "rates by CypherGoat — no fee of its own, no custody",
+                )),
+                swap::Rail::GhostSwap => tail.dim(crate::i18n::tr(
                     "rates by GhostSwap — direct counterparty, holds the deposit during the swap",
-                ),
+                )),
             }
         }
         let (tail_lines, _) = tail.finish();

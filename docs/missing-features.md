@@ -10,7 +10,8 @@ accounts, built-in Tor, swap integrations, encrypted backup). Where the
 two disagree, the entry says which one has it.
 
 The current feature set is in [`wallet.md`](wallet.md); this file is only
-the delta.
+the delta. Last updated: December 2026 — shipped entries are struck
+through and marked `—`.
 
 ## How to read the tables
 
@@ -32,26 +33,25 @@ or more, usually because core changes are involved).
 | Restore from spend+view hex | yes | no | yes | good | — |
 | Seed passphrase (offset) | yes | yes | behind `seed-passphrase` | good | — |
 | 13 mnemonic languages on restore | yes | yes | yes | good | — |
-| Choose seed language on create | yes | yes | English only | good | P2 |
+| Choose seed language on create | yes | yes | yes (uses the active UI language) | good | — |
 | Show seed again after creation | yes (`seed`) | yes (with password) | yes (`/seed`, with password) | good | — |
 | Change wallet password | yes (`password`) | yes | yes (`/password`) | good | — |
 | Multiple wallets, list/switch/delete | yes | yes | yes (list, `/rm`, `/rename`) | good | — |
 | Encrypted backup file export/import | no | yes | the wallet file *is* it | good | P2 |
-| Watch-only (view key) wallet | yes | no | **no** | good | P2 |
-| Export spend/view key | yes | no | **no** | good | P2 |
+| Watch-only (view key) wallet | yes | no | yes (`viewonly:` restore, sends refused) | good | — |
+| Export spend/view key | yes | no | yes (`/keys` card) | good | — |
 | Offline / cold signing (sign, submit) | yes | no | **no** | awkward | P2 |
 | Multisig | yes | no | **no** | awkward | won't (for now) |
 | Hardware wallet | yes | yes | **no** | no | won't |
-| Accounts (create, switch, label) | yes | yes | **no** (account 0 only) | good | P1 |
+| Accounts (create, switch, label) | yes | yes | yes (`/account` picker) | good | — |
 | Subaddress labels/names | yes (`label`) | yes | yes (`/name`) | good | — |
 | Auto-lock | no | yes | yes | good | — |
 
 Notes:
 
-- **Password change** is the cheapest real gap: the keys are already in
-  memory and the container is rewritten wholesale on every save, so this
-  is "re-encrypt with a new Argon2 key, save, verify by reopening". No
-  format change.
+- ~~**Password change**~~ — shipped: `/password` asks for the current
+  and new passwords, decrypts the file first, then re-encrypts with the
+  same save path; the core test reopens with the new password.
 - ~~**Show the seed again**~~ — shipped: `/seed` asks for the file
   password, then prints the 25 words. The file holds scalars, so the
   words are re-encoded from the spend key; that always restores the
@@ -61,12 +61,18 @@ Notes:
   (`list_wallets()`, ↑↓ + enter unlocks the highlighted file), `/open`
   still works, and `/rm <name>` (typed twice) and `/rename <old> <new>`
   manage the files while no wallet is open.
-- **Watch-only** is a real core change: `Keys` assumes a spend scalar
-  exists, and the wallet file stores both scalars. The scanner only needs
-  the view key, so a `ViewOnlyWallet` variant (spend = `None`, sends
-  refused, `address`/`balance`/history intact) is the shape — but every
-  signature path has to compile without a spend key. That is why it is
-  `P2` even though the CLI has had it for a decade.
+- ~~**Watch-only**~~ — shipped: restore accepts `viewonly:<view key
+  hex>`, the wallet has no spend key (`Keys::is_view_only()`), and send
+  and sweep refuse with `watch-only wallet — cannot spend`. Scanning,
+  address, balance and history work as usual.
+- ~~**Seed language on create**~~ — shipped: a new wallet's 25 words are
+  generated in the active UI language (`/lang`); all 13 mnemonic
+  languages still restore.
+- ~~**Accounts**~~ — shipped: `/account` opens a picker that switches,
+  creates and labels accounts.
+- ~~**Keys card**~~ — shipped: `/keys` shows the view and spend keys
+  (spend reads `none (watch-only)` on a watch-only wallet); `v`/`s` copy
+  them with a 30 s clear, and the values never go to `/debug`.
 - **Multisig** is possible in a TUI in the same way it is possible in the
   CLI (files and hex exchanged out of band), but it is a large surface
   with no GUI counterpart to learn from. Not before the smaller gaps.
@@ -88,7 +94,7 @@ Notes:
 | Send from a chosen subaddress | yes | no | **no** (aggregate only) | good | P2 |
 | Locked transfer (`unlock` height) | yes | no | **no** | awkward | P2 |
 | Payment ID / integrated address | yes | no | **no** | good | P2 |
-| OpenAlias recipient | yes | yes | **no** | good | P1 |
+| OpenAlias recipient | yes | yes | yes (DoH lookup before parsing) | good | — |
 | Amount typed in fiat | no | yes | yes (`$50`, `50 USD`; also in `/swap`) | good | — |
 | Dust-change guard (`ignore-fractional-outputs`) | yes | no | **no** | good | P2 |
 | ~~Address book / contacts~~ | yes | yes | yes (`/contact`, `^O`) | good | — |
@@ -117,9 +123,11 @@ Notes:
   `<network>\t<name>\t<address>` row per contact (`0600`), `/contact
   add|rm|list` manages it, and `^O` on the send and receive panes opens
   the picker (Enter fills the send destination and copies the address).
-- **OpenAlias** is a DNS TXT lookup (`oa1:xmr…`) before address parsing,
-  plus a resolution spinner because DNS can hang. Add
-  `hickory-resolver`; do not reuse the daemon client.
+- ~~**OpenAlias**~~ — shipped: `core/openalias.rs` resolves `oa1:xmr`
+  TXT records over DNS-over-HTTPS through the Tor-aware proxy, checks
+  the DNSSEC `AD` flag, and runs before address parsing in the send form
+  and sweep. A spinner covers the lookup; the resolved address is shown
+  for confirmation, never sent to the name directly.
 - **Fiat amounts** must use the *current* quote and the review must show
   both numbers; a rate that moved between typing and signing is a
   disagreement the user has to see. Shipped that way: conversion happens
@@ -184,7 +192,7 @@ Notes:
 | Node settings in the TUI | no | no | yes (`o` on `/local`, every key in `cuprate.toml`) | good | — |
 | Node log / live steps | no | no | yes (`/local`) | good | — |
 | Multiple networks | yes | yes | yes | good | — |
-| OpenAlias | yes | yes | **no** | good | P1 |
+| OpenAlias | yes | yes | yes (send form; see §2) | good | — |
 
 Notes:
 
@@ -258,7 +266,7 @@ Notes:
 | Message sign / verify | yes | no | **no** | good | P2 |
 | Export / import key images | yes | no | **no** | good | P2 |
 | Export / import outputs | yes | no | **no** | awkward | won't |
-| `query_key` (show view key) | yes | no | **no** | good | P2 |
+| `query_key` (show view key) | yes | no | yes (`/keys`) | good | — |
 | Raw signed tx hex | no | no | yes (`c`) | good | — |
 | Ring members of a tx | yes (`print_ring`) | no | **no** | awkward | P2 |
 | Local cache of ring data (`save_known_rings`) | yes | no | **no** | no | won't |
@@ -279,18 +287,21 @@ the cryptosystem for a second proof format is not worth the audit.
 | Non-custodial swap | no | yes | yes (CypherGoat, GhostSwap) | good | — |
 | Several providers compared | no | yes | yes (aggregated quote) | good | — |
 | Swap status tracking | no | yes | yes (in-session) | good | — |
-| Swap history / resume an order | no | yes | **no** | good | P1 |
+| Swap history / resume an order | no | yes | partial — newest order resumes, `swap_status` lists saved orders; no TUI history list | good | P2 |
 | Buy with card/bank | no | yes | **no** | no (needs KYC web flow) | won't |
 | Sell to bank | no | yes | **no** | no | won't |
 | Recurring payment templates | no | yes | **no** | good | P2 |
 | Fiat price chart | no | yes | **no** | awkward (braille plot) | P2 |
 
-Notes: **swap status** is half-closed — the pane polls the rail that
-created the order (CypherGoat, or GhostSwap on that rail) so a trade can
-be watched to completion in the session
-that made it. What is still missing is the part that survives a restart:
-the order id is not saved, so persisting recent orders
-(`~/.xmrtui/swaps`) and adding a status tool for agents is what remains.
+Notes: ~~**saving swap orders**~~ — shipped: created orders are saved
+to `~/.xmrtui/swaps` with `0600` permissions, at most 20 rows, newest
+first. Only metadata is stored: rail, order id, status, ticker pair,
+amounts and creation time — no deposit or payout address. The newest
+unfinished order resumes on launch and refreshes from its rail (addresses
+are read back from the service). `/set swap-save off` deletes the file
+and stops saving; `/set swap-save on` turns it back on. The MCP server
+reads the same list with `swap_status` or checks one order live by id.
+A TUI screen for browsing old swaps is still missing.
 Buy/sell is deliberately out: it requires identity documents and a
 browser, and a TUI that pretends otherwise is a link with extra steps.
 
@@ -303,7 +314,7 @@ browser, and a TUI that pretends otherwise is a link with extra steps.
 | Send | `send` | — |
 | Address / subaddress, new subaddress | `get_address`, `list_addresses`, `new_subaddress` | — |
 | Transaction list with notes | `list_transactions` | — |
-| Swap status | **missing** | P1 |
+| Swap status | `swap_status` — saved orders, or live by order id | — |
 | Spend limits / confirmation gate | **shipped** — `XMRTUI_MAX_SEND` / `XMRTUI_DAILY_CAP`, checked in core | P1 |
 | Key export / proofs | **missing** | P2 |
 
@@ -330,7 +341,7 @@ reviewing the confirm screen needs no cap.
 | Fiat per transaction | no | yes | **no** | good | P2 |
 | Hidden balances | no | yes | yes (`s`, `/stealth`, session only) | good | — |
 | History charts / sparkline | no | yes | **no** | awkward | P2 |
-| UI translations | no | yes | **no** | awkward (every string) | P2 |
+| UI translations | no | yes | yes (8 languages, English fallback) | good | — |
 | Desktop notification on payment | no | yes | yes (OSC 777, with the sound) | good | — |
 | Multiple wallets in one window | no | yes (tabs) | **no** | good | P2 |
 
@@ -393,23 +404,17 @@ have to undo earlier file-format decisions.
    + name + address), `/contact add|rm|list`, and the `^O` picker on the
    send and receive screens. Validation happens at add time; blank,
    duplicated and wrong-network entries are refused there.
-4. **OpenAlias** — resolve before parsing in the send form and on
-   restore; `hickory-resolver` with a short timeout; show the resolved
-   address for confirmation, never send to the name directly.
+4. ~~**OpenAlias**~~ — shipped: DNS-over-HTTPS TXT lookup with a DNSSEC
+   check before address parsing in the send form and sweep; the resolved
+   address is shown for confirmation, never sent to the name directly.
 5. ~~**Node health**~~ — shipped: `r` re-tests the curated list and the
    Node pane's `probe` column shows latency and height per row.
 
 ### M2 — Accounts and receiving (`M`/`L`)
 
-1. **Accounts** — core already addresses any `(account, minor)`
-   (`address_for`), and the scanner already covers 49 accounts, so the
-   missing pieces are: a stored account list with labels (append-only),
-   `/account new`, `/account switch <n>`, `/account label`, a per-account
-   balance fold, and deciding what a send spends from. Check how
-   `monero-wallet` exposes per-account keys before promising new
-   accounts: the CLI derives them from the same seed, but a wallet
-   restored from a hex pair may not carry them, and that has to be
-   refused rather than half-supported.
+1. ~~**Accounts**~~ — shipped: `/account` opens a picker that switches,
+   creates and labels accounts; the active account's address and balance
+   are what the panes show.
 2. ~~**Receive-with-amount**~~ — shipped: `a` / `/request <xmr>` sets
    the amount, the QR payload becomes
    `monero:<addr>?tx_amount=…`, and `c` copies the full URI.
@@ -438,13 +443,14 @@ have to undo earlier file-format decisions.
 2. ~~**Spend policy**~~ — shipped: `XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`,
    checked in core; refusals name the cap. A cap of 0 refuses everything;
    the daily total counts only broadcast sends.
-3. **Swap status tool** — `swap_status` plus persisted orders.
+3. ~~**Swap status tool**~~ — shipped: persisted orders in
+   `~/.xmrtui/swaps` (opt-out `/set swap-save off`) and `swap_status` in
+   MCP, listing saved orders or checking one order live by id.
 
 ### M5 — Long tail (optional, each `M`/`L`)
 
-Watch-only wallets, offline signing, custom fees, payment IDs,
-locked transfers, per-tx fiat, swap history UI, price chart, seed
-language on create.
+Offline signing, custom fees, payment IDs, locked transfers, per-tx
+fiat, TUI swap history list, price chart, recurring templates.
 
 ## What we will not build
 
@@ -460,8 +466,9 @@ language on create.
   terminal. A daemon mode is a different product.
 - **Cloud backup** — an encrypted file the user copies is better than an
   account that can be locked.
-- **UI translations** — every string, forever. Seed languages stay
-  supported because they are data, not UI.
+- **Full UI translation coverage** — new strings may ship in English
+  with the existing fallback; seed languages stay supported because
+  they are data, not UI.
 - **A wallet RPC server** — `monero-wallet-rpc` already exists and the
   MCP server covers the agent case.
 - **Multi-coin** — this is a Monero wallet.
@@ -471,10 +478,10 @@ language on create.
 | Milestone | Theme | Size | Blocked by |
 | --- | --- | --- | --- |
 | M0 | paper cuts — all shipped | S–M | — |
-| M1 | Tor, coin control, OpenAlias, node health | M–L | — |
-| M2 | accounts, receive-with-amount ✓, fiat entry ✓ | M–L | — |
+| M1 | Tor, coin control, OpenAlias ✓, node health ✓ | M–L | — |
+| M2 | accounts ✓, receive-with-amount ✓, fiat entry ✓ | M–L | — |
 | M3 | tx keys (shipped) + key images; tx/reserve proofs `won't` | M | — |
-| M4 | MCP read tools ✓, spend caps ✓, swap status | M | — |
+| M4 | MCP read tools ✓, spend caps ✓, swap status ✓ | M | — |
 | M5 | long tail, picked by demand | — | — |
 
 Section 14 is taken (subaddress names). The file-format decisions worth

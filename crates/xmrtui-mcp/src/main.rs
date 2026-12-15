@@ -125,6 +125,18 @@ struct CreateSwapParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SwapStatusParams {
+    /// Order id returned by `create_swap`. Omit to list the saved recent
+    /// orders instead.
+    #[serde(default)]
+    order_id: Option<String>,
+    /// Rail of `order_id`: "cyphergoat" (default) or "ghostswap". Only
+    /// applies when `order_id` is set.
+    #[serde(default)]
+    rail: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ListTransactionsParams {
     /// Rows to return, newest first. Defaults to 50, capped at 500.
     #[serde(default)]
@@ -779,6 +791,100 @@ impl XmrForAgents {
     }
 
     #[tool(
+        description = "Read a swap's status. With order_id, ask the rail that made the order (cyphergoat default, or ghostswap) for its live status. Without order_id, list the recent orders saved by the TUI (newest first; metadata only — no addresses; empty when /set swap-save is off). Read-only: creates nothing and changes no saved order."
+    )]
+    async fn swap_status(
+        &self,
+        Parameters(p): Parameters<SwapStatusParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let id = p
+            .order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match id {
+            Some(id) => {
+                let rail = match swap::parse_rail(p.rail.as_deref()) {
+                    Ok(r) => r,
+                    Err(e) => return failed(e),
+                };
+                let st = self.state.lock().await;
+                let ready = match rail {
+                    Rail::CypherGoat => st.cyphergoat.ready(),
+                    Rail::GhostSwap => st.ghostswap.ready(),
+                };
+                if !ready {
+                    return failed(match rail {
+                        Rail::CypherGoat => swap::NO_KEY,
+                        Rail::GhostSwap => swap::NO_KEY_GHOST,
+                    });
+                }
+                let preflight = match rail {
+                    Rail::CypherGoat => st.cyphergoat.preflight().await,
+                    Rail::GhostSwap => st.ghostswap.preflight().await,
+                };
+                if let Err(e) = preflight {
+                    return failed(e);
+                }
+                let read = match rail {
+                    Rail::CypherGoat => st.cyphergoat.status(id).await,
+                    Rail::GhostSwap => st.ghostswap.status(id).await,
+                };
+                match read {
+                    Ok(trade) => json_result(serde_json::json!({
+                        "order_id": trade.trade_id,
+                        "rail": rail.name(),
+                        "status": trade.status.as_str(),
+                        "status_label": trade.status.label(),
+                        "done": trade.status.done(),
+                        "from": trade.ticker_from,
+                        "to": trade.ticker_to,
+                        "amount_from": trade.amount_from,
+                        "amount_to": trade.amount_to,
+                        "provider": trade.provider,
+                        "deposit_address": trade.deposit_addr,
+                    })),
+                    Err(e) => failed(format!("status failed: {e}")),
+                }
+            }
+            None => {
+                if p.rail.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    return failed(
+                        "rail only applies with order_id — omit it to list saved orders",
+                    );
+                }
+                let enabled = swap::swap_save_enabled();
+                let orders: Vec<serde_json::Value> = swap::load_saved_orders()
+                    .iter()
+                    .map(|o| {
+                        serde_json::json!({
+                            "order_id": o.trade_id,
+                            "rail": o.rail.name(),
+                            "status": o.status.as_str(),
+                            "status_label": o.status.label(),
+                            "done": o.status.done(),
+                            "from": o.ticker_from,
+                            "to": o.ticker_to,
+                            "amount_from": o.amount_from,
+                            "amount_to": o.amount_to,
+                            "created_at": o.created_at,
+                        })
+                    })
+                    .collect();
+                json_result(serde_json::json!({
+                    "saving": if enabled { "on" } else { "off" },
+                    "orders": orders,
+                    "note": if enabled {
+                        "Saved orders are metadata only: no addresses are stored. /set swap-save off clears them and stops saving."
+                    } else {
+                        "Saved orders are off — no orders are kept on disk."
+                    },
+                }))
+            }
+        }
+    }
+
+    #[tool(
         description = "Send XMR from this wallet. The amount is checked against the server's spend caps (see the caps field of get_balance; a refusal names the cap) before anything is synced, then the wallet syncs so the 10-block spend lock is evaluated against the current tip, and the transaction is built, signed, published and persisted. Returns the transaction hash."
     )]
     async fn send(
@@ -846,7 +952,7 @@ impl XmrForAgents {
 #[tool_handler(
     name = "xmrtui",
     version = "0.1.1",
-    instructions = "A private Monero wallet and a non-custodial CypherGoat swap rail, plus a GhostSwap rail (rail: \"ghostswap\" on quote_swap/create_swap, needs GHOSTSWAP_PUBLIC_KEY and GHOSTSWAP_SECRET; GhostSwap is the counterparty and holds the deposit mid-swap, unlike CypherGoat which holds nothing). Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; quote_swap is read-only and needs no such opt-in. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
+    instructions = "A private Monero wallet and a non-custodial CypherGoat swap rail, plus a GhostSwap rail (rail: \"ghostswap\" on quote_swap/create_swap, needs GHOSTSWAP_PUBLIC_KEY and GHOSTSWAP_SECRET; GhostSwap is the counterparty and holds the deposit mid-swap, unlike CypherGoat which holds nothing). Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; quote_swap and swap_status are read-only and need no such opt-in. swap_status lists saved orders (metadata only, empty when /set swap-save is off) or checks one live by order_id. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
 )]
 impl ServerHandler for XmrForAgents {}
 

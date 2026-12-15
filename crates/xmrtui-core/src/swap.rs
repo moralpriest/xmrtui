@@ -23,6 +23,7 @@
 //! status refresh always asks the service that created the trade.
 
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Where swaps are quoted and created. Shared by the TUI and the MCP
@@ -594,6 +595,25 @@ impl TradeStatus {
                 | Self::Overdue
         )
     }
+
+    /// The stable name written to the saved-order file. Never a label:
+    /// labels are prose and can change; this is read back by `parse`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::New => "new",
+            Self::Waiting => "waiting",
+            Self::Confirming => "confirming",
+            Self::Sending => "sending",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+            Self::Expired => "expired",
+            Self::Halted => "halted",
+            Self::Refunded => "refunded",
+            Self::Held => "hold",
+            Self::Overdue => "overdue",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -612,6 +632,230 @@ pub struct Trade {
     pub provider: String,
     pub ticker_from: String,
     pub ticker_to: String,
+}
+
+/// One recent swap kept on disk so it can be resumed after a restart.
+///
+/// Deliberately minimal: no deposit or payout address is stored. Those are
+/// metadata about the wallet and can be asked of the service again by id
+/// when the order is refreshed. The order id itself is still sensitive, so
+/// the file is `0600`, capped and removable (`/set swap-save off`).
+pub const MAX_SAVED_ORDERS: usize = 20;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedOrder {
+    pub rail: Rail,
+    pub trade_id: String,
+    pub status: TradeStatus,
+    pub ticker_from: String,
+    pub ticker_to: String,
+    pub amount_from: f64,
+    pub amount_to: f64,
+    /// Unix seconds when the order was first saved (kept across updates).
+    pub created_at: u64,
+}
+
+impl SavedOrder {
+    pub fn from_trade(trade: &Trade, now: u64) -> Self {
+        Self {
+            rail: trade.rail,
+            trade_id: trade.trade_id.clone(),
+            status: trade.status.clone(),
+            ticker_from: trade.ticker_from.clone(),
+            ticker_to: trade.ticker_to.clone(),
+            amount_from: trade.amount_from,
+            amount_to: trade.amount_to,
+            created_at: now,
+        }
+    }
+
+    /// The stub shown before the service answers a refresh: tickers,
+    /// amounts, status and rail, with the addresses left empty.
+    pub fn to_trade(&self) -> Trade {
+        Trade {
+            trade_id: self.trade_id.clone(),
+            rail: self.rail,
+            status: self.status.clone(),
+            ticker_from: self.ticker_from.clone(),
+            ticker_to: self.ticker_to.clone(),
+            amount_from: self.amount_from,
+            amount_to: self.amount_to,
+            ..Trade::default()
+        }
+    }
+}
+
+fn swaps_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".xmrtui").join("swaps")
+}
+
+fn swap_save_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".xmrtui").join("swap-save")
+}
+
+/// Whether swap orders may be saved. On by default; `/set swap-save off`
+/// writes `off` and removes the stored list.
+pub fn swap_save_enabled() -> bool {
+    let Ok(text) = std::fs::read_to_string(swap_save_path()) else {
+        return true;
+    };
+    !text.trim().eq_ignore_ascii_case("off")
+}
+
+/// Turn saved orders on or off. Turning it off forgets what was stored:
+/// a switch that keeps the old list would not be a privacy switch.
+pub fn set_swap_save(on: bool) {
+    let path = swap_save_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, if on { "on\n" } else { "off\n" });
+    if !on {
+        let _ = std::fs::remove_file(swaps_path());
+    }
+}
+
+/// Serialise orders one per line. Tabs and newlines inside a field are
+/// replaced so one order can never forge a second row.
+fn render_orders(orders: &[SavedOrder]) -> String {
+    let clean = |s: &str| {
+        s.chars()
+            .map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c })
+            .collect::<String>()
+    };
+    let mut out = String::new();
+    for o in orders {
+        out.push_str(&format!(
+            "v1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            o.created_at,
+            o.rail.name(),
+            clean(&o.trade_id),
+            o.status.as_str(),
+            clean(&o.ticker_from),
+            clean(&o.ticker_to),
+            o.amount_from,
+            o.amount_to
+        ));
+    }
+    out
+}
+
+fn parse_orders(text: &str) -> Vec<SavedOrder> {
+    let mut orders: Vec<SavedOrder> = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 9 || f[0] != "v1" {
+            continue;
+        }
+        let Ok(created_at) = f[1].parse::<u64>() else {
+            continue;
+        };
+        let Ok(rail) = parse_rail(Some(f[2])) else {
+            continue;
+        };
+        if f[3].is_empty() {
+            continue;
+        }
+        let Ok(amount_from) = f[7].parse::<f64>() else {
+            continue;
+        };
+        let Ok(amount_to) = f[8].parse::<f64>() else {
+            continue;
+        };
+        orders.push(SavedOrder {
+            rail,
+            trade_id: f[3].to_string(),
+            status: TradeStatus::parse(f[4]),
+            ticker_from: f[5].to_string(),
+            ticker_to: f[6].to_string(),
+            amount_from,
+            amount_to,
+            created_at,
+        });
+    }
+    orders.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    orders.truncate(MAX_SAVED_ORDERS);
+    orders
+}
+
+/// Add or update one order in the list: newest first, same order id
+/// replaces the old row and keeps its original creation time.
+fn upsert_order(orders: &mut Vec<SavedOrder>, mut order: SavedOrder) {
+    if let Some(old) = orders
+        .iter_mut()
+        .find(|o| o.rail == order.rail && o.trade_id == order.trade_id)
+    {
+        order.created_at = old.created_at;
+        *old = order;
+    } else {
+        orders.push(order);
+    }
+    orders.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    orders.truncate(MAX_SAVED_ORDERS);
+}
+
+fn write_orders(path: &Path, orders: &[SavedOrder]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, render_orders(orders))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Saved swap orders, newest first. Empty when saving is off.
+pub fn load_saved_orders() -> Vec<SavedOrder> {
+    if !swap_save_enabled() {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(swaps_path()) else {
+        return Vec::new();
+    };
+    parse_orders(&text)
+}
+
+/// Remove one order from the saved list. A dead id the service no longer
+/// knows is forgotten so it is not restored and asked about again.
+pub fn remove_saved_order(rail: Rail, trade_id: &str) {
+    let path = swaps_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut orders = parse_orders(&text);
+    let before = orders.len();
+    orders.retain(|o| !(o.rail == rail && o.trade_id == trade_id));
+    if orders.len() != before {
+        let _ = write_orders(&path, &orders);
+    }
+}
+
+/// Whether a status error means the service does not know this order any
+/// more (CypherGoat: "Transaction not found"; GhostSwap: "swap not found").
+pub fn order_not_found(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("transaction not found")
+        || m.contains("swap not found")
+        || m.contains("order not found")
+}
+
+/// Save or update one order. Best effort: a read-only home must not break
+/// a swap that is already running. Does nothing when saving is off.
+pub fn save_swap_order(order: &SavedOrder) {
+    if !swap_save_enabled() || order.trade_id.trim().is_empty() {
+        return;
+    }
+    let path = swaps_path();
+    let mut orders = std::fs::read_to_string(&path)
+        .map(|t| parse_orders(&t))
+        .unwrap_or_default();
+    upsert_order(&mut orders, order.clone());
+    let _ = write_orders(&path, &orders);
 }
 
 /// `/swap` answers with `{"transaction": {…}}`; `/transaction` does too,
@@ -1297,6 +1541,78 @@ impl SwapState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_order(id: &str, created_at: u64) -> SavedOrder {
+        SavedOrder {
+            rail: Rail::CypherGoat,
+            trade_id: id.to_string(),
+            status: TradeStatus::Waiting,
+            ticker_from: "btc".to_string(),
+            ticker_to: "xmr".to_string(),
+            amount_from: 0.1,
+            amount_to: 1.5,
+            created_at,
+        }
+    }
+
+    #[test]
+    fn saved_orders_round_trip_without_addresses() {
+        let orders = vec![sample_order("CG-1", 10), sample_order("CG-2", 20)];
+        let text = render_orders(&orders);
+        assert!(!text.contains("bc1"), "no address belongs in the file");
+        let back = parse_orders(&text);
+        assert_eq!(back.len(), 2);
+        // Newest first.
+        assert_eq!(back[0].trade_id, "CG-2");
+        assert_eq!(back[1].trade_id, "CG-1");
+        assert_eq!(back[0].ticker_from, "btc");
+        assert_eq!(back[0].status, TradeStatus::Waiting);
+    }
+
+    #[test]
+    fn upsert_updates_in_place_and_caps_the_list() {
+        let mut orders: Vec<SavedOrder> = Vec::new();
+        for i in 0..(MAX_SAVED_ORDERS + 5) {
+            upsert_order(&mut orders, sample_order(&format!("CG-{i}"), i as u64));
+        }
+        assert_eq!(orders.len(), MAX_SAVED_ORDERS);
+        assert_eq!(orders[0].trade_id, format!("CG-{}", MAX_SAVED_ORDERS + 4));
+
+        let created = orders
+            .iter()
+            .find(|o| o.trade_id == "CG-10")
+            .unwrap()
+            .created_at;
+        assert_eq!(created, 10);
+        let mut same = sample_order("CG-10", 500);
+        same.status = TradeStatus::Finished;
+        upsert_order(&mut orders, same);
+        let row = orders.iter().find(|o| o.trade_id == "CG-10").unwrap();
+        assert_eq!(row.created_at, created, "update keeps the original time");
+        assert_eq!(row.status, TradeStatus::Finished);
+        assert_eq!(
+            orders.iter().filter(|o| o.trade_id == "CG-10").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn not_found_errors_are_recognised() {
+        assert!(order_not_found("cyphergoat: Transaction not found"));
+        assert!(order_not_found("ghostswap: swap not found (404)"));
+        assert!(!order_not_found("cyphergoat: could not reach api"));
+        assert!(!order_not_found(""));
+    }
+
+    #[test]
+    fn bad_rows_are_skipped_not_trusted() {
+        let text = "v1\t10\tcyphergoat\tCG-1\twaiting\tbtc\txmr\t0.1\t1.5\n\
+                    garbage\n\
+                    v1\t10\tsky\tCG-2\twaiting\tbtc\txmr\t0.1\t1.5\n";
+        let back = parse_orders(text);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].trade_id, "CG-1");
+    }
 
     /// The shape `/estimate` really returns, trimmed to three partners.
     const ESTIMATE: &str = r#"{

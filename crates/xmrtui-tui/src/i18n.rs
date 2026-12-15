@@ -552,9 +552,37 @@ const STRINGS: &[(&str, [&str; 7])] = &[
     ("provider", ["proveedor", "fournisseur", "Anbieter", "provedor", "провайдер", "提供商", "プロバイダー"]),
     ("you get", ["recibes", "vous recevez", "du erhältst", "você recebe", "вы получите", "你将获得", "受取額"]),
     ("kyc level", ["nivel kyc", "niveau kyc", "KYC-Stufe", "nível kyc", "уровень kyc", "kyc 等级", "kyc レベル"]),
-    ("best · you get {:.4} {} via {}", ["mejor · recibes {:.4} {} vía {}", "meilleur · vous recevez {:.4} {} via {}", "best · du erhältst {:.4} {} über {}", "melhor · você recebe {:.4} {} via {}", "лучший · вы получите {:.4} {} через {}", "最佳 · 可得 {:.4} {}，经由 {}", "最良 · {:.4} {} を {} 経由で受取"]),
+    ("none", ["ninguno", "aucun", "keine", "nenhum", "нет", "无", "なし"]),
+    ("rare", ["raro", "rare", "selten", "raro", "редко", "很少", "まれ"]),
+    ("may ask", ["puede pedir", "peut demander", "kann fragen", "pode pedir", "может спросить", "可能要求", "場合あり"]),
+    ("kyc level · 0 none  1 rare  2 may ask", ["nivel kyc · 0 ninguno  1 raro  2 puede pedir", "niveau kyc · 0 aucun  1 rare  2 peut demander", "KYC-Stufe · 0 keine  1 selten  2 kann fragen", "nível kyc · 0 nenhum  1 raro  2 pode pedir", "уровень kyc · 0 нет  1 редко  2 может спросить", "kyc 等级 · 0 无  1 很少  2 可能要求", "kyc レベル · 0 なし  1 まれ  2 場合あり"]),
+    ("says it does not routinely ask for ID, though it may where its policy or the law requires", ["dice que no suele pedir identificación, aunque puede hacerlo si su política o la ley lo exige", "dit ne pas demander de pièce d'identité en général, mais peut le faire si sa politique ou la loi l'exige", "laut eigener Angabe wird normalerweise kein Ausweis verlangt, aber je nach Richtlinie oder Gesetz doch möglich", "diz que não costuma pedir identificação, mas pode pedir se a sua política ou a lei exigir", "сообщает, что обычно не просит удостоверение, но может запросить, если требует политика или закон", "称通常不要求身份证明，但按其政策或法律要求时可能要求", "通常は本人確認を求めないと回答。ただし方針や法律により求める場合あり"]),
+    ("says it asks for ID infrequently", ["dice que pide identificación con poca frecuencia", "dit demander rarement une pièce d'identité", "laut eigener Angabe wird selten ein Ausweis verlangt", "diz que pede identificação com pouca frequência", "сообщает, что редко просит удостоверение", "称很少要求身份证明", "本人確認を求めることはまれと回答"]),
+    ("may ask for ID", ["puede pedir identificación", "peut demander une pièce d'identité", "kann einen Ausweis verlangen", "pode pedir identificação", "может запросить удостоверение", "可能要求身份证明", "本人確認を求める場合あり"]),
+    ("kyc {} {} — {}", ["kyc {} {} — {}", "kyc {} {} — {}", "KYC {} {} — {}", "kyc {} {} — {}", "kyc {} {} — {}", "kyc {} {} — {}", "kyc {} {} — {}"]),
+    ("rates by CypherGoat — no fee of its own, no custody", ["tipos de CypherGoat — sin comisión propia, sin custodia", "taux par CypherGoat — pas de frais propres, pas de garde", "Kurse von CypherGoat — keine eigene Gebühr, keine Verwahrung", "taxas por CypherGoat — sem taxa própria, sem custódia", "курсы от CypherGoat — без своей комиссии, без хранения", "汇率由 CypherGoat 提供 — 自身不收费用，也不托管资金", "レート提供 CypherGoat — 独自の手数料なし、資産の保管なし"]),
+    ("rates by GhostSwap — direct counterparty, holds the deposit during the swap", ["tipos de GhostSwap — contraparte directa, guarda el depósito durante el intercambio", "taux par GhostSwap — contrepartie directe, garde le dépôt pendant l'échange", "Kurse von GhostSwap — direkte Gegenpartei, verwahrt die Einzahlung während des Tauschs", "taxas por GhostSwap — contraparte direta, guarda o depósito durante a troca", "курсы от GhostSwap — прямая сторона сделки, хранит депозит во время обмена", "汇率由 GhostSwap 提供 — 直接对手方，兑换期间托管存款", "レート提供 GhostSwap — 直接の取引相手、スワップ中は入金を保管"]),
+    ("best · you get {} {} via {}", ["mejor · recibes {} {} vía {}", "meilleur · vous recevez {} {} via {}", "best · du erhältst {} {} über {}", "melhor · você recebe {} {} via {}", "лучший · вы получите {} {} через {}", "最佳 · 可得 {} {}，经由 {}", "最良 · {} {} を {} 経由で受取"]),
     ("no quotes yet — [enter] to fetch", ["aún sin cotizaciones — [enter] para buscar", "aucun devis — [entrée] pour charger", "noch keine Angebote — [enter] zum Laden", "ainda sem cotações — [enter] para buscar", "котировок нет — [enter] запросить", "暂无报价 — [enter] 获取", "見積もりなし — [enter] で取得"]),
     ("trade", ["operación", "échange", "Trade", "operação", "сделка", "交易", "取引"]),
+    ("quoting…", ["cotizando…", "devis en cours…", "Angebot wird geladen…", "cotando…", "запрос котировки…", "正在报价…", "見積もり中…"]),
+    ("creating swap…", ["creando intercambio…", "création de l'échange…", "Tausch wird erstellt…", "criando troca…", "создание обмена…", "正在创建兑换…", "スワップを作成中…"]),
+    ("enter an amount first", ["introduce un importe primero", "saisissez d'abord un montant", "zuerst einen Betrag eingeben", "digite um valor primeiro", "сначала введите сумму", "请先输入金额", "先に金額を入力"]),
+    ("pick two different tickers", ["elige dos tickers distintos", "choisissez deux tickers différents", "zwei verschiedene Ticker wählen", "escolha dois tickers diferentes", "выберите два разных тикера", "请选择两个不同的币种", "異なる2つのティッカーを選択"]),
+    ("quote first (enter)", ["cotiza primero (enter)", "devisez d'abord (entrée)", "zuerst Angebot holen (enter)", "cote primeiro (enter)", "сначала котировка (enter)", "请先报价（enter）", "先に見積もり（enter）"]),
+    ("a {} payout address is needed", ["se necesita una dirección de pago {}", "une adresse de versement {} est requise", "eine {} Auszahlungsadresse wird benötigt", "é necessária uma morada de pagamento {}", "нужен адрес для выплаты {}", "需要 {} 收款地址", "{} の受取アドレスが必要"]),
+    ("{} is below the {} {} minimum", ["{} está por debajo del mínimo de {} {}", "{} est en dessous du minimum de {} {}", "{} liegt unter dem Minimum von {} {}", "{} está abaixo do mínimo de {} {}", "{} меньше минимума {} {}", "{} 低于 {} {} 的最低额", "{} は {} {} の最小額を下回っています"]),
+    ("send the deposit", ["envía el depósito", "envoyez le dépôt", "Einzahlung senden", "envie o depósito", "отправьте депозит", "请发送存款", "入金を送金"]),
+    ("waiting for deposit", ["esperando el depósito", "en attente du dépôt", "warte auf Einzahlung", "aguardando o depósito", "ожидание депозита", "等待存款", "入金待ち"]),
+    ("deposit confirming", ["confirmando el depósito", "dépôt en confirmation", "Einzahlung wird bestätigt", "confirmando o depósito", "подтверждение депозита", "存款确认中", "入金確認中"]),
+    ("provider sending", ["el proveedor está enviando", "le fournisseur envoie", "Anbieter sendet", "o provedor está enviando", "провайдер отправляет", "服务商发送中", "プロバイダー送金中"]),
+    ("finished", ["completado", "terminé", "abgeschlossen", "concluído", "завершено", "已完成", "完了"]),
+    ("failed — contact support", ["falló — contacta con soporte", "échec — contactez le support", "fehlgeschlagen — Support kontaktieren", "falhou — contate o suporte", "ошибка — обратитесь в поддержку", "失败 — 联系客服", "失敗 — サポートに連絡"]),
+    ("expired", ["caducado", "expiré", "abgelaufen", "expirado", "истёк", "已过期", "期限切れ"]),
+    ("halted — contact support", ["detenido — contacta con soporte", "arrêté — contactez le support", "angehalten — Support kontaktieren", "parado — contate o suporte", "остановлено — обратитесь в поддержку", "已暂停 — 联系客服", "停止 — サポートに連絡"]),
+    ("refunded", ["reembolsado", "remboursé", "erstattet", "reembolsado", "возвращено", "已退款", "返金済み"]),
+    ("on hold — contact GhostSwap support", ["en espera — contacta con soporte de GhostSwap", "en attente — contactez le support GhostSwap", "angehalten — GhostSwap-Support kontaktieren", "em espera — contate o suporte GhostSwap", "на удержании — обратитесь в поддержку GhostSwap", "暂挂 — 联系 GhostSwap 客服", "保留中 — GhostSwap サポートに連絡"]),
+    ("overdue — no deposit in time", ["vencido — sin depósito a tiempo", "en retard — pas de dépôt à temps", "überfällig — keine Einzahlung rechtzeitig", "vencido — sem depósito a tempo", "просрочено — депозит не поступил вовремя", "已逾期 — 未及时存款", "期限切れ — 入金が間に合わず"]),
     ("send exactly", ["enviar exactamente", "envoyer exactement", "genau senden", "enviar exatamente", "отправить ровно", "精确发送", "正確に送金"]),
     ("received", ["recibido", "reçu", "erhalten", "recebido", "получено", "已收到", "受取済み"]),
     ("memo", ["memo", "mémo", "Memo", "memo", "мемо", "备注", "メモ"]),
@@ -868,6 +896,23 @@ macro_rules! trf {
 /// English original, so a missed label never renders empty.
 pub fn tr(text: &'static str) -> &'static str {
     tr_for(current(), text)
+}
+
+/// Translate a stored string (a status message, say) by its value.
+///
+/// Unlike [`tr`] the text need not be a literal, so it works for the
+/// messages that arrive from a worker thread. Error text with no row
+/// falls back to itself unchanged.
+pub fn tr_str(text: &str) -> &str {
+    if current() == Lang::En {
+        return text;
+    }
+    let i = current() as usize - 1;
+    STRINGS
+        .iter()
+        .find(|(en, _)| *en == text)
+        .map(|(_, t)| t[i])
+        .unwrap_or(text)
 }
 
 fn tr_for(lang: Lang, text: &'static str) -> &'static str {
