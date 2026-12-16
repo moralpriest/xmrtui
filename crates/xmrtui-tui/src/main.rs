@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
+use zeroize::Zeroizing;
 
 use monero_address::Network;
 use monero_simple_request_rpc::SimpleRequestTransport;
@@ -246,6 +247,12 @@ pub struct Shared {
     pub miner_template_elapsed: Duration,
     pub miner_workers_alive: usize,
     pub miner_error: Option<String>,
+    /// Completed async `/seed` verification when the wallet lock was held
+    /// by a scan batch at Enter time. Zeroized on drop if the card closed or
+    /// the wallet locked before the frame loop consumed it.
+    pub seed_result: Option<Result<Zeroizing<String>, String>>,
+    /// Completed async `/keys` read when the wallet lock was held by a scan.
+    pub keys_result: Option<tui::KeysCard>,
     /// Bumped on every start/stop so a loop from an older run retires
     /// instead of publishing over the new one.
     pub miner_gen: u64,
@@ -345,6 +352,8 @@ impl Default for Shared {
             miner_template_elapsed: Duration::ZERO,
             miner_workers_alive: 0,
             miner_error: None,
+            seed_result: None,
+            keys_result: None,
             miner_gen: 0,
         }
     }
@@ -834,6 +843,19 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     // The catalogue replaces the built-in copy only when it arrived: an
     // empty or failed read leaves the list the picker already draws
     // from rather than blanking it.
+    if let Some(res) = sh.seed_result.take() {
+        if app.unlocked && app.seed_card.is_some() {
+            match res {
+                Ok(words) => app.show_seed(words),
+                Err(e) => app.note(Severity::Err, e),
+            }
+        }
+    }
+    if let Some(card) = sh.keys_result.take() {
+        if app.unlocked {
+            app.keys_card = Some(card);
+        }
+    }
     if let Some((addr, msg)) = sh.resolved_openalias.take() {
         app.s_addr = addr;
         app.note(Severity::Ok, msg);
@@ -4583,6 +4605,8 @@ fn lock_wallet(ctx: &Ctx, app: &mut App) {
         sh.swap_rate = None;
         sh.swap_trade = None;
         sh.swap_msg.clear();
+        sh.seed_result = None;
+        sh.keys_result = None;
         (file, wallet)
     };
     // The last chance to keep what the scan applied. Not a wait: a batch
@@ -6434,7 +6458,7 @@ fn submit_seed(ctx: &Ctx, app: &mut App) {
         app.note(Severity::Err, "the file password is required");
         return;
     }
-    let typed = card.password.to_string();
+    let typed = Zeroizing::new(card.password.to_string());
     let wallet = ctx
         .shared
         .lock()
@@ -6446,20 +6470,45 @@ fn submit_seed(ctx: &Ctx, app: &mut App) {
         toast_err(ctx, "open a wallet first");
         return;
     };
-    let Ok(w) = wallet.try_lock() else {
-        app.note(Severity::Err, "wallet busy scanning — try again");
-        return;
-    };
-    // The file's own error says "or corrupt file", which is a worrying
-    // thing to read when all that happened is a typo in a password.
-    if wallet::check_password(&w, &typed).is_err() {
-        app.note(Severity::Err, "that is not the file password");
+    if let Ok(w) = wallet.try_lock() {
+        // The file's own error says "or corrupt file", which is a worrying
+        // thing to read when all that happened is a typo in a password.
+        if wallet::check_password(&w, &typed).is_err() {
+            app.note(Severity::Err, "that is not the file password");
+            return;
+        }
+        match w.keys.mnemonic() {
+            Ok(words) => app.show_seed(words),
+            Err(e) => app.note(Severity::Err, e),
+        }
         return;
     }
-    match w.keys.mnemonic() {
-        Ok(words) => app.show_seed(words),
-        Err(e) => app.note(Severity::Err, e),
-    }
+    // A scan batch currently holds the wallet mutex: queue behind it
+    // asynchronously instead of bouncing the user with "wallet busy".
+    app.note(Severity::Info, "waiting for scan batch…");
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        let (file, mnemonic) = {
+            let w = wallet.lock().await;
+            (w.file.clone(), w.keys.mnemonic())
+        };
+        let pw = typed;
+        let check = tokio::task::spawn_blocking(move || wallet::check_password_path(&file, &pw))
+            .await
+            .unwrap_or_else(|_| Err("password check cancelled".to_string()));
+        let result = match check {
+            Err(_) => Err("that is not the file password".to_string()),
+            Ok(()) => mnemonic,
+        };
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh
+            .wallet
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &wallet))
+        {
+            sh.seed_result = Some(result);
+        }
+    });
 }
 
 /// `c` in the `/seed` card: the words on screen, as one spaced line the
@@ -6510,18 +6559,37 @@ fn export_keys_cmd(ctx: &Ctx, app: &mut App) {
         toast_err(ctx, "open a wallet first");
         return;
     };
-    let Ok(w) = wallet.try_lock() else {
-        toast_err(ctx, "wallet busy scanning — try again");
+    if let Ok(w) = wallet.try_lock() {
+        let address = w.address();
+        let view_hex = w.keys.view_hex();
+        let spend_hex = (!w.keys.is_view_only()).then(|| w.keys.spend_hex());
+        drop(w);
+        app.keys_card = Some(tui::KeysCard {
+            address,
+            view_hex,
+            spend_hex,
+        });
         return;
-    };
-    let address = w.address();
-    let view_hex = w.keys.view_hex();
-    let spend_hex = (!w.keys.is_view_only()).then(|| w.keys.spend_hex());
-    drop(w);
-    app.keys_card = Some(tui::KeysCard {
-        address,
-        view_hex,
-        spend_hex,
+    }
+    toast(ctx, "waiting for scan batch…");
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        let card = {
+            let w = wallet.lock().await;
+            tui::KeysCard {
+                address: w.address(),
+                view_hex: w.keys.view_hex(),
+                spend_hex: (!w.keys.is_view_only()).then(|| w.keys.spend_hex()),
+            }
+        };
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh
+            .wallet
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &wallet))
+        {
+            sh.keys_result = Some(card);
+        }
     });
 }
 

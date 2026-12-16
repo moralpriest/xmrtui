@@ -340,6 +340,8 @@ pub enum Hit {
     /// Row of the swap pane's receive-to list, including the row that
     /// hands out a new subaddress.
     Payout(usize),
+    /// Row of the send pane's inline `from` subaddress selector.
+    SendSource(usize),
 }
 
 /// What a click wants done that needs the event loop: running a command,
@@ -2309,6 +2311,89 @@ impl App {
         wallet::SendSource::parse(&self.s_from)
     }
 
+    /// Selectable `from` sources on the Send form: aggregate (`all`), `main`,
+    /// every known subaddress on account 0, and any other account/minor that
+    /// holds funds or carries a label.
+    fn send_source_choices(&self) -> Vec<(wallet::SendSource, String, Option<String>, u64, u64)> {
+        let v = &self.view;
+        let mut addrs: Vec<(u32, u32)> = vec![(0, 0)];
+        for m in 1..=v.known {
+            addrs.push((0, m));
+        }
+        for h in &v.holdings {
+            if let Some((a, m)) = h.subaddress {
+                addrs.push((a, m));
+            }
+        }
+        for o in &v.outputs {
+            if let Some((a, m)) = o.subaddress {
+                addrs.push((a, m));
+            }
+        }
+        for &(a, m) in v.labels.keys() {
+            addrs.push((a, m));
+        }
+        addrs.sort_unstable();
+        addrs.dedup();
+
+        let mut choices = Vec::with_capacity(addrs.len() + 1);
+        choices.push((
+            wallet::SendSource::Aggregate,
+            String::new(),
+            None,
+            v.unlocked,
+            v.balance,
+        ));
+        for (a, m) in addrs {
+            let source = wallet::SendSource::Address(a, m);
+            let spec = if a == 0 && m == 0 {
+                "main".to_string()
+            } else if a == 0 {
+                m.to_string()
+            } else {
+                format!("{a}/{m}")
+            };
+            let name = v.labels.get(&(a, m)).cloned();
+            let spendable = self.source_available(v, source);
+            let holding = v
+                .holdings
+                .iter()
+                .find(|h| source.matches_tag(h.subaddress))
+                .map(|h| h.amount)
+                .unwrap_or(spendable);
+            choices.push((source, spec, name, spendable, holding));
+        }
+        choices
+    }
+
+    /// Walk the send form's `from` subaddress list with ↑/↓ or wheel.
+    pub fn step_send_source(&mut self, delta: i32) {
+        let choices = self.send_source_choices();
+        if choices.is_empty() {
+            return;
+        }
+        let cur = self
+            .send_source()
+            .ok()
+            .and_then(|s| choices.iter().position(|(c, _, _, _, _)| *c == s))
+            .unwrap_or(0);
+        let next = clamp(cur as i32 + delta, choices.len());
+        self.s_from = choices[next].1.clone();
+        self.send_confirm = None;
+        self.send_prebuilt = None;
+    }
+
+    /// Select one `from` choice by index (e.g. from a click on the inline list).
+    pub fn select_send_source(&mut self, idx: usize) {
+        let choices = self.send_source_choices();
+        if let Some((_, spec, _, _, _)) = choices.get(idx) {
+            self.focus = Some(Focus::SFrom);
+            self.s_from = spec.clone();
+            self.send_confirm = None;
+            self.send_prebuilt = None;
+        }
+    }
+
     /// Unlocked balance the chosen source can spend. Aggregate uses the
     /// wallet total; an address sums only that address's unlocked coins.
     fn source_available(&self, v: &WalletView, source: wallet::SendSource) -> u64 {
@@ -2687,6 +2772,13 @@ impl App {
                     } else {
                         self.log_scroll = self.log_scroll.saturating_sub(delta as usize);
                     }
+                }
+                // On the send `from` field, up/down walks the wallet's
+                // subaddresses (all, main, sub 1, …) so the user never has to
+                // memorise indices. Checked ahead of `s_multi` so batch sends
+                // can pick a source the same way.
+                Pane::Send if self.focus == Some(Focus::SFrom) => {
+                    self.step_send_source(delta);
                 }
                 // A batch is edited row by row, so up/down walk the rows
                 // instead of leaving the pane.
@@ -3071,6 +3163,10 @@ impl App {
                 self.payout_picker_goto(i);
                 Some(Click::Payout)
             }
+            Hit::SendSource(i) => {
+                self.select_send_source(i);
+                None
+            }
             Hit::HistorySort(key) => {
                 self.sort_by(key);
                 None
@@ -3116,6 +3212,9 @@ impl App {
                 let shown = self.receive_shown() as i32 + if up { -1 } else { 1 };
                 let next = clamp(shown, self.view.known as usize + 1);
                 self.receive_index = Some(next as u32);
+            }
+            Pane::Send if self.focus == Some(Focus::SFrom) => {
+                self.step_send_source(if up { -1 } else { 1 });
             }
             _ => {}
         }
@@ -4530,6 +4629,9 @@ impl App {
                     return "tab field  enter quote/create  r re-quote  g rail  ·  ^n new address";
                 }
                 return "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address";
+            }
+            if self.pane == Pane::Send && self.focus == Some(Focus::SFrom) {
+                return "↑↓ pick address  tab field  enter review  esc back";
             }
             return "tab next field  enter  esc back";
         }
@@ -5990,6 +6092,63 @@ impl App {
         cursor
     }
 
+    /// Render the 25-word mnemonic as a coloured, numbered pill grid tuned to
+    /// the active theme palette: each word sits in a raised surface tile with
+    /// a group-coloured index badge, crisp bold word text, and a distinct
+    /// checksum accent on word 25.
+    fn push_seed_grid(form: &mut Form, words: &str, inner_width: u16, roomy: bool) {
+        let ws: Vec<&str> = words.split_whitespace().collect();
+        if ws.is_empty() {
+            return;
+        }
+        let p = theme::palette();
+        let avail = (inner_width as usize).saturating_sub(theme::GUTTER as usize);
+        let per_row: usize = if avail >= 79 {
+            5
+        } else if avail >= 59 {
+            4
+        } else if avail >= 41 {
+            3
+        } else if avail >= 24 {
+            2
+        } else {
+            1
+        };
+        let gaps = per_row.saturating_sub(1);
+        let pill_w = ((avail.saturating_sub(gaps)) / per_row).max(8);
+        let word_w = pill_w.saturating_sub(5).max(3);
+        let row_accents = [p.accent, p.accent_soft, p.ok, p.warn, p.accent];
+
+        for (r, chunk) in ws.chunks(per_row).enumerate() {
+            if roomy && r > 0 {
+                form.blank();
+            }
+            let badge_fg = row_accents[r % row_accents.len()];
+            let mut spans = vec![Span::raw(" ".repeat(theme::GUTTER as usize))];
+            for (i, word) in chunk.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::styled(" ", Style::default().bg(p.card)));
+                }
+                let num = r * per_row + i + 1;
+                let is_checksum = ws.len() == 25 && num == 25;
+                let num_fg = if is_checksum { p.ok } else { badge_fg };
+                let word_fg = if is_checksum { p.ok } else { p.text };
+                let num_st = Style::default()
+                    .fg(num_fg)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD);
+                let word_st = Style::default()
+                    .fg(word_fg)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD);
+                spans.push(Span::styled(format!(" {num:02} "), num_st));
+                let clipped = theme::clip(word, word_w);
+                spans.push(Span::styled(format!("{clipped:<word_w$} "), word_st));
+            }
+            form.rows(spans);
+        }
+    }
+
     /// The `/seed` card: the password that stands between the terminal
     /// and the master secret, then the 25 words themselves. The words are
     /// the wallet, so this is the one card that is drawn as a warning.
@@ -5997,23 +6156,37 @@ impl App {
         let Some(sc) = &self.seed_card else {
             return None;
         };
-        let w = area.width.min(78);
-        // Five to a row is the card's natural width; a narrower terminal
-        // drops to four rather than clipping the last word off the row.
-        let per_row = if w.saturating_sub(6) >= 70 { 5 } else { 4 };
+        let w = area.width.min(88);
+        let inner_w = w.saturating_sub(2);
+        let avail = (inner_w as usize).saturating_sub(theme::GUTTER as usize);
+        let per_row: usize = if avail >= 79 {
+            5
+        } else if avail >= 59 {
+            4
+        } else if avail >= 41 {
+            3
+        } else if avail >= 24 {
+            2
+        } else {
+            1
+        };
         let words = self.seed_words.as_deref();
-        let rows = words.map_or(0, |w| w.split_whitespace().count().div_ceil(per_row));
-        // The card is only as tall as what it holds: the ask is three
-        // rows of prose plus the field, the reveal is the words.
+        let word_count = words.map_or(0, |s| s.split_whitespace().count());
+        let rows = word_count.div_ceil(per_row);
+        // Add airy spacing between pill rows whenever the terminal is tall
+        // enough; drop it cleanly on short windows so nothing clips.
+        let roomy = words.is_some() && area.height >= (rows as u16 * 2 + 8);
+        let grid_rows = if roomy {
+            rows.saturating_mul(2).saturating_sub(1)
+        } else {
+            rows
+        };
         let want = match words {
-            Some(_) => rows as u16 + 7,
+            Some(_) => grid_rows as u16 + 9,
             None if self.note_get().is_some() => 11,
             None => 9,
         };
         let h = area.height.min(want);
-        // A short window cannot hold the words and both warnings, and a
-        // clipped card is worse than a terser one: the second warning is
-        // the row that goes.
         let tight = h < want;
         let card_area = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
@@ -6021,9 +6194,12 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, card_area, crate::i18n::tr("seed backup"));
-        // Prose rows start past the gutter, so the clip has to leave it
-        // out or the right edge of every warning is cut.
+        let border = if words.is_some() {
+            theme::accent()
+        } else {
+            theme::border()
+        };
+        let inner = card_border(f, card_area, crate::i18n::tr("seed backup"), border);
         let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
         let mut form = Form::new(inner);
         form.set_focus(self.focus);
@@ -6051,37 +6227,24 @@ impl App {
             }
             Some(words) => {
                 form.raw(
-                    &theme::clip("BACK UP THESE 25 WORDS", text_w),
+                    &theme::clip("◆ BACK UP THESE 25 WORDS", text_w),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
                 if !tight {
                     form.raw(
                         &theme::clip(
-                            "anyone holding them owns the funds · esc hides them",
+                            "anyone holding them owns the funds · word 25 is the checksum",
                             text_w,
                         ),
-                        theme::err(),
+                        theme::muted(),
                     );
-                }
-                form.blank();
-                for (r, chunk) in words
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .chunks(per_row)
-                    .enumerate()
-                {
-                    let mut spans = vec![Span::raw(" ".repeat(theme::GUTTER as usize))];
-                    for (i, word) in chunk.iter().enumerate() {
-                        spans.push(Span::styled(
-                            format!("{:02} ", r * per_row + i + 1),
-                            theme::muted(),
-                        ));
-                        spans.push(Span::styled(format!("{word:<11}"), theme::text()));
-                    }
-                    form.rows(spans);
-                }
-                if !tight {
+                    form.hairline();
+                } else {
                     form.blank();
+                }
+                Self::push_seed_grid(&mut form, words, inner.width, roomy && !tight);
+                if !tight {
+                    form.hairline();
                 }
                 form.hint(crate::i18n::tr(
                     "c copies  ·  enter or esc puts the words away",
@@ -6135,39 +6298,6 @@ impl App {
 
     fn draw_backup(&self, f: &mut Frame, area: Rect) {
         let words = self.pending_backup.as_deref().unwrap_or("");
-        let ws: Vec<&str> = words.split_whitespace().collect();
-        let mut form = Form::new(area);
-        form.raw(
-            "BACK UP THESE 25 WORDS",
-            theme::err().add_modifier(Modifier::BOLD),
-        );
-        form.raw(
-            if self.backup_passphrase {
-                "shown once, never again — restoring also needs your passphrase"
-            } else {
-                "shown once, never again — no file holds them"
-            },
-            if self.backup_passphrase {
-                theme::err()
-            } else {
-                theme::muted()
-            },
-        );
-        form.blank();
-        for (r, chunk) in ws.chunks(5).enumerate() {
-            let mut spans = vec![Span::raw(" ".repeat(theme::GUTTER as usize))];
-            for (i, w) in chunk.iter().enumerate() {
-                spans.push(Span::styled(
-                    format!("{:02} ", r * 5 + i + 1),
-                    theme::muted(),
-                ));
-                spans.push(Span::styled(format!("{w:<11}"), theme::text()));
-            }
-            form.rows(spans);
-        }
-        form.blank();
-        form.hint("enter — i wrote them down (the wallet file is encrypted, but paper wins)");
-        let (lines, _) = form.finish();
         // The one bordered box in the app: this gate is deliberately
         // modal, and a frame is the clearest way to say "stop here".
         let block = Block::default()
@@ -6181,6 +6311,37 @@ impl App {
             ))
             .padding(Padding::horizontal(2));
         let inner = block.inner(area);
+        let mut form = Form::new(inner);
+        form.raw(
+            "◆ BACK UP THESE 25 WORDS",
+            theme::err().add_modifier(Modifier::BOLD),
+        );
+        form.raw(
+            if self.backup_passphrase {
+                "shown once, never again — restoring also needs your passphrase"
+            } else {
+                "shown once, never again — word 25 is the checksum · no file holds them"
+            },
+            if self.backup_passphrase {
+                theme::err()
+            } else {
+                theme::muted()
+            },
+        );
+        let roomy = inner.height >= 17;
+        if roomy {
+            form.hairline();
+        } else {
+            form.blank();
+        }
+        Self::push_seed_grid(&mut form, words, inner.width, roomy);
+        if roomy {
+            form.hairline();
+        } else {
+            form.blank();
+        }
+        form.hint("enter — i wrote them down (the wallet file is encrypted, but paper wins)");
+        let (lines, _) = form.finish();
         f.render_widget(block, area);
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -6620,7 +6781,17 @@ impl App {
             Ok(wallet::SendSource::Aggregate) => {
                 Some((crate::i18n::tr("all addresses").to_string(), theme::muted()))
             }
-            Ok(s) => Some((format!("{} {}", theme::TICK, s.label()), theme::ok())),
+            Ok(s) => {
+                let name = s
+                    .address()
+                    .and_then(|(a, m)| v.labels.get(&(a, m)))
+                    .map(|l| format!(" · {l}"))
+                    .unwrap_or_default();
+                Some((
+                    format!("{} {}{}", theme::TICK, s.label(), name),
+                    theme::ok(),
+                ))
+            }
             Err(_) => Some((format!("{} {}", theme::CROSS, "bad source"), theme::err())),
         };
         form.field_end(
@@ -6630,9 +6801,106 @@ impl App {
             false,
             from_end,
         );
-        if self.focus == Some(Focus::SFrom) {
-            form.dim(crate::i18n::tr(
-                "main, N or account/minor — empty spends every address",
+        if self.focus == Some(Focus::SFrom) && self.send_confirm.is_none() {
+            let choices = self.send_source_choices();
+            let sel = source
+                .as_ref()
+                .ok()
+                .and_then(|s| choices.iter().position(|(c, _, _, _, _)| c == s))
+                .unwrap_or(0);
+            let max_show = 5usize.min(choices.len());
+            let top = sel
+                .saturating_sub(max_show.saturating_sub(1))
+                .min(choices.len().saturating_sub(max_show));
+            let row_w = inner.width.saturating_sub(VALUE_X + theme::GUTTER) as usize;
+            let p = theme::palette();
+            for (idx, (src, _, name, spendable, holding)) in
+                choices.iter().enumerate().skip(top).take(max_show)
+            {
+                let active = idx == sel;
+                let tag = if *src == wallet::SendSource::Aggregate {
+                    crate::i18n::tr("all addresses").to_string()
+                } else {
+                    src.label()
+                };
+                let bal = if self.stealth {
+                    HIDDEN.to_string()
+                } else if *spendable > 0 {
+                    format!("{} XMR", format_xmr_short(*spendable))
+                } else if *holding > 0 {
+                    format!("{} XMR (locked)", format_xmr_short(*holding))
+                } else {
+                    "0 XMR".to_string()
+                };
+                let row_bg = if active { p.surface } else { p.card };
+                let mark_st = if active {
+                    Style::default()
+                        .fg(p.accent)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.muted).bg(row_bg)
+                };
+                let tag_st = if active {
+                    Style::default()
+                        .fg(p.text)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.text).bg(row_bg)
+                };
+                let name_st = Style::default().fg(p.accent_soft).bg(row_bg);
+                let bal_st = if self.stealth {
+                    Style::default().fg(p.muted).bg(row_bg)
+                } else if *spendable > 0 {
+                    Style::default().fg(p.ok).bg(row_bg)
+                } else if *holding > 0 {
+                    Style::default().fg(p.warn).bg(row_bg)
+                } else {
+                    Style::default().fg(p.muted).bg(row_bg)
+                };
+                let mut spans = vec![
+                    Span::raw(" ".repeat(VALUE_X as usize)),
+                    Span::styled(
+                        if active {
+                            format!("{} ", theme::SEL)
+                        } else {
+                            "  ".to_string()
+                        },
+                        mark_st,
+                    ),
+                    Span::styled(format!("{tag:<14}"), tag_st),
+                ];
+                let mut used = 2 + 14;
+                if let Some(lbl) = name {
+                    let room = row_w.saturating_sub(used + bal.chars().count() + 4);
+                    if room >= 3 {
+                        let clipped = theme::clip(lbl, room);
+                        used += clipped.chars().count() + 1;
+                        spans.push(Span::styled(format!("{clipped} "), name_st));
+                    }
+                }
+                let pad = row_w.saturating_sub(used + bal.chars().count() + 1).max(1);
+                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                spans.push(Span::styled(bal, bal_st));
+                if active {
+                    spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+                }
+                if form.y < inner.bottom() {
+                    self.hit(
+                        Rect::new(inner.x + VALUE_X, form.y, row_w as u16, 1),
+                        Hit::SendSource(idx),
+                    );
+                }
+                form.rows(spans);
+            }
+            let counter = if choices.len() > max_show {
+                format!(" ({}/{})", sel + 1, choices.len())
+            } else {
+                String::new()
+            };
+            form.dim(&format!(
+                "↑↓ pick address{counter}  ·  or type main, N, account/minor"
             ));
         }
         form.hairline();

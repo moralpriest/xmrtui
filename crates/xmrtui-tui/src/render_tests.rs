@@ -4957,6 +4957,147 @@ mod keys {
         );
     }
 
+    #[test]
+    fn seed_reveals_even_when_scan_holds_wallet_lock() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        let (keys, expected_words) = xmrtui_core::wallet::Keys::generate_mnemonic();
+        let mut ow =
+            xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0);
+        let tmp = std::env::temp_dir().join(format!(
+            "xmrtui-seed-busy-{}-{}.xmr",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ow.file = tmp.clone();
+        ow.password = zeroize::Zeroizing::new("secret-pw".to_string());
+        xmrtui_core::wallet::save(&ow).expect("save temp wallet");
+        let w = std::sync::Arc::new(tokio::sync::Mutex::new(ow));
+        ctx.shared.lock().unwrap().wallet = Some(w.clone());
+
+        // Hold the wallet lock to simulate an active scan batch.
+        let guard = w.try_lock().expect("lock wallet");
+        app.open_seed_card();
+        type_str(&ctx, &mut app, "secret-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        let (_, note) = app.note_get().expect("waiting note");
+        assert!(
+            !note.contains("busy"),
+            "must queue instead of failing busy: {note}"
+        );
+        assert!(app.seed_words.is_none());
+
+        // Once the scan batch drops the lock, the queued check completes.
+        drop(guard);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.seed_words.is_none() && std::time::Instant::now() < deadline {
+            crate::refresh_view(&ctx.shared, &mut app);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            app.seed_words.as_deref().map(String::as_str),
+            Some(expected_words.as_str()),
+            "seed revealed after scan released lock"
+        );
+    }
+
+    #[test]
+    fn send_from_field_walks_subaddresses_with_arrows_and_clicks() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.view.known = 2;
+        app.view.labels.insert((0, 1), "savings".to_string());
+        app.view.labels.insert((0, 2), "rent".to_string());
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SFrom);
+
+        let out = super::draw(&app, 100, 30);
+        assert!(
+            out.contains("all addresses"),
+            "inline picker lists all:\n{out}"
+        );
+        assert!(out.contains("main"), "inline picker lists main:\n{out}");
+        assert!(out.contains("sub 1"), "inline picker lists sub 1:\n{out}");
+        assert!(
+            out.contains("savings"),
+            "inline picker shows subaddress label:\n{out}"
+        );
+        assert!(
+            out.contains("↑↓ pick address"),
+            "hint advertises arrow selection:\n{out}"
+        );
+
+        // Arrow down steps: all -> main -> sub 1 -> sub 2.
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(app.s_from, "main");
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(app.s_from, "1");
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(app.s_from, "2");
+        // Arrow up steps back to sub 1.
+        press(&ctx, &mut app, KeyCode::Up);
+        assert_eq!(app.s_from, "1");
+
+        // Clicking a row in the inline selector picks that source.
+        let (x, y) = super::find_hit(&app, 100, 30, |h| h == Hit::SendSource(1))
+            .expect("main row hit target");
+        app.click(x, y);
+        assert_eq!(app.s_from, "main");
+    }
+
+    #[test]
+    fn seed_card_renders_colored_numbered_pills_and_checksum() {
+        let mut app = unlocked();
+        app.unlocked = true;
+        let words = (1..=25)
+            .map(|i| format!("word{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        app.open_seed_card();
+        app.show_seed(zeroize::Zeroizing::new(words));
+
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 32)).expect("term");
+        term.draw(|f| app.draw(f)).expect("draw");
+        let buf = term.backend().buffer();
+        let out = super::draw(&app, 100, 32);
+        assert!(out.contains("01"), "first number shown:\n{out}");
+        assert!(out.contains("word01"), "first word shown:\n{out}");
+        assert!(out.contains("25"), "checksum number shown:\n{out}");
+        assert!(out.contains("word25"), "checksum word shown:\n{out}");
+        assert!(
+            out.contains("word 25 is the checksum"),
+            "checksum hint shown:\n{out}"
+        );
+        // Verify non-empty seed glyphs carry explicit palette colors (never Reset)
+        // and that word tiles use the raised surface background.
+        let p = crate::theme::palette();
+        let mut surface_cells = 0usize;
+        let mut checksum_ok_cells = 0usize;
+        for y in 0..buf.area().height {
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                if !cell.symbol().trim().is_empty() {
+                    assert_ne!(cell.fg, ratatui::style::Color::Reset);
+                }
+                if cell.bg == p.surface {
+                    surface_cells += 1;
+                    if cell.fg == p.ok {
+                        checksum_ok_cells += 1;
+                    }
+                }
+            }
+        }
+        assert!(surface_cells > 100, "seed words rendered as raised tiles");
+        assert!(checksum_ok_cells > 0, "checksum/accent cells colored");
+    }
+
     /// The local node starts at unlock when this machine chose it, when
     /// its chain is already on disk, or when the last node was local. The
     /// flag forces it for one run, `--no-local-node` and `x` on `/local`

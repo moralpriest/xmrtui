@@ -4255,8 +4255,12 @@ fn decrypt_file(path: &Path, password: &str) -> Result<Vec<u8>, String> {
 /// memory: the file is what a backup has to be opened with, and a handle
 /// that outlived a re-encryption elsewhere should not vouch for a password
 /// the file no longer accepts.
+pub fn check_password_path(file: &Path, password: &str) -> Result<(), String> {
+    decrypt_file(file, password).map(|_| ())
+}
+
 pub fn check_password(wallet: &OpenWallet, password: &str) -> Result<(), String> {
-    decrypt_file(&wallet.file, password).map(|_| ())
+    check_password_path(&wallet.file, password)
 }
 
 /// Re-encrypt the wallet file under a new password.
