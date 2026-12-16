@@ -128,7 +128,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "sound",
-        desc: "play the receive cue — /sound",
+        desc: "play a payment cue — /sound [receive|send]",
         locked_ok: true,
     },
     MenuItem {
@@ -189,6 +189,11 @@ pub const COMMANDS: &[MenuItem] = &[
     MenuItem {
         name: "export",
         desc: "activity as CSV — /export [path]",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "backup",
+        desc: "encrypted wallet copy — /backup [path]",
         locked_ok: false,
     },
     MenuItem {
@@ -294,7 +299,11 @@ pub enum Parsed {
     Theme {
         name: Option<String>,
     },
-    Sound,
+    /// `/sound [receive|send]`: hear a cue without waiting for the event
+    /// that normally plays it.
+    Sound {
+        cue: Option<String>,
+    },
     /// `/fiat [code|name|off]`. Bare opens the list of currencies, which
     /// is the question behind typing it: what can I quote?
     Fiat {
@@ -361,6 +370,11 @@ pub enum Parsed {
     },
     /// `/export [path]`. A path can contain spaces, so it is prose too.
     Export {
+        path: Option<String>,
+    },
+    /// `/backup [path]`: an explicit copy of the encrypted wallet file.
+    /// Like `/export`, the path is prose.
+    Backup {
         path: Option<String>,
     },
     Copy,
@@ -540,7 +554,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "lang" | "language" => Some(Parsed::Lang { name: arg(0) }),
         "seed" => Some(Parsed::Seed),
         "keys" | "viewkey" | "spendkey" => Some(Parsed::Keys),
-        "sound" => Some(Parsed::Sound),
+        "sound" => Some(Parsed::Sound { cue: arg(0) }),
         // The whole rest of the line: a currency may be named in words
         // (`/fiat canadian dollar`), which is not an argument list.
         "fiat" => Some(Parsed::Fiat {
@@ -566,6 +580,9 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "find" => Some(Parsed::Find { text: rest }),
         "contact" | "contacts" => Some(Parsed::Contact { rest }),
         "export" => Some(Parsed::Export {
+            path: if rest.is_empty() { None } else { Some(rest) },
+        }),
+        "backup" => Some(Parsed::Backup {
             path: if rest.is_empty() { None } else { Some(rest) },
         }),
         "copy" => Some(Parsed::Copy),
@@ -882,6 +899,39 @@ mod tests {
         }
     }
 
+    /// `/backup` is the same shape as `/export`: a bare one asks for the
+    /// default name, and the path may contain spaces.
+    #[test]
+    fn backup_takes_a_path_with_spaces() {
+        match parse("/backup").unwrap() {
+            Parsed::Backup { path } => assert_eq!(path, None),
+            _ => panic!("bare /backup"),
+        }
+        match parse("/backup ~/usb stick/wallet copy.xmrw").unwrap() {
+            Parsed::Backup { path } => {
+                assert_eq!(path.as_deref(), Some("~/usb stick/wallet copy.xmrw"))
+            }
+            _ => panic!("/backup path"),
+        }
+    }
+
+    /// A cue can be named, so the send tick is hearable without spending.
+    #[test]
+    fn sound_takes_an_optional_cue() {
+        match parse("/sound").unwrap() {
+            Parsed::Sound { cue } => assert_eq!(cue, None),
+            _ => panic!("bare /sound"),
+        }
+        match parse("/sound send").unwrap() {
+            Parsed::Sound { cue } => assert_eq!(cue.as_deref(), Some("send")),
+            _ => panic!("/sound send"),
+        }
+        match parse("/sound receive").unwrap() {
+            Parsed::Sound { cue } => assert_eq!(cue.as_deref(), Some("receive")),
+            _ => panic!("/sound receive"),
+        }
+    }
+
     /// `/password` takes no words: the current one is asked for on the
     /// card, not typed into the prompt where it would sit in the history.
     #[test]
@@ -1008,8 +1058,11 @@ mod tests {
         assert!(parse("send").is_none());
         assert!(parse("/nope").is_none());
         assert!(parse("/set").is_none());
-        // No argument: the cue is played, not configured.
-        assert!(matches!(parse("/sound").unwrap(), Parsed::Sound));
+        // No argument: the arrival cue is played, not configured.
+        assert!(matches!(
+            parse("/sound").unwrap(),
+            Parsed::Sound { cue: None }
+        ));
         // Bare opens the list; a currency may be named in words, so the
         // whole rest of the line is the argument.
         assert!(matches!(

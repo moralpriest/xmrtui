@@ -1500,6 +1500,9 @@ pub struct App {
     /// A sound is due. Played by the event loop, not by a draw: a render
     /// function that played it would play it once per frame.
     pub chime: bool,
+    /// The send cue is due: a send was broadcast. Kept apart from `chime`
+    /// so the two events cannot be confused by a listener or a test.
+    pub send_chime: bool,
     /// A desktop notification is due (OSC 777), with the amount it
     /// names. Sent by the event loop alongside the sound, and only
     /// when sound is on: `/set sound off` means no interruptions at
@@ -1663,6 +1666,7 @@ impl App {
             sound: true,
             local_auto: None,
             chime: false,
+            send_chime: false,
             notify_paid: None,
             paid_row: None,
             view: WalletView::default(),
@@ -1947,6 +1951,14 @@ impl App {
         if self.sound {
             self.notify_paid = Some(amount);
         }
+    }
+
+    /// A send left the app. The footer already names the tx and the fee;
+    /// the tick is the part you hear without looking at it. Broadcast is
+    /// the moment, not confirmation: a block is minutes later, the person
+    /// has moved on, and a cue then reads as a payment arriving.
+    pub fn on_sent(&mut self) {
+        self.send_chime |= self.sound;
     }
 
     /// Point the alert at the row it is about: the newest receive as the
@@ -4576,7 +4588,7 @@ impl App {
             };
         }
         if self.keys_card.is_some() {
-            return "v copy view key  s copy spend key  ·  esc close";
+            return "b backup  ·  v copy view key  ·  s copy spend key  ·  esc close";
         }
         if self.account_picker.is_some() {
             return "↑↓ pick  enter switch/create  esc close";
@@ -9601,6 +9613,20 @@ mod tests {
             assert!(d1.chars().count() <= 26, "description too wide: {d1}");
             assert!(k2.chars().count() <= 10, "key too wide: {k2}");
         }
+    }
+
+    /// The send tick obeys the same switch as the arrival cue: `/set sound
+    /// off` means neither plays.
+    #[test]
+    fn the_send_tick_follows_the_sound_setting() {
+        let mut app = App::new();
+        app.sound = true;
+        app.on_sent();
+        assert!(app.send_chime);
+        let mut app = App::new();
+        app.sound = false;
+        app.on_sent();
+        assert!(!app.send_chime);
     }
 
     #[test]

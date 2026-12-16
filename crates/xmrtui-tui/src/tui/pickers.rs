@@ -32,7 +32,11 @@ impl App {
         }
         form.blank();
         form.dim("never share your spend key — closing wipes it from screen");
-        form.dim("v copy view key  ·  s copy spend key  ·  esc close");
+        form.dim("b backup  ·  v copy view key  ·  s copy spend key  ·  esc close");
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
     }

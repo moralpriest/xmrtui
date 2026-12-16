@@ -2000,6 +2000,33 @@ fn the_footer_names_the_fiat_keys_while_the_list_is_open() {
     );
 }
 
+/// The keys card names the backup key next to the copy keys, and a
+/// backup's outcome is shown inside the card (the card sits over the
+/// footer, so a toast there would be half hidden).
+#[test]
+fn the_keys_card_names_the_backup_key_and_shows_its_note() {
+    let mut app = unlocked();
+    app.keys_card = Some(crate::tui::KeysCard {
+        address: "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY".to_string(),
+        view_hex: Zeroizing::new("ab".repeat(32)),
+        spend_hex: Some(Zeroizing::new("cd".repeat(32))),
+    });
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("b backup") && out.contains("v copy view key"),
+        "both keys fit the hint:\n{out}"
+    );
+    app.note(
+        crate::theme::Severity::Info,
+        "backed up the encrypted wallet · /tmp/w.xmrw",
+    );
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("backed up the encrypted wallet"),
+        "the outcome shows in the card:\n{out}"
+    );
+}
+
 /// A currency found by typing is pinned from its own row: the star in
 /// front of it is a pin button, so the click does not quote the currency
 /// or close the list the way clicking the row itself does.

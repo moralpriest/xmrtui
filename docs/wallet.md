@@ -217,6 +217,17 @@ words as one line (OSC52); the clipboard is a copy of the wallet, so the
 status line reminds you to clear it, since that copy outlives the card.
 Enter or esc puts the words away; neither locks the wallet.
 
+**Backup** (`/backup [path]`, or `b` on the keys card) writes an explicit
+copy of the encrypted wallet file. The file *is* the backup: keys, history
+and labels are inside it, sealed under the file password, so a backup is a
+byte-for-byte copy taken after a save. A bare `/backup` writes
+`~/.xmrtui/exports/<name>-<unix>.xmrw`; the copy is created `0600` and
+never overwrites an existing path. The keys card shows the outcome in the
+card, `/backup` in the footer. Restoring is copying the file back into
+`~/.xmrtui/wallets/` — under a different name if the original still
+exists — and opening it with `/open`. A backup is only as good as its
+password: there is no recovery without it.
+
 Only one wallet is open per process. Locking drops it entirely.
 
 ## Locking
@@ -461,13 +472,25 @@ its row in the activity list, states the amount in the footer, plays
 `/sound` plays the cue on demand, which is the only way to hear it before
 a payment decides to arrive.
 
-The ka-ching is a WAV compiled into the binary, handed to whichever
-player the machine already has (`paplay`, `pw-play`, `aplay`, `ffplay`,
-`afplay`); with none installed, or on a machine with no audio device,
-the terminal bell stands in. A TUI has no audio backend of its own, and
-a decoder plus mixer for one second of sound would cost more than it is
-worth. The sample is the royalty-free "Cha-Ching Sound Effect" from
-Royalty Free Sounds, trimmed to the hit and normalised.
+A send that is broadcast plays a short descending tick instead of the
+register: money leaving is not money arriving, and a cue that cannot be
+told apart would be worse than none. It fires once, at broadcast — the
+moment the transaction leaves — not when the review prices it, not on
+failure, and not when the block later confirms it, since a chime minutes
+later reads as an incoming payment. `/sound send` plays it for a listen.
+The tick is synthesised at run time (two notes, 142 ms), so it adds no
+asset to the binary.
+
+The ka-ching is an Ogg Opus file compiled into the binary (48 kHz mono,
+48 kbps, 7 KB), handed to whichever Opus-capable player the machine
+already has (`paplay`, `pw-play`, `ffplay`, `mpv`); with none installed,
+or on a machine with no audio device, the terminal bell stands in. A TUI
+has no audio backend of its own, and a decoder plus mixer for one second
+of sound would cost more than it is worth — the player decodes, the app
+only writes the bytes to a temp file. `aplay` and macOS `afplay` cannot
+read Ogg, which is the one place the bell is what you hear. The sample is
+the royalty-free "Cha-Ching Sound Effect" from Royalty Free Sounds,
+trimmed to the hit and normalised.
 
 ## Address book
 
@@ -1079,11 +1102,12 @@ session only: locking clears it, because every line may name an address.
 | `/find [text]` | filter activity (bare clears) |
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
+| `/backup [path]` | encrypted wallet copy (bare: `~/.xmrtui/exports/`) |
 | `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive) |
 | `/fiat [code\|off]` | quote currency (bare opens the list; type to filter, `^s` sorts, `^p` pins) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
 | `/set theme\|fiat\|lock\|sound\|tor\|local <value>` | settings (see below) |
-| `/sound` | play the receive cue now |
+| `/sound` | play a payment cue now (`/sound send` for the send tick) |
 | `/seed` | show the 25 words again (asks for the file password) |
 | `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
@@ -1094,8 +1118,8 @@ session only: locking clears it, because every line may name an address.
 | `/exit` | save and leave |
 
 `/set` keys: `theme`, `fiat` (any quoted code, or `off`), `lock` (seconds
-idle, 0 = off), `sound` (`on`/`off`, the bell that rings when a payment
-lands), `tor` (`off`, `on` or `only`; see Daemons), `swap` (`cyphergoat`
+idle, 0 = off), `sound` (`on`/`off`, the cues that ring when a payment
+lands or a send leaves), `tor` (`off`, `on` or `only`; see Daemons), `swap` (`cyphergoat`
 or `ghostswap`; see Swaps). There is no `key`: the CypherGoat key comes
 from `CYPHERGOAT_API_KEY` or the `.env`, or from `XMRTUI_RELAY` pointing
 at a relay (see Swaps), and `/set key` explains that instead of accepting

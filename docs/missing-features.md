@@ -37,7 +37,7 @@ or more, usually because core changes are involved).
 | Show seed again after creation | yes (`seed`) | yes (with password) | yes (`/seed`, with password) | good | — |
 | Change wallet password | yes (`password`) | yes | yes (`/password`) | good | — |
 | Multiple wallets, list/switch/delete | yes | yes | yes (list, `/rm`, `/rename`) | good | — |
-| Encrypted backup file export/import | no | yes | the wallet file *is* it | good | P2 |
+| Encrypted backup file export/import | no | yes | yes (`/backup`, the wallet file *is* it) | good | — |
 | Watch-only (view key) wallet | yes | no | yes (`viewonly:` restore, sends refused) | good | — |
 | Export spend/view key | yes | no | yes (`/keys` card) | good | — |
 | Offline / cold signing (sign, submit) | yes | no | **no** | awkward | P2 |
@@ -73,6 +73,12 @@ Notes:
 - ~~**Keys card**~~ — shipped: `/keys` shows the view and spend keys
   (spend reads `none (watch-only)` on a watch-only wallet); `v`/`s` copy
   them with a 30 s clear, and the values never go to `/debug`.
+- ~~**Encrypted backup file**~~ — shipped: `/backup [path]`, and `b` on
+  the keys card, save the wallet and copy the encrypted file itself
+  (`0600`, never overwriting) to `~/.xmrtui/exports/` or the given path.
+  Keys, history and labels are all inside it, so there is no plaintext
+  key export and no second format to keep in sync. Restoring is copying
+  the file back into `~/.xmrtui/wallets/` and `/open`.
 - **Multisig** is possible in a TUI in the same way it is possible in the
   CLI (files and hex exchanged out of band), but it is a large surface
   with no GUI counterpart to learn from. Not before the smaller gaps.

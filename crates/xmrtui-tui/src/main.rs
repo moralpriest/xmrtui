@@ -118,6 +118,10 @@ pub struct Shared {
     /// next frame, which is where the flash and the bell belong: the
     /// scan task has no screen and must not know about one.
     pub paid: Option<(u64, Instant)>,
+    /// A send was broadcast. Same contract as [`paid`](Self::paid): set by
+    /// the worker that talked to the daemon, taken by the frame that turns
+    /// it into the tick.
+    pub sent: bool,
     pub swap_rate: Option<swap::Rate>,
     pub swap_trade: Option<swap::Trade>,
     pub swap_msg: String,
@@ -296,6 +300,7 @@ impl Default for Shared {
             gen: 0,
             scan_stats: String::new(),
             paid: None,
+            sent: false,
             swap_rate: None,
             swap_trade: None,
             swap_msg: String::new(),
@@ -591,6 +596,10 @@ fn main() -> io::Result<()> {
             app.chime = false;
             coin_sound();
         }
+        if app.send_chime {
+            app.send_chime = false;
+            send_tick();
+        }
         if let Some(amount) = app.notify_paid.take() {
             notify_paid(amount);
         }
@@ -782,6 +791,9 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     if let Some((amount, at)) = sh.paid.take() {
         app.on_paid(amount, at);
     }
+    if std::mem::take(&mut sh.sent) {
+        app.on_sent();
+    }
     app.view.tip = sh.tip;
     app.view.tip_seen = sh.tip_seen;
     // Formatting lives here: the title row should not need to know what a
@@ -853,6 +865,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     }
     if let Some(card) = sh.keys_result.take() {
         if app.unlocked {
+            app.clear_note();
             app.keys_card = Some(card);
         }
     }
@@ -1062,49 +1075,125 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
 /// "Cha-Ching Sound Effect" by Royalty Free Sounds (youtube.com/watch?v=OaoXw8W1dkQ),
 /// cut down to the hit itself and normalised — a synthesised imitation read
 /// as a doorbell, and a cue that sounds wrong is worse than no cue.
-const KA_CHING: &[u8] = include_bytes!("../assets/ka-ching.wav");
-
-/// `/sound`: play the receive cue on demand.
 ///
-/// The cue only ever fires behind a block, so waiting for a payment is not
-/// how someone decides whether to keep it. Playing it is also the moment to
-/// say where the off switch is.
-fn sound_cmd(ctx: &Ctx, app: &mut App) {
-    coin_sound();
-    toast(
-        ctx,
-        if app.sound {
-            "ka-ching — /set sound off mutes payments"
-        } else {
-            "ka-ching — payments stay muted"
-        },
-    );
+/// Ogg Opus, 48 kHz mono at 48 kbps: 7 KB instead of the 96 KB WAV, and
+/// the difference is inaudible for a one-second hit. Nothing decodes it
+/// here; the player does, so no audio crate is added.
+const KA_CHING: &[u8] = include_bytes!("../assets/ka-ching.opus");
+
+/// `/sound [receive|send]`: play a cue on demand.
+///
+/// The cues only ever fire on their own events, so waiting for a payment or
+/// a send is not how someone decides whether to keep the sound. Playing one
+/// is also the moment to say where the off switch is, and the send cue is
+/// only hearable this way until money actually leaves.
+fn sound_cmd(ctx: &Ctx, app: &mut App, cue: Option<&str>) {
+    let muted = if app.sound { "" } else { " — muted" };
+    match cue {
+        None | Some("receive") => {
+            coin_sound();
+            toast(
+                ctx,
+                format!("ka-ching{muted} · /set sound off mutes payments"),
+            );
+        }
+        Some("send") => {
+            send_tick();
+            toast(
+                ctx,
+                format!("send tick{muted} · plays when a send is broadcast"),
+            );
+        }
+        Some(_) => toast_err(ctx, "usage: /sound [receive|send]"),
+    }
 }
 
 /// A cash register for an incoming payment.
 ///
 /// A TUI has no audio backend of its own, and pulling one in (plus a
 /// decoder) for a one-second sound would outweigh the feature: the sample
-/// is handed to whichever player the machine already has — PulseAudio,
-/// PipeWire, ALSA, ffmpeg or macOS `afplay`. If none of them exists, or the
-/// machine is headless, the terminal bell stands in: a beep is poorer than
-/// a ka-ching but still a sound, and silence on a payment would be worse
-/// than either.
+/// is handed to whichever player the machine already has. Opus narrows
+/// that list to players that decode Ogg Opus — PipeWire and PulseAudio
+/// (libsndfile 1.0.29+), ffplay and mpv. `aplay` is WAV-only and macOS
+/// `afplay` has no Ogg, so neither is tried; where none of these exist,
+/// or the machine is headless, the terminal bell stands in: a beep is
+/// poorer than a ka-ching but still a sound, and silence on a payment
+/// would be worse than either.
 fn coin_sound() {
-    let path = std::env::temp_dir().join("xmrtui-ka-ching.wav");
-    // Compare the bytes, not the length: a rebuilt binary that carries a
-    // reworked sample must not keep playing the old one left in /tmp.
-    let fresh = std::fs::read(&path).is_ok_and(|on_disk| on_disk == KA_CHING);
-    if !fresh && std::fs::write(&path, KA_CHING).is_err() {
+    play_sample("xmrtui-ka-ching.opus", KA_CHING);
+}
+
+/// A short descending tick for a send that was broadcast.
+///
+/// Money leaving is not the register: the person just pressed enter, the
+/// footer already names the tx, and the cue is a confirmation, not an
+/// alert. Synthesised at run time instead of shipped — a tick has no
+/// recognisable sample to preserve, so this is a few dozen lines of code
+/// and no asset at all.
+fn send_tick() {
+    play_sample("xmrtui-send-tick.wav", &send_tick_wav());
+}
+
+/// Two notes, G5 down to C5, 142 ms, mono 16-bit 44.1 kHz: fast attack and
+/// exponential decay make it a click rather than a tone, and the low
+/// amplitude keeps it under the arrival cue.
+fn send_tick_wav() -> Vec<u8> {
+    const RATE: u32 = 44_100;
+    const AMPLITUDE: f32 = 0.22;
+    // (frequency, seconds) — the fall is what says "out", not "in".
+    let notes = [(784.0_f32, 0.055_f32), (523.25, 0.075)];
+    let gap = (RATE as f32 * 0.012) as usize;
+    let mut pcm: Vec<i16> = Vec::new();
+    for (i, (freq, secs)) in notes.iter().enumerate() {
+        let n = (RATE as f32 * secs) as usize;
+        for j in 0..n {
+            let t = j as f32 / RATE as f32;
+            let attack = (t / 0.004).min(1.0);
+            let decay = (-6.0 * t / secs).exp();
+            let v = (std::f32::consts::TAU * freq * t).sin() * attack * decay * AMPLITUDE;
+            pcm.push((v * f32::from(i16::MAX)) as i16);
+        }
+        // A gap between the notes only: the tick should end on the fall.
+        if i + 1 < notes.len() {
+            pcm.extend(std::iter::repeat(0i16).take(gap));
+        }
+    }
+    let data_len = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for sample in pcm {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+/// Hand `bytes` to the first player on the machine that can decode them.
+///
+/// The temp file is compared by bytes, not length, so a rebuilt binary that
+/// carries a reworked sample does not keep playing the old one left in /tmp.
+fn play_sample(name: &str, bytes: &[u8]) {
+    let path = std::env::temp_dir().join(name);
+    let fresh = std::fs::read(&path).is_ok_and(|on_disk| on_disk == bytes);
+    if !fresh && std::fs::write(&path, bytes).is_err() {
         bell();
         return;
     }
     const PLAYERS: &[(&str, &[&str])] = &[
         ("paplay", &[]),
         ("pw-play", &[]),
-        ("aplay", &["-q"]),
         ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
-        ("afplay", &[]),
+        ("mpv", &["--no-video", "--really-quiet"]),
     ];
     for (player, args) in PLAYERS {
         let Ok(mut child) = std::process::Command::new(player)
@@ -1118,7 +1207,7 @@ fn coin_sound() {
             continue;
         };
         // Reaped on its own thread: a player left as a zombie for every
-        // payment would be a slower leak than any sound is worth.
+        // cue would be a slower leak than any sound is worth.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -1596,6 +1685,7 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         match code {
             KeyCode::Esc | KeyCode::Enter => {
                 app.keys_card = None;
+                app.clear_note();
             }
             KeyCode::Char('v') => {
                 if let Some(k) = app.keys_card.as_ref() {
@@ -1607,6 +1697,10 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                     });
                 }
             }
+            KeyCode::Char('b') => match backup_wallet(ctx, None) {
+                Ok(msg) => app.note(Severity::Info, msg),
+                Err(e) => app.note(Severity::Err, e),
+            },
             KeyCode::Char('s') => {
                 if let Some(k) = app.keys_card.as_ref() {
                     if let Some(spend) = k.spend_hex.as_deref() {
@@ -2852,7 +2946,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         },
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         // A cue nobody can hear on demand is a cue nobody knows about.
-        cmd::Parsed::Sound => sound_cmd(ctx, app),
+        cmd::Parsed::Sound { cue } => sound_cmd(ctx, app, cue.as_deref()),
         // Nor is a currency a wallet thing: the welcome screen quotes a
         // price too, so this belongs here beside the theme.
         cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, app, arg.as_deref()),
@@ -3530,7 +3624,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             }
         },
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
-        cmd::Parsed::Sound => sound_cmd(ctx, app),
+        cmd::Parsed::Sound { cue } => sound_cmd(ctx, app, cue.as_deref()),
         cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Stealth { arg } => stealth_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
@@ -3569,6 +3663,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Find { text } => find_history(ctx, app, &text),
         cmd::Parsed::Contact { rest } => contact_cmd(ctx, app, &rest),
         cmd::Parsed::Export { path } => export_csv_cmd(ctx, path),
+        cmd::Parsed::Backup { path } => backup_wallet_cmd(ctx, path),
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Password => app.open_password_change(),
         cmd::Parsed::Seed => app.open_seed_card(),
@@ -5783,6 +5878,9 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
                         hex::encode(res.tx_hash)
                     ),
                 );
+                // The tick belongs to the broadcast, not to a later block:
+                // this is the moment the money actually left.
+                shared.lock().unwrap_or_else(|e| e.into_inner()).sent = true;
             }
             Err(e) => {
                 shared
@@ -6089,6 +6187,81 @@ fn export_csv_cmd(ctx: &Ctx, path: Option<String>) {
             toast_err(ctx, format!("export: {} already exists", path.display()))
         }
         Err(e) => toast_err(ctx, format!("export: {}: {e}", path.display())),
+    }
+}
+
+/// `/backup [path]`: an explicit copy of the encrypted wallet file.
+///
+/// The file *is* the backup — keys, history and labels are all inside it,
+/// sealed under the wallet password — so a backup is a byte-for-byte copy
+/// made after a save. The copy is created fresh (`0600`) instead of
+/// overwriting anything, and a bare `/backup` writes
+/// `~/.xmrtui/exports/<name>-<unix>.xmrw`. Restoring is copying the file
+/// back into `~/.xmrtui/wallets/` under a new name and opening it.
+fn backup_wallet_cmd(ctx: &Ctx, path: Option<String>) {
+    match backup_wallet(ctx, path) {
+        Ok(msg) => toast(ctx, msg),
+        Err(e) => toast_err(ctx, e),
+    }
+}
+
+/// The work behind `/backup`, split out so the keys card can show the
+/// outcome inside the card instead of in the footer it covers.
+fn backup_wallet(ctx: &Ctx, path: Option<String>) -> Result<String, String> {
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet) = wallet else {
+        return Err("open a wallet first".to_string());
+    };
+    // The copy has to include the latest scan and history, so save first.
+    let src = {
+        let Ok(w) = wallet.try_lock() else {
+            return Err("wallet busy scanning — try again".to_string());
+        };
+        if w.file.as_os_str().is_empty() {
+            return Err("no wallet file set".to_string());
+        }
+        save(&w)?;
+        w.file.clone()
+    };
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "wallet".to_string());
+    let dest = match path {
+        Some(p) => expand_path(&p),
+        None => exports_dir().join(format!("{stem}-{}.xmrw", unix_now())),
+    };
+    if dest == src {
+        return Err("backup: that is the wallet file itself".to_string());
+    }
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("backup: {}: {e}", dir.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let written = opts.open(&dest).and_then(|mut out| {
+        let mut input = std::fs::File::open(&src)?;
+        std::io::copy(&mut input, &mut out).map(|_| ())
+    });
+    match written {
+        Ok(()) => Ok(format!(
+            "backed up the encrypted wallet · {}",
+            dest.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(format!("backup: {} already exists", dest.display()))
+        }
+        Err(e) => Err(format!("backup: {}: {e}", dest.display())),
     }
 }
 
@@ -6564,6 +6737,7 @@ fn export_keys_cmd(ctx: &Ctx, app: &mut App) {
         let view_hex = w.keys.view_hex();
         let spend_hex = (!w.keys.is_view_only()).then(|| w.keys.spend_hex());
         drop(w);
+        app.clear_note();
         app.keys_card = Some(tui::KeysCard {
             address,
             view_hex,
@@ -8284,6 +8458,50 @@ fn copy_osc52(text: &str) {
 
 #[cfg(test)]
 fn copy_osc52(_text: &str) {}
+
+#[cfg(test)]
+mod sound_tests {
+    use super::send_tick_wav;
+
+    fn u16_at(bytes: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes([bytes[at], bytes[at + 1]])
+    }
+
+    fn u32_at(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
+    /// The tick is decoded by an external player, so a malformed header is
+    /// silence at the one moment it matters: check the bytes a player reads.
+    #[test]
+    fn the_send_tick_is_a_valid_short_mono_wav() {
+        let wav = send_tick_wav();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32_at(&wav, 4) as usize + 8, wav.len(), "RIFF size");
+        assert_eq!(u32_at(&wav, 16), 16, "fmt chunk length");
+        assert_eq!(u16_at(&wav, 20), 1, "PCM");
+        assert_eq!(u16_at(&wav, 22), 1, "mono");
+        assert_eq!(u32_at(&wav, 24), 44_100, "sample rate");
+        assert_eq!(u16_at(&wav, 34), 16, "bits per sample");
+        let data = u32_at(&wav, 40) as usize;
+        assert_eq!(44 + data, wav.len(), "data chunk length");
+
+        // Around 142 ms: short enough to read as a tick, long enough to
+        // hear on laptop speakers.
+        let secs = (data / 2) as f32 / 44_100.0;
+        assert!((0.13..0.16).contains(&secs), "{secs} s");
+
+        let peak = wav[44..]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 4_000 && peak < 9_000, "peak {peak}");
+    }
+}
 
 #[cfg(test)]
 mod node_file_tests {
