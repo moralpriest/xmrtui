@@ -873,6 +873,19 @@ scan and build.
   connect reports that the node wants a login instead of looking like a
   dead node; a password with `:`, `@` or `/` may be typed raw for `:` and
   `@` and percent-encoded for `/`.
+- **Failover**: a node that dies mid-session is replaced automatically.
+  When its 30-second tip check fails, the next curated node for the same
+  network is dialled and its tip read before the switch; the replacement
+  is announced (`failed over to <url>, tip N`) and remembered in
+  `~/.xmrtui/node`. Candidates are ranked from the last `r` probe — a node
+  that answered first (fastest first), then unmeasured, then failed probes
+  — and at most three are tried (5s for clearnet, 30s for an `.onion`).
+  `.onion` rows are skipped while Tor is off, and local addresses are
+  neither left nor chosen: a local node has its own lifecycle and privacy.
+  One failover runs per outage, so a dead list is not re-dialled every 30
+  seconds. `/set failover off` reports a dead node instead of replacing
+  it. This never runs at unlock: a saved node that is down is still
+  reported by that connect, not silently swapped for a public one.
 - `/network mainnet|stagenet|testnet` switches; the address encoding and
   the node list follow.
 - **Tor**: `/tor off|on|only` (`/set tor ...` still works; persisted in
@@ -1118,7 +1131,7 @@ session only: locking clears it, because every line may name an address.
 | `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive) |
 | `/fiat [code\|off]` | quote currency (bare opens the list; type to filter, `^s` sorts, `^p` pins) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
-| `/set theme\|fiat\|lock\|sound\|tor\|local <value>` | settings (see below) |
+| `/set theme\|fiat\|lock\|sound\|tor\|local\|failover <value>` | settings (see below) |
 | `/sound` | play a payment cue now (`/sound send` for the send tick) |
 | `/seed` | show the 25 words again (asks for the file password) |
 | `/password` | re-encrypt the wallet file under a new password |
@@ -1132,7 +1145,9 @@ session only: locking clears it, because every line may name an address.
 `/set` keys: `theme`, `fiat` (any quoted code, or `off`), `lock` (seconds
 idle, 0 = off), `sound` (`on`/`off`, the cues that ring when a payment
 lands or a send leaves), `tor` (`off`, `on` or `only`; see Daemons), `swap` (`cyphergoat`
-or `ghostswap`; see Swaps). There is no `key`: the CypherGoat key comes
+or `ghostswap`; see Swaps), `failover` (`on`/`off`, session-only: whether
+a node that dies mid-session is replaced by the next curated one; see
+Daemons). There is no `key`: the CypherGoat key comes
 from `CYPHERGOAT_API_KEY` or the `.env`, or from `XMRTUI_RELAY` pointing
 at a relay (see Swaps), and `/set key` explains that instead of accepting
 one.

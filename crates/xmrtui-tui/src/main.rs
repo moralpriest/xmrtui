@@ -88,6 +88,16 @@ const NODE_PROBE_WAIT: Duration = Duration::from_secs(8);
 /// Eight seconds would report a healthy node as `timed out`.
 const ONION_PROBE_WAIT: Duration = Duration::from_secs(30);
 
+/// A failing node gets this many curated replacements tried before the
+/// app says no other node answered. Three dials rides out one operator's
+/// outage without spending a minute on a dead list behind a live screen.
+const FAILOVER_ATTEMPTS: usize = 3;
+
+/// One failover dial gets this long for a clearnet node. Shorter than a
+/// `/connect`: the person did not ask for this dial, so a silent node is
+/// left behind rather than waited on. Onions get `ONION_PROBE_WAIT`.
+const FAILOVER_WAIT: Duration = Duration::from_secs(5);
+
 pub struct Shared {
     pub wallet: Option<Arc<tokio::sync::Mutex<OpenWallet>>>,
     pub daemon: Option<Daemon>,
@@ -98,6 +108,10 @@ pub struct Shared {
     pub daemon_net: String,
     pub daemon_status: daemon::ConnStatus,
     pub daemon_error: String,
+    /// Whether a node that stops answering mid-session is replaced by the
+    /// next curated one. Session-only (`/set failover off`), never saved:
+    /// which node the wallet talks to next is the user's call at unlock.
+    pub failover: bool,
     pub network: Network,
     pub tip: u64,
     /// When `tip` was last read from a node. The height is a measurement,
@@ -292,6 +306,7 @@ impl Default for Shared {
             daemon_net: String::new(),
             daemon_status: daemon::ConnStatus::Idle,
             daemon_error: String::new(),
+            failover: true,
             network: Network::Mainnet,
             tip: 0,
             tip_seen: None,
@@ -3022,6 +3037,26 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
         },
         "tor" => set_tor(ctx, app, Some(value)),
         "local" => set_local(ctx, app, Some(value)),
+        "failover" => match value.trim() {
+            "on" => {
+                ctx.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failover = true;
+                toast(ctx, "node failover on");
+            }
+            "off" => {
+                ctx.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failover = false;
+                toast(
+                    ctx,
+                    "node failover off — a dead node is reported, not replaced",
+                );
+            }
+            _ => toast_err(ctx, "usage: /set failover on|off"),
+        },
         "swap" => set_swap(ctx, app, value),
         "swap-save" => match value.trim() {
             "on" => {
@@ -3036,7 +3071,7 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
         },
         _ => toast_err(
             ctx,
-            "usage: /set theme|fiat|lock|sound|tor|local|swap|swap-save <value>",
+            "usage: /set theme|fiat|lock|sound|tor|local|swap|swap-save|failover <value>",
         ),
     }
 }
@@ -4817,6 +4852,51 @@ async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) 
     }
 }
 
+/// Adopt a daemon that has answered and restart the loops that follow it.
+///
+/// `/connect` and failover both end here, so "connected" means the same
+/// thing either way: the same tip, the same remembered node, the same
+/// generation bump that retires the old scan and heartbeat.
+#[allow(clippy::too_many_arguments)]
+async fn install_daemon(
+    shared: &Arc<Mutex<Shared>>,
+    daemon: Daemon,
+    url: &str,
+    network: &str,
+    tip: u64,
+    started: Instant,
+    ok: String,
+    stop: &Arc<Stop>,
+) {
+    let gen = {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.daemon_url = url.to_string();
+        sh.daemon_net = network.to_string();
+        sh.daemon = Some(daemon.clone());
+        sh.set_tip(tip);
+        sh.daemon_status = daemon::ConnStatus::Ready;
+        sh.daemon_error.clear();
+        sh.node_health.retain(|h| h.url != url);
+        sh.node_health.push(tui::NodeHealth {
+            url: url.to_string(),
+            ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            height: tip,
+            error: String::new(),
+        });
+        sh.say(Severity::Ok, ok);
+        sh.bump_gen()
+    };
+    // Only a node that answered is worth remembering: a typo in `/connect`
+    // should not be dialled again on the next unlock. This is also the line
+    // that remembers the local node, so the next unlock restores it instead
+    // of the remote it replaced.
+    save_node(network, url);
+    resolve_restore_hint(shared, url, tip).await;
+    let lanes = FetchLanes::connect(url, daemon, FETCH_LANES - 1).await;
+    spawn_scan(shared, lanes, url, gen, stop);
+    tokio::spawn(tip_heartbeat(shared.clone(), gen, stop.clone()));
+}
+
 /// Dial a daemon and keep the wallet pointed at it. Returns the URL to
 /// hold in app state: with any `user:pass@` already taken out and stored.
 fn connect_daemon(ctx: &Ctx, app: &App, url: String) -> String {
@@ -4855,32 +4935,17 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) -> String {
                 use monero_wallet::interface::ProvidesBlockchainMeta;
                 match daemon.latest_block_number().await {
                     Ok(tip) => {
-                        let gen = {
-                            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
-                            sh.daemon = Some(daemon.clone());
-                            sh.set_tip(tip as u64);
-                            sh.daemon_status = daemon::ConnStatus::Ready;
-                            sh.daemon_error.clear();
-                            sh.node_health.retain(|h| h.url != shown);
-                            sh.node_health.push(tui::NodeHealth {
-                                url: shown.clone(),
-                                ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                                height: tip as u64,
-                                error: String::new(),
-                            });
-                            sh.say(Severity::Ok, format!("connected, tip {tip}"));
-                            sh.bump_gen()
-                        };
-                        // Only a node that answered is worth remembering: a
-                        // typo in `/connect` should not be dialled again
-                        // on the next unlock. This is also the line that
-                        // remembers the local node, so the next unlock
-                        // restores it instead of the remote it replaced.
-                        save_node(&network, &shown);
-                        resolve_restore_hint(&shared, &shown, tip as u64).await;
-                        let lanes = FetchLanes::connect(&shown, daemon, FETCH_LANES - 1).await;
-                        spawn_scan(&shared, lanes, &shown, gen, &stop);
-                        tokio::spawn(tip_heartbeat(shared.clone(), gen, stop.clone()));
+                        install_daemon(
+                            &shared,
+                            daemon,
+                            &shown,
+                            &network,
+                            tip as u64,
+                            started,
+                            format!("connected, tip {tip}"),
+                            &stop,
+                        )
+                        .await;
                     }
                     Err(e) => {
                         let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -5302,6 +5367,173 @@ async fn refresh_tip(
     None
 }
 
+/// Curated-list index for a stored network name. Anything unrecognized
+/// reads mainnet, matching [`nodes::for_network_idx`].
+fn network_idx_of(name: &str) -> usize {
+    match name.to_ascii_lowercase().as_str() {
+        "stagenet" => 1,
+        "testnet" => 2,
+        _ => 0,
+    }
+}
+
+fn same_node(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/')
+        .eq_ignore_ascii_case(b.trim_end_matches('/'))
+}
+
+/// Whether a daemon URL points at this machine. A local node has its own
+/// lifecycle and was chosen for privacy, so failover neither leaves one
+/// for a public node nor replaces a remote with one.
+fn loopback_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match host.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(inner),
+        None => host.split(':').next().unwrap_or(host),
+    };
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The curated nodes worth trying after `dead` stopped answering, best
+/// first: a node whose last probe answered (fastest first), then one never
+/// measured, then one whose probe failed. `.onion` rows are skipped while
+/// Tor is off, and nothing on this machine is ever a candidate.
+fn failover_candidates(
+    sh: &Shared,
+    dead: &str,
+    net: &str,
+    local: &str,
+    tor_off: bool,
+) -> Vec<String> {
+    let idx = network_idx_of(net);
+    let mut ranked: Vec<(u8, u64, String)> = nodes::for_network_idx(idx)
+        .iter()
+        .map(|r| r.url())
+        .filter(|url| !same_node(url, dead))
+        .filter(|url| !same_node(url, local) && !loopback_url(url))
+        .filter(|url| !(tor_off && tor::is_onion(url)))
+        .map(
+            |url| match sh.node_health.iter().find(|h| same_node(&h.url, &url)) {
+                Some(h) if h.error.is_empty() => (0, h.ms, url),
+                Some(_) => (2, u64::MAX, url),
+                None => (1, u64::MAX, url),
+            },
+        )
+        .collect();
+    ranked.sort_by_key(|(rank, ms, _)| (*rank, *ms));
+    ranked.into_iter().map(|(_, _, url)| url).collect()
+}
+
+/// Replace a node that stopped answering with the next curated one.
+///
+/// Only the tip heartbeat calls this, and only once per outage: a list of
+/// dead nodes must not be re-dialled every 30 seconds. The switch is
+/// announced — a node change is visible, not silent.
+async fn try_failover(
+    shared: &Arc<Mutex<Shared>>,
+    gen: u64,
+    stop: &Arc<Stop>,
+    dead: &str,
+    net: &str,
+) {
+    if loopback_url(dead) {
+        return;
+    }
+    let local = local::rpc_url(net);
+    let tor_off = tor::mode() == tor::Mode::Off;
+    let candidates = {
+        let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.gen != gen || !sh.failover {
+            return;
+        }
+        failover_candidates(&sh, dead, net, &local, tor_off)
+    };
+    if candidates.is_empty() {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.gen == gen {
+            sh.say(
+                Severity::Err,
+                format!(
+                    "{dead} is down — no other {} node to try",
+                    nodes::name(network_idx_of(net))
+                ),
+            );
+        }
+        return;
+    }
+    {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.gen != gen || !sh.failover {
+            return;
+        }
+        sh.daemon_status = daemon::ConnStatus::Connecting;
+        sh.say(
+            Severity::Info,
+            format!("{dead} is down — trying another node…"),
+        );
+    }
+    for url in candidates.into_iter().take(FAILOVER_ATTEMPTS) {
+        if stop.requested() {
+            return;
+        }
+        let wait = if tor::is_onion(&url) {
+            ONION_PROBE_WAIT
+        } else {
+            FAILOVER_WAIT
+        };
+        let started = Instant::now();
+        let Ok(daemon) = xmrtui_core::session::Session::connect_with_timeout(&url, wait).await
+        else {
+            continue;
+        };
+        use monero_wallet::interface::ProvidesBlockchainMeta;
+        let tip = match tokio::time::timeout(wait, daemon.latest_block_number()).await {
+            Ok(Ok(tip)) => tip as u64,
+            _ => continue,
+        };
+        {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.gen != gen {
+                return;
+            }
+            if !sh.failover {
+                sh.daemon_status = daemon::ConnStatus::Failed;
+                return;
+            }
+        }
+        install_daemon(
+            shared,
+            daemon,
+            &url,
+            net,
+            tip,
+            started,
+            format!("failed over to {url}, tip {tip}"),
+            stop,
+        )
+        .await;
+        return;
+    }
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if sh.gen == gen {
+        sh.daemon_status = daemon::ConnStatus::Failed;
+        sh.say(
+            Severity::Err,
+            format!(
+                "{dead} is down — no other {} node answered",
+                nodes::name(network_idx_of(net))
+            ),
+        );
+    }
+}
+
 /// Re-read the node's height on its own clock.
 ///
 /// `scan_loop` refreshes the tip when it reaches the end of a pass, which
@@ -5313,58 +5545,90 @@ async fn refresh_tip(
 /// screen goes on claiming to be at the chain head hours after it was.
 /// This loop owns the tip instead, with its own bounded read, so the
 /// footer keeps advancing whenever a node answers.
-async fn tip_heartbeat(shared: Arc<Mutex<Shared>>, gen: u64, stop: Arc<Stop>) {
-    use monero_wallet::interface::ProvidesBlockchainMeta;
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(TIP_POLL) => {}
-            _ = stop.wait() => return,
-        }
-        let daemon = {
-            let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if sh.gen != gen || stop.requested() {
-                return; // a newer connection owns the tip now
+// Boxed so its `Send` is a fact at the spawn site: failover awaits
+// `install_daemon`, which restarts this loop, and an opaque async fn
+// makes that auto-trait check circular.
+fn tip_heartbeat(
+    shared: Arc<Mutex<Shared>>,
+    gen: u64,
+    stop: Arc<Stop>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        use monero_wallet::interface::ProvidesBlockchainMeta;
+        // One failover per outage: retrying the candidate list every poll
+        // would hammer dead nodes behind a screen that already said why.
+        let mut tried_failover = false;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(TIP_POLL) => {}
+                _ = stop.wait() => return,
             }
-            sh.daemon.clone()
-        };
-        let Some(daemon) = daemon else { return };
-        let mut read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
-        if let Ok(Err(e)) = &read {
-            if stale_channel(&e.to_string()) {
-                read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
-            }
-        }
-        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if sh.gen != gen {
-            return;
-        }
-        match read {
-            Ok(Ok(t)) => {
-                sh.set_tip(t as u64);
-                if sh.daemon_status == daemon::ConnStatus::Failed {
-                    sh.daemon_status = daemon::ConnStatus::Ready;
-                    sh.daemon_error.clear();
+            let daemon = {
+                let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.gen != gen || stop.requested() {
+                    return; // a newer connection owns the tip now
+                }
+                sh.daemon.clone()
+            };
+            let Some(daemon) = daemon else { return };
+            let mut read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
+            if let Ok(Err(e)) = &read {
+                if stale_channel(&e.to_string()) {
+                    read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
                 }
             }
-            // One notice per outage, not one every 30 seconds: the title
-            // bar goes red and stays red until a read succeeds.
-            Ok(Err(e)) => {
-                let why = short_error(&e.to_string());
-                if sh.daemon_status != daemon::ConnStatus::Failed {
-                    sh.say(Severity::Err, format!("tip check: {why}"));
+            let failover = {
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.gen != gen {
+                    return;
                 }
-                sh.daemon_status = daemon::ConnStatus::Failed;
-                sh.daemon_error = why;
-            }
-            Err(_) => {
-                if sh.daemon_status != daemon::ConnStatus::Failed {
-                    sh.say(Severity::Err, "tip check timed out");
+                let mut failover = None;
+                match read {
+                    Ok(Ok(t)) => {
+                        sh.set_tip(t as u64);
+                        if sh.daemon_status == daemon::ConnStatus::Failed {
+                            sh.daemon_status = daemon::ConnStatus::Ready;
+                            sh.daemon_error.clear();
+                        }
+                        tried_failover = false;
+                    }
+                    // One notice per outage, not one every 30 seconds: the title
+                    // bar goes red and stays red until a read succeeds.
+                    Ok(Err(e)) => {
+                        let why = short_error(&e.to_string());
+                        if sh.daemon_status != daemon::ConnStatus::Failed {
+                            sh.say(Severity::Err, format!("tip check: {why}"));
+                        }
+                        sh.daemon_status = daemon::ConnStatus::Failed;
+                        sh.daemon_error = why;
+                        if sh.failover && !tried_failover {
+                            failover = Some((sh.daemon_url.clone(), sh.daemon_net.clone()));
+                        }
+                        tried_failover = true;
+                    }
+                    Err(_) => {
+                        if sh.daemon_status != daemon::ConnStatus::Failed {
+                            sh.say(Severity::Err, "tip check timed out");
+                        }
+                        sh.daemon_status = daemon::ConnStatus::Failed;
+                        sh.daemon_error = "tip check timed out".to_string();
+                        if sh.failover && !tried_failover {
+                            failover = Some((sh.daemon_url.clone(), sh.daemon_net.clone()));
+                        }
+                        tried_failover = true;
+                    }
                 }
-                sh.daemon_status = daemon::ConnStatus::Failed;
-                sh.daemon_error = "tip check timed out".to_string();
+                failover
+            };
+            if let Some((dead, net)) = failover {
+                try_failover(&shared, gen, &stop, &dead, &net).await;
+                // A replacement bumps the generation and owns the tip now.
+                if shared.lock().unwrap_or_else(|e| e.into_inner()).gen != gen {
+                    return;
+                }
             }
         }
-    }
+    })
 }
 
 // --- send ---------------------------------------------------------------
@@ -8550,6 +8814,111 @@ mod node_file_tests {
             node_rows("", "testnet", "http://t:1"),
             "testnet http://t:1\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod failover_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_urls_are_recognised() {
+        assert!(loopback_url("http://127.0.0.1:18081"));
+        assert!(loopback_url("http://localhost:38081"));
+        assert!(loopback_url("http://[::1]:18081"));
+        assert!(loopback_url("http://user:pass@127.0.0.1:18081"));
+        assert!(!loopback_url("http://node.sethforprivacy.com:18089"));
+        assert!(!loopback_url("http://127.example.com:18081"));
+    }
+
+    #[test]
+    fn fails_over_away_from_the_dead_node_and_local() {
+        let dead = "http://node.sethforprivacy.com:18089";
+        let sh = Shared::default();
+        let got = failover_candidates(&sh, dead, "mainnet", "http://127.0.0.1:18081", true);
+        assert!(!got.iter().any(|u| same_node(u, dead)));
+        assert!(!got.iter().any(|u| loopback_url(u)));
+        assert!(!got.iter().any(|u| tor::is_onion(u)), "tor off: no onion");
+        assert!(!got.is_empty());
+        // The same dead node with a trailing slash or another case is the
+        // same node, not a candidate.
+        let got = failover_candidates(
+            &sh,
+            "HTTP://NODE.SETHFORPRIVACY.COM:18089/",
+            "mainnet",
+            "http://127.0.0.1:18081",
+            true,
+        );
+        assert!(!got.iter().any(|u| u.contains("sethforprivacy")));
+    }
+
+    #[test]
+    fn onion_candidates_appear_when_tor_is_on() {
+        let sh = Shared::default();
+        let off = failover_candidates(
+            &sh,
+            "http://dead:18081",
+            "mainnet",
+            "http://127.0.0.1:18081",
+            true,
+        );
+        let on = failover_candidates(
+            &sh,
+            "http://dead:18081",
+            "mainnet",
+            "http://127.0.0.1:18081",
+            false,
+        );
+        assert!(!off.iter().any(|u| tor::is_onion(u)));
+        assert!(on.iter().any(|u| tor::is_onion(u)));
+    }
+
+    #[test]
+    fn healthy_candidates_come_before_unmeasured_and_errored() {
+        let sh = Shared {
+            node_health: vec![
+                tui::NodeHealth {
+                    url: "http://xmr.stormycloud.org:18089".into(),
+                    ms: 0,
+                    height: 0,
+                    error: "timed out".into(),
+                },
+                tui::NodeHealth {
+                    url: "http://node2.monerodevs.org:18089".into(),
+                    ms: 90,
+                    height: 1,
+                    error: String::new(),
+                },
+                tui::NodeHealth {
+                    url: "http://node.monerodevs.org:18089".into(),
+                    ms: 30,
+                    height: 1,
+                    error: String::new(),
+                },
+            ],
+            ..Shared::default()
+        };
+        let got = failover_candidates(
+            &sh,
+            "http://dead:18081",
+            "mainnet",
+            "http://127.0.0.1:18081",
+            true,
+        );
+        assert_eq!(got[0], "http://node.monerodevs.org:18089");
+        assert_eq!(got[1], "http://node2.monerodevs.org:18089");
+        assert_eq!(got.last().unwrap(), "http://xmr.stormycloud.org:18089");
+    }
+
+    #[test]
+    fn candidates_belong_to_the_networks_own_list() {
+        let sh = Shared::default();
+        let got = failover_candidates(&sh, "http://dead:18081", "stagenet", "", true);
+        assert!(got
+            .iter()
+            .all(|u| u.contains(":38089") || u.contains(":38081")));
+        assert!(got.iter().any(|u| u.contains("sethforprivacy.com:38089")));
+        assert!(!got.iter().any(|u| u.contains(".onion")));
     }
 }
 

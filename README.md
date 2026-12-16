@@ -534,6 +534,16 @@ checks, mining — answers the node's Digest or Basic challenge. A wrong
 login fails the connect with a 401 hint; an `.onion` node keeps its login
 through the Tor bridge.
 
+A node that dies mid-session is replaced automatically: when its tip
+check fails, another curated node on the same network is dialled and
+probed first, the switch is announced (`failed over to <url>, tip N`) and
+the replacement is saved to `~/.xmrtui/node`. Candidates come from the
+`r` probe results (healthy first, fastest first; unmeasured next; failed
+last), at most three are tried, `.onion` rows are skipped while Tor is
+off, and local addresses are neither left nor chosen. `/set failover off`
+reports a dead node instead of replacing it. At unlock a saved node that
+is down is still reported, not silently swapped.
+
 `/send +` opens the batch form: one row per recipient, `^A` adds a row,
 `^D` removes the selected one, and ↑↓ walk the rows. `/send amount
 address [from <source>]` stays the one-payee form, and the form's `from`

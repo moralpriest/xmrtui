@@ -202,7 +202,7 @@ Notes:
 | Persist the chosen node | yes | yes | yes (`~/.xmrtui/node`) | good | — |
 | Node auth (user:pass / cookie) | yes | yes | yes (`user:pass@` URL, `~/.xmrtui/node-auth`) | good | — |
 | Node latency/height before commit | no | yes | yes (`r` re-test) | good | — |
-| Automatic node failover | no | partial | **no** | good | P2 |
+| Automatic node failover | no | partial | yes (`/set failover on\|off`) | good | — |
 | Tor / SOCKS5 proxy | yes (`set proxy`) | yes | yes (`/set tor`) | good | — |
 | `.onion` nodes | no (needs Tor) | yes | yes (4 mainnet + typed) | good | — |
 | Local node | no | no | yes (`--local-node`, `/local`) | good | — |
@@ -218,6 +218,13 @@ Notes:
   `<network> <url>` rows, written when a connect succeeds and loaded at
   unlock before the first scan. A failing saved node is reported, not
   replaced by a public one.
+- ~~**Automatic node failover**~~ — shipped: a node that stops answering
+  the 30s tip check is replaced once per outage by another curated node on
+  the same network, ranked from the last probe (`r`), at most three tried
+  (5s clearnet, 30s onion), `.onion` skipped while Tor is off and local
+  addresses neither left nor chosen. The switch is announced and saved to
+  `~/.xmrtui/node`; `/set failover off` reports a dead node instead. A
+  saved node that is down at unlock is still reported rather than swapped.
 - ~~**Tor**~~ — shipped: `/set tor off|on|only` in `~/.xmrtui/tor`.
   The hyper-based daemon transport cannot speak SOCKS, so an onion daemon
   is reached through a loopback bridge that tunnels each connection
