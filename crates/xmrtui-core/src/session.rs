@@ -86,12 +86,16 @@ pub fn password_from_env() -> Result<zeroize::Zeroizing<String>, String> {
 }
 
 /// A daemon URL: `XMRTUI_DAEMON`, else the curated localhost entry.
+///
+/// Any login in the URL or in `XMRTUI_DAEMON_LOGIN` is taken out and kept
+/// in the node-auth store; the returned string is safe to show and save.
 pub fn daemon_url_from_env() -> String {
-    std::env::var("XMRTUI_DAEMON")
+    let raw = std::env::var("XMRTUI_DAEMON")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:18081".to_string())
+        .unwrap_or_else(|| "http://127.0.0.1:18081".to_string());
+    crate::node_auth::adopt(&raw)
 }
 
 /// An open wallet with a live daemon connection.
@@ -111,14 +115,47 @@ impl Session {
     /// Connect a daemon. Separate from `open` so a caller can fail on a
     /// bad URL before it touches the wallet file.
     pub async fn connect(daemon_url: &str) -> Result<Daemon, String> {
+        Self::connect_with_timeout(daemon_url, std::time::Duration::from_secs(30)).await
+    }
+
+    /// [`Session::connect`] with an explicit request timeout, for a probe
+    /// that must not wait the full dial budget on a silent node.
+    ///
+    /// A stored login is proved with one small call before the transport
+    /// is built: the transport treats a 401 body as an ordinary reply, so
+    /// a wrong password would otherwise look like a node oddity rather
+    /// than a login problem.
+    pub async fn connect_with_timeout(
+        daemon_url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Daemon, String> {
+        let url = crate::node_auth::adopt(daemon_url);
+        let creds = crate::node_auth::lookup(&url);
+        if creds.is_some() {
+            crate::node_auth::verify(&url)
+                .await
+                .map_err(|e| format!("connect {url}: {e}"))?;
+        }
         // A `.onion` daemon comes back as a loopback bridge (see `tor`),
         // and `only` mode refuses a clearnet host here rather than later.
-        let dial = crate::tor::dial(daemon_url).await?;
+        let dial = crate::tor::dial(&url)
+            .await
+            .map_err(|e| format!("connect {url}: {e}"))?;
         // `SimpleRequestTransport::new` hands back the ready-made
         // `MoneroDaemon<SimpleRequestTransport>` client, not a transport.
-        SimpleRequestTransport::new(dial)
-            .await
-            .map_err(|e| format!("connect {daemon_url}: {e}"))
+        let connected = match &creds {
+            Some(c) => {
+                SimpleRequestTransport::with_custom_timeout_and_auth(
+                    dial,
+                    zeroize::Zeroizing::new(c.user().to_string()),
+                    zeroize::Zeroizing::new(c.pass().to_string()),
+                    timeout,
+                )
+                .await
+            }
+            None => SimpleRequestTransport::with_custom_timeout(dial, timeout).await,
+        };
+        connected.map_err(|e| format!("connect {url}: {e}"))
     }
 
     /// Open `wallet_file` and connect `daemon_url`. Does no scanning —
@@ -130,16 +167,18 @@ impl Session {
         daemon_url: &str,
     ) -> Result<Self, String> {
         let wallet = wallet::open_locked(wallet_file, password, Some(network))?;
-        let daemon = Self::connect(daemon_url).await?;
+        let daemon_url = crate::node_auth::adopt(daemon_url);
+        let daemon =
+            Self::connect_with_timeout(&daemon_url, std::time::Duration::from_secs(30)).await?;
         // Extra connections are best-effort: if the node only allows one,
         // the sync is slower rather than dead.
-        let lanes = FetchLanes::connect(daemon_url, daemon.clone(), FETCH_LANES - 1).await;
+        let lanes = FetchLanes::connect(&daemon_url, daemon.clone(), FETCH_LANES - 1).await;
         Ok(Self {
             wallet,
             daemon,
             lanes,
             network,
-            daemon_url: daemon_url.to_string(),
+            daemon_url,
             tip: 0,
         })
     }

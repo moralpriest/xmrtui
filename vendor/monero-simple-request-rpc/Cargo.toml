@@ -44,6 +44,11 @@ path = "src/lib.rs"
 name = "tests"
 path = "tests/tests.rs"
 
+[dependencies.base64]
+version = "0.23"
+features = ["alloc"]
+default-features = false
+
 [dependencies.digest_auth]
 version = "0.3"
 default-features = false

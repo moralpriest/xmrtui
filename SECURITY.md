@@ -14,6 +14,12 @@ mnemonic seeds never leave your machine.
 - **Node & RPC isolation:** The embedded Cuprate node (`--local-node`) enforces
   loopback-only unrestricted RPC binding (`127.0.0.1` / `::1`) so it cannot be
   accidentally exposed to the LAN or internet.
+- **Node credentials:** A daemon login (`user:pass@` in the URL or
+  `XMRTUI_DAEMON_LOGIN`) is stripped from the URL before it is displayed,
+  logged or written to `~/.xmrtui/node`, and is zeroized in memory. It is
+  stored only in `~/.xmrtui/node-auth` (mode `0600`). That file is plain
+  text because Digest auth needs the original password to answer each
+  challenge, so treat it like a saved password.
 - **Tor routing:** Built-in Tor support (`--tor` / `/tor`) routes daemon, price,
   and swap traffic over SOCKS5h and fails closed in `only` mode.
 

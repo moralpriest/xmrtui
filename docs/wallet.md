@@ -164,7 +164,8 @@ text.
 | --- | --- |
 | `wallets/<name>.xmrw` | encrypted wallet |
 | `restore-index` | plain text `fingerprint -> earliest receive height`, so restoring a seed this machine has scanned starts near its funds instead of block 0 |
-| `node` | daemon that last answered, one `<network> <url>` row per network |
+| `node` | daemon that last answered, one `<network> <url>` row per network; never holds a login |
+| `node-auth` | daemon logins, JSON `host:port -> [user, pass]`, `0600` (plain text: Digest needs the original password) |
 | `tor` | `off`, `on` or `only` — whether daemons go through Tor, `0600` |
 | `fee` | chosen fee priority (a preference of the person, not of the wallet) |
 | `fiat` | chosen quote currency, or `off` |
@@ -861,6 +862,17 @@ scan and build.
   the first scan, so a local node is not re-picked every launch. A saved
   node that is down is reported by that connect; it is never swapped for
   a public node behind the person's back.
+  A node started with `--rpc-login user:pass` (or behind a reverse proxy
+  asking for Basic auth) is typed as `/connect http://user:pass@host:18081`.
+  The `user:pass@` is taken out before the URL is shown, toasted, or saved
+  to `~/.xmrtui/node`, and the pair is kept per `host:port` in
+  `~/.xmrtui/node-auth` (mode 0600). Every request the app makes — the
+  transport's sync calls, date and transaction-height lookups, pool checks
+  and mining — answers the node's Digest or Basic challenge, so an
+  `.onion` node keeps its login through the Tor bridge too. A 401 on
+  connect reports that the node wants a login instead of looking like a
+  dead node; a password with `:`, `@` or `/` may be typed raw for `:` and
+  `@` and percent-encoded for `/`.
 - `/network mainnet|stagenet|testnet` switches; the address encoding and
   the node list follow.
 - **Tor**: `/tor off|on|only` (`/set tor ...` still works; persisted in
@@ -1091,7 +1103,7 @@ session only: locking clears it, because every line may name an address.
 | `/request [xmr]` | request card: amount + address + QR (`a`; empty clears) |
 | `/swap` | instant exchange |
 | `/donate [xmr]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
-| `/connect [label\|url\|local]` | pick a daemon (alias `/node`) |
+| `/connect [label\|url\|local]` | pick a daemon (alias `/node`); `user:pass@` in the URL logs in |
 | `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths |
 | `/miner [threads]` | solo-mine to the primary address: enter starts/stops (alias `/mine`) |
 | `/network [mainnet\|stagenet\|testnet]` | show or switch network |
@@ -1157,7 +1169,8 @@ sees a command line anyone typed.
 | `XMRTUI_PASSWORD_FILE` | file holding the password — preferred |
 | `XMRTUI_PASSWORD` | password inline (visible in `/proc/<pid>/environ`) |
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
-| `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
+| `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` (may carry `user:pass@`) |
+| `XMRTUI_DAEMON_LOGIN` | `user:pass` when the node wants a login |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
 | `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (`0` = refuse all; neither cap set = refuse all, see below) |
 | `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends |

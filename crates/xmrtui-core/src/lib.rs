@@ -9,6 +9,7 @@
 
 pub mod contacts;
 pub mod miner;
+pub mod node_auth;
 pub mod nodes;
 pub mod openalias;
 pub mod price;

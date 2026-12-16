@@ -200,7 +200,7 @@ Notes:
 | Curated node list | no | yes | yes (18, hardcoded) | good | — |
 | Custom node URL | yes | yes | yes | good | — |
 | Persist the chosen node | yes | yes | yes (`~/.xmrtui/node`) | good | — |
-| Node auth (user:pass / cookie) | yes | yes | **no** | good | P2 |
+| Node auth (user:pass / cookie) | yes | yes | yes (`user:pass@` URL, `~/.xmrtui/node-auth`) | good | — |
 | Node latency/height before commit | no | yes | yes (`r` re-test) | good | — |
 | Automatic node failover | no | partial | **no** | good | P2 |
 | Tor / SOCKS5 proxy | yes (`set proxy`) | yes | yes (`/set tor`) | good | — |
@@ -255,10 +255,11 @@ Notes:
   in the journal — and only `x` (a child's key) is refused for it. `o` edits any key in
   `cuprate.toml` in place, comments intact, and applies on the next start. Logs are bounded at launch (8 MiB rotated child log, 256 MiB
   cuprated log directory). The daemon transport is the released
-  `monero-simple-request-rpc` 0.1.0 with one vendored patch, because
+  `monero-simple-request-rpc` 0.1.0 with vendored changes, because
   cuprated rejects JSON-RPC batch probes (400) and requests without
-  `Content-Type: application/json` (415) — the stock client reported both
-  as an invalid node. A full mainnet sync and a wallet backfill through it
+  `Content-Type: application/json` (415) — the stock client reported
+  both as an invalid node — and its `new_with_auth` adds Digest/Basic
+  node logins. A full mainnet sync and a wallet backfill through it
   were verified end to end; sending and ring lookups through cuprated are
   not yet exercised.
 - **Solo mining** — `/miner` search against the connected daemon pays
@@ -268,6 +269,15 @@ Notes:
   one header lookup and submits via `submit_block`; template refusals
   surface the HTTP status and body in the pane. Details in
   [`wallet.md`](wallet.md).
+- ~~**Node auth**~~ — shipped: `/connect http://user:pass@host:18081`
+  (also accepted in `XMRTUI_DAEMON`; `XMRTUI_DAEMON_LOGIN` for the MCP
+  side). The login is stripped from the URL before display, toasts,
+  `/debug` and `~/.xmrtui/node`, and kept per `host:port` in
+  `~/.xmrtui/node-auth` (0600). Digest (`monerod --rpc-login`) and Basic
+  (reverse proxy) challenges are answered by the vendored transport
+  (`new_with_auth`) and the plain REST helpers alike; an `.onion` lookup
+  happens before `tor::dial` so the loopback bridge keeps the login. A
+  401 on connect is reported with the hint rather than as a dead node.
 - ~~**Node health**~~ — shipped: `r` in the Node pane probes every
   curated node concurrently through the same Tor routing a connect uses,
   and a `probe` column holds each answer's latency and height (or the

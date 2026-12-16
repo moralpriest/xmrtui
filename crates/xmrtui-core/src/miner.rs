@@ -72,9 +72,6 @@ pub const NONCE_OFFSET: usize = 39;
 /// The nonce is a header `u32`, little-endian.
 const NONCE_LEN: usize = 4;
 
-/// How long one template call may take before it counts as refused.
-const RPC_TIMEOUT: Duration = Duration::from_secs(20);
-
 /// A mined template: enough to search on, and to submit when one hits.
 #[derive(Clone, Debug)]
 pub struct Template {
@@ -191,8 +188,6 @@ pub async fn fetch_template(daemon_url: &str, wallet_address: &str) -> Result<Te
 }
 
 async fn fetch_template_remote(daemon_url: &str, wallet_address: &str) -> Result<Template, String> {
-    let url = crate::tor::dial(daemon_url).await?;
-    let url = format!("{}/json_rpc", url.trim_end_matches('/'));
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": "0",
@@ -202,7 +197,11 @@ async fn fetch_template_remote(daemon_url: &str, wallet_address: &str) -> Result
             "reserve_size": RESERVE_SIZE,
         },
     });
-    let res = post_json(&url, &body, "get_block_template").await?;
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
+    let res = ep
+        .post_json("json_rpc", &body)
+        .await
+        .map_err(|e| format!("get_block_template: {e}"))?;
     parse_template(&res.to_string())
 }
 
@@ -212,15 +211,17 @@ async fn rpc_call(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let url = crate::tor::dial(daemon_url).await?;
-    let url = format!("{}/json_rpc", url.trim_end_matches('/'));
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": "0",
         "method": method,
         "params": params,
     });
-    let res = post_json(&url, &body, method).await?;
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
+    let res = ep
+        .post_json("json_rpc", &body)
+        .await
+        .map_err(|e| format!("{method}: {e}"))?;
     if let Some(e) = res.get("error") {
         return Err(format!("{method}: {e}"));
     }
@@ -578,15 +579,17 @@ fn wide_difficulty(result: &serde_json::Value) -> u128 {
 
 /// Hand a finished block to the daemon. `Ok(block_id_hex)` on acceptance.
 pub async fn submit_block(daemon_url: &str, template_blob: &[u8]) -> Result<String, String> {
-    let url = crate::tor::dial(daemon_url).await?;
-    let url = format!("{}/json_rpc", url.trim_end_matches('/'));
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": "0",
         "method": "submit_block",
         "params": [hex::encode(template_blob)],
     });
-    let res = post_json(&url, &body, "submit_block").await?;
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
+    let res = ep
+        .post_json("json_rpc", &body)
+        .await
+        .map_err(|e| format!("submit_block: {e}"))?;
     if let Some(e) = res.get("error") {
         return Err(format!("submit_block: {e}"));
     }
@@ -595,43 +598,6 @@ pub async fn submit_block(daemon_url: &str, template_blob: &[u8]) -> Result<Stri
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string())
-}
-
-async fn post_json(
-    url: &str,
-    body: &serde_json::Value,
-    what: &str,
-) -> Result<serde_json::Value, String> {
-    // A daemon URL here is already loopback-bridged (`tor::dial` ran
-    // first) or loopback, so going through the proxy helper is a no-op
-    // for it — but a clearnet daemon with Tor `only` must fail closed
-    // here too, not just at dial time.
-    let client = crate::tor::proxy_builder_result(crate::tor::client_builder())?
-        .build()
-        .map_err(|e| format!("{what}: {e}"))?;
-    let resp = client
-        .post(url)
-        .timeout(RPC_TIMEOUT)
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| format!("{what}: {e}"))?;
-    let status = resp.status();
-    let bytes = resp.bytes().await.map_err(|e| format!("{what}: {e}"))?;
-    if !status.is_success() {
-        // Daemons answer refusals with plain text or an empty body
-        // (cuprated's bare HTTP 500) — keep the status and a snippet
-        // of the body so the pane/debug line says what actually
-        // happened instead of a generic reqwest string.
-        let snippet: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
-        let snippet = snippet.trim();
-        return Err(if snippet.is_empty() {
-            format!("{what}: HTTP {status} (empty body)")
-        } else {
-            format!("{what}: HTTP {status}: {snippet}")
-        });
-    }
-    serde_json::from_slice(&bytes).map_err(|e| format!("{what}: {e}"))
 }
 
 /// A solution found by a worker: the nonce that produced it.

@@ -302,16 +302,6 @@ pub fn date_to_unix(s: &str) -> Option<u64> {
     u64::try_from(days).ok().map(|d| d * 86_400)
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
-    // The Tor proxy is fail-closed (`Only` refuses rather than silently
-    // falling back to clearnet) and loopback URLs stay direct via the
-    // proxy's no-proxy list, so this is a shield, not a detour.
-    let builder = crate::tor::proxy_builder_result(
-        crate::tor::client_builder().timeout(std::time::Duration::from_secs(20)),
-    )?;
-    builder.build().map_err(|e| format!("http: {e}"))
-}
-
 /// Owner-only mode for a file this app creates. A wallet file is
 /// ciphertext but still broadcasts that it is a wallet; contacts and
 /// the restore index are plaintext and say even more. Set perms
@@ -331,22 +321,15 @@ fn chmod_600(path: &Path) {
 /// One block header's timestamp over plain JSON-RPC. The typed client's
 /// `block_by_number` downloads the whole block, ~100x the bytes for the
 /// single field this search needs.
-async fn block_timestamp(client: &reqwest::Client, url: &str, height: u64) -> Result<u64, String> {
+async fn block_timestamp(ep: &crate::node_auth::Endpoint, height: u64) -> Result<u64, String> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": "0",
         "method": "get_block_header_by_height",
         "params": { "height": height },
     });
-    let res: serde_json::Value = client
-        .post(url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("header {height}: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("header {height}: {e}"))?
-        .json()
+    let res = ep
+        .post_json("json_rpc", &body)
         .await
         .map_err(|e| format!("header {height}: {e}"))?;
     if let Some(e) = res.get("error") {
@@ -365,14 +348,12 @@ pub async fn height_for_timestamp(daemon_url: &str, tip: u64, ts: u64) -> Result
     if tip == 0 {
         return Err("no tip yet".to_string());
     }
-    // An onion daemon is only reachable through the loopback bridge.
-    let daemon_url = crate::tor::dial(daemon_url).await?;
-    let url = format!("{}/json_rpc", daemon_url.trim_end_matches('/'));
-    let client = http_client()?;
+    // An onion daemon is reachable through the loopback bridge only; the
+    // endpoint carries the login that belongs to the original address.
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
     search_height(tip, ts, |h| {
-        let client = client.clone();
-        let url = url.clone();
-        async move { block_timestamp(&client, &url, h).await }
+        let ep = ep.clone();
+        async move { block_timestamp(&ep, h).await }
     })
     .await
 }
@@ -414,22 +395,13 @@ pub async fn height_of_transaction(daemon_url: &str, txid: &str) -> Result<u64, 
 /// not have it" (`Ok(None)`) from "the question could not be answered"
 /// (`Err`). Reconciliation must not drop a live row because a node hiccuped.
 async fn transaction_chain_height(daemon_url: &str, txid: &str) -> Result<Option<u64>, String> {
-    let daemon_url = crate::tor::dial(daemon_url).await?;
-    let url = format!("{}/get_transactions", daemon_url.trim_end_matches('/'));
     let hash = txid.trim().to_lowercase();
     let body = serde_json::json!({
         "txs_hashes": [hash],
     });
-    let client = http_client()?;
-    let res: serde_json::Value = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("get_transactions: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("get_transactions: {e}"))?
-        .json()
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
+    let res = ep
+        .post_json("get_transactions", &body)
         .await
         .map_err(|e| format!("get_transactions: {e}"))?;
     if let Some(e) = res.get("error") {
@@ -1892,21 +1864,9 @@ fn tx_key_images(hex_str: &str) -> Result<Vec<[u8; 32]>, String> {
 
 /// Hashes a node currently holds in its transaction pool.
 async fn pool_hashes(daemon_url: &str) -> Result<HashSet<[u8; 32]>, String> {
-    let daemon_url = crate::tor::dial(daemon_url).await?;
-    let url = format!(
-        "{}/get_transaction_pool_hashes",
-        daemon_url.trim_end_matches('/')
-    );
-    let client = http_client()?;
-    let res: serde_json::Value = client
-        .post(&url)
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .map_err(|e| format!("transaction pool: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("transaction pool: {e}"))?
-        .json()
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
+    let res = ep
+        .post_json("get_transaction_pool_hashes", &serde_json::json!({}))
         .await
         .map_err(|e| format!("transaction pool: {e}"))?;
     if let Some(e) = res.get("error") {
@@ -1930,21 +1890,12 @@ async fn pool_hashes(daemon_url: &str) -> Result<HashSet<[u8; 32]>, String> {
 /// 0 = unspent, 1 = spent in a block, 2 = spent in the pool, for each
 /// key image, in order.
 async fn key_image_status(daemon_url: &str, images: &[[u8; 32]]) -> Result<Vec<u64>, String> {
-    let daemon_url = crate::tor::dial(daemon_url).await?;
-    let url = format!("{}/is_key_image_spent", daemon_url.trim_end_matches('/'));
     let body = serde_json::json!({
         "key_images": images.iter().map(hex::encode).collect::<Vec<_>>(),
     });
-    let client = http_client()?;
-    let res: serde_json::Value = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("key images: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("key images: {e}"))?
-        .json()
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
+    let res = ep
+        .post_json("is_key_image_spent", &body)
         .await
         .map_err(|e| format!("key images: {e}"))?;
     if let Some(e) = res.get("error") {
@@ -2080,8 +2031,9 @@ pub struct FetchLanes {
 const LANE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 async fn open_lane(url: &str) -> Result<Daemon, String> {
-    let dial = crate::tor::dial(url).await?;
-    SimpleRequestTransport::with_custom_timeout(dial, LANE_TIMEOUT)
+    // `connect_with_timeout` dials the original address itself, so an
+    // `.onion` lane still finds the login filed under its onion host.
+    crate::session::Session::connect_with_timeout(url, LANE_TIMEOUT)
         .await
         .map_err(|e| format!("lane: {e}"))
 }

@@ -9,7 +9,7 @@ mod tui;
 // The wallet, daemon transport, curated node list and swap client are
 // UI-free and live in `xmrtui-core`, so the MCP server shares them
 // rather than a second copy.
-use xmrtui_core::{contacts, local, miner, nodes, price, swap, tor, wallet};
+use xmrtui_core::{contacts, local, miner, node_auth, nodes, price, swap, tor, wallet};
 
 use crossterm::{
     event::{
@@ -2578,6 +2578,7 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
         app.network_idx = net;
         app.note(Severity::Info, format!("network: {}", net_name(net)));
     }
+    let url = node_auth::adopt(&url);
     app.u_daemon = url.clone();
     app.node_url = url.clone();
     if !app.unlocked {
@@ -2835,8 +2836,7 @@ async fn probe_node(url: String) -> tui::NodeHealth {
         NODE_PROBE_WAIT
     };
     let ask = async {
-        let dial = tor::dial(&url).await?;
-        let daemon = SimpleRequestTransport::with_custom_timeout(dial, wait)
+        let daemon = xmrtui_core::session::Session::connect_with_timeout(&url, wait)
             .await
             .map_err(|e| e.to_string())?;
         use monero_wallet::interface::ProvidesBlockchainMeta;
@@ -2957,7 +2957,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             // start before one is open.
             Some("local") => app.note(Severity::Err, "open a wallet first — then 5 Node → local"),
             Some(a) => {
-                let url = nodes::resolve(app.network_idx, a);
+                let url = node_auth::adopt(&nodes::resolve(app.network_idx, a));
                 app.u_daemon = url.clone();
                 app.node_url = url.clone();
                 connect_daemon(ctx, app, url);
@@ -3598,8 +3598,8 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             Some("local") => launch_local(ctx, app.network_name().to_string(), true),
             Some(a) => {
                 let url = nodes::resolve(app.network_idx, a);
-                app.node_url = url.clone();
-                connect_daemon(ctx, app, url);
+                let url = connect_daemon(ctx, app, url);
+                app.node_url = url;
             }
             None => {
                 app.set_pane(Pane::Node);
@@ -4556,7 +4556,8 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             // down is reported by the connect that tries it; nothing is
             // silently swapped for a public node the person did not pick.
             let net = app.network_name().to_lowercase();
-            let typed = app.u_daemon.trim().to_string();
+            let typed = node_auth::adopt(app.u_daemon.trim());
+            app.u_daemon = typed.clone();
             let url = if !typed.is_empty() {
                 typed
             } else if !daemon_url.is_empty() && daemon_net == net {
@@ -4564,6 +4565,7 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             } else {
                 load_node(&net).unwrap_or_default()
             };
+            let url = node_auth::adopt(&url);
             app.node_url = url.clone();
             // The last node on this network may be the local child, which
             // is not running until the start below. Dialling its port
@@ -4815,7 +4817,11 @@ async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) 
     }
 }
 
-fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
+/// Dial a daemon and keep the wallet pointed at it. Returns the URL to
+/// hold in app state: with any `user:pass@` already taken out and stored.
+fn connect_daemon(ctx: &Ctx, app: &App, url: String) -> String {
+    // The login leaves the URL before it can be shown, saved or filed.
+    let url = node_auth::adopt(&url);
     let shared = ctx.shared.clone();
     let stop = Arc::clone(&ctx.stop);
     // Read now, not on success: a `/network` typed while the dial is in
@@ -4834,23 +4840,17 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
         sh.daemon_error.clear();
         sh.say(Severity::Info, format!("connecting {url}…"));
     }
+    let shown = url.clone();
     ctx.rt.spawn(async move {
         // The Node pane's probe column starts with this dial: the row for
         // the node just connected must not look untested.
         let started = Instant::now();
         // An onion host becomes a loopback bridge here; `only` mode
-        // refuses a clearnet host before a socket is opened.
-        let dial = match tor::dial(&url).await {
-            Ok(dial) => dial,
-            Err(e) => {
-                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
-                sh.daemon_status = daemon::ConnStatus::Failed;
-                sh.daemon_error = short_error(&e);
-                sh.say(Severity::Err, format!("connect {url}: {e}"));
-                return;
-            }
-        };
-        match SimpleRequestTransport::new(dial.clone()).await {
+        // refuses a clearnet host before a socket is opened. A stored
+        // login is proved here too, so a 401 says what to do about it.
+        match xmrtui_core::session::Session::connect_with_timeout(&shown, Duration::from_secs(30))
+            .await
+        {
             Ok(daemon) => {
                 use monero_wallet::interface::ProvidesBlockchainMeta;
                 match daemon.latest_block_number().await {
@@ -4861,9 +4861,9 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
                             sh.set_tip(tip as u64);
                             sh.daemon_status = daemon::ConnStatus::Ready;
                             sh.daemon_error.clear();
-                            sh.node_health.retain(|h| h.url != url);
+                            sh.node_health.retain(|h| h.url != shown);
                             sh.node_health.push(tui::NodeHealth {
-                                url: url.clone(),
+                                url: shown.clone(),
                                 ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
                                 height: tip as u64,
                                 error: String::new(),
@@ -4876,28 +4876,29 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
                         // on the next unlock. This is also the line that
                         // remembers the local node, so the next unlock
                         // restores it instead of the remote it replaced.
-                        save_node(&network, &url);
-                        resolve_restore_hint(&shared, &url, tip as u64).await;
-                        let lanes = FetchLanes::connect(&dial, daemon, FETCH_LANES - 1).await;
-                        spawn_scan(&shared, lanes, &url, gen, &stop);
+                        save_node(&network, &shown);
+                        resolve_restore_hint(&shared, &shown, tip as u64).await;
+                        let lanes = FetchLanes::connect(&shown, daemon, FETCH_LANES - 1).await;
+                        spawn_scan(&shared, lanes, &shown, gen, &stop);
                         tokio::spawn(tip_heartbeat(shared.clone(), gen, stop.clone()));
                     }
                     Err(e) => {
                         let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                         sh.daemon_status = daemon::ConnStatus::Failed;
                         sh.daemon_error = short_error(&e.to_string());
-                        sh.say(Severity::Err, format!("tip {url}: {e}"));
+                        sh.say(Severity::Err, format!("tip {shown}: {e}"));
                     }
                 }
             }
             Err(e) => {
                 let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.daemon_status = daemon::ConnStatus::Failed;
-                sh.daemon_error = short_error(&e.to_string());
-                sh.say(Severity::Err, format!("connect {url}: {e}"));
+                sh.daemon_error = short_error(&e);
+                sh.say(Severity::Err, e);
             }
         }
     });
+    url
 }
 
 /// Start the scan task, and watch it.

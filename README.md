@@ -240,7 +240,8 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
 | `XMRTUI_PASSWORD_FILE` | file holding the password — **preferred** |
 | `XMRTUI_PASSWORD` | password inline (visible in `/proc/<pid>/environ`) |
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
-| `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
+| `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` (may carry `user:pass@`) |
+| `XMRTUI_DAEMON_LOGIN` | `user:pass` when the node wants a login |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
 | `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (`0` = refuse all; neither cap set refuses all — see below) |
 | `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends |
@@ -521,6 +522,17 @@ one network at a time (every network, mainnet, stagenet, testnet, and
 round again), which is what a screen too short for the whole catalogue
 needs; the title says which filter is on, and the local row only appears
 on the network the child would run on.
+
+A node started with `--rpc-login user:pass` — or sitting behind a reverse
+proxy with Basic auth — is reached with `/connect http://user:pass@host:18081`;
+headless/MCP runs can hand the pair in `XMRTUI_DAEMON_LOGIN`. The login
+is taken out of the URL before it is shown or saved, and kept per
+`host:port` in `~/.xmrtui/node-auth` (mode 0600) so the saved node
+reconnects without retyping. `~/.xmrtui/node` never holds it, and every
+request the wallet makes — scanning, date and transaction lookups, pool
+checks, mining — answers the node's Digest or Basic challenge. A wrong
+login fails the connect with a 401 hint; an `.onion` node keeps its login
+through the Tor bridge.
 
 `/send +` opens the batch form: one row per recipient, `^A` adds a row,
 `^D` removes the selected one, and ↑↓ walk the rows. `/send amount
