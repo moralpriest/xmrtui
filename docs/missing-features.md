@@ -302,7 +302,7 @@ Notes:
 | Tx proof (`get_tx_proof` / `check_tx_proof`) | yes | no | **won't** (`monero-wallet` has no API) | good | — |
 | Reserve proof | yes | no | **won't** (`monero-wallet` has no API) | good | — |
 | Message sign / verify | yes | no | **no** | good | P2 |
-| Export / import key images | yes | no | **no** | good | P2 |
+| Export / import key images | yes | no | ~~**no**~~ yes (`/key-images`) | good | — |
 | Export / import outputs | yes | no | **no** | awkward | won't |
 | `query_key` (show view key) | yes | no | yes (`/keys`) | good | — |
 | Raw signed tx hex | no | no | yes (`c`) | good | — |
@@ -317,6 +317,16 @@ triple against the chain, decrypting and commitment-checking the outputs
 that belong to the address. Transaction proofs and reserve proofs are a
 documented `won't`: `monero-wallet` exposes no API, and reimplementing
 the cryptosystem for a second proof format is not worth the audit.
+~~**Key images**~~ — shipped as `/key-images export [path]` and
+`/key-images import <path>`: the spending wallet seals its outputs'
+key images in an xmrtui-specific file under its view key (ChaCha20-Poly1305,
+mode `0600`, never overwriting), and a watch-only wallet on a second
+machine imports it, asks the daemon which images are spent and fills in
+the real per-output key image, spent flags, freezes and coin names. The
+import matches by `(txid, output index)` rather than list position, so
+scan order and watch-only placeholder images do not matter, and the
+wallet file format gains no new section — the existing per-output field
+already holds the image. It is not monero-wallet-cli's binary format.
 
 ## 6. Swaps and money movement
 
@@ -354,7 +364,7 @@ browser, and a TUI that pretends otherwise is a link with extra steps.
 | Transaction list with notes | `list_transactions` | — |
 | Swap status | `swap_status` — saved orders, or live by order id | — |
 | Spend limits / confirmation gate | **shipped** — `XMRTUI_MAX_SEND` / `XMRTUI_DAILY_CAP`, checked in core | P1 |
-| Key export / proofs | **missing** | P2 |
+| Key export / proofs | **shipped** — `get_keys`, `get_tx_key`, `check_tx_key` (behind `XMRTUI_MCP_READS=1`) | — |
 
 Notes: the read-only tools are cheap and make the server useful for
 reporting, not just spending. The spend gate is the security item: a
@@ -367,7 +377,14 @@ total (history is the ledger, deduped by tx hash), a cap of 0 refuses
 everything, a misconfigured value refuses every spend rather than
 uncapping silently, and the caps are reported under `caps` in
 `get_balance`/`get_address`. The TUI does not read them — a human
-reviewing the confirm screen needs no cap.
+reviewing the confirm screen needs no cap. Key export and proofs shipped
+as `get_keys` (address, view and spend key; `spend_key` is null on a
+watch-only wallet), `get_tx_key` (a send this wallet built, with its
+history row when present) and `check_tx_key` (verify a `<txid> <tx key>
+<address>` triple against the chain without the sender's wallet). All
+three are wallet read tools and refuse until `XMRTUI_MCP_READS=1`;
+`get_keys` is the most sensitive of the set and the server instructions
+say to call it only when the owner asked for a key export.
 
 ## 8. Interface and comfort
 
@@ -473,8 +490,10 @@ have to undo earlier file-format decisions.
    outputs and the chain commitment check.**
 3. **Tx proof / reserve proof** — `won't`: `monero-wallet` exposes no
    API, and a second proof cryptosystem is not worth a half-proof.
-4. **Key images export/import** — for watch-only style accounting from a
-   second machine.
+4. ~~**Key images export/import**~~ — shipped: `/key-images export
+   [path]` and `/key-images import <path>` for watch-only accounting
+   from a second machine, encrypted under the view key; no new file
+   section.
 
 ### M4 — Agent parity and safety (`M`)
 
@@ -486,6 +505,8 @@ have to undo earlier file-format decisions.
 3. ~~**Swap status tool**~~ — shipped: persisted orders in
    `~/.xmrtui/swaps` (opt-out `/set swap-save off`) and `swap_status` in
    MCP, listing saved orders or checking one order live by id.
+4. ~~**Key export / proofs**~~ — shipped: `get_keys`, `get_tx_key` and
+   `check_tx_key` behind `XMRTUI_MCP_READS=1`.
 
 ### M5 — Long tail (optional, each `M`/`L`)
 
@@ -520,8 +541,8 @@ history list, price chart, recurring templates.
 | M0 | paper cuts — all shipped | S–M | — |
 | M1 | Tor, coin control, OpenAlias ✓, node health ✓ | M–L | — |
 | M2 | accounts ✓, receive-with-amount ✓, fiat entry ✓ | M–L | — |
-| M3 | tx keys (shipped) + key images; tx/reserve proofs `won't` | M | — |
-| M4 | MCP read tools ✓, spend caps ✓, swap status ✓ | M | — |
+| M3 | tx keys ✓, key images ✓; tx/reserve proofs `won't` | M | — |
+| M4 | read tools ✓, spend caps ✓, swap status ✓, key export/proofs ✓ | M | — |
 | M5 | long tail, picked by demand | — | — |
 
 Section 14 is taken (subaddress names). The file-format decisions worth

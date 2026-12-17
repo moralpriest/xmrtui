@@ -53,7 +53,8 @@ const SCAN_BATCHES: u32 = 40;
 /// that merely spawns this server — and logs everything it says —
 /// must not be able to enumerate the wallet. `XMRTUI_MCP_READS=1`
 /// enables `get_balance`, `get_address`, `list_addresses`,
-/// `list_transactions` and `new_subaddress`.
+/// `list_transactions`, `new_subaddress`, `get_keys`, `get_tx_key`
+/// and `check_tx_key`.
 const MCP_READS_ENV: &str = "XMRTUI_MCP_READS";
 
 fn reads_enabled() -> bool {
@@ -159,6 +160,22 @@ struct SendParams {
     from: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct TxKeyParams {
+    /// Transaction hash (64 hex characters) of a send this wallet built.
+    txid: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CheckTxKeyParams {
+    /// Transaction hash (64 hex characters).
+    txid: String,
+    /// Per-transaction secret key (64 hex characters) given by the sender.
+    tx_key: String,
+    /// Monero address the payment was sent to.
+    address: String,
+}
+
 // --- helpers ------------------------------------------------------------
 
 fn json_result(v: serde_json::Value) -> Result<CallToolResult, McpError> {
@@ -211,6 +228,13 @@ fn reads_refusal(reads: bool) -> Option<String> {
             "wallet reads are disabled — set {MCP_READS_ENV}=1 in the server environment to enable them"
         )
     })
+}
+
+fn parse_hash32(s: &str, what: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(s.trim()).map_err(|_| format!("the {what} must be 32 bytes of hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("the {what} must be 32 bytes of hex"))
 }
 
 fn parse_kind(kind: &Option<String>) -> Result<Option<wallet::EntryKind>, String> {
@@ -540,6 +564,126 @@ impl XmrForAgents {
             out["sync_error"] = serde_json::Value::String(e);
         }
         json_result(out)
+    }
+
+    #[tool(
+        description = "Return this wallet's private keys: main address, network, view key, spend key (null for a watch-only wallet), and view_only. No sync or network. Sensitive: the spend key moves funds and the view key sees every payment, so call only when the owner asked for a key export and never repeat the output in logs."
+    )]
+    async fn get_keys(
+        &self,
+        Parameters(_): Parameters<NoParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let st = self.state.lock().await;
+        if let Some(e) = reads_refusal(st.reads) {
+            return failed(e);
+        }
+        if let Err(e) = &st.session {
+            return failed(format!("wallet unavailable: {e}"));
+        }
+        let s = st.session.as_ref().expect("checked just above");
+        let view_only = s.wallet.keys.is_view_only();
+        json_result(serde_json::json!({
+            "address": s.address(),
+            "network": session::network_name(s.network),
+            "view_key": s.wallet.keys.view_hex().to_string(),
+            "spend_key": (!view_only).then(|| s.wallet.keys.spend_hex().to_string()),
+            "view_only": view_only,
+            "warning": if view_only {
+                "watch-only wallet: spend_key is null and key images cannot be exported from it"
+            } else {
+                "private keys: anyone with spend_key can move the funds and anyone with view_key can see every payment"
+            },
+        }))
+    }
+
+    #[tool(
+        description = "Return the per-transaction secret key for a transaction this wallet built, so a recipient can verify the payment. txid is the 64-hex transaction hash. No sync. Only outgoing sends made by this wallet have a tx key; incoming payments return an error because only the sender knew the key."
+    )]
+    async fn get_tx_key(
+        &self,
+        Parameters(p): Parameters<TxKeyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let st = self.state.lock().await;
+        if let Some(e) = reads_refusal(st.reads) {
+            return failed(e);
+        }
+        if let Err(e) = &st.session {
+            return failed(format!("wallet unavailable: {e}"));
+        }
+        let hash = match parse_hash32(&p.txid, "transaction id") {
+            Ok(h) => h,
+            Err(e) => return failed(e),
+        };
+        let s = st.session.as_ref().expect("checked just above");
+        let Some(tx_key) = s.wallet.tx_key_hex(&hash) else {
+            return failed(
+                "no tx key for this transaction — only sends this wallet built store one, and incoming payments have none",
+            );
+        };
+        let mut out = serde_json::json!({
+            "tx_hash": hex::encode(hash),
+            "tx_key": tx_key,
+            "usage": "give the recipient <txid> <tx_key> <address>; they can verify the payment without this wallet",
+        });
+        if let Some(h) = s.wallet.history.iter().find(|h| h.tx_hash == hash) {
+            out["transaction"] = entry_json(&s.wallet, h);
+        }
+        json_result(out)
+    }
+
+    #[tool(
+        description = "Verify a payment proof: check that tx_key and address really paid an amount in transaction txid, without the sender's wallet. Re-derives the outputs and opens the chain's commitments, so a wrong key cannot invent an amount. Returns the amount in XMR, height (null while pending), confirmations, pending, address and network. Needs a connected daemon."
+    )]
+    async fn check_tx_key(
+        &self,
+        Parameters(p): Parameters<CheckTxKeyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let st = self.state.lock().await;
+        if let Some(e) = reads_refusal(st.reads) {
+            return failed(e);
+        }
+        if let Err(e) = &st.session {
+            return failed(format!("wallet unavailable: {e}"));
+        }
+        let hash = match parse_hash32(&p.txid, "transaction id") {
+            Ok(h) => h,
+            Err(e) => return failed(e),
+        };
+        // Snapshot what the network call needs and drop the lock: a slow
+        // node must not block every other tool while this waits.
+        let (daemon, daemon_url, network, network_name) = {
+            let s = st.session.as_ref().expect("checked just above");
+            (
+                s.daemon.clone(),
+                s.daemon_url.clone(),
+                s.network,
+                session::network_name(s.network),
+            )
+        };
+        drop(st);
+        let tx_hash = hex::encode(hash);
+        let res = match wallet::check_tx_key(
+            &daemon,
+            &daemon_url,
+            &tx_hash,
+            p.tx_key.trim(),
+            p.address.trim(),
+            network,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return failed(e),
+        };
+        json_result(serde_json::json!({
+            "tx_hash": tx_hash,
+            "address": p.address.trim(),
+            "network": network_name,
+            "amount_xmr": wallet::format_xmr_short(res.amount),
+            "height": res.height,
+            "confirmations": res.confirmations,
+            "pending": res.height.is_none(),
+        }))
     }
 
     #[tool(
@@ -968,7 +1112,7 @@ impl XmrForAgents {
 #[tool_handler(
     name = "xmrtui",
     version = "0.1.1",
-    instructions = "A private Monero wallet and a non-custodial CypherGoat swap rail, plus a GhostSwap rail (rail: \"ghostswap\" on quote_swap/create_swap, needs GHOSTSWAP_PUBLIC_KEY and GHOSTSWAP_SECRET; GhostSwap is the counterparty and holds the deposit mid-swap, unlike CypherGoat which holds nothing). Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; quote_swap and swap_status are read-only and need no such opt-in. swap_status lists saved orders (metadata only, empty when /set swap-save is off) or checks one live by order_id. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
+    instructions = "A private Monero wallet and a non-custodial CypherGoat swap rail, plus a GhostSwap rail (rail: \"ghostswap\" on quote_swap/create_swap, needs GHOSTSWAP_PUBLIC_KEY and GHOSTSWAP_SECRET; GhostSwap is the counterparty and holds the deposit mid-swap, unlike CypherGoat which holds nothing). Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress, get_keys, get_tx_key, check_tx_key) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; get_keys exposes private keys and must only be called when the owner asked for a key export. quote_swap and swap_status are read-only and need no such opt-in. swap_status lists saved orders (metadata only, empty when /set swap-save is off) or checks one live by order_id. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
 )]
 impl ServerHandler for XmrForAgents {}
 
@@ -1051,6 +1195,8 @@ mod tests {
         ));
         w.history
             .push(entry(EntryKind::Out, 1_000_003, 300, 3, None, 200, Some(9)));
+        // The dated send above is one this wallet built, so it has a tx key.
+        w.tx_keys.insert([3; 32], [0x22; 32]);
         w.set_label(Some((0, 3)), "rent").unwrap();
         wallet::save(&w).unwrap();
 
@@ -1229,6 +1375,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn key_export_and_proof_tools_answer_from_the_wallet() {
+        let (server, dir) = agent().await;
+
+        // get_keys: same address as get_address, plus both private keys.
+        let r = server.get_keys(Parameters(NoParams {})).await.unwrap();
+        assert!(!r.is_error.unwrap_or(false), "{}", text(&r));
+        let keys: serde_json::Value = serde_json::from_str(&text(&r)).unwrap();
+        assert_eq!(keys["network"], "Stagenet");
+        assert_eq!(keys["address"].as_str().unwrap().len(), 95);
+        assert_eq!(keys["view_key"].as_str().unwrap().len(), 64);
+        assert_eq!(keys["spend_key"].as_str().unwrap().len(), 64);
+        assert_eq!(keys["view_only"], false);
+        assert!(keys["warning"].as_str().unwrap().contains("private keys"));
+        let addr = server.get_address(Parameters(NoParams {})).await.unwrap();
+        let addr: serde_json::Value = serde_json::from_str(&text(&addr)).unwrap();
+        assert_eq!(keys["address"], addr["address"]);
+
+        // get_tx_key: the send the fixture built has one; an incoming row
+        // and an unknown hash do not.
+        let r = server
+            .get_tx_key(Parameters(TxKeyParams {
+                txid: hex::encode([3; 32]),
+            }))
+            .await
+            .unwrap();
+        assert!(!r.is_error.unwrap_or(false), "{}", text(&r));
+        let proof: serde_json::Value = serde_json::from_str(&text(&r)).unwrap();
+        assert_eq!(proof["tx_hash"], hex::encode([3; 32]));
+        assert_eq!(proof["tx_key"], "22".repeat(32));
+        assert_eq!(proof["transaction"]["direction"], "out");
+        assert_eq!(proof["transaction"]["amount_xmr"], "0.0000000003");
+
+        let r = server
+            .get_tx_key(Parameters(TxKeyParams {
+                txid: hex::encode([2; 32]),
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("no tx key"), "{}", text(&r));
+
+        let r = server
+            .get_tx_key(Parameters(TxKeyParams {
+                txid: "not-hex".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("32 bytes of hex"), "{}", text(&r));
+
+        // check_tx_key validates caller input before touching the daemon.
+        // A canonical scalar: one followed by zeros.
+        const TX: [u8; 32] = [3; 32];
+        const TX_KEY: &str = "0100000000000000000000000000000000000000000000000000000000000000";
+        let bad_tx = server
+            .check_tx_key(Parameters(CheckTxKeyParams {
+                txid: "zz".to_string(),
+                tx_key: TX_KEY.to_string(),
+                address: "not-an-address".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(bad_tx.is_error.unwrap_or(false));
+        assert!(
+            text(&bad_tx).contains("transaction id"),
+            "{}",
+            text(&bad_tx)
+        );
+
+        let bad_key = server
+            .check_tx_key(Parameters(CheckTxKeyParams {
+                txid: hex::encode(TX),
+                tx_key: "zz".to_string(),
+                address: "not-an-address".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(bad_key.is_error.unwrap_or(false));
+        assert!(text(&bad_key).contains("tx key"), "{}", text(&bad_key));
+
+        let bad_addr = server
+            .check_tx_key(Parameters(CheckTxKeyParams {
+                txid: hex::encode(TX),
+                tx_key: TX_KEY.to_string(),
+                address: "not-an-address".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(bad_addr.is_error.unwrap_or(false));
+        assert!(text(&bad_addr).contains("address"), "{}", text(&bad_addr));
+
+        // Valid-shaped input gets past parsing and dies at the dead
+        // daemon's transaction lookup, proving the proof path ran.
+        let gone = server
+            .check_tx_key(Parameters(CheckTxKeyParams {
+                txid: hex::encode(TX),
+                tx_key: TX_KEY.to_string(),
+                address: keys["address"].as_str().unwrap().to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(gone.is_error.unwrap_or(false));
+        assert!(text(&gone).contains("transaction"), "{}", text(&gone));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_keys_reports_a_watch_only_wallet() {
+        let (server, dir) = agent().await;
+        {
+            let mut st = server.state.lock().await;
+            let s = st.session.as_mut().unwrap();
+            let view_only = Keys::from_view_only_hex(&s.wallet.keys.view_hex()).unwrap();
+            s.wallet.keys = view_only;
+        }
+        let r = server.get_keys(Parameters(NoParams {})).await.unwrap();
+        assert!(!r.is_error.unwrap_or(false), "{}", text(&r));
+        let keys: serde_json::Value = serde_json::from_str(&text(&r)).unwrap();
+        assert_eq!(keys["view_only"], true);
+        assert!(keys["spend_key"].is_null(), "{keys}");
+        assert!(keys["warning"].as_str().unwrap().contains("watch-only"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn wallet_reads_refuse_until_the_owner_opts_in() {
         let (mut server, dir) = agent().await;
         // The fixture defaults to reads on (as `new()` would with
@@ -1248,6 +1520,30 @@ mod tests {
             .list_transactions(Parameters(ListTransactionsParams {
                 limit: None,
                 kind: None,
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("XMRTUI_MCP_READS"), "{}", text(&r));
+
+        let r = server.get_keys(Parameters(NoParams {})).await.unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("XMRTUI_MCP_READS"), "{}", text(&r));
+
+        let r = server
+            .get_tx_key(Parameters(TxKeyParams {
+                txid: hex::encode([3; 32]),
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("XMRTUI_MCP_READS"), "{}", text(&r));
+
+        let r = server
+            .check_tx_key(Parameters(CheckTxKeyParams {
+                txid: hex::encode([3; 32]),
+                tx_key: "22".repeat(32),
+                address: "not-an-address".to_string(),
             }))
             .await
             .unwrap();

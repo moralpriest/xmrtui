@@ -78,7 +78,7 @@ crates/xmrtui-core   keys, encrypted store, scanning, sends, daemon
                      transport, curated nodes, CypherGoat/GhostSwap swaps, headless
                      Session. No UI dependencies at all.
 crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
-crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, eight tools
+crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, twelve tools
 vendor/monero-simple-request-rpc   the 0.1.0 daemon transport, patched
                      for Cuprate's JSON-RPC quirks (`[patch.crates-io]`)
 relay/               xmrtui-relay — standalone swap relay, built and
@@ -246,7 +246,7 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
 | `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (`0` = refuse all; neither cap set refuses all — see below) |
 | `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends |
 | `XMRTUI_ALLOW_UNCAPPED_SEND` | `1` opts into sends with no caps (default: refuse-all when no caps are set) |
-| `XMRTUI_MCP_READS` | `1` enables wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`); default off |
+| `XMRTUI_MCP_READS` | `1` enables wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`, `get_keys`, `get_tx_key`, `check_tx_key`); default off |
 | `CYPHERGOAT_API_KEY` | CypherGoat swap key; a `.env` in the launch directory wins |
 | `GHOSTSWAP_PUBLIC_KEY` + `GHOSTSWAP_SECRET` | GhostSwap partner pair for the `ghostswap` rail (`/set swap ghostswap` or MCP `rail`); both required, `.env` wins |
 | `XMRTUI_RELAY` | swap relay base URL instead of a key; `direct` turns one off |
@@ -282,6 +282,9 @@ Example client entry:
 | `list_addresses` | read-only. Main plus every handed-out or chain-used subaddress, with label and unspent balance. Syncs first, bounded. |
 | `new_subaddress` | **hands out a fresh receive address** and saves the wallet. Syncs first so a chain-used index is not reissued. |
 | `list_transactions` | read-only. Newest first (pending sends first), with notes and fees. `limit` (default 50, cap 500) and `kind` (`in`/`out`) narrow it. Syncs first, bounded. |
+| `get_keys` | read-only, no sync. Address, network, view key, spend key (`null` if watch-only), `view_only`. Sensitive: call only when the owner asked for a key export. |
+| `get_tx_key` | read-only, no sync. The per-transaction key for a send this wallet built, plus its history row when present. Incoming payments have none. |
+| `check_tx_key` | read-only proof check against the chain: `txid`, `tx_key`, `address` in, amount, height, confirmations and `pending` out. Needs a connected daemon. |
 | `quote_swap` | read-only. Best rate plus the provider list with each provider's identity-verification level. |
 | `create_swap` | **creates an order** and returns the deposit address. Nothing moves until funds are sent there. |
 | `send` | **moves real XMR.** Optional `from` picks one source address (`all`, `main`, `N`, `account/minor`) and returns change there. Checked against the caps, then syncs so the 10-block lock uses the current tip. Irreversible. |
@@ -295,6 +298,9 @@ neither cap set, `send` refuses everything unless the owner opts in
 with `XMRTUI_ALLOW_UNCAPPED_SEND=1`, and the wallet read tools stay
 off until `XMRTUI_MCP_READS=1` — an unconfigured server is not an
 open wallet. Size the wallet for the caps, and start on stagenet.
+`get_keys` is the most sensitive read tool — the view key sees every
+payment and the spend key moves the funds — so the server instructions
+limit it to owner-requested key exports.
 
 Balances are bounded by a batch cap (`SCAN_BATCH` × `SCAN_BATCHES` in
 `crates/xmrtui-mcp/src/main.rs`), so a first sync of the whole chain can
@@ -484,6 +490,18 @@ secrets, matches the outputs against the address and opens the chain's
 commitments, so the answer is the amount that address was actually paid
 and how many confirmations it has. An incoming payment has no tx key:
 only the sender ever knew it.
+
+`/key-images export [path]` writes the spending wallet's key images,
+sealed with ChaCha20-Poly1305 under its view secret key, to
+`~/.xmrtui/exports/key-images-<unix>.keyimages` when no path is given
+(mode 0600, never overwriting); a watch-only wallet cannot export.
+`/key-images import <path>` decrypts the file in a watch-only wallet on
+another machine, asks the connected node which images are spent, and
+fills the real key image and spent flags into the matching outputs
+(freezes and coin names follow the coin; unmatched records are
+reported). Matching is by transaction hash plus output index, so scan
+order does not matter, and no new wallet file section is needed. The
+format is xmrtui's own, not monero-wallet-cli's binary export.
 
 `^L` (or `/lock`) puts the keys away without quitting: the wallet is
 closed, and the unlock form comes back with the same file's name in it,

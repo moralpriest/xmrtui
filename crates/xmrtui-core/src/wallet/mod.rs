@@ -106,7 +106,12 @@ pub const FETCH_LANES: usize = 16;
 pub const FETCH_CHUNK: u64 = 250;
 const MAGIC: &[u8; 8] = b"XMRWAL01";
 
+mod key_images;
 mod keys;
+pub use key_images::{
+    apply_key_images, decode_key_images, export_key_images, fetch_key_images_status,
+    KeyImageImport, KeyImageRecord,
+};
 pub use keys::seed_language_from_code;
 use keys::{fold_balances, register_subaddresses, widened_range};
 pub use keys::{key_image, Keys};

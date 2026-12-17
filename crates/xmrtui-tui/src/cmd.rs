@@ -147,6 +147,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "key-images",
+        desc: "export/import key images for watch-only accounting — /key-images export|import [path]",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "password",
         desc: "re-encrypt the wallet file — /password",
         locked_ok: false,
@@ -383,6 +388,12 @@ pub enum Parsed {
     /// `/seed`: show the 25 words the open wallet restores from.
     Seed,
     Keys,
+    /// `/key-images export [path]` or `/key-images import <path>`.
+    /// The path is prose, like `/export` and `/backup`.
+    KeyImages {
+        action: Option<String>,
+        path: Option<String>,
+    },
     /// `/lock`. Same as `^L`: drop the wallet and ask for the password
     /// again.
     Lock,
@@ -554,6 +565,19 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "lang" | "language" => Some(Parsed::Lang { name: arg(0) }),
         "seed" => Some(Parsed::Seed),
         "keys" | "viewkey" | "spendkey" => Some(Parsed::Keys),
+        "key-images" | "keyimages" | "key_images" => {
+            let path = if rest.is_empty() {
+                None
+            } else {
+                rest.split_once(char::is_whitespace)
+                    .map(|(_, p)| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+            };
+            Some(Parsed::KeyImages {
+                action: arg(0),
+                path,
+            })
+        }
         "sound" => Some(Parsed::Sound { cue: arg(0) }),
         // The whole rest of the line: a currency may be named in words
         // (`/fiat canadian dollar`), which is not an argument list.
@@ -913,6 +937,34 @@ mod tests {
             }
             _ => panic!("/backup path"),
         }
+    }
+
+    #[test]
+    fn key_images_takes_an_action_and_optional_path() {
+        match parse("/key-images").unwrap() {
+            Parsed::KeyImages { action, path } => {
+                assert!(action.is_none());
+                assert!(path.is_none());
+            }
+            _ => panic!("bare /key-images"),
+        }
+        match parse("/key-images export").unwrap() {
+            Parsed::KeyImages { action, path } => {
+                assert_eq!(action.as_deref(), Some("export"));
+                assert_eq!(path, None);
+            }
+            _ => panic!("/key-images export"),
+        }
+        match parse("/key-images import ~/usb stick/images.keyimages").unwrap() {
+            Parsed::KeyImages { action, path } => {
+                assert_eq!(action.as_deref(), Some("import"));
+                assert_eq!(path.as_deref(), Some("~/usb stick/images.keyimages"));
+            }
+            _ => panic!("/key-images import path"),
+        }
+        assert!(filter_menu("key-images", true)
+            .iter()
+            .any(|m| m.name == "key-images"));
     }
 
     /// A cue can be named, so the send tick is hearable without spending.

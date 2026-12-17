@@ -3764,6 +3764,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Contact { rest } => contact_cmd(ctx, app, &rest),
         cmd::Parsed::Export { path } => export_csv_cmd(ctx, path),
         cmd::Parsed::Backup { path } => backup_wallet_cmd(ctx, path),
+        cmd::Parsed::KeyImages { action, path } => key_images_cmd(ctx, action, path),
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Password => app.open_password_change(),
         cmd::Parsed::Seed => app.open_seed_card(),
@@ -6592,6 +6593,147 @@ fn backup_wallet(ctx: &Ctx, path: Option<String>) -> Result<String, String> {
         }
         Err(e) => Err(format!("backup: {}: {e}", dest.display())),
     }
+}
+
+/// `/key-images export|import`: move the key images a watch-only wallet
+/// cannot derive from the spending wallet. The file is encrypted under the
+/// view key, so only a wallet with the same view key can read it.
+fn key_images_cmd(ctx: &Ctx, action: Option<String>, path: Option<String>) {
+    match action.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("export") => export_key_images_cmd(ctx, path),
+        Some("import") => import_key_images_cmd(ctx, path),
+        _ => toast_err(
+            ctx,
+            "usage: /key-images export [path] | /key-images import <path>",
+        ),
+    }
+}
+
+/// `/key-images export [path]`: the spending wallet's images, 0600, never
+/// overwriting an existing path. A bare command writes
+/// `~/.xmrtui/exports/key-images-<unix>.keyimages`.
+fn export_key_images_cmd(ctx: &Ctx, path: Option<String>) {
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let (data, count) = {
+        let Ok(w) = wallet.try_lock() else {
+            toast_err(ctx, "wallet busy scanning — try again");
+            return;
+        };
+        let count = w.outputs.len();
+        match wallet::export_key_images(&w) {
+            Ok(data) => (data, count),
+            Err(e) => {
+                toast_err(ctx, e);
+                return;
+            }
+        }
+    };
+    let path = match path {
+        Some(p) => expand_path(&p),
+        None => exports_dir().join(format!("key-images-{}.keyimages", unix_now())),
+    };
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            toast_err(ctx, format!("key images: {}: {e}", dir.display()));
+            return;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    match opts.open(&path).and_then(|mut f| f.write_all(&data)) {
+        Ok(()) => toast(
+            ctx,
+            format!("exported {count} key images · {}", path.display()),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => toast_err(
+            ctx,
+            format!("key images: {} already exists", path.display()),
+        ),
+        Err(e) => toast_err(ctx, format!("key images: {}: {e}", path.display())),
+    }
+}
+
+/// `/key-images import <path>`: decrypt the file, ask the daemon which
+/// images are spent, and apply the answer. The network call runs outside
+/// the wallet lock so a scan batch is not held up by it.
+fn import_key_images_cmd(ctx: &Ctx, path: Option<String>) {
+    let Some(raw) = path else {
+        toast_err(ctx, "usage: /key-images import <path>");
+        return;
+    };
+    let path = expand_path(&raw);
+    let (wallet, daemon_url, connected) = {
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            sh.wallet.clone(),
+            sh.daemon_url.clone(),
+            sh.daemon.is_some(),
+        )
+    };
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    if !connected {
+        toast_err(
+            ctx,
+            "connect a node first — importing key images asks which are spent",
+        );
+        return;
+    }
+    ctx.shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .say(Severity::Info, "importing key images…");
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        let result = async {
+            let data =
+                std::fs::read(&path).map_err(|e| format!("key images: {}: {e}", path.display()))?;
+            let records = {
+                let w = wallet.lock().await;
+                wallet::decode_key_images(&w, &data)?
+            };
+            let status = wallet::fetch_key_images_status(&daemon_url, &records).await?;
+            let mut w = wallet.lock().await;
+            let report = wallet::apply_key_images(&mut w, &records, &status)?;
+            let save_error = wallet::save(&w).err();
+            let mut msg = format!(
+                "key images: {} matched ({} spent, {} unspent, {} XMR)",
+                report.matched,
+                report.spent,
+                report.unspent,
+                wallet::format_xmr_short(report.unspent_amount)
+            );
+            if report.unmatched > 0 {
+                msg.push_str(&format!(", {} not in this wallet", report.unmatched));
+            }
+            if let Some(e) = save_error {
+                return Err(format!("{msg}, but the wallet was not saved: {e}"));
+            }
+            Ok::<String, String>(msg)
+        }
+        .await;
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(msg) => sh.say(Severity::Ok, msg),
+            Err(e) => sh.say(Severity::Err, e),
+        }
+    });
 }
 
 /// `/find [text]`: narrow the activity list to rows whose columns or note

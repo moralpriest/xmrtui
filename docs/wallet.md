@@ -14,7 +14,7 @@ the activity list, pricing, swaps, daemons. It describes the code in
 | --- | --- | --- |
 | `xmrtui-core` | — | keys, encrypted store, scanning, sends, swaps, daemon transport, curated nodes, headless `Session` |
 | `xmrtui-tui` | `xmrtui` | ratatui chrome, panes, key routing, forms |
-| `xmrtui-mcp` | `xmrtui-mcp` | MCP over stdio: `get_balance`, `get_address`, `list_addresses`, `new_subaddress`, `list_transactions`, `quote_swap`, `create_swap`, `send` |
+| `xmrtui-mcp` | `xmrtui-mcp` | MCP over stdio: `get_balance`, `get_address`, `list_addresses`, `new_subaddress`, `list_transactions`, `get_keys`, `get_tx_key`, `check_tx_key`, `quote_swap`, `create_swap`, `swap_status`, `send` |
 
 Nothing that needs a screen lives in the core. The MCP server and the TUI
 therefore cannot disagree about what a balance or a fee means: both call
@@ -228,6 +228,30 @@ card, `/backup` in the footer. Restoring is copying the file back into
 `~/.xmrtui/wallets/` — under a different name if the original still
 exists — and opening it with `/open`. A backup is only as good as its
 password: there is no recovery without it.
+
+**Key images** (`/key-images export [path]` and `/key-images import
+<path>`, also `keyimages` / `key_images`) let a watch-only wallet on a
+second machine account for spending without holding the private spend
+key. A watch-only wallet cannot derive a coin's key image, so the
+spending wallet exports the images it knows: a bare `/key-images export`
+writes `~/.xmrtui/exports/key-images-<unix>.keyimages`, mode `0600`,
+never overwriting an existing path. The file is xmrtui-specific and
+sealed with ChaCha20-Poly1305 under the wallet's view secret key, so a
+watch-only wallet with the same view key can decrypt it and a different
+wallet cannot; a truncated or edited file fails the authentication tag.
+Export refuses a watch-only wallet, whose images would only be
+placeholders.
+
+`/key-images import <path>` needs a connected node: it decrypts the file,
+asks the daemon which images are spent (block or pool) and writes the
+real key image and spent flag into each matching output, carrying any
+freeze flag and coin name that had been attached to the watch-only
+placeholder. Records are matched by `(txid, output index in
+transaction)`, not list position, so scan order does not matter; images
+for outputs this wallet has not seen are reported as unmatched. The
+existing per-output key-image field already holds the value, so the
+wallet file format gains no new section and older files still open. The
+format is not `monero-wallet-cli`'s binary export.
 
 Only one wallet is open per process. Locking drops it entirely.
 
@@ -1131,6 +1155,7 @@ session only: locking clears it, because every line may name an address.
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
 | `/backup [path]` | encrypted wallet copy (bare: `~/.xmrtui/exports/`) |
+| `/key-images export [path]` / `/key-images import <path>` | move key images between a spending wallet and a watch-only one |
 | `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive) |
 | `/fiat [code\|off]` | quote currency (bare opens the list; type to filter, `^s` sorts, `^p` pins) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
@@ -1193,7 +1218,7 @@ sees a command line anyone typed.
 | `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (`0` = refuse all; neither cap set = refuse all, see below) |
 | `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends |
 | `XMRTUI_ALLOW_UNCAPPED_SEND` | `1` opts into sends with no caps at all (default: refuse-all when no caps are set) |
-| `XMRTUI_MCP_READS` | `1` enables the wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`); default off |
+| `XMRTUI_MCP_READS` | `1` enables the wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`, `get_keys`, `get_tx_key`, `check_tx_key`); default off |
 | `CYPHERGOAT_API_KEY` | CypherGoat key; a `.env` in the launch directory wins |
 | `GHOSTSWAP_PUBLIC_KEY` | GhostSwap partner public key (ghostswap rail; a `.env` wins too) |
 | `GHOSTSWAP_SECRET` | GhostSwap partner secret; both halves are required |
@@ -1209,6 +1234,9 @@ why it cannot work.
 | `list_addresses` | — | main plus subaddresses up to the highest handed out or used on chain: label (`main`, `sub 3 rent`), account/minor, address, name, unspent balance; plus `known_subaddresses`, `partial`, heights and `sync_error` if any |
 | `new_subaddress` | — | the next account-0 subaddress (`minor` past every handed-out and chain-used index), saved at once; `widened`/`rescanned_from` when the lookahead had to grow and the scan cursor rewound; `save_error`/`sync_error` if any |
 | `list_transactions` | `limit` (default 50, cap 500), `kind` (`in`/`out`) | rows newest first (pending first): direction, amount, height, time (null when unknown), tx hash, label, note, fee when this wallet built the send, subaddress label; plus `total`, `returned`, `partial`, heights and `sync_error` if any |
+| `get_keys` | — | address, network, view key, spend key (`null` on a watch-only wallet), `view_only`, warning; no sync or network |
+| `get_tx_key` | `txid` (64 hex) | a send this wallet built: tx hash, tx key, usage note and its history row when present; no sync; incoming payments return an error |
+| `check_tx_key` | `txid`, `tx_key`, `address` (all 64-hex keys plus address) | verify a payment proof against the chain: amount in XMR, height (null while pending), confirmations, `pending`, address, network; needs a connected daemon |
 | `quote_swap` | `from`, `to` (default `xmr`), `amount` | best rate plus the provider list with each provider's KYC level and risk note |
 | `create_swap` | `from`, `to`, `amount`, `payout_address` (default: this wallet), `provider` | deposit address and exact amount to send |
 | `send` | `address`, `amount`, optional `from` (`all`, `main`, `N`, `account/minor`) | tx hash, inputs count and total, change plus fee, `source` label |
@@ -1245,6 +1273,14 @@ opt-in, not ambient. `quote_swap` needs no opt-in. An agent holding
 this server can still spend up to the caps; size that wallet
 accordingly, and start on stagenet.
 
+`get_keys` and `get_tx_key` read the wallet directly with no daemon
+round-trip; `get_keys` is the most sensitive read tool, exposing the
+view and spend keys, and the server instructions say to call it only
+when the owner asked for a key export. `check_tx_key` validates its
+three arguments (txid and tx key as 32 bytes of hex, then the address)
+before the network call, and does not hold the tool-state lock across
+that call, so a slow node blocks only the proof check.
+
 ## Security model
 
 What is protected, and how:
@@ -1260,6 +1296,11 @@ What is protected, and how:
   one against the file before overwriting it.
 - **Addresses are parsed at the UI edge**, so core only ever receives a
   valid destination plus a parsed amount in piconero.
+- **Key image exports** are sealed under the wallet's view key with
+  ChaCha20-Poly1305, created `0600`, and never overwrite an existing
+  path. Anyone holding the view key can decrypt the file, which is the
+  point — it is what lets a watch-only wallet read it — so treat it as
+  sensitive as the view key itself.
 - **Locking is real**: it drops the wallet, not just the screen, and the
   keys are re-derived from the encrypted file on unlock.
 
