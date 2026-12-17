@@ -1735,6 +1735,7 @@ mod tests {
         // A direct client: the test must not depend on Tor being up.
         let cg = CypherGoat {
             client: {
+                #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
             },
@@ -1781,6 +1782,7 @@ mod tests {
 
         let cg = CypherGoat {
             client: {
+                #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
             },
@@ -1809,6 +1811,7 @@ mod tests {
         drop(listener);
         let cg = CypherGoat {
             client: {
+                #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
             },
@@ -1858,6 +1861,7 @@ mod tests {
 
         let cg = CypherGoat {
             client: {
+                #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
             },
@@ -2045,6 +2049,7 @@ mod tests {
 
         let cg = CypherGoat {
             client: {
+                #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
             },
@@ -2253,6 +2258,7 @@ mod tests {
 
         let ghost = GhostSwap {
             client: {
+                #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
             },
