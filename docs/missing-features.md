@@ -526,9 +526,10 @@ history list, price chart, recurring templates.
 - **Resident spending-wallet daemon** — the TUI process owns the spending
   wallet and its lock; a client/server wallet daemon is a different product.
   For background payment alerts while closed, `xmrtui --watch-sync` and
-  `/watch install` run a one-shot systemd user timer against a **watch-only**
-  wallet (refusing spending wallets) and raise desktop notifications via
-  `notify-send` / `osascript`.
+  `/watch enable` run a one-shot timer (systemd on Linux, `launchd` on macOS,
+  Task Scheduler on Windows) against a **watch-only** wallet (refusing
+  spending wallets) and raise desktop notifications via `notify-send`,
+  `osascript`, or Windows Toast.
 - **Cloud backup** — an encrypted file the user copies is better than an
   account that can be locked.
 - **Full UI translation coverage** — new strings may ship in English

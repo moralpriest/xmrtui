@@ -1145,7 +1145,7 @@ session only: locking clears it, because every line may name an address.
 | `/donate [xmr]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
 | `/connect [label\|url\|local]` | pick a daemon (alias `/node`); `user:pass@` in the URL logs in |
 | `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths |
-| `/watch [status\|enable [mins]\|disable]` | one-command watch-only background sync & desktop payment notifications (view key only) |
+| `/watch [status\|enable [mins]\|disable]` | one-command watch-only background sync & desktop payment notifications (Linux/macOS/Windows) |
 | `/miner [threads]` | solo-mine to the primary address: enter starts/stops (alias `/mine`) |
 | `/network [mainnet\|stagenet\|testnet]` | show or switch network |
 | `/theme [name]` | pick or set the palette |

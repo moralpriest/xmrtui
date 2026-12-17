@@ -84,7 +84,24 @@ pub fn notify_desktop(title: &str, body: &str) {
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let script = windows_toast_script(title, body);
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = (title, body);
     }
@@ -218,12 +235,36 @@ pub fn service_unit_path(network: &str) -> PathBuf {
 }
 
 pub fn timer_unit_path(network: &str) -> PathBuf {
-    systemd_user_dir().join(timer_name(network))
+    #[cfg(target_os = "macos")]
+    {
+        launchd_plist_path(network)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_cmd_path(network)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        systemd_user_dir().join(timer_name(network))
+    }
+}
+
+fn home_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return PathBuf::from(profile);
+        }
+    }
+    PathBuf::from(".")
 }
 
 fn xmrtui_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".xmrtui")
+    home_dir().join(".xmrtui")
 }
 
 /// Auto-managed watch-only wallet file for `/watch enable`.
@@ -352,18 +393,212 @@ fn systemctl(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Check whether the watch-only systemd user timer is installed and active.
-pub fn timer_status(network: &str) -> TimerState {
-    if !cfg!(target_os = "linux") || !timer_unit_path(network).is_file() {
-        return TimerState::NotInstalled;
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+// --- macOS launchd helpers --------------------------------------------------
+
+#[allow(dead_code)]
+pub fn launchd_label(network: &str) -> String {
+    format!("io.xmrtui.watch.{network}")
+}
+
+#[allow(dead_code)]
+pub fn launchd_plist_path(network: &str) -> PathBuf {
+    home_dir()
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{}.plist", launchd_label(network)))
+}
+
+#[allow(dead_code)]
+fn launchd_plist(
+    network: &str,
+    exe: &Path,
+    wallet_path: &Path,
+    password_file: &Path,
+    daemon_url: &str,
+    interval_mins: u32,
+    show_amount: bool,
+) -> String {
+    let secs = interval_mins.max(1) * 60;
+    let amount_val = if show_amount { "1" } else { "0" };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>{}</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+    <string>{}</string>\n\
+    <string>{WATCH_FLAG}</string>\n\
+  </array>\n\
+  <key>EnvironmentVariables</key>\n\
+  <dict>\n\
+    <key>XMRTUI_WALLET</key>\n\
+    <string>{}</string>\n\
+    <key>XMRTUI_PASSWORD_FILE</key>\n\
+    <string>{}</string>\n\
+    <key>XMRTUI_NETWORK</key>\n\
+    <string>{}</string>\n\
+    <key>XMRTUI_DAEMON</key>\n\
+    <string>{}</string>\n\
+    <key>XMRTUI_NOTIFY_AMOUNT</key>\n\
+    <string>{amount_val}</string>\n\
+  </dict>\n\
+  <key>StartInterval</key>\n\
+  <integer>{secs}</integer>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+</dict>\n\
+</plist>\n",
+        xml_escape(&launchd_label(network)),
+        xml_escape(&exe.display().to_string()),
+        xml_escape(&wallet_path.display().to_string()),
+        xml_escape(&password_file.display().to_string()),
+        xml_escape(network),
+        xml_escape(daemon_url),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("launchctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("launchctl {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("launchctl {}: exited {}", args.join(" "), out.status)
+        } else {
+            err
+        });
     }
-    match systemctl(&["is-active", &timer_name(network)]) {
-        Ok(s) if s == "active" => TimerState::Active,
-        _ => TimerState::Inactive,
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+// --- Windows Task Scheduler & Toast helpers ---------------------------------
+
+#[allow(dead_code)]
+pub fn windows_task_name(network: &str) -> String {
+    format!("xmrtui-watch-{network}")
+}
+
+#[allow(dead_code)]
+pub fn windows_cmd_path(network: &str) -> PathBuf {
+    xmrtui_dir().join(format!("watch-{network}.cmd"))
+}
+
+#[allow(dead_code)]
+fn windows_cmd_script(
+    network: &str,
+    exe: &Path,
+    wallet_path: &Path,
+    password_file: &Path,
+    daemon_url: &str,
+    show_amount: bool,
+) -> String {
+    let amount_val = if show_amount { "1" } else { "0" };
+    format!(
+        "@echo off\r\n\
+set \"XMRTUI_WALLET={}\"\r\n\
+set \"XMRTUI_PASSWORD_FILE={}\"\r\n\
+set \"XMRTUI_NETWORK={network}\"\r\n\
+set \"XMRTUI_DAEMON={daemon_url}\"\r\n\
+set \"XMRTUI_NOTIFY_AMOUNT={amount_val}\"\r\n\
+\"{}\" {WATCH_FLAG}\r\n",
+        wallet_path.display(),
+        password_file.display(),
+        exe.display(),
+    )
+}
+
+#[allow(dead_code)]
+fn windows_toast_script(title: &str, body: &str) -> String {
+    let t = xml_escape(title).replace('\'', "''");
+    let b = xml_escape(body).replace('\'', "''");
+    format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{t}</text><text id=\"2\">{b}</text></binding></visual></toast>'); \
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('xmrtui').Show($toast)"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn schtasks(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("schtasks")
+        .args(args)
+        .output()
+        .map_err(|e| format!("schtasks {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("schtasks {}: exited {}", args.join(" "), out.status)
+        } else {
+            err
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn cleanup_managed_files(network: &str) {
+    let _ = std::fs::remove_file(managed_password_path(network));
+    let managed_w = managed_wallet_path(network);
+    let _ = std::fs::remove_file(&managed_w);
+    let mut lock_name = managed_w.into_os_string();
+    lock_name.push(".lock");
+    let _ = std::fs::remove_file(PathBuf::from(lock_name));
+}
+
+/// Check whether the watch-only background timer is installed and active.
+pub fn timer_status(network: &str) -> TimerState {
+    #[cfg(target_os = "linux")]
+    {
+        if !timer_unit_path(network).is_file() {
+            return TimerState::NotInstalled;
+        }
+        match systemctl(&["is-active", &timer_name(network)]) {
+            Ok(s) if s == "active" => TimerState::Active,
+            _ => TimerState::Inactive,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !launchd_plist_path(network).is_file() {
+            return TimerState::NotInstalled;
+        }
+        match launchctl(&["list", &launchd_label(network)]) {
+            Ok(_) => TimerState::Active,
+            Err(_) => TimerState::Inactive,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match schtasks(&["/Query", "/TN", &windows_task_name(network)]) {
+            Ok(_) => TimerState::Active,
+            Err(_) => TimerState::NotInstalled,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = network;
+        TimerState::NotInstalled
     }
 }
 
-/// Install, enable, and start the watch-only systemd user timer and service.
+/// Install, enable, and start the watch-only background timer
+/// (systemd user timer on Linux, launchd agent on macOS, Task Scheduler on Windows).
 pub fn install_timer(
     network: &str,
     wallet_path: &Path,
@@ -372,9 +607,6 @@ pub fn install_timer(
     interval_mins: u32,
     show_amount: bool,
 ) -> Result<(PathBuf, PathBuf), String> {
-    if !cfg!(target_os = "linux") {
-        return Err("a systemd user timer needs Linux".to_string());
-    }
     if !wallet_path.is_file() {
         return Err(format!("wallet file not found: {}", wallet_path.display()));
     }
@@ -385,58 +617,153 @@ pub fn install_timer(
         ));
     }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let svc_path = service_unit_path(network);
-    let tmr_path = timer_unit_path(network);
-    if let Some(dir) = svc_path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    }
-    std::fs::write(
-        &svc_path,
-        service_unit(
-            network,
-            &exe,
-            wallet_path,
-            password_file,
-            daemon_url,
-            show_amount,
-        ),
-    )
-    .map_err(|e| format!("write {}: {e}", svc_path.display()))?;
-    std::fs::write(&tmr_path, timer_unit(network, interval_mins))
-        .map_err(|e| format!("write {}: {e}", tmr_path.display()))?;
 
-    systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "--now", &timer_name(network)])?;
-    Ok((svc_path, tmr_path))
+    #[cfg(target_os = "linux")]
+    {
+        let svc_path = service_unit_path(network);
+        let tmr_path = timer_unit_path(network);
+        if let Some(dir) = svc_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        std::fs::write(
+            &svc_path,
+            service_unit(
+                network,
+                &exe,
+                wallet_path,
+                password_file,
+                daemon_url,
+                show_amount,
+            ),
+        )
+        .map_err(|e| format!("write {}: {e}", svc_path.display()))?;
+        std::fs::write(&tmr_path, timer_unit(network, interval_mins))
+            .map_err(|e| format!("write {}: {e}", tmr_path.display()))?;
+
+        systemctl(&["daemon-reload"])?;
+        systemctl(&["enable", "--now", &timer_name(network)])?;
+        Ok((svc_path, tmr_path))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = launchd_plist_path(network);
+        if let Some(dir) = plist_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        let plist_str = plist_path.display().to_string();
+        let _ = launchctl(&["unload", &plist_str]);
+        std::fs::write(
+            &plist_path,
+            launchd_plist(
+                network,
+                &exe,
+                wallet_path,
+                password_file,
+                daemon_url,
+                interval_mins,
+                show_amount,
+            ),
+        )
+        .map_err(|e| format!("write {}: {e}", plist_path.display()))?;
+        launchctl(&["load", "-w", &plist_str])?;
+        Ok((plist_path.clone(), plist_path))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let cmd_path = windows_cmd_path(network);
+        if let Some(dir) = cmd_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        std::fs::write(
+            &cmd_path,
+            windows_cmd_script(
+                network,
+                &exe,
+                wallet_path,
+                password_file,
+                daemon_url,
+                show_amount,
+            ),
+        )
+        .map_err(|e| format!("write {}: {e}", cmd_path.display()))?;
+        let mins = interval_mins.max(1).to_string();
+        let task_name = windows_task_name(network);
+        let tr = format!("\"{}\"", cmd_path.display());
+        schtasks(&[
+            "/Create", "/F", "/SC", "MINUTE", "/MO", &mins, "/TN", &task_name, "/TR", &tr,
+        ])?;
+        Ok((cmd_path.clone(), cmd_path))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (network, exe, daemon_url, interval_mins, show_amount);
+        Err("background watch timer is not supported on this OS".to_string())
+    }
 }
 
-/// Stop, disable, and delete the watch-only systemd user timer and service.
+/// Stop, disable, and delete the watch-only background timer and managed files.
 pub fn remove_timer(network: &str) -> Result<(), String> {
-    let svc_path = service_unit_path(network);
-    let tmr_path = timer_unit_path(network);
-    if !svc_path.is_file() && !tmr_path.is_file() {
-        return Err(format!("{} is not installed", timer_name(network)));
+    #[cfg(target_os = "linux")]
+    {
+        let svc_path = service_unit_path(network);
+        let tmr_path = timer_unit_path(network);
+        if !svc_path.is_file() && !tmr_path.is_file() {
+            return Err(format!("{} is not installed", timer_name(network)));
+        }
+        let _ = systemctl(&["stop", &timer_name(network)]);
+        let _ = systemctl(&["disable", &timer_name(network)]);
+        let _ = systemctl(&["stop", &service_name(network)]);
+        if tmr_path.is_file() {
+            std::fs::remove_file(&tmr_path)
+                .map_err(|e| format!("remove {}: {e}", tmr_path.display()))?;
+        }
+        if svc_path.is_file() {
+            std::fs::remove_file(&svc_path)
+                .map_err(|e| format!("remove {}: {e}", svc_path.display()))?;
+        }
+        let _ = systemctl(&["daemon-reload"]);
+        cleanup_managed_files(network);
+        Ok(())
     }
-    let _ = systemctl(&["stop", &timer_name(network)]);
-    let _ = systemctl(&["disable", &timer_name(network)]);
-    let _ = systemctl(&["stop", &service_name(network)]);
-    if tmr_path.is_file() {
-        std::fs::remove_file(&tmr_path)
-            .map_err(|e| format!("remove {}: {e}", tmr_path.display()))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = launchd_plist_path(network);
+        if !plist_path.is_file() {
+            return Err(format!("{} is not installed", launchd_label(network)));
+        }
+        let plist_str = plist_path.display().to_string();
+        let _ = launchctl(&["unload", "-w", &plist_str]);
+        std::fs::remove_file(&plist_path)
+            .map_err(|e| format!("remove {}: {e}", plist_path.display()))?;
+        cleanup_managed_files(network);
+        Ok(())
     }
-    if svc_path.is_file() {
-        std::fs::remove_file(&svc_path)
-            .map_err(|e| format!("remove {}: {e}", svc_path.display()))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let task_name = windows_task_name(network);
+        let cmd_path = windows_cmd_path(network);
+        let deleted = schtasks(&["/Delete", "/F", "/TN", &task_name]);
+        if deleted.is_err() && !cmd_path.is_file() {
+            return Err(format!("{task_name} is not installed"));
+        }
+        if cmd_path.is_file() {
+            std::fs::remove_file(&cmd_path)
+                .map_err(|e| format!("remove {}: {e}", cmd_path.display()))?;
+        }
+        cleanup_managed_files(network);
+        Ok(())
     }
-    let _ = systemctl(&["daemon-reload"]);
-    // Clean up auto-managed watch-only files if present.
-    let _ = std::fs::remove_file(managed_password_path(network));
-    let managed_w = managed_wallet_path(network);
-    let _ = std::fs::remove_file(&managed_w);
-    let mut lock_name = managed_w.into_os_string();
-    lock_name.push(".lock");
-    let _ = std::fs::remove_file(PathBuf::from(lock_name));
-    Ok(())
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = network;
+        Err("background watch timer is not supported on this OS".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -517,5 +844,40 @@ mod tests {
         let mut lock = w_path.into_os_string();
         lock.push(".lock");
         let _ = std::fs::remove_file(PathBuf::from(lock));
+    }
+
+    #[test]
+    fn generates_valid_macos_launchd_plist() {
+        let plist = launchd_plist(
+            "mainnet",
+            Path::new("/usr/local/bin/xmrtui"),
+            Path::new("/Users/alice/.xmrtui/watch-mainnet.xmrw"),
+            Path::new("/Users/alice/.xmrtui/watch-mainnet.pass"),
+            "http://127.0.0.1:18081",
+            5,
+            false,
+        );
+        assert!(plist.contains("<string>io.xmrtui.watch.mainnet</string>"));
+        assert!(plist.contains("<string>--watch-sync</string>"));
+        assert!(plist.contains("<integer>300</integer>"));
+        assert!(plist.contains("<string>0</string>"));
+    }
+
+    #[test]
+    fn generates_valid_windows_cmd_and_toast() {
+        let cmd = windows_cmd_script(
+            "mainnet",
+            Path::new(r"C:\xmrtui\xmrtui.exe"),
+            Path::new(r"C:\Users\alice\.xmrtui\watch-mainnet.xmrw"),
+            Path::new(r"C:\Users\alice\.xmrtui\watch-mainnet.pass"),
+            "http://127.0.0.1:18081",
+            false,
+        );
+        assert!(cmd.contains("set \"XMRTUI_NOTIFY_AMOUNT=0\""));
+        assert!(cmd.contains("\"C:\\xmrtui\\xmrtui.exe\" --watch-sync"));
+
+        let toast = windows_toast_script("xmrtui", "Incoming XMR <payment> & 'test'");
+        assert!(toast.contains("&lt;payment&gt; &amp; &apos;test&apos;"));
+        assert!(toast.contains("ToastNotificationManager"));
     }
 }
