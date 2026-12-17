@@ -9,7 +9,7 @@ mod tui;
 // The wallet, daemon transport, curated node list and swap client are
 // UI-free and live in `xmrtui-core`, so the MCP server shares them
 // rather than a second copy.
-use xmrtui_core::{contacts, local, miner, node_auth, nodes, price, swap, tor, wallet};
+use xmrtui_core::{contacts, local, miner, node_auth, nodes, price, swap, tor, wallet, watch};
 
 use crossterm::{
     event::{
@@ -489,6 +489,9 @@ fn main() -> io::Result<()> {
     // theme or wallet state are touched: it has no screen and must not take
     // the TUI's raw-mode path.
     if let Some(code) = local::child_entry() {
+        std::process::exit(code);
+    }
+    if let Some(code) = watch::watch_entry() {
         std::process::exit(code);
     }
     let local_on_open = std::env::args_os().skip(1).any(|a| a == "--local-node");
@@ -2852,6 +2855,136 @@ fn report_service(
     }
 }
 
+/// `/watch [status|install <password-file> [mins]|remove]`: manage the
+/// watch-only background sync & desktop notification timer.
+fn run_watch(
+    ctx: &Ctx,
+    app: &App,
+    action: Option<String>,
+    arg1: Option<String>,
+    arg2: Option<String>,
+) {
+    let network = app.network_name().to_string();
+    let action = action.map(|a| a.to_ascii_lowercase());
+    match action.as_deref() {
+        None | Some("status") => {
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let asked = network.clone();
+                let state = tokio::task::spawn_blocking(move || watch::timer_status(&asked))
+                    .await
+                    .unwrap_or(watch::TimerState::NotInstalled);
+                let unit = watch::timer_unit_path(&network);
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if state == watch::TimerState::NotInstalled {
+                    sh.say(
+                        Severity::Info,
+                        format!(
+                            "no watch-only timer for {network} — /watch install <password-file> [mins]"
+                        ),
+                    );
+                } else {
+                    sh.say(
+                        Severity::Info,
+                        format!(
+                            "watch-only timer {} — {}",
+                            state.label(),
+                            unit.display()
+                        ),
+                    );
+                }
+            });
+        }
+        Some("install") => {
+            let Some(pass_arg) = arg1 else {
+                toast_err(ctx, "usage: /watch install <password-file> [mins]");
+                return;
+            };
+            let interval = match arg2.as_deref() {
+                None => watch::DEFAULT_INTERVAL_MINS,
+                Some(s) => match s.parse::<u32>() {
+                    Ok(m) if m >= 1 => m,
+                    _ => {
+                        toast_err(ctx, "interval must be a positive number of minutes");
+                        return;
+                    }
+                },
+            };
+            let (wallet_arc, daemon_url) = {
+                let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let url = if sh.daemon_url.is_empty() {
+                    local::rpc_url(&network)
+                } else {
+                    sh.daemon_url.clone()
+                };
+                (sh.wallet.clone(), url)
+            };
+            let Some(wallet_arc) = wallet_arc else {
+                toast_err(ctx, "unlock a watch-only wallet first");
+                return;
+            };
+            let pass_file = PathBuf::from(pass_arg);
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let wallet_path = {
+                    let w = wallet_arc.lock().await;
+                    if let Err(e) = watch::require_watch_only(&w) {
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.say(Severity::Err, e);
+                        return;
+                    }
+                    w.file.clone()
+                };
+                let net_for_job = network.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    watch::install_timer(
+                        &net_for_job,
+                        &wallet_path,
+                        &pass_file,
+                        &daemon_url,
+                        interval,
+                        false,
+                    )
+                })
+                .await;
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(Ok((_, tmr))) => sh.say(
+                        Severity::Ok,
+                        format!(
+                            "watch-only timer installed ({interval}m) — {}",
+                            tmr.display()
+                        ),
+                    ),
+                    Ok(Err(e)) => sh.say(Severity::Err, format!("watch: {e}")),
+                    Err(e) => sh.say(Severity::Err, format!("watch: {e}")),
+                }
+            });
+        }
+        Some("remove" | "uninstall") => {
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let net_for_job = network.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || watch::remove_timer(&net_for_job)).await;
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(Ok(())) => sh.say(
+                        Severity::Ok,
+                        format!("watch-only timer removed for {network}"),
+                    ),
+                    Ok(Err(e)) => sh.say(Severity::Err, format!("watch: {e}")),
+                    Err(e) => sh.say(Severity::Err, format!("watch: {e}")),
+                }
+            });
+        }
+        Some(other) => toast_err(
+            ctx,
+            format!("usage: /watch [status|install <password-file> [mins]|remove] — not {other}"),
+        ),
+    }
+}
+
 /// `r` in the Node pane: ask every listed node for its height and keep the
 /// time it took. One node's silence must not hold the rest, so the probes
 /// run together and the round is published once, whole.
@@ -3569,6 +3702,9 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             }
         }
         cmd::Parsed::Service { action } => run_service(ctx, app.network_name().to_string(), action),
+        cmd::Parsed::Watch { action, arg1, arg2 } => {
+            run_watch(ctx, app, action, arg1, arg2);
+        }
         cmd::Parsed::Check {
             txid,
             tx_key,

@@ -139,6 +139,18 @@ refuses while a node already answers on that RPC port, so stop the child
 with `x` on `/local` first. Starting or connecting the local node then dials
 the service instead of spawning a second process.
 
+### Watch-only background notifications
+
+If you want desktop payment alerts while the TUI is closed without ever
+leaving spend keys unattended, run `xmrtui --watch-sync` on a timer (or
+install it from an unlocked **watch-only** wallet with
+`/watch install <password-file> [mins]`). It refuses spending wallets,
+scans new blocks in a one-shot pass, sends a privacy-preserving desktop
+notification (`notify-send` on Linux, `osascript` on macOS; set
+`XMRTUI_NOTIFY_AMOUNT=1` to include amounts), and exits immediately.
+`/watch` checks the timer status and `/watch remove` removes the systemd
+user units.
+
 The node is a process, not a setting of the wallet: locking the wallet,
 reopening it, or pointing the wallet at a remote node leaves it syncing. It
 stops only when you say so (`x` on `/local`) or when the TUI exits. Below the

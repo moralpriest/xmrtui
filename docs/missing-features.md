@@ -523,8 +523,12 @@ history list, price chart, recurring templates.
 - **Camera QR scanning** — there is no camera. Paste, OSC52, or a file.
 - **Biometrics / PIN / Cake 2FA** — a terminal has no secure enclave; the
   file password and auto-lock are the equivalents.
-- **Background sync / push notifications** — the process ends with the
-  terminal. A daemon mode is a different product.
+- **Resident spending-wallet daemon** — the TUI process owns the spending
+  wallet and its lock; a client/server wallet daemon is a different product.
+  For background payment alerts while closed, `xmrtui --watch-sync` and
+  `/watch install` run a one-shot systemd user timer against a **watch-only**
+  wallet (refusing spending wallets) and raise desktop notifications via
+  `notify-send` / `osascript`.
 - **Cloud backup** — an encrypted file the user copies is better than an
   account that can be locked.
 - **Full UI translation coverage** — new strings may ship in English

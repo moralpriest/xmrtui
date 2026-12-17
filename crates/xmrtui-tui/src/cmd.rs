@@ -270,6 +270,13 @@ pub enum Parsed {
     Service {
         action: Option<String>,
     },
+    /// `/watch [status|install <password-file> [mins]|remove]`: watch-only
+    /// background sync and desktop payment notifications via systemd user timer.
+    Watch {
+        action: Option<String>,
+        arg1: Option<String>,
+        arg2: Option<String>,
+    },
     /// `/miner [threads]`: solo mining on its own screen. An optional
     /// thread count: a bare `/miner` just opens the pane, where Enter
     /// starts and stops the search.
@@ -535,6 +542,11 @@ pub fn parse(input: &str) -> Option<Parsed> {
         }
         "local" | "cuprate" => Some(Parsed::Local),
         "service" | "svc" => Some(Parsed::Service { action: arg(0) }),
+        "watch" => Some(Parsed::Watch {
+            action: arg(0),
+            arg1: arg(1),
+            arg2: arg(2),
+        }),
         "miner" | "mine" => match args.as_slice() {
             ["pool", addr, ..] => Some(Parsed::MinerPool {
                 addr: Some(addr.to_string()),
@@ -691,6 +703,22 @@ mod tests {
         match parse("/service install").unwrap() {
             Parsed::Service { action } => assert_eq!(action.as_deref(), Some("install")),
             _ => panic!("/service install"),
+        }
+        assert!(matches!(
+            parse("/watch"),
+            Some(Parsed::Watch {
+                action: None,
+                arg1: None,
+                arg2: None
+            })
+        ));
+        match parse("/watch install /tmp/pw 5").unwrap() {
+            Parsed::Watch { action, arg1, arg2 } => {
+                assert_eq!(action.as_deref(), Some("install"));
+                assert_eq!(arg1.as_deref(), Some("/tmp/pw"));
+                assert_eq!(arg2.as_deref(), Some("5"));
+            }
+            _ => panic!("/watch install"),
         }
         // A donation is reachable before a wallet exists, from the palette
         // and by name, and takes the amount it is asked for.
