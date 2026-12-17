@@ -1734,7 +1734,10 @@ mod tests {
 
         // A direct client: the test must not depend on Tor being up.
         let cg = CypherGoat {
-            client: reqwest::Client::new(),
+            client: {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                reqwest::Client::new()
+            },
             base: format!("http://{addr}"),
             api_key: "test".to_string(),
             relay: false,
@@ -1777,7 +1780,10 @@ mod tests {
         });
 
         let cg = CypherGoat {
-            client: reqwest::Client::new(),
+            client: {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                reqwest::Client::new()
+            },
             base: format!("http://{addr}"),
             api_key: "test".to_string(),
             relay: false,
@@ -1802,7 +1808,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let cg = CypherGoat {
-            client: reqwest::Client::new(),
+            client: {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                reqwest::Client::new()
+            },
             base: format!("http://{addr}"),
             api_key: "test".to_string(),
             relay: false,
@@ -1848,7 +1857,10 @@ mod tests {
         });
 
         let cg = CypherGoat {
-            client: reqwest::Client::new(),
+            client: {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                reqwest::Client::new()
+            },
             base: format!("http://{addr}"),
             api_key: "test".to_string(),
             relay: false,
@@ -2032,7 +2044,10 @@ mod tests {
         });
 
         let cg = CypherGoat {
-            client: reqwest::Client::new(),
+            client: {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                reqwest::Client::new()
+            },
             base: format!("http://{addr}"),
             api_key: String::new(),
             relay: true,
@@ -2237,7 +2252,10 @@ mod tests {
         });
 
         let ghost = GhostSwap {
-            client: reqwest::Client::new(),
+            client: {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                reqwest::Client::new()
+            },
             base: format!("http://{addr}"),
             public_key: "pk".to_string(),
             secret: "sk".to_string(),
