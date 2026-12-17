@@ -1,8 +1,9 @@
 name: release
 
-# Pushing a v* tag builds the prebuilt binaries install.sh downloads and
-# publishes them as a GitHub release. Nothing else in the repository builds
-# here: CI would spend most of its time compiling cuprated.
+# Pushing a v* tag builds the prebuilt binaries install.sh downloads, smoke-tests
+# the packaged archives, attests SLSA provenance, and publishes a GitHub release.
+# A manual workflow_dispatch runs the full build + package + smoke-test dry-run
+# without creating or modifying a GitHub release.
 #
 # Every action is pinned to a commit, not a tag: a tag can be moved under a
 # repository that is otherwise unchanged. Dependabot bumps the pins.
@@ -10,157 +11,170 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
-permissions:
-  contents: write
-  # Mint the SLSA provenance attestation and store it on the repository.
-  id-token: write
-  attestations: write
+permissions: {}
 
 jobs:
-  linux-x86_64:
-    name: x86_64-unknown-linux-gnu
+  prepare:
+    name: Prepare draft release
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Create draft release if missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --draft \
+              --title "$TAG" \
+              --generate-notes \
+              --verify-tag
+          fi
+
+  build:
+    name: ${{ matrix.target }}
+    needs: [prepare]
+    if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      # Mint the SLSA provenance attestation and store it on the repository.
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # openssl-sys and the Monero C in seed-passphrase builds; the default
       # build needs only a C compiler, but this keeps both paths working.
-      - name: System dependencies
+      - name: System dependencies (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
 
       - name: Build
         run: cargo build --release --locked -p xmrtui-tui -p xmrtui-mcp
 
-      - name: Package
-        run: |
-          set -eu
-          tag="${GITHUB_REF_NAME}"
-          asset="xmrtui-${tag}-x86_64-unknown-linux-gnu"
-          mkdir -p "dist/${asset}"
-          cp target/release/xmrtui target/release/xmrtui-mcp "dist/${asset}/"
-          cp README.md LICENSE "dist/${asset}/"
-          tar -C dist -czf "dist/${asset}.tar.gz" "${asset}"
-          ( cd dist && sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256" )
-          ls -lh dist
-
-      # The tarball is published from a workflow anyone can read. The
-      # attestation is what proves it: it binds this repository, commit and
-      # workflow run to the digest, and `gh attestation verify` checks it.
-      - name: Attest provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-        with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
-
-      - name: Publish
+      - name: Package & smoke-test (Unix)
+        if: runner.os != 'Windows'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dry-run' }}
         run: |
           set -eu
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" \
-              --title "$GITHUB_REF_NAME" \
-              --generate-notes \
-              --verify-tag
-          gh release upload "$GITHUB_REF_NAME" \
-            dist/*.tar.gz dist/*.tar.gz.sha256 \
-            --clobber
-
-  macos-aarch64:
-    name: aarch64-apple-darwin
-    runs-on: macos-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Build
-        run: cargo build --release --locked -p xmrtui-tui -p xmrtui-mcp
-
-      - name: Package
-        run: |
-          set -eu
-          tag="${GITHUB_REF_NAME}"
-          asset="xmrtui-${tag}-aarch64-apple-darwin"
+          asset="xmrtui-${TAG}-${TARGET}"
           mkdir -p "dist/${asset}"
           cp target/release/xmrtui target/release/xmrtui-mcp "dist/${asset}/"
           cp README.md LICENSE SECURITY.md "dist/${asset}/"
           tar -C dist -czf "dist/${asset}.tar.gz" "${asset}"
-          ( cd dist && shasum -a 256 "${asset}.tar.gz" > "${asset}.tar.gz.sha256" )
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd dist && sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256" && sha256sum -c "${asset}.tar.gz.sha256" )
+          else
+            ( cd dist && shasum -a 256 "${asset}.tar.gz" > "${asset}.tar.gz.sha256" && shasum -a 256 -c "${asset}.tar.gz.sha256" )
+          fi
+          smoke="$(mktemp -d)"
+          tar -xzf "dist/${asset}.tar.gz" -C "$smoke"
+          "$smoke/${asset}/xmrtui" --help >/dev/null
+          "$smoke/${asset}/xmrtui-mcp" --help >/dev/null
+          test -f "$smoke/${asset}/SECURITY.md"
+          rm -rf "$smoke"
           ls -lh dist
 
-      - name: Attest provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-        with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
-
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" \
-              --title "$GITHUB_REF_NAME" \
-              --generate-notes \
-              --verify-tag
-          gh release upload "$GITHUB_REF_NAME" \
-            dist/*.tar.gz dist/*.tar.gz.sha256 \
-            --clobber
-
-  windows-x86_64:
-    name: x86_64-pc-windows-msvc
-    runs-on: windows-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Build
-        run: cargo build --release --locked -p xmrtui-tui -p xmrtui-mcp
-
-      - name: Package
+      - name: Package & smoke-test (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dry-run' }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          $asset = "xmrtui-$tag-x86_64-pc-windows-msvc"
+          $ErrorActionPreference = "Stop"
+          $asset = "xmrtui-$($env:TAG)-$($env:TARGET)"
           New-Item -ItemType Directory -Force -Path "dist/$asset" | Out-Null
           Copy-Item target/release/xmrtui.exe, target/release/xmrtui-mcp.exe "dist/$asset/"
           Copy-Item README.md, LICENSE, SECURITY.md "dist/$asset/"
           Compress-Archive -Path "dist/$asset" -DestinationPath "dist/$asset.zip"
           $hash = (Get-FileHash "dist/$asset.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $asset.zip" | Out-File -Encoding ascii "dist/$asset.zip.sha256"
+          $smoke = Join-Path ([System.IO.Path]::GetTempPath()) "xmrtui-smoke"
+          if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
+          Expand-Archive -Path "dist/$asset.zip" -DestinationPath $smoke
+          & "$smoke/$asset/xmrtui.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$smoke/$asset/xmrtui-mcp.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$smoke/$asset/SECURITY.md")) { throw "Missing SECURITY.md" }
+          Remove-Item -Recurse -Force $smoke
           Get-ChildItem dist
 
+      # The archive is published from a workflow anyone can read. The
+      # attestation is what proves it: it binds this repository, commit and
+      # workflow run to the digest, and `gh attestation verify` checks it.
       - name: Attest provenance
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
-            dist/*.zip
-            dist/*.zip.sha256
+            dist/*.${{ matrix.archive }}
+            dist/*.${{ matrix.archive }}.sha256
 
-      - name: Publish
-        shell: pwsh
+      - name: Upload to draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          ARCHIVE: ${{ matrix.archive }}
         run: |
-          gh release view "$env:GITHUB_REF_NAME" 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create "$env:GITHUB_REF_NAME" --title "$env:GITHUB_REF_NAME" --generate-notes --verify-tag
-          }
-          gh release upload "$env:GITHUB_REF_NAME" dist/*.zip dist/*.zip.sha256 --clobber
+          set -eu
+          gh release upload "$TAG" \
+            dist/*."${ARCHIVE}" dist/*."${ARCHIVE}.sha256" \
+            --clobber
+
+  publish:
+    name: Publish release
+    needs: [prepare, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          count="$(gh release view "$TAG" --json assets --jq '.assets | length')"
+          if [ "$count" -lt 6 ]; then
+            echo "Expected at least 6 release assets, found $count" >&2
+            exit 1
+          fi
+          gh release edit "$TAG" --draft=false

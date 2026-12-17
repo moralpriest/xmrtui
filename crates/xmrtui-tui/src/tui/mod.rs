@@ -1820,12 +1820,12 @@ impl App {
     pub fn send_quote_for(&self, text: &str) -> Option<&price::Price> {
         let typed_ccy = price::detect_currency(text);
         if let Some(p) = self.view.xmr_price.as_ref() {
-            if typed_ccy.map_or(true, |c| p.currency.eq_ignore_ascii_case(c)) {
+            if typed_ccy.is_none_or(|c| p.currency.eq_ignore_ascii_case(c)) {
                 return Some(p);
             }
         }
         if let Some(p) = self.send_fiat_price.as_ref() {
-            if typed_ccy.map_or(true, |c| p.currency.eq_ignore_ascii_case(c)) {
+            if typed_ccy.is_none_or(|c| p.currency.eq_ignore_ascii_case(c)) {
                 return Some(p);
             }
         }
@@ -6805,15 +6805,13 @@ impl App {
         } else {
             let quote = self.send_quote_for(amt);
             let typed_ccy = price::detect_currency(amt);
-            let quote_matches = quote
-                .is_some_and(|q| typed_ccy.map_or(true, |c| q.currency.eq_ignore_ascii_case(c)));
-            if v.xmr_price.is_some()
-                && price::Price::looks_fiat(amt)
-                && typed_ccy.is_some()
-                && !quote_matches
-            {
+            let quote_matches =
+                quote.is_some_and(|q| typed_ccy.is_none_or(|c| q.currency.eq_ignore_ascii_case(c)));
+            if let Some(ccy) = typed_ccy.filter(|_| {
+                v.xmr_price.is_some() && price::Price::looks_fiat(amt) && !quote_matches
+            }) {
                 Some((
-                    format!("fetching XMR/{} price…", typed_ccy.unwrap().to_uppercase()),
+                    format!("fetching XMR/{} price…", ccy.to_uppercase()),
                     theme::accent_soft(),
                 ))
             } else {

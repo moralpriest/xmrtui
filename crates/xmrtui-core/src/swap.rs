@@ -781,7 +781,7 @@ fn parse_orders(text: &str) -> Vec<SavedOrder> {
             created_at,
         });
     }
-    orders.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    orders.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     orders.truncate(MAX_SAVED_ORDERS);
     orders
 }
@@ -798,7 +798,7 @@ fn upsert_order(orders: &mut Vec<SavedOrder>, mut order: SavedOrder) {
     } else {
         orders.push(order);
     }
-    orders.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    orders.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     orders.truncate(MAX_SAVED_ORDERS);
 }
 

@@ -25,7 +25,7 @@ impl App {
             theme::text(),
         );
         form.blank();
-        form.kv("view key", &*card_data.view_hex, theme::accent_soft());
+        form.kv("view key", &card_data.view_hex, theme::accent_soft());
         match card_data.spend_hex.as_deref() {
             Some(spend) => form.kv("spend key", spend, theme::err()),
             None => form.kv("spend key", "none (watch-only)", theme::muted()),

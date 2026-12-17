@@ -1,0 +1,16 @@
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "warn"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

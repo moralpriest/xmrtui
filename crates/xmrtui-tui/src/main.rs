@@ -1170,7 +1170,7 @@ fn send_tick_wav() -> Vec<u8> {
         }
         // A gap between the notes only: the tick should end on the fall.
         if i + 1 < notes.len() {
-            pcm.extend(std::iter::repeat(0i16).take(gap));
+            pcm.extend(std::iter::repeat_n(0i16, gap));
         }
     }
     let data_len = (pcm.len() * 2) as u32;
@@ -7136,7 +7136,7 @@ fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<S
                 .account_label(idx)
                 .map(|l| format!(" ({l})"))
                 .unwrap_or_default();
-            toast(ctx, &format!("created & switched to account #{idx}{name}"));
+            toast(ctx, format!("created & switched to account #{idx}{name}"));
         }
         Some("name") | Some("label") => {
             let cur = w.active_account;
@@ -7144,9 +7144,9 @@ fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<S
             w.set_account_label(cur, &text);
             let _ = save(&w);
             if text.trim().is_empty() {
-                toast(ctx, &format!("cleared label on account #{cur}"));
+                toast(ctx, format!("cleared label on account #{cur}"));
             } else {
-                toast(ctx, &format!("account #{cur} named {}", text.trim()));
+                toast(ctx, format!("account #{cur} named {}", text.trim()));
             }
         }
         Some(other) => match other.parse::<u32>() {
@@ -7156,7 +7156,7 @@ fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<S
                     .account_label(idx)
                     .map(|l| format!(" ({l})"))
                     .unwrap_or_default();
-                toast(ctx, &format!("switched to account #{idx}{name}"));
+                toast(ctx, format!("switched to account #{idx}{name}"));
             }
             Err(_) => {
                 toast_err(ctx, "usage: /account [N | new <label> | name <label>]");
@@ -8824,7 +8824,9 @@ mod sound_tests {
         assert!((0.13..0.16).contains(&secs), "{secs} s");
 
         let peak = wav[44..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
             .max()
             .unwrap_or(0);
