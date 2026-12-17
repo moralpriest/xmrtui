@@ -16,6 +16,7 @@ default-members = [
 # the client's crates or the cuprated git dependency.
 exclude = [
     "vendor/monero-simple-request-rpc",
+    "vendor/cuprate-address-book",
     "relay",
 ]
 
@@ -27,6 +28,12 @@ exclude = [
 # otherwise the 0.1.0 release, unchanged.
 [patch.crates-io]
 monero-simple-request-rpc = { path = "vendor/monero-simple-request-rpc" }
+
+# `cuprated-0.1.0-preview` does not yet support static IP/CIDR ban lists.
+# The vendored copy of `cuprate-address-book` loads a `monerod`-format
+# `ban_list.txt` (via `CUPRATE_BAN_LIST` or `<peer_store_dir>/ban_list.txt`).
+[patch."https://github.com/Cuprate/cuprate"]
+cuprate-address-book = { path = "vendor/cuprate-address-book" }
 
 # The local Cuprate node is runtime opt-in, not a feature:
 #   cargo run -p xmrtui-tui -- --local-node

@@ -58,6 +58,98 @@ pub fn config_path() -> PathBuf {
         .join("cuprate.toml")
 }
 
+/// Official MRL spy-node ban list (Boog900/monero-ban-list, includes Spruce Creek AS).
+pub const BAN_LIST_URL: &str =
+    "https://raw.githubusercontent.com/Boog900/monero-ban-list/refs/heads/main/ban_list.txt";
+
+/// Bundled snapshot of the MRL spy-node ban list so the first launch is
+/// protected even offline.
+const BUNDLED_BAN_LIST: &str = include_str!("ban_list.txt");
+
+/// Where the local Cuprate node's static IP/CIDR ban list lives.
+pub fn ban_list_path() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config")
+        .join("xmrtui")
+        .join("ban_list.txt")
+}
+
+/// Ensure `~/.config/xmrtui/ban_list.txt` exists, seeding it with the bundled
+/// MRL spy-node ban list (including Spruce Creek subnets) on first run.
+pub fn write_ban_list_if_missing() -> Result<PathBuf, String> {
+    let path = ban_list_path();
+    if path.exists() {
+        return Ok(path);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, BUNDLED_BAN_LIST)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Count valid IP/CIDR rules in a `monerod`-format `ban_list.txt`.
+pub fn count_ban_entries(text: &str) -> usize {
+    text.lines()
+        .filter_map(|raw| {
+            let line = raw.split('#').next()?.trim();
+            if line.is_empty() {
+                return None;
+            }
+            if let Some((ip, prefix)) = line.split_once('/') {
+                let p = prefix.trim().parse::<u32>().ok()?;
+                match ip.trim().parse::<std::net::IpAddr>().ok()? {
+                    std::net::IpAddr::V4(_) if p <= 32 => Some(()),
+                    std::net::IpAddr::V6(_) if p <= 128 => Some(()),
+                    _ => None,
+                }
+            } else {
+                line.parse::<std::net::IpAddr>().ok().map(|_| ())
+            }
+        })
+        .count()
+}
+
+/// Number of active rules in the local ban list file (falling back to the
+/// bundled list count before first write).
+pub fn ban_list_count() -> usize {
+    match std::fs::read_to_string(ban_list_path()) {
+        Ok(text) => count_ban_entries(&text),
+        Err(_) => count_ban_entries(BUNDLED_BAN_LIST),
+    }
+}
+
+/// Download the latest MRL ban list from [`BAN_LIST_URL`] and write it to
+/// [`ban_list_path`]. Restart the local node to apply the updated list.
+pub async fn refresh_ban_list() -> Result<usize, String> {
+    let client = crate::tor::proxy_builder_result(crate::tor::client_builder())?
+        .build()
+        .map_err(|e| format!("ban list client: {e}"))?;
+    let resp = client
+        .get(BAN_LIST_URL)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("fetch ban list: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("fetch ban list: HTTP {}", resp.status()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("read ban list: {e}"))?;
+    let count = count_ban_entries(&body);
+    if count == 0 {
+        return Err("downloaded ban list contained no valid IP/CIDR entries".to_string());
+    }
+    let path = ban_list_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(count)
+}
+
 /// The node's own log for this network. Cuprated also keeps daily logs next
 /// to its data; this one holds the child's stdout/stderr, including startup
 /// failures that happen before tracing is up.
@@ -998,6 +1090,14 @@ fn run_child(network: &str, config_path: &Path) -> i32 {
     cfg.fs.fast_data_directory = data_root();
     cfg.fs.slow_data_directory = data_root();
     cfg.fs.cache_directory = data_root().join("cache");
+    // Seed and point cuprate-address-book at our static ban list (MRL v2 / Spruce Creek)
+    // unless the caller explicitly supplied CUPRATE_BAN_LIST.
+    if std::env::var_os("CUPRATE_BAN_LIST").is_none() {
+        match write_ban_list_if_missing() {
+            Ok(ban_path) => std::env::set_var("CUPRATE_BAN_LIST", &ban_path),
+            Err(e) => eprintln!("cuprate ban list: {e}"),
+        }
+    }
     cuprated::config::resolve_max_memory(&mut cfg);
     cuprated::logging::init_logging(&cfg);
 

@@ -1177,7 +1177,6 @@ dependencies = [
 [[package]]
 name = "cuprate-address-book"
 version = "0.1.0"
-source = "git+https://github.com/Cuprate/cuprate?tag=cuprated-0.1.0-preview#318c2dea4eb404ac4ecf2bea87c1a4696b0198cc"
 dependencies = [
  "borsh",
  "cuprate-constants",

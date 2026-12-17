@@ -8756,6 +8756,12 @@ impl App {
             &log_path.display().to_string(),
             theme::muted(),
         );
+        let ban_rules = local::ban_list_count();
+        form.kv(
+            crate::i18n::tr("ban list"),
+            &format!("{ban_rules} rules · {}", local::ban_list_path().display()),
+            theme::muted(),
+        );
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor
