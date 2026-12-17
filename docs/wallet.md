@@ -980,10 +980,11 @@ scan and build.
   with no peers. Its `status` command and the log tail have the real
   connections.   `enter` there starts it (or dials it if it is already up),
   `x` stops it, and `o` opens its settings. `s` installs the node as a
-  systemd user service (and reports it once installed), and the pane's
+  background user service (systemd on Linux, `launchd` on macOS, Task
+  Scheduler on Windows) and reports it once installed, and the pane's
   `service` row holds the live state — not installed, running, enabled
   but stopped — refreshed every few seconds while the pane is open.
-  `/service install` puts the same node under a systemd *user* unit instead — same binary, config,
+  `/service install` puts the same node under that user service — same binary, config,
   data directory and RPC port, enabled and started for the user, running
   after the TUI exits and at login; a bare `/service` reports whether it
   is installed, enabled and active, and `/service remove` stops, disables

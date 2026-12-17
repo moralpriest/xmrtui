@@ -251,10 +251,11 @@ Notes:
   unknown because cuprated still returns placeholder connection counters
   (a zero it did not measure must not read as "no peers"); it also
   tails the child's log for the steps that are only ever text. `s` on
-  `/local` (or `/service install`) runs the same child under a systemd
-  user unit (same binary, config, data directory and RPC port; enabled
+  `/local` (or `/service install`) runs the same child under a background
+  user service (systemd on Linux, `launchd` on macOS, Task Scheduler on
+  Windows; same binary, config, data directory and RPC port; enabled
   and started, and outliving the TUI), the pane's `service` row shows the
-  live systemd state, `/service status` asks it directly, `/service
+  live service state, `/service status` asks it directly, `/service
   remove` stops and deletes the unit but keeps the chain, and a later
   local start dials a running service instead of starting a second node.
   A running unit is reported like a child — the same `get_info` numbers
