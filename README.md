@@ -511,7 +511,10 @@ stops that one; a system Tor or a Tor Browser already listening is left
 alone. While a Tor this app started is bootstrapping, the Node pane shows
 its progress (`bootstrapping 45% (loading_descriptors)`) instead of only
 up or down. With Tor on, four verified mainnet `.onion`
-operators are in the node picker alongside the clearnet ones. `r` in the Node pane re-tests
+operators are in the node picker alongside the clearnet ones. `a` in the Node pane opens
+an Add node card with separate host/URL, username and password fields
+(the login is optional; a password requires a username), storing any
+login and dialling the host on enter. `r` in the Node pane re-tests
 every listed node at once and puts its latency and height in a `probe`
 column, so a slow or stale node is visible before it is connected to.
 The picker lists mainnet, stagenet and testnet together — the open

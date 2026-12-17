@@ -1548,6 +1548,22 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // The Add node card is modal too: its fields are editing buffers, so
+    // no shortcut may fire while it is open.
+    if app.add_node.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_add_node(),
+            KeyCode::Enter => submit_add_node(ctx, app),
+            KeyCode::Tab => app.cycle_focus(),
+            KeyCode::BackTab => app.cycle_focus_back(),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
+            _ => {}
+        }
+        return false;
+    }
     // The password card is a modal too, and stricter than the rest: the
     // buffer holds the file password, so no shortcut may fire while it
     // is open. Enter is the only key that writes.
@@ -1900,6 +1916,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                     || (app.unlocked && app.pane == Pane::Node)) =>
         {
             app.cycle_node_net();
+            false
+        }
+        // `a` in the Node pane opens the Add node card: a custom host and
+        // optional login, never credentials typed into the URL field.
+        KeyCode::Char('a')
+            if idle(app)
+                && !app.show_help
+                && (app.lock_pane == Some(Pane::Node)
+                    || (app.unlocked && app.pane == Pane::Node)) =>
+        {
+            app.open_add_node();
             false
         }
         // `r` names the address on screen, the same as the shelf's rename
@@ -2593,7 +2620,7 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
         app.network_idx = net;
         app.note(Severity::Info, format!("network: {}", net_name(net)));
     }
-    let url = node_auth::adopt(&url);
+    let url = node_auth::adopt(&nodes::resolve(net, &url));
     app.u_daemon = url.clone();
     app.node_url = url.clone();
     if !app.unlocked {
@@ -2602,6 +2629,43 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
     }
     connect_daemon(ctx, app, url);
     false
+}
+
+/// Enter in Add node: normalize the host, store an optional login, and
+/// dial it. Validation leaves the card open with focus on the field to fix.
+fn submit_add_node(ctx: &Ctx, app: &mut App) {
+    let result = {
+        let Some(card) = app.add_node.as_ref() else {
+            return;
+        };
+        let raw = card.url.trim();
+        let user = card.user.trim();
+        if raw.is_empty() {
+            Err((tui::Focus::AddNodeUrl, "enter a node host or URL"))
+        } else if user.is_empty() && !card.password.is_empty() {
+            Err((
+                tui::Focus::AddNodeUser,
+                "enter a username for that password",
+            ))
+        } else {
+            let url = nodes::resolve(app.network_idx, raw);
+            Ok(node_auth::adopt_login(&url, user, card.password.as_str()))
+        }
+    };
+    let url = match result {
+        Ok(url) => url,
+        Err((focus, msg)) => {
+            app.focus = Some(focus);
+            app.note(Severity::Err, msg);
+            return;
+        }
+    };
+    app.cancel_add_node();
+    app.lock_pane = None;
+    app.focus = None;
+    app.u_daemon = url.clone();
+    app.node_url = url.clone();
+    connect_daemon(ctx, app, url);
 }
 
 /// `x` on `/local`: stop the child, and only the child.
@@ -2686,6 +2750,7 @@ fn local_enter(ctx: &Ctx, app: &mut App) {
     // probe, not `systemctl`: this runs on the event loop.
     if !app.local_running && local::rpc_answers(&url) {
         toast(ctx, "local node is already running — dialling it");
+        let url = node_auth::adopt(&url);
         connect_daemon(ctx, app, url);
         return;
     }
@@ -3632,7 +3697,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
             Some("local") => launch_local(ctx, app.network_name().to_string(), true),
             Some(a) => {
-                let url = nodes::resolve(app.network_idx, a);
+                let url = node_auth::adopt(&nodes::resolve(app.network_idx, a));
                 let url = connect_daemon(ctx, app, url);
                 app.node_url = url;
             }
@@ -4898,10 +4963,9 @@ async fn install_daemon(
 }
 
 /// Dial a daemon and keep the wallet pointed at it. Returns the URL to
-/// hold in app state: with any `user:pass@` already taken out and stored.
+/// hold in app state; callers pass a URL already through
+/// [`node_auth::adopt`] so any login is stored and stripped once.
 fn connect_daemon(ctx: &Ctx, app: &App, url: String) -> String {
-    // The login leaves the URL before it can be shown, saved or filed.
-    let url = node_auth::adopt(&url);
     let shared = ctx.shared.clone();
     let stop = Arc::clone(&ctx.stop);
     // Read now, not on success: a `/network` typed while the dial is in

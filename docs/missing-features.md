@@ -285,6 +285,9 @@ Notes:
   (`new_with_auth`) and the plain REST helpers alike; an `.onion` lookup
   happens before `tor::dial` so the loopback bridge keeps the login. A
   401 on connect is reported with the hint rather than as a dead node.
+  In the Node pane, `a` opens an Add node card with separate host/URL,
+  username and password fields; the login is optional, and an empty
+  username keeps the URL's own login or the environment fallback.
 - ~~**Node health**~~ — shipped: `r` in the Node pane probes every
   curated node concurrently through the same Tor routing a connect uses,
   and a `probe` column holds each answer's latency and height (or the

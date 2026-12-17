@@ -7,11 +7,11 @@
 //! can talk to a locked node.
 //!
 //! The password may be typed once, in the URL (`/connect
-//! http://user:pass@host:18081`) or handed in `XMRTUI_DAEMON_LOGIN`. It is
-//! stripped from the URL before the URL is shown, saved or logged, and the
-//! pair is kept per `host:port` in `~/.xmrtui/node-auth` (mode 0600) so a
-//! saved node reconnects without asking again. The URL is the only thing
-//! the rest of the app ever sees.
+//! http://user:pass@host:18081`), in the Add node card, or handed in
+//! `XMRTUI_DAEMON_LOGIN`. It is stripped from the URL before the URL is
+//! shown, saved or logged, and the pair is kept per `host:port` in
+//! `~/.xmrtui/node-auth` (mode 0600) so a saved node reconnects without
+//! asking again. The URL is the only thing the rest of the app ever sees.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -255,8 +255,7 @@ fn chmod_600(path: &Path) {
 }
 
 /// Persist a pair for `host:port`.
-fn remember(creds: &Credentials) {
-    let Some(path) = store_path() else { return };
+fn remember_to(path: &Path, creds: &Credentials) {
     if creds.host.is_empty() {
         return;
     }
@@ -264,38 +263,79 @@ fn remember(creds: &Credentials) {
         creds.user.as_str().to_string(),
         creds.pass.as_str().to_string(),
     );
-    let mut store = read_at(&path);
+    let mut store = read_at(path);
     if store.get(&creds.host) == Some(&pair) {
         return;
     }
     store.insert(creds.host.clone(), pair);
-    write_at(&path, &store);
+    write_at(path, &store);
 }
 
-/// Stored pair for the `host:port` of `url`, if any.
-pub fn lookup(url: &str) -> Option<Credentials> {
+fn lookup_to(url: &str, store: Option<&Path>) -> Option<Credentials> {
     let host = host_port(url)?;
-    let path = store_path()?;
-    let store = read_at(&path);
+    let path = store?;
+    let store = read_at(path);
     let (user, pass) = store.get(&host)?;
     Some(Credentials::new(host, user.clone(), pass.clone()))
 }
 
+/// Stored pair for the `host:port` of `url`, if any.
+pub fn lookup(url: &str) -> Option<Credentials> {
+    lookup_to(url, store_path().as_deref())
+}
+
+fn adopt_to(url: &str, store: Option<&Path>) -> String {
+    let (clean, creds) = split(url);
+    let creds = creds.or_else(|| {
+        let host = host_port(&clean)?;
+        // A stored pair already belongs to this node. `adopt` runs on
+        // every dial and lookup, so falling back to the environment again
+        // would overwrite an explicit login typed for this host.
+        if lookup_to(&clean, store).is_some() {
+            return None;
+        }
+        let mut from_env = login_from_env()?;
+        from_env.host = host;
+        Some(from_env)
+    });
+    if let (Some(creds), Some(path)) = (creds, store) {
+        remember_to(path, &creds);
+    }
+    clean
+}
+
 /// Strip and save any credentials in `url`, and apply
-/// `XMRTUI_DAEMON_LOGIN` when it is set.
+/// `XMRTUI_DAEMON_LOGIN` when it is set and the host has no stored pair.
 ///
 /// Returns the URL to use from here on: never with a password in it.
 pub fn adopt(url: &str) -> String {
-    let (clean, creds) = split(url);
-    let creds = creds.or_else(|| {
-        let mut from_env = login_from_env()?;
-        from_env.host = host_port(&clean)?;
-        Some(from_env)
-    });
-    if let Some(creds) = creds {
-        remember(&creds);
+    adopt_to(url, store_path().as_deref())
+}
+
+fn adopt_login_to(url: &str, user: &str, pass: &str, store: Option<&Path>) -> String {
+    let user = user.trim();
+    if user.is_empty() {
+        // No username typed: keep a login embedded in the URL (or the
+        // environment fallback), so the fields stay optional.
+        return adopt_to(url, store);
+    }
+    let (clean, _) = split(url);
+    if let (Some(host), Some(path)) = (host_port(&clean), store) {
+        remember_to(
+            path,
+            &Credentials::new(host, user.to_string(), pass.to_string()),
+        );
     }
     clean
+}
+
+/// Adopt an explicit username/password typed beside a URL, over any
+/// credentials embedded in that URL. An empty username keeps the URL's
+/// own login (or the environment fallback) as [`adopt`] does.
+///
+/// Returns the clean URL: never with a password in it.
+pub fn adopt_login(url: &str, user: &str, pass: &str) -> String {
+    adopt_login_to(url, user, pass, store_path().as_deref())
 }
 
 /// Where the socket actually goes (an onion is a loopback bridge) plus the
@@ -487,6 +527,34 @@ mod tests {
             "node.example:18081"
         );
         assert_eq!(host_port("127.0.0.1:18081").unwrap(), "127.0.0.1:18081");
+    }
+
+    #[test]
+    fn adopt_login_overrides_url_credentials_and_stores_the_pair() {
+        let dir = std::env::temp_dir().join(format!("xmrtui-auth-login-{}", std::process::id()));
+        let path = dir.join("node-auth");
+        let clean = adopt_login_to(
+            "http://old:urlpass@Node.Example:18081",
+            " alice ",
+            "s3cret",
+            Some(&path),
+        );
+        assert_eq!(clean, "http://Node.Example:18081");
+        let store = read_at(&path);
+        assert_eq!(
+            store.get("node.example:18081"),
+            Some(&("alice".to_string(), "s3cret".to_string()))
+        );
+
+        // Empty login fields keep the URL's own credentials and store them.
+        let clean = adopt_login_to("http://bob:pw@other.example:18081", "", "", Some(&path));
+        assert_eq!(clean, "http://other.example:18081");
+        let store = read_at(&path);
+        assert_eq!(
+            store.get("other.example:18081"),
+            Some(&("bob".to_string(), "pw".to_string()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

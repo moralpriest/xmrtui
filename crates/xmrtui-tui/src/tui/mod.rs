@@ -780,6 +780,10 @@ pub enum Focus {
     SwPayout,
     // node pane
     NodeUrl,
+    // add node card
+    AddNodeUrl,
+    AddNodeUser,
+    AddNodePass,
     // /password card
     PwCurrent,
     PwNew,
@@ -1172,6 +1176,15 @@ pub struct DonateCard {
     pub amount: String,
 }
 
+/// The Add node card (`a` in the Nodes pane): a host/URL and an optional
+/// login. The password is zeroized on drop like every other secret buffer.
+#[derive(Default)]
+pub struct AddNode {
+    pub url: String,
+    pub user: String,
+    pub password: Zeroizing<String>,
+}
+
 /// One editable line of the batch form. Kept as text until review, so a
 /// half-typed address is not mistaken for one that parses.
 #[derive(Default, Clone)]
@@ -1344,6 +1357,8 @@ pub struct App {
     /// card and not a pane because the address is not the person's to
     /// choose; Enter hands the tip to the normal send review.
     pub donate_card: Option<DonateCard>,
+    /// `a` in the Nodes card: a host/URL plus optional username/password.
+    pub add_node: Option<AddNode>,
     /// `~/.xmrtui/wallets` listing for the /open picker.
     pub wallet_files: Vec<String>,
     pub wallet_sel: usize,
@@ -1590,6 +1605,7 @@ impl App {
             seed_words: None,
             request_card: None,
             donate_card: None,
+            add_node: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
             rm_pending: None,
@@ -2112,6 +2128,7 @@ impl App {
         self.seed_words = None;
         self.request_card = None;
         self.donate_card = None;
+        self.add_node = None;
         self.view = WalletView::default();
         self.send_confirm = None;
         self.send_prebuilt = None;
@@ -2263,6 +2280,22 @@ impl App {
 
     pub fn cancel_donate_card(&mut self) {
         self.donate_card = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// `a` in the Nodes card: a modal form for a custom host and optional
+    /// login, so credentials are not typed into the URL field.
+    pub fn open_add_node(&mut self) {
+        self.add_node = Some(AddNode::default());
+        self.focus = Some(Focus::AddNodeUrl);
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.clear_note();
+    }
+
+    pub fn cancel_add_node(&mut self) {
+        self.add_node = None;
         self.focus = None;
         self.clear_note();
     }
@@ -2536,6 +2569,9 @@ impl App {
         if self.pw_change.is_some() {
             return vec![Focus::PwCurrent, Focus::PwNew, Focus::PwConfirm];
         }
+        if self.add_node.is_some() {
+            return vec![Focus::AddNodeUrl, Focus::AddNodeUser, Focus::AddNodePass];
+        }
         if let Some(p) = self.lock_pane {
             return match p {
                 Pane::Node => vec![Focus::NodeUrl],
@@ -2572,6 +2608,7 @@ impl App {
             // the field Tab lands on at the end has to be the one that
             // submits, not the payout, whose Enter opens a list.
             Pane::Swap => vec![Focus::SwFrom, Focus::SwTo, Focus::SwPayout, Focus::SwAmount],
+            Pane::Node => vec![Focus::NodeUrl],
             _ => vec![],
         }
     }
@@ -2643,6 +2680,11 @@ impl App {
             Some(Focus::SwAmount) => self.swap.amount.is_empty(),
             Some(Focus::SwPayout) => self.swap.payout_addr.is_empty(),
             Some(Focus::NodeUrl) => self.node_url.is_empty(),
+            Some(Focus::AddNodeUrl) => self.add_node.as_ref().is_none_or(|c| c.url.is_empty()),
+            Some(Focus::AddNodeUser) => self.add_node.as_ref().is_none_or(|c| c.user.is_empty()),
+            Some(Focus::AddNodePass) => {
+                self.add_node.as_ref().is_none_or(|c| c.password.is_empty())
+            }
             Some(_) => false,
         }
     }
@@ -2708,6 +2750,9 @@ impl App {
             Focus::SeedPassword => return self.seed_card.as_mut().map(|c| &mut *c.password),
             Focus::ReqAmount => return self.request_card.as_mut().map(|r| &mut r.amount),
             Focus::DonateAmount => return self.donate_card.as_mut().map(|d| &mut d.amount),
+            Focus::AddNodeUrl => return self.add_node.as_mut().map(|c| &mut c.url),
+            Focus::AddNodeUser => return self.add_node.as_mut().map(|c| &mut c.user),
+            Focus::AddNodePass => return self.add_node.as_mut().map(|c| &mut *c.password),
             _ => {}
         }
         // In the batch form the two send fields belong to the selected
@@ -2737,7 +2782,10 @@ impl App {
             | Focus::PwConfirm
             | Focus::SeedPassword
             | Focus::ReqAmount
-            | Focus::DonateAmount => return None,
+            | Focus::DonateAmount
+            | Focus::AddNodeUrl
+            | Focus::AddNodeUser
+            | Focus::AddNodePass => return None,
         })
     }
 
@@ -4098,6 +4146,8 @@ impl App {
             cursor = self.draw_password(f, body);
         } else if self.request_card.is_some() {
             cursor = self.draw_request(f, body);
+        } else if self.add_node.is_some() {
+            cursor = self.draw_add_node(f, body);
         } else if self.show_help {
             self.draw_help(f, body);
         } else if !self.unlocked {
@@ -4566,6 +4616,7 @@ impl App {
             && self.seed_card.is_none()
             && self.pw_change.is_none()
             && self.request_card.is_none()
+            && self.add_node.is_none()
     }
 
     /// Context-aware key hints. Kept short so the status on the right of
@@ -4602,8 +4653,11 @@ impl App {
         if self.payout_picker.is_some() {
             return "↑↓ pick  enter take  ·  esc";
         }
+        if self.add_node.is_some() {
+            return "tab field  enter connect  esc cancel";
+        }
         if self.lock_pane == Some(Pane::Node) {
-            return "↑↓ pick  enter  n net  r re-test  tab custom  esc back";
+            return "↑↓ pick  enter  a add  n net  r re-test  tab custom  esc back";
         }
         if self.pw_change.is_some() {
             return "tab field  enter change  esc cancel";
@@ -4645,6 +4699,9 @@ impl App {
             if self.pane == Pane::Send && self.focus == Some(Focus::SFrom) {
                 return "↑↓ pick address  tab field  enter review  esc back";
             }
+            if self.pane == Pane::Node {
+                return "↑↓ pick  enter  a add  n net  r re-test  tab custom  esc back";
+            }
             return "tab next field  enter  esc back";
         }
         // Stealth and the fiat quote are one key each, named here because
@@ -4668,7 +4725,7 @@ impl App {
                 "c copy address  ·  enter refresh status  ·  tab edit  ·  esc back"
             }
             Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
-            Pane::Node => "↑↓ pick  enter  n net  r re-test  tab custom  esc back",
+            Pane::Node => "↑↓ pick  enter  a add  n net  r re-test  tab custom  esc back",
             Pane::Local if self.local_service_active => {
                 "enter connect  ·  s service  ·  o settings  ·  esc back"
             }
@@ -5950,6 +6007,57 @@ impl App {
                 }
             }
         }
+        cursor
+    }
+
+    /// `a` in the Nodes card: a custom host plus an optional login. The
+    /// URL field is the entry; username and password may stay blank for an
+    /// open node, and a password needs a username.
+    fn draw_add_node(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(card_state) = &self.add_node else {
+            return None;
+        };
+        let w = area.width.min(72);
+        let h = area
+            .height
+            .min(if self.note_get().is_some() { 11 } else { 9 });
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, card_area, crate::i18n::tr("add node"));
+        let mut form = Form::new(inner);
+        form.set_focus(self.focus);
+        form.field(
+            crate::i18n::tr("host / url"),
+            Focus::AddNodeUrl,
+            &card_state.url,
+            false,
+        );
+        form.field(
+            crate::i18n::tr("username"),
+            Focus::AddNodeUser,
+            &card_state.user,
+            false,
+        );
+        form.field(
+            crate::i18n::tr("password"),
+            Focus::AddNodePass,
+            &card_state.password,
+            true,
+        );
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        form.blank();
+        form.hint(crate::i18n::tr(
+            "login is optional — enter connects · esc cancels",
+        ));
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
         cursor
     }
 
@@ -9025,7 +9133,7 @@ const HELP: &[(&str, &str, &str, &str)] = &[
         "name the receive address",
     ),
     ("⌃O", "address book", "/contact", "add · rm · list"),
-    ("r", "re-test nodes", "enter", "connect to the highlight"),
+    ("r", "re-test nodes", "a", "add a node"),
     ("⌃L", "lock now", "/set lock", "idle limit, 0 = off"),
     ("/sweep", "empty the wallet", "below", "only small outputs"),
     (

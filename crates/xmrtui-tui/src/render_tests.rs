@@ -4180,6 +4180,113 @@ mod keys {
         assert_eq!(crate::pick_node(&app), Some((app.network_idx, want)));
     }
 
+    #[test]
+    fn add_node_opens_from_both_node_panes_and_cycles_fields() {
+        let ctx = ctx();
+
+        let mut app = App::new();
+        app.lock_pane = Some(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Char('a'));
+        assert!(app.add_node.is_some(), "a opens the card while locked");
+        assert_eq!(app.focus, Some(Focus::AddNodeUrl));
+        // The card owns the keyboard: q types into the host instead of quitting.
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.add_node.as_ref().unwrap().url, "q");
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(Focus::AddNodeUser));
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(Focus::AddNodePass));
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(Focus::AddNodeUrl));
+        press(&ctx, &mut app, KeyCode::BackTab);
+        assert_eq!(app.focus, Some(Focus::AddNodePass));
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.add_node.is_none(), "esc closes the card");
+        assert_eq!(app.lock_pane, Some(Pane::Node), "the node list stays");
+        assert_eq!(app.focus, None);
+        let out = draw(&app, 100, 30);
+        assert!(
+            out.contains("a add"),
+            "locked footer advertises add:
+{out}"
+        );
+
+        let mut app = unlocked();
+        app.set_pane(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Char('a'));
+        assert!(app.add_node.is_some(), "a opens the card on the open pane");
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.add_node.is_none());
+        assert_eq!(app.pane, Pane::Node);
+    }
+
+    #[test]
+    fn add_node_card_shows_the_optional_login_and_masks_the_password() {
+        let mut app = unlocked();
+        app.set_pane(Pane::Node);
+        app.open_add_node();
+        {
+            let card = app.add_node.as_mut().expect("card open");
+            card.url = "https://node.example:18089".to_string();
+            card.user = "alice".to_string();
+            card.password = Zeroizing::new("s3cret".to_string());
+        }
+        let out = draw(&app, 100, 30);
+        assert!(out.contains("add node"), "title:\n{out}");
+        assert!(out.contains("host / url"), "host label:\n{out}");
+        assert!(out.contains("username"), "username label:\n{out}");
+        assert!(out.contains("password"), "password label:\n{out}");
+        assert!(out.contains("https://node.example:18089"), "host:\n{out}");
+        assert!(out.contains("alice"), "username:\n{out}");
+        assert!(!out.contains("s3cret"), "password masked:\n{out}");
+        assert!(out.contains("******"), "six mask chars:\n{out}");
+        assert!(
+            out.contains("login is optional — enter connects · esc cancels"),
+            "optional login hint:\n{out}"
+        );
+    }
+
+    #[test]
+    fn add_node_requires_a_host_and_a_username_for_a_password() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.set_pane(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Char('a'));
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.add_node.is_some(), "empty host keeps the card open");
+        assert_eq!(app.focus, Some(Focus::AddNodeUrl));
+        let (_, msg) = app.note_get().expect("host note");
+        assert!(msg.contains("host or URL"), "{msg}");
+
+        type_str(&ctx, &mut app, "node.example");
+        press(&ctx, &mut app, KeyCode::Tab);
+        press(&ctx, &mut app, KeyCode::Tab);
+        type_str(&ctx, &mut app, "s3cret");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.add_node.is_some(),
+            "password without username stays open"
+        );
+        assert_eq!(app.focus, Some(Focus::AddNodeUser));
+        let (_, msg) = app.note_get().expect("username note");
+        assert!(msg.contains("username"), "{msg}");
+    }
+
+    #[test]
+    fn tab_on_the_unlocked_node_pane_focuses_the_custom_host() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.set_pane(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(Focus::NodeUrl));
+        // `a` is a URL character once the custom field has the keys.
+        press(&ctx, &mut app, KeyCode::Char('a'));
+        assert!(app.add_node.is_none());
+        assert_eq!(app.node_url, "a");
+        let out = draw(&app, 100, 30);
+        assert!(out.contains("a add"), "footer advertises add:\n{out}");
+    }
+
     /// The local node is one extra row after the curated remotes, and it is
     /// a keyword for the launcher rather than a URL to dial.
     #[test]
@@ -5566,6 +5673,21 @@ fn every_pane_and_card_draws_at_every_size() {
     let mut donate = unlocked();
     donate.open_donate_card(Some("0.1"));
     states.push(("donate card".into(), donate));
+    let mut add_node = unlocked();
+    add_node.set_pane(Pane::Node);
+    add_node.open_add_node();
+    {
+        let card = add_node.add_node.as_mut().expect("add node");
+        card.url = "https://node.example:18089".to_string();
+        card.user = "alice".to_string();
+        card.password = Zeroizing::new("s3cret".to_string());
+    }
+    states.push(("add node card".into(), add_node));
+    let mut add_node_note = unlocked();
+    add_node_note.set_pane(Pane::Node);
+    add_node_note.open_add_node();
+    add_node_note.note(crate::theme::Severity::Err, "enter a node host or URL");
+    states.push(("add node error".into(), add_node_note));
     let mut password = unlocked();
     password.open_password_change();
     states.push(("password card".into(), password));

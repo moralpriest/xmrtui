@@ -872,7 +872,10 @@ scan and build.
   `.onion` node keeps its login through the Tor bridge too. A 401 on
   connect reports that the node wants a login instead of looking like a
   dead node; a password with `:`, `@` or `/` may be typed raw for `:` and
-  `@` and percent-encoded for `/`.
+  `@` and percent-encoded for `/`. In the Node pane, `a` opens an Add node
+  card with separate host/URL, username and password fields, so the login
+  is not typed into the URL; the login is optional, a password needs a
+  username, and enter stores the pair and dials the host.
 - **Failover**: a node that dies mid-session is replaced automatically.
   When its 30-second tip check fails, the next curated node for the same
   network is dialled and its tip read before the switch; the replacement
@@ -1078,7 +1081,7 @@ row hides later in a language with long words.
 | `^L` | lock now |
 | `^A` / `^D` | add / remove a row in the batch send form |
 | `n` | new receive address |
-| `a` | amount to request on the receive pane |
+| `a` | amount to request on the receive pane; add a custom node (Node pane) |
 | `r` | name the address on screen (Receive pane); re-test nodes (Node pane) |
 | `f` | fiat quote on / off |
 | `s` | stealth: hide amounts, balances and addresses |
