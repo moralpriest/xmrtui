@@ -142,14 +142,15 @@ the service instead of spawning a second process.
 ### Watch-only background notifications
 
 If you want desktop payment alerts while the TUI is closed without ever
-leaving spend keys unattended, run `xmrtui --watch-sync` on a timer (or
-install it from an unlocked **watch-only** wallet with
-`/watch install <password-file> [mins]`). It refuses spending wallets,
-scans new blocks in a one-shot pass, sends a privacy-preserving desktop
-notification (`notify-send` on Linux, `osascript` on macOS; set
-`XMRTUI_NOTIFY_AMOUNT=1` to include amounts), and exits immediately.
-`/watch` checks the timer status and `/watch remove` removes the systemd
-user units.
+leaving spend keys unattended, run `/watch enable [mins]` from inside
+your unlocked wallet. It automatically creates a separate **watch-only**
+copy (view key only, never the spend key) with a random `0600` password
+file and installs a systemd user timer that runs `xmrtui --watch-sync`
+every few minutes (default 3m). Each tick scans new blocks, sends a
+privacy-preserving desktop notification (`notify-send` on Linux,
+`osascript` on macOS; set `XMRTUI_NOTIFY_AMOUNT=1` to include amounts),
+and exits immediately. `/watch` checks status and `/watch disable`
+removes the timer and managed watch-only files.
 
 The node is a process, not a setting of the wallet: locking the wallet,
 reopening it, or pointing the wallet at a remote node leaves it syncing. It

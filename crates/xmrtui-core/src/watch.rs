@@ -8,6 +8,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
+
 use crate::session::{
     daemon_url_from_env, network_from_name, password_from_env, wallet_path_from_env, Session,
     DEFAULT_BATCH,
@@ -218,6 +221,64 @@ pub fn timer_unit_path(network: &str) -> PathBuf {
     systemd_user_dir().join(timer_name(network))
 }
 
+fn xmrtui_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".xmrtui")
+}
+
+/// Auto-managed watch-only wallet file for `/watch enable`.
+pub fn managed_wallet_path(network: &str) -> PathBuf {
+    xmrtui_dir().join(format!("watch-{network}.xmrw"))
+}
+
+/// Auto-managed `0600` password file for `/watch enable`.
+pub fn managed_password_path(network: &str) -> PathBuf {
+    xmrtui_dir().join(format!("watch-{network}.pass"))
+}
+
+/// Create a separate watch-only wallet copy (view key only, never the spend
+/// key) and a random `0600` password file so `/watch enable` works in one
+/// step from an unlocked wallet.
+pub fn provision_watch_wallet(
+    source: &wallet::OpenWallet,
+    network: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let watch_keys = wallet::Keys::from_view_only_hex(&source.keys.view_hex())?;
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    let pass = Zeroizing::new(hex::encode(raw));
+
+    let wallet_path = managed_wallet_path(network);
+    let pass_path = managed_password_path(network);
+    if let Some(dir) = pass_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    write_secret_file(&pass_path, pass.as_bytes())?;
+
+    let mut watch_wallet = wallet::OpenWallet::new(watch_keys, source.network, source.scanned);
+    watch_wallet.subaddress_lookahead = source.subaddress_lookahead;
+    watch_wallet.subaddress_accounts = source.subaddress_accounts;
+    watch_wallet.file = wallet_path.clone();
+    watch_wallet.password = pass;
+    wallet::save(&watch_wallet)?;
+
+    Ok((wallet_path, pass_path))
+}
+
+fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 fn exec_arg(word: &str) -> String {
     let escaped = word
         .replace('\\', "\\\\")
@@ -367,7 +428,14 @@ pub fn remove_timer(network: &str) -> Result<(), String> {
         std::fs::remove_file(&svc_path)
             .map_err(|e| format!("remove {}: {e}", svc_path.display()))?;
     }
-    systemctl(&["daemon-reload"])?;
+    let _ = systemctl(&["daemon-reload"]);
+    // Clean up auto-managed watch-only files if present.
+    let _ = std::fs::remove_file(managed_password_path(network));
+    let managed_w = managed_wallet_path(network);
+    let _ = std::fs::remove_file(&managed_w);
+    let mut lock_name = managed_w.into_os_string();
+    lock_name.push(".lock");
+    let _ = std::fs::remove_file(PathBuf::from(lock_name));
     Ok(())
 }
 
@@ -429,5 +497,25 @@ mod tests {
         let tmr = timer_unit("mainnet", 5);
         assert!(tmr.contains("OnUnitActiveSec=5min"));
         assert!(tmr.contains("Unit=xmrtui-watch-mainnet.service"));
+    }
+
+    #[test]
+    fn provision_creates_watch_only_copy_without_spend_key() {
+        let (keys, _) = wallet::Keys::generate_mnemonic();
+        let mut src = wallet::OpenWallet::new(keys, Network::Stagenet, 12345);
+        src.subaddress_lookahead = 50;
+        let unique = format!("test-{}", std::process::id());
+        let (w_path, p_path) = provision_watch_wallet(&src, &unique).unwrap();
+        let pass = std::fs::read_to_string(&p_path).unwrap();
+        let reopened = wallet::open_locked(&w_path, &pass, Some(Network::Stagenet)).unwrap();
+        assert!(reopened.keys.is_view_only());
+        assert_eq!(reopened.scanned, 12345);
+        assert!(require_watch_only(&reopened).is_ok());
+        drop(reopened);
+        let _ = std::fs::remove_file(&p_path);
+        let _ = std::fs::remove_file(&w_path);
+        let mut lock = w_path.into_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(PathBuf::from(lock));
     }
 }

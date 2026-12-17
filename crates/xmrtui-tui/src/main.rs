@@ -2880,7 +2880,7 @@ fn run_watch(
                     sh.say(
                         Severity::Info,
                         format!(
-                            "no watch-only timer for {network} — /watch install <password-file> [mins]"
+                            "no watch-only timer for {network} — /watch enable [mins]"
                         ),
                     );
                 } else {
@@ -2892,6 +2892,70 @@ fn run_watch(
                             unit.display()
                         ),
                     );
+                }
+            });
+        }
+        Some("enable" | "on") => {
+            let interval = match arg1.as_deref() {
+                None => watch::DEFAULT_INTERVAL_MINS,
+                Some(s) => match s.parse::<u32>() {
+                    Ok(m) if m >= 1 => m,
+                    _ => {
+                        toast_err(ctx, "interval must be a positive number of minutes");
+                        return;
+                    }
+                },
+            };
+            let (wallet_arc, daemon_url) = {
+                let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let url = if sh.daemon_url.is_empty() {
+                    local::rpc_url(&network)
+                } else {
+                    sh.daemon_url.clone()
+                };
+                (sh.wallet.clone(), url)
+            };
+            let Some(wallet_arc) = wallet_arc else {
+                toast_err(ctx, "unlock a wallet first");
+                return;
+            };
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let provisioned = {
+                    let w = wallet_arc.lock().await;
+                    watch::provision_watch_wallet(&w, &network)
+                };
+                let (wallet_path, pass_file) = match provisioned {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.say(Severity::Err, format!("watch: {e}"));
+                        return;
+                    }
+                };
+                let net_for_job = network.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    watch::install_timer(
+                        &net_for_job,
+                        &wallet_path,
+                        &pass_file,
+                        &daemon_url,
+                        interval,
+                        false,
+                    )
+                })
+                .await;
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(Ok((_, tmr))) => sh.say(
+                        Severity::Ok,
+                        format!(
+                            "watch-only alerts enabled ({interval}m, view key only) — {}",
+                            tmr.display()
+                        ),
+                    ),
+                    Ok(Err(e)) => sh.say(Severity::Err, format!("watch: {e}")),
+                    Err(e) => sh.say(Severity::Err, format!("watch: {e}")),
                 }
             });
         }
@@ -2961,7 +3025,7 @@ fn run_watch(
                 }
             });
         }
-        Some("remove" | "uninstall") => {
+        Some("remove" | "uninstall" | "disable" | "off") => {
             let shared = ctx.shared.clone();
             ctx.rt.spawn(async move {
                 let net_for_job = network.clone();
@@ -2980,7 +3044,7 @@ fn run_watch(
         }
         Some(other) => toast_err(
             ctx,
-            format!("usage: /watch [status|install <password-file> [mins]|remove] — not {other}"),
+            format!("usage: /watch [status|enable [mins]|disable|install <password-file> [mins]|remove] — not {other}"),
         ),
     }
 }
