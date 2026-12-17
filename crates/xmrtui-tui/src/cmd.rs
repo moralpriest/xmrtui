@@ -92,6 +92,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "watch",
+        desc: "watch-only background payment alerts — /watch [enable [mins]|disable|status]",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "miner",
         desc: "solo-mine to this wallet — /miner [threads] (enter start/stop)",
         locked_ok: false,
@@ -720,6 +725,7 @@ mod tests {
             }
             _ => panic!("/watch install"),
         }
+        assert!(filter_menu("wat", true).iter().any(|m| m.name == "watch"));
         // A donation is reachable before a wallet exists, from the palette
         // and by name, and takes the amount it is asked for.
         assert!(filter_menu("don", false).iter().any(|m| m.name == "donate"));
