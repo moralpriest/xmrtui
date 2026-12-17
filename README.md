@@ -123,10 +123,11 @@ fills the connection counters with placeholders for now, so the pane says it
 did not measure them instead of showing a zero; its `status` command and the
 log below still report the connections it actually has.
 
-`/service install` moves that node out of the TUI and into a systemd user
-unit: the same binary in its child mode, the same config, data directory and
-RPC port, enabled and started for the user and still running after the TUI
-exits (and at login). `s` on `/local` installs it (and reports it once it is
+`/service install` moves that node out of the TUI and into a background
+user service (systemd user unit on Linux, `launchd` agent on macOS,
+Task Scheduler logon task on Windows): the same binary in its child
+mode, the same config, data directory and RPC port, enabled and started
+for the user and still running after the TUI exits (and at login). `s` on `/local` installs it (and reports it once it is
 installed), the pane's `service` row shows the live state systemd reports,
 and a bare `/service` says whether it is installed, enabled and running. A
 running unit gets the same rows a child does — state, height, rate, size, tx

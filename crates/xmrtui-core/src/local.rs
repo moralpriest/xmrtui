@@ -531,7 +531,18 @@ pub fn service_name(network: &str) -> String {
 }
 
 pub fn service_unit_path(network: &str) -> PathBuf {
-    unit_dir().join(service_name(network))
+    #[cfg(target_os = "macos")]
+    {
+        launchd_plist_path(network)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_cmd_path(network)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        unit_dir().join(service_name(network))
+    }
 }
 
 /// Whether the unit file exists. This is a `stat`, cheap enough for the pane
@@ -553,11 +564,37 @@ pub fn service_state(network: &str) -> ServiceState {
     if !service_installed(network) {
         return ServiceState::default();
     }
-    let unit = service_name(network);
-    ServiceState {
-        installed: true,
-        enabled: systemctl(&["is-enabled", "--quiet", &unit]).is_ok(),
-        active: systemctl(&["is-active", "--quiet", &unit]).is_ok(),
+    #[cfg(target_os = "linux")]
+    {
+        let unit = service_name(network);
+        ServiceState {
+            installed: true,
+            enabled: systemctl(&["is-enabled", "--quiet", &unit]).is_ok(),
+            active: systemctl(&["is-active", "--quiet", &unit]).is_ok(),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let active = launchctl(&["list", &launchd_label(network)]).is_ok();
+        ServiceState {
+            installed: true,
+            enabled: true,
+            active,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let enabled = schtasks(&["/Query", "/TN", &windows_task_name(network)]).is_ok();
+        let active = enabled && rpc_answers(&rpc_url(network));
+        ServiceState {
+            installed: true,
+            enabled,
+            active,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        ServiceState::default()
     }
 }
 
@@ -623,61 +660,250 @@ fn read_pipe(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::Join
     })
 }
 
-/// Write, enable and start the user unit for `network`.
+/// Write, enable and start the user service for `network`
+/// (systemd user unit on Linux, launchd agent on macOS, logon task on Windows).
 ///
-/// The unit runs this same binary in its child mode, so the service keeps the
+/// The service runs this same binary in its child mode, so it keeps the
 /// config file, data directory and log path the pane already shows. It
 /// refuses to install over a node that is already answering: two processes
-/// cannot bind one RPC port, and a unit that starts only to fail is worse
+/// cannot bind one RPC port, and a service that starts only to fail is worse
 /// than a refusal that says why.
 pub fn install_service(network: &str) -> Result<PathBuf, String> {
-    if !cfg!(target_os = "linux") {
-        return Err("a systemd user service needs Linux".to_string());
-    }
-    // Reinstalling rewrites the unit: a start that failed leaves the file
-    // behind for `journalctl`, and a retry has to be able to fix it.
     let config = write_config_if_missing()?;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let url = rpc_url(network);
     if port_answers(&url) {
         return Err(format!(
-            "a node already answers on {url} — stop it first (`x` on /local, or systemctl --user stop {})",
-            service_name(network)
+            "a node already answers on {url} — stop it first (`x` on /local, or stop the existing service)"
         ));
     }
-    let path = service_unit_path(network);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let path = service_unit_path(network);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        std::fs::write(&path, service_unit(network, &exe, &config))
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        systemctl(&["daemon-reload"])?;
+        if let Err(e) = systemctl(&["enable", "--now", &service_name(network)]) {
+            return Err(format!(
+                "{} installed at {} but did not start: {e}",
+                service_name(network),
+                path.display()
+            ));
+        }
+        Ok(path)
     }
-    std::fs::write(&path, service_unit(network, &exe, &config))
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    systemctl(&["daemon-reload"])?;
-    if let Err(e) = systemctl(&["enable", "--now", &service_name(network)]) {
-        // The unit stays: `journalctl --user -u <unit>` holds the reason it
-        // would not start, and the failure path has to be debuggable.
-        return Err(format!(
-            "{} installed at {} but did not start: {e}",
-            service_name(network),
-            path.display()
-        ));
+
+    #[cfg(target_os = "macos")]
+    {
+        let path = launchd_plist_path(network);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        let plist_str = path.display().to_string();
+        let _ = launchctl(&["unload", &plist_str]);
+        std::fs::write(&path, launchd_plist(network, &exe, &config))
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        launchctl(&["load", "-w", &plist_str])?;
+        Ok(path)
     }
-    Ok(path)
+
+    #[cfg(target_os = "windows")]
+    {
+        let path = windows_cmd_path(network);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        std::fs::write(&path, windows_cmd_script(network, &exe, &config))
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        let task = windows_task_name(network);
+        let tr = format!("\"{}\"", path.display());
+        schtasks(&["/Create", "/F", "/SC", "ONLOGON", "/TN", &task, "/TR", &tr])?;
+        let _ = schtasks(&["/Run", "/TN", &task]);
+        Ok(path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (network, exe, config);
+        Err("a background node service is not supported on this OS".to_string())
+    }
 }
 
-/// Stop, disable and delete the unit. The chain on disk is untouched, so a
-/// later child start or reinstall resumes from the same block.
+/// Stop, disable and delete the user service. The chain on disk is untouched,
+/// so a later child start or reinstall resumes from the same block.
 pub fn remove_service(network: &str) -> Result<PathBuf, String> {
-    let path = service_unit_path(network);
-    if !path.is_file() {
-        return Err(format!("{} is not installed", service_name(network)));
+    #[cfg(target_os = "linux")]
+    {
+        let path = service_unit_path(network);
+        if !path.is_file() {
+            return Err(format!("{} is not installed", service_name(network)));
+        }
+        let _ = systemctl(&["stop", &service_name(network)]);
+        let _ = systemctl(&["disable", &service_name(network)]);
+        std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        systemctl(&["daemon-reload"])?;
+        Ok(path)
     }
-    // Both are best-effort: a unit that was already stopped still has a
-    // file to remove, and refusing over a redundant stop would strand it.
-    let _ = systemctl(&["stop", &service_name(network)]);
-    let _ = systemctl(&["disable", &service_name(network)]);
-    std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
-    systemctl(&["daemon-reload"])?;
-    Ok(path)
+
+    #[cfg(target_os = "macos")]
+    {
+        let path = launchd_plist_path(network);
+        if !path.is_file() {
+            return Err(format!("{} is not installed", launchd_label(network)));
+        }
+        let plist_str = path.display().to_string();
+        let _ = launchctl(&["unload", "-w", &plist_str]);
+        std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let path = windows_cmd_path(network);
+        let task = windows_task_name(network);
+        let _ = schtasks(&["/End", "/TN", &task]);
+        let deleted = schtasks(&["/Delete", "/F", "/TN", &task]);
+        if deleted.is_err() && !path.is_file() {
+            return Err(format!("{task} is not installed"));
+        }
+        if path.is_file() {
+            std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        }
+        Ok(path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = network;
+        Err("a background node service is not supported on this OS".to_string())
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[allow(dead_code)]
+fn home_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return PathBuf::from(profile);
+        }
+    }
+    PathBuf::from(".")
+}
+
+#[allow(dead_code)]
+pub fn launchd_label(network: &str) -> String {
+    format!("io.xmrtui.cuprate.{}", network.to_lowercase())
+}
+
+#[allow(dead_code)]
+pub fn launchd_plist_path(network: &str) -> PathBuf {
+    home_dir()
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{}.plist", launchd_label(network)))
+}
+
+#[allow(dead_code)]
+fn launchd_plist(network: &str, exe: &Path, config: &Path) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>{}</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+    <string>{}</string>\n\
+    <string>{CHILD_FLAG}</string>\n\
+    <string>{}</string>\n\
+    <string>{}</string>\n\
+  </array>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+  <key>KeepAlive</key>\n\
+  <dict>\n\
+    <key>SuccessfulExit</key>\n\
+    <false/>\n\
+  </dict>\n\
+</dict>\n\
+</plist>\n",
+        xml_escape(&launchd_label(network)),
+        xml_escape(&exe.display().to_string()),
+        xml_escape(network),
+        xml_escape(&config.display().to_string()),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("launchctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("launchctl {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("launchctl {}: exited {}", args.join(" "), out.status)
+        } else {
+            err
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[allow(dead_code)]
+pub fn windows_task_name(network: &str) -> String {
+    format!("xmrtui-cuprate-{}", network.to_lowercase())
+}
+
+#[allow(dead_code)]
+pub fn windows_cmd_path(network: &str) -> PathBuf {
+    home_dir()
+        .join(".xmrtui")
+        .join(format!("cuprate-{}.cmd", network.to_lowercase()))
+}
+
+#[allow(dead_code)]
+fn windows_cmd_script(network: &str, exe: &Path, config: &Path) -> String {
+    format!(
+        "@echo off\r\n\"{}\" {CHILD_FLAG} {network} \"{}\"\r\n",
+        exe.display(),
+        config.display(),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn schtasks(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("schtasks")
+        .args(args)
+        .output()
+        .map_err(|e| format!("schtasks {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("schtasks {}: exited {}", args.join(" "), out.status)
+        } else {
+            err
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// Whether something already answers on the node's RPC address — the cheap
@@ -1351,5 +1577,26 @@ mod tests {
             log_lines_at(&path, 3),
             vec!["INFO step 17", "INFO step 18", "INFO step 19"]
         );
+    }
+
+    #[test]
+    fn generates_valid_macos_and_windows_service_files() {
+        let plist = launchd_plist(
+            "mainnet",
+            Path::new("/usr/local/bin/xmrtui"),
+            Path::new("/Users/alice/.config/xmrtui/cuprated.toml"),
+        );
+        assert!(plist.contains("<string>io.xmrtui.cuprate.mainnet</string>"));
+        assert!(plist.contains(&format!("<string>{CHILD_FLAG}</string>")));
+        assert!(plist.contains("<key>SuccessfulExit</key>"));
+
+        let cmd = windows_cmd_script(
+            "mainnet",
+            Path::new(r"C:\xmrtui\xmrtui.exe"),
+            Path::new(r"C:\Users\alice\AppData\Roaming\xmrtui\cuprated.toml"),
+        );
+        assert!(cmd.contains("\"C:\\xmrtui\\xmrtui.exe\""));
+        assert!(cmd.contains(CHILD_FLAG));
+        assert!(cmd.contains("mainnet"));
     }
 }
