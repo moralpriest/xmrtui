@@ -24,10 +24,16 @@ pub const STALE_AFTER: u64 = 15 * 60;
 pub const POLL_SECS: u64 = 5 * 60;
 
 /// How long an in-process quote is reused before another network request.
-/// Short enough to stay current, long enough to collapse the poll, the
-/// title fetch and a fiat send/swap lookup aimed at the same pair into
-/// one API call.
-const CACHE_TTL: Duration = Duration::from_secs(60);
+/// Matches the poll interval so the title fetch and a fiat send/swap lookup
+/// for the same pair share one API call instead of spending another.
+const CACHE_TTL: Duration = Duration::from_secs(POLL_SECS);
+
+/// Cooldown after a failed CoinGecko call, especially HTTP 429. A rate
+/// limit is per API key/IP, not per currency, so one failure pauses every
+/// CoinGecko lookup until the window passes; Kraken fallback still answers
+/// USD/EUR without touching CoinGecko again.
+const GECKO_COOLDOWN: Duration = Duration::from_secs(60);
+const GECKO_MAX_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 
 /// Price requests run in the background and no longer build a client per
 /// call, so a slow Tor circuit can finish instead of failing at 10s and
@@ -469,6 +475,7 @@ impl RateCache {
 
 static RATE_CACHE: OnceLock<Mutex<RateCache>> = OnceLock::new();
 static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, reqwest::Client>>> = OnceLock::new();
+static GECKO_COOLDOWN_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 /// One HTTP client per proxy configuration, reused across requests so
 /// repeated polls share DNS answers, TLS sessions and connections instead
@@ -492,18 +499,80 @@ fn http_client() -> Result<reqwest::Client, String> {
     Ok(client)
 }
 
-async fn get_text(url: &str) -> Result<String, String> {
-    let client = http_client()?;
-    client
+struct FetchError {
+    msg: String,
+    retry_after: Option<Duration>,
+}
+
+impl FetchError {
+    fn plain(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            retry_after: None,
+        }
+    }
+}
+
+/// Seconds from a `Retry-After` header. The public API usually sends an
+/// integer number of seconds; an unparseable or zero value falls back to
+/// the caller's default rather than causing an instant retry.
+fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    value?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+}
+
+async fn get_text_checked(url: &str) -> Result<String, FetchError> {
+    let client = http_client().map_err(FetchError::plain)?;
+    let resp = client
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("price: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("price: {e}"))?
-        .text()
+        .map_err(|e| FetchError::plain(format!("price: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_retry_after(Some(v)));
+        return Err(FetchError {
+            msg: format!("price: {status}"),
+            retry_after,
+        });
+    }
+    resp.text()
         .await
-        .map_err(|e| format!("price: {e}"))
+        .map_err(|e| FetchError::plain(format!("price: {e}")))
+}
+
+async fn get_text(url: &str) -> Result<String, String> {
+    get_text_checked(url).await.map_err(|e| e.msg)
+}
+
+fn coingecko_cooldown_remaining(now: Instant) -> Option<Duration> {
+    let guard = GECKO_COOLDOWN_UNTIL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .and_then(|until| until.checked_duration_since(now))
+        .filter(|d| !d.is_zero())
+}
+
+fn set_coingecko_cooldown(wait: Duration) {
+    let wait = wait.min(GECKO_MAX_COOLDOWN);
+    let until = Instant::now() + wait;
+    let mut guard = GECKO_COOLDOWN_UNTIL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_none_or(|cur| until > cur) {
+        *guard = Some(until);
+    }
 }
 
 /// Kraken's public ticker pair for an XMR/fiat fallback quote. Kraken is
@@ -520,11 +589,11 @@ fn kraken_pair(ticker: &str, currency: &str) -> Option<&'static str> {
     }
 }
 
-async fn fetch_coingecko_quote(id: &str, currency: &str) -> Result<f64, String> {
+async fn fetch_coingecko_quote(id: &str, currency: &str) -> Result<f64, FetchError> {
     let url =
         format!("https://api.coingecko.com/api/v3/simple/price?ids={id}&vs_currencies={currency}");
-    let body = get_text(&url).await?;
-    parse_id(&body, id, currency)
+    let body = get_text_checked(&url).await?;
+    parse_id(&body, id, currency).map_err(FetchError::plain)
 }
 
 async fn fetch_kraken_quote(pair: &str) -> Result<f64, String> {
@@ -555,22 +624,36 @@ pub async fn quote(ticker: &str, currency: &str) -> Result<Price, String> {
     let id = coingecko_id(&ticker)
         .ok_or_else(|| format!("no fiat price feed for {}", ticker.to_uppercase()))?;
     let cache = RATE_CACHE.get_or_init(|| Mutex::new(RateCache::default()));
-    if let Some(hit) =
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&ticker, &currency, Instant::now())
+    let now = Instant::now();
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&ticker, &currency, now)
     {
         return Ok(hit);
     }
-    let rate = match fetch_coingecko_quote(id, &currency).await {
+    let cooling = coingecko_cooldown_remaining(now);
+    let gecko = if let Some(remaining) = cooling {
+        Err(FetchError::plain(format!(
+            "price: coingecko cooling down ({}s)",
+            remaining.as_secs().max(1)
+        )))
+    } else {
+        fetch_coingecko_quote(id, &currency).await
+    };
+    let rate = match gecko {
         Ok(rate) => rate,
-        Err(gecko_err) => match kraken_pair(&ticker, &currency) {
-            Some(pair) => fetch_kraken_quote(pair)
-                .await
-                .map_err(|kraken_err| format!("{gecko_err}; fallback: {kraken_err}"))?,
-            None => return Err(gecko_err),
-        },
+        Err(gecko_err) => {
+            if cooling.is_none() {
+                set_coingecko_cooldown(gecko_err.retry_after.unwrap_or(GECKO_COOLDOWN));
+            }
+            match kraken_pair(&ticker, &currency) {
+                Some(pair) => fetch_kraken_quote(pair)
+                    .await
+                    .map_err(|kraken_err| format!("{}; fallback: {kraken_err}", gecko_err.msg))?,
+                None => return Err(gecko_err.msg),
+            }
+        }
     };
     let price = Price {
         currency,
@@ -745,12 +828,25 @@ pub async fn historical_series(code: &str, from: u64, to: u64) -> Result<Vec<(u6
     let mut first_err = None;
     let mut points = Vec::new();
     if gecko_from <= to {
-        let url = format!(
-            "https://api.coingecko.com/api/v3/coins/monero/market_chart/range?vs_currency={cur}&from={gecko_from}&to={to}"
-        );
-        match get_text(&url).await.and_then(|body| parse_range(&body)) {
-            Ok(pts) => points = pts,
-            Err(e) => first_err = Some(e),
+        if let Some(remaining) = coingecko_cooldown_remaining(Instant::now()) {
+            first_err = Some(format!(
+                "price: coingecko cooling down ({}s)",
+                remaining.as_secs().max(1)
+            ));
+        } else {
+            let url = format!(
+                "https://api.coingecko.com/api/v3/coins/monero/market_chart/range?vs_currency={cur}&from={gecko_from}&to={to}"
+            );
+            match get_text_checked(&url).await {
+                Ok(body) => match parse_range(&body) {
+                    Ok(pts) => points = pts,
+                    Err(e) => first_err = Some(e),
+                },
+                Err(e) => {
+                    set_coingecko_cooldown(e.retry_after.unwrap_or(GECKO_COOLDOWN));
+                    first_err = Some(e.msg);
+                }
+            }
         }
     }
     if points.is_empty() || from < cutoff {
@@ -915,6 +1011,24 @@ fn age_text(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_header_is_seconds_and_zero_is_ignored() {
+        assert_eq!(
+            parse_retry_after(Some("120")),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_retry_after(Some(" 45 ")),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(parse_retry_after(Some("0")), None);
+        assert_eq!(
+            parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            None
+        );
+        assert_eq!(parse_retry_after(None), None);
+    }
 
     #[test]
     fn a_quote_is_read_out_of_the_answer() {

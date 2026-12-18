@@ -144,10 +144,15 @@ pub struct Shared {
     pub swap_assets: Option<Vec<swap::Asset>>,
     pub swap_sell_price: Option<(String, price::Price)>,
     pub swap_sell_price_fetching: Option<(String, String)>,
+    /// Key and time of the last failed on-demand swap quote, so a failing
+    /// price API is not asked again on every frame.
+    pub swap_sell_price_failed: Option<(String, String, Instant)>,
     /// Resolved OpenAlias `(monero_address, status_message)` ready to fill `app.s_addr`.
     pub resolved_openalias: Option<(String, String)>,
     pub send_fiat_price: Option<price::Price>,
     pub send_fiat_fetching: Option<String>,
+    /// Currency and time of the last failed on-demand send/card quote.
+    pub send_fiat_failed: Option<(String, Instant)>,
     /// A send whose fee has been quoted by the worker, with the built
     /// transaction that produced the quote. The UI takes both on the next
     /// refresh and turns them into the confirm screen, which is the only
@@ -322,9 +327,11 @@ impl Default for Shared {
             swap_assets: None,
             swap_sell_price: None,
             swap_sell_price_fetching: None,
+            swap_sell_price_failed: None,
             resolved_openalias: None,
             send_fiat_price: None,
             send_fiat_fetching: None,
+            send_fiat_failed: None,
             send_draft: None,
             pending_file: None,
             fiat: None,
@@ -1895,16 +1902,24 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             copy_key(ctx, app);
             false
         }
-        // `r` re-quotes on the swap form. The amount field is digits and
-        // a dot only, so `r` there cannot be a character of a value; a
-        // pointer field keeps its letters. A live trade is left alone:
-        // its deposit address is the one thing a new quote would throw
-        // away, and Enter already refreshes its status.
+        // `r` re-quotes on the swap form when the amount is still a plain
+        // number; once fiat words are being typed (`50 eur`) the letter
+        // belongs to the field. A pointer field keeps its letters too. A
+        // live trade is left alone: its deposit address is the one thing
+        // a new quote would throw away, and Enter already refreshes its
+        // status.
         KeyCode::Char('r')
             if app.unlocked
                 && app.pane == Pane::Swap
                 && !swap_trade_live(app)
-                && (app.focus == Some(tui::Focus::SwAmount) || idle(app))
+                && (idle(app)
+                    || (app.focus == Some(tui::Focus::SwAmount)
+                        && !app.swap.amount.is_empty()
+                        && app
+                            .swap
+                            .amount
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || c == '.')))
                 && app.prompt.is_empty()
                 && app.asset_picker.is_none()
                 && app.payout_picker.is_none() =>
@@ -3796,7 +3811,25 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                 // from a syntax nobody would remember.
                 app.open_multi_send();
             } else if !app.s_amount.is_empty() && !app.s_addr.is_empty() {
-                send_review(ctx, app);
+                // A non-default fiat quote is fetched between frames; keep
+                // the filled form up until it arrives instead of refusing a
+                // valid amount just because the rate is still in flight.
+                let pending = price::detect_currency(&app.s_amount)
+                    .filter(|ccy| {
+                        !app
+                            .send_quote_for(&app.s_amount)
+                            .is_some_and(|q| q.currency.eq_ignore_ascii_case(ccy))
+                    })
+                    .map(str::to_uppercase);
+                if let Some(ccy) = pending {
+                    app.focus = Some(tui::Focus::SAddr);
+                    app.note(
+                        Severity::Info,
+                        format!("fetching XMR/{ccy} price — enter when it arrives"),
+                    );
+                } else {
+                    send_review(ctx, app);
+                }
             } else {
                 app.focus = Some(tui::Focus::SAddr);
             }
@@ -7898,13 +7931,25 @@ fn trim_num(v: f64) -> String {
 /// Pair and chain edits already drop the rate; the amount is the one
 /// field a user can change while the estimate stays up, and creating a
 /// swap from the old number would order a different trade.
+/// On-demand price lookups (typing a fiat amount in a form) can fail when
+/// the API is rate-limiting; wait before asking for the same currency
+/// again instead of spawning a request every frame.
+const ON_DEMAND_PRICE_BACKOFF: Duration = Duration::from_secs(60);
+
 fn ensure_send_fiat_price(ctx: &Ctx, app: &App) {
     let text = if let Some(card) = app.request_card.as_ref() {
         card.amount.as_str()
     } else if let Some(card) = app.donate_card.as_ref() {
         card.amount.as_str()
     } else if app.pane == Pane::Send {
-        app.s_amount.as_str()
+        if app.s_multi {
+            app.s_rows
+                .get(app.s_row)
+                .map(|row| row.amount.as_str())
+                .unwrap_or("")
+        } else {
+            app.s_amount.as_str()
+        }
     } else {
         return;
     };
@@ -7929,6 +7974,13 @@ fn ensure_send_fiat_price(ctx: &Ctx, app: &App) {
         if sh.send_fiat_fetching.as_deref() == Some(currency.as_str()) {
             return;
         }
+        if sh
+            .send_fiat_failed
+            .as_ref()
+            .is_some_and(|(c, at)| c == &currency && at.elapsed() < ON_DEMAND_PRICE_BACKOFF)
+        {
+            return;
+        }
         sh.send_fiat_fetching = Some(currency.clone());
     }
     let shared = ctx.shared.clone();
@@ -7938,11 +7990,11 @@ fn ensure_send_fiat_price(ctx: &Ctx, app: &App) {
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.send_fiat_price = Some(p);
             sh.send_fiat_fetching = None;
+            sh.send_fiat_failed = None;
         } else {
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send_fiat_fetching = None;
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.send_fiat_fetching = None;
+            sh.send_fiat_failed = Some((currency, Instant::now()));
         }
     });
 }
@@ -7982,7 +8034,16 @@ fn ensure_swap_sell_price(ctx: &Ctx, app: &App) {
         if sh.swap_sell_price_fetching.as_ref() == Some(&key) {
             return;
         }
-        sh.swap_sell_price_fetching = Some(key);
+        if sh
+            .swap_sell_price_failed
+            .as_ref()
+            .is_some_and(|(t, c, at)| {
+                t == &key.0 && c == &key.1 && at.elapsed() < ON_DEMAND_PRICE_BACKOFF
+            })
+        {
+            return;
+        }
+        sh.swap_sell_price_fetching = Some(key.clone());
     }
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
@@ -7993,9 +8054,11 @@ fn ensure_swap_sell_price(ctx: &Ctx, app: &App) {
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.swap_sell_price = Some((ticker, p));
             sh.swap_sell_price_fetching = None;
+            sh.swap_sell_price_failed = None;
         } else {
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.swap_sell_price_fetching = None;
+            sh.swap_sell_price_failed = Some((key.0, key.1, Instant::now()));
         }
     });
 }

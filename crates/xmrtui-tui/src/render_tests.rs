@@ -3424,7 +3424,7 @@ fn a_fiat_amount_previews_its_conversion() {
     app.view.xmr_price = None;
     let out = draw(&app, 110, 30);
     assert!(
-        out.contains("not a number") || out.contains("no quote"),
+        out.contains("fetching XMR/USD") || out.contains("no quote"),
         "no quote says why:
 {out}"
     );
@@ -4986,6 +4986,53 @@ mod keys {
             KeyCode::Char('c'),
             KeyModifiers::CONTROL
         ));
+    }
+
+    #[test]
+    fn fiat_code_can_be_typed_in_every_amount_field() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SAmount);
+        type_str(&ctx, &mut app, "50 eur");
+        assert_eq!(app.s_amount, "50 eur", "send amount");
+
+        app.open_request_card(None);
+        type_str(&ctx, &mut app, "50 eur");
+        assert_eq!(
+            app.request_card.as_ref().map(|c| c.amount.as_str()),
+            Some("50 eur"),
+            "request card"
+        );
+
+        app.open_donate_card(None);
+        type_str(&ctx, &mut app, "50 eur");
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("50 eur"),
+            "donate card"
+        );
+
+        let mut app = unlocked();
+        app.set_pane(Pane::Swap);
+        app.focus = Some(Focus::SwAmount);
+        type_str(&ctx, &mut app, "50 eur");
+        assert_eq!(app.swap.amount, "50 eur", "swap amount");
+    }
+
+    #[test]
+    fn send_command_keeps_a_non_default_fiat_amount_for_the_quote() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.view.xmr_price = Some(usd_price(100.0));
+        type_str(&ctx, &mut app, "/send 50 eur 4AGJ");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(app.pane, Pane::Send);
+        assert_eq!(app.s_amount, "50 eur");
+        assert_eq!(app.s_addr, "4AGJ");
+        assert!(app.send_confirm.is_none(), "no review before the quote");
+        let (_, msg) = app.note_get().expect("fetching note");
+        assert!(msg.contains("fetching XMR/EUR"), "{msg}");
     }
 
     #[test]

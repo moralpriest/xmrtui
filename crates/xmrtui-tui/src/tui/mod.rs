@@ -1861,7 +1861,7 @@ impl App {
                 return Some(p);
             }
         }
-        self.view.xmr_price.as_ref()
+        None
     }
 
     pub fn parse_send_amount(text: &str, quote: Option<&price::Price>) -> Result<u64, String> {
@@ -6893,12 +6893,15 @@ impl App {
                 );
                 form.set_focus(if i == self.s_row { self.focus } else { None });
                 let amt = row.amount.trim();
-                let paid = Self::parse_send_amount(amt, v.xmr_price.as_ref())
-                    .ok()
-                    .filter(|p| *p > 0);
+                let quote = self.send_quote_for(amt);
+                let paid = Self::parse_send_amount(amt, quote).ok().filter(|p| *p > 0);
                 if let Some(p) = paid {
                     total = total.saturating_add(p);
                 }
+                let fetch_ccy = price::detect_currency(amt).filter(|ccy| {
+                    quote.is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))
+                        && price::Price::looks_fiat(amt)
+                });
                 let amt_end = match (amt.is_empty(), paid) {
                     (true, _) => None,
                     (_, Some(p)) if p > available => Some((
@@ -6910,12 +6913,17 @@ impl App {
                         theme::err(),
                     )),
                     (_, Some(p)) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
-                    (_, None) if Self::parse_send_amount(amt, v.xmr_price.as_ref()).is_ok() => {
-                        Some((
-                            format!("{} {}", theme::CROSS, crate::i18n::tr("zero")),
-                            theme::err(),
-                        ))
-                    }
+                    (_, None) if fetch_ccy.is_some() => Some((
+                        format!(
+                            "fetching XMR/{} price…",
+                            fetch_ccy.unwrap_or("usd").to_uppercase()
+                        ),
+                        theme::accent_soft(),
+                    )),
+                    (_, None) if Self::parse_send_amount(amt, quote).is_ok() => Some((
+                        format!("{} {}", theme::CROSS, crate::i18n::tr("zero")),
+                        theme::err(),
+                    )),
                     (_, None) => Some((
                         format!("{} {}", theme::CROSS, crate::i18n::tr("not a number")),
                         theme::err(),
@@ -6978,9 +6986,8 @@ impl App {
             let typed_ccy = price::detect_currency(amt);
             let quote_matches =
                 quote.is_some_and(|q| typed_ccy.is_none_or(|c| q.currency.eq_ignore_ascii_case(c)));
-            if let Some(ccy) = typed_ccy.filter(|_| {
-                v.xmr_price.is_some() && price::Price::looks_fiat(amt) && !quote_matches
-            }) {
+            if let Some(ccy) = typed_ccy.filter(|_| price::Price::looks_fiat(amt) && !quote_matches)
+            {
                 Some((
                     format!("fetching XMR/{} price…", ccy.to_uppercase()),
                     theme::accent_soft(),
@@ -7340,7 +7347,8 @@ impl App {
                 let mut total: u64 = 0;
                 let mut ok = !self.s_rows.is_empty();
                 for row in &self.s_rows[..self.send_rows_filled()] {
-                    let paid = Self::parse_send_amount(row.amount.trim(), v.xmr_price.as_ref())
+                    let amt = row.amount.trim();
+                    let paid = Self::parse_send_amount(amt, self.send_quote_for(amt))
                         .ok()
                         .unwrap_or(0);
                     ok &= wallet::addr_valid(net, row.addr.trim()) && paid > 0;
@@ -7353,7 +7361,7 @@ impl App {
                 } else {
                     !addr.is_empty()
                         && wallet::addr_valid(net, addr)
-                        && Self::parse_send_amount(amt, v.xmr_price.as_ref())
+                        && Self::parse_send_amount(amt, self.send_quote_for(amt))
                             .is_ok_and(|p| p > 0 && p <= available)
                 }
             } && source.is_ok()

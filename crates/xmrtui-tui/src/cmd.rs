@@ -3,6 +3,8 @@
 //! The prompt always starts a command with `/`. Typing filters the menu;
 //! Enter runs the highlighted match.
 
+use xmrtui_core::price;
+
 pub struct MenuItem {
     pub name: &'static str,
     pub desc: &'static str,
@@ -492,9 +494,21 @@ pub fn parse(input: &str) -> Option<Parsed> {
                     multi: true,
                 })
             } else {
+                // A fiat amount may be two words (`/send 50 eur <addr>`), so
+                // fold the pair into one amount when it names a currency.
+                let pair = (rest.len() >= 2)
+                    .then(|| format!("{} {}", rest[0], rest[1]))
+                    .filter(|s| price::detect_currency(s).is_some());
+                let (amount, dest) = match pair {
+                    Some(amount) => (Some(amount), rest.get(2).map(|s| s.to_string())),
+                    None => (
+                        rest.first().map(|s| s.to_string()),
+                        rest.get(1).map(|s| s.to_string()),
+                    ),
+                };
                 Some(Parsed::Send {
-                    amount: rest.first().map(|s| s.to_string()),
-                    dest: rest.get(1).map(|s| s.to_string()),
+                    amount,
+                    dest,
                     from,
                     multi: false,
                 })
@@ -1145,6 +1159,33 @@ mod tests {
                 assert_eq!(from.as_deref(), Some("1/2"));
             }
             _ => panic!("leading from"),
+        }
+        match parse("/send 50 eur 4AGJ").unwrap() {
+            Parsed::Send {
+                amount, dest, from, ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("50 eur"));
+                assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from, None);
+            }
+            _ => panic!("fiat send amount"),
+        }
+        match parse("/send from 3 50 eur 4AGJ").unwrap() {
+            Parsed::Send {
+                amount, dest, from, ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("50 eur"));
+                assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from.as_deref(), Some("3"));
+            }
+            _ => panic!("fiat send amount with from"),
+        }
+        match parse("/send 50 eur").unwrap() {
+            Parsed::Send { amount, dest, .. } => {
+                assert_eq!(amount.as_deref(), Some("50 eur"));
+                assert_eq!(dest, None);
+            }
+            _ => panic!("fiat send amount only"),
         }
         // `/send +` is the only way into the batch form: a `+` cannot be
         // an amount or an address, so it is unambiguous.
