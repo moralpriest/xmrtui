@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 use xmrtui_core::wallet::AddressBalance;
 
 use crate::tui::{
-    App, Click, ContactPicker, Focus, HistSort, HistoryRow, Hit, OutputRow, Pane, WalletView,
+    App, Click, ContactForm, ContactPicker, Focus, HistSort, HistoryRow, Hit, OutputRow, Pane,
+    WalletView,
 };
 
 /// Draw `app` at `w`x`h` and return the frame as text.
@@ -138,6 +139,7 @@ fn unlocked() -> App {
         selected_address: None,
         // Nothing handed out yet: the pane starts on the main address.
         receive_address: String::new(),
+        receive_addresses: Vec::new(),
         issued: 0,
         known: 0,
         history_total: 2,
@@ -2137,6 +2139,57 @@ fn receive_pane_offers_the_subaddress_being_handed_out() {
     app.view.known = 0;
     let out = draw(&app, 100, 40);
     assert!(out.contains("n hands out a subaddress"), "invite:\n{out}");
+}
+
+/// Switching the receive pane must not wait on the wallet lock: a scan
+/// batch holds it while applying blocks, and `refresh_view` can only
+/// `try_lock`. The label moved from the app state, but the address was
+/// left on the previous one until the lock happened to be free.
+#[test]
+fn receive_pane_switches_addresses_while_the_wallet_is_busy() {
+    use crate::{refresh_view, Shared};
+    use std::sync::{Arc, Mutex};
+    use xmrtui_core::wallet::{Keys, OpenWallet};
+
+    let keys = Keys::generate_mnemonic().0;
+    let mut wallet = OpenWallet::new(keys, monero_address::Network::Stagenet, 10);
+    let (_, m1) = wallet.new_subaddress();
+    let (_, m2) = wallet.new_subaddress();
+    let main = wallet.address();
+    let addr1 = wallet.address_for(Some((0, m1))).unwrap();
+    let addr2 = wallet.address_for(Some((0, m2))).unwrap();
+    let handle = Arc::new(tokio::sync::Mutex::new(wallet));
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    shared.lock().unwrap().wallet = Some(handle.clone());
+
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    refresh_view(&shared, &mut app);
+    let initial = draw(&app, 100, 40);
+    assert!(
+        initial.contains(&addr2[..12]),
+        "starts on newest:\n{initial}"
+    );
+
+    // A scan batch is applying: the render pass cannot take the lock.
+    let _busy = handle.try_lock().expect("wallet free before scan");
+    app.nav(-1);
+    refresh_view(&shared, &mut app);
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains(&addr1[..12]),
+        "moved to sub 1 while busy:\n{out}"
+    );
+    assert!(!out.contains(&addr2[..12]), "newest must not stay:\n{out}");
+
+    app.nav(-1);
+    refresh_view(&shared, &mut app);
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains(&main[..12]),
+        "moved to main while busy:\n{out}"
+    );
+    assert!(!out.contains(&addr1[..12]), "sub 1 must not stay:\n{out}");
 }
 
 /// Addresses that predate this app — a CLI wallet's, or ones paid before
@@ -5456,8 +5509,29 @@ fn an_empty_contact_picker_says_how_to_add_one() {
     app.contact_picker = Some(ContactPicker { sel: 0 });
     let text = draw(&app, 100, 30);
     assert!(text.contains("no contacts"), "{text}");
-    assert!(text.contains("/contact add"), "{text}");
+    assert!(text.contains("press a to add a contact"), "{text}");
     assert!(app.take_contact_picker().is_none(), "nothing to pick");
+}
+
+#[test]
+fn the_contact_form_takes_a_name_and_an_address() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    app.contact_picker = Some(ContactPicker { sel: 0 });
+    app.contact_add = Some(ContactForm {
+        name: "alice".to_string(),
+        addr: "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY".to_string(),
+    });
+    app.focus = Some(Focus::ContactName);
+    let (text, cursor) = draw_with_cursor(&app, 100, 30);
+    assert!(text.contains("contacts"), "the card is named:\n{text}");
+    assert!(text.contains("name"), "the name field is labelled:\n{text}");
+    assert!(
+        text.contains("address"),
+        "the address field is labelled:\n{text}"
+    );
+    assert!(text.contains("alice"), "the typed name is shown:\n{text}");
+    assert!(cursor.is_some(), "the focused field has a caret");
 }
 
 #[test]

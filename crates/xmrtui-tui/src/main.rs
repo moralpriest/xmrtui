@@ -933,16 +933,27 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
             // The receive pane offers a subaddress as soon as one has been
             // handed out. The address itself is derived here because the
             // screen has no keys: only the index and the count cross over.
+            let known = w.known_subaddresses();
             app.view.issued = w.issued_subaddresses();
-            app.view.known = w.known_subaddresses();
+            app.view.known = known;
             // Names are copied out once per frame so the receive pane can
             // label an address it walks to, and so a row keeps its name
             // after the wallet handle is dropped.
             app.view.labels = w.labels.clone();
-            let shown = app.receive_shown();
-            app.view.receive_address = w
-                .address_for((shown > 0).then_some((0, shown)))
-                .unwrap_or_default();
+            // Derive the whole receive list once per change, not once per
+            // walk: the screen has no keys, and switching then stays local
+            // while a scan batch owns the wallet lock.
+            let main = w.address();
+            if app.view.receive_addresses.len() != known as usize + 1
+                || app.view.receive_addresses.first() != Some(&main)
+            {
+                let mut addrs = Vec::with_capacity(known as usize + 1);
+                addrs.push(main);
+                for minor in 1..=known {
+                    addrs.push(w.address_for(Some((0, minor))).unwrap_or_default());
+                }
+                app.view.receive_addresses = addrs;
+            }
             app.view.balance = if acct == 0 {
                 w.balance()
             } else {
@@ -1085,6 +1096,10 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     } else {
         app.view.fiat_balance = None;
     }
+    // The wallet lock is held by a scan batch while it applies blocks, so
+    // the snapshot above may have been skipped. The cached addresses keep
+    // the shown address with the selection the user just moved.
+    app.sync_receive_address();
 }
 
 /// The sample played when a payment lands. Embedded so the binary stays
@@ -1582,6 +1597,16 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    if app.delete_account_card.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_delete_account_card(),
+            KeyCode::Enter => submit_delete_account(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        }
+        return false;
+    }
     // The seed card holds the master secret, so it owns the keyboard for
     // the same reason the password card does.
     if app.seed_card.is_some() {
@@ -1627,8 +1652,25 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // Naming a contact is typing, not commanding: the buffers are the
+    // name and address, so no shortcut fires and Enter saves. esc drops
+    // the form and returns to the list it was opened from.
+    if app.contact_add.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_contact_add(),
+            KeyCode::Enter => submit_contact_add(ctx, app),
+            KeyCode::Tab | KeyCode::Down => app.cycle_focus(),
+            KeyCode::BackTab | KeyCode::Up => app.cycle_focus_back(),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
+            _ => {}
+        }
+        return false;
+    }
     // The address book is a modal list: arrows walk it, Enter uses the
-    // highlighted contact, esc closes it.
+    // highlighted contact, `a` starts a new one, esc closes it.
     if app.contact_picker.is_some() {
         match code {
             KeyCode::Esc => app.cancel_contact_picker(),
@@ -1636,6 +1678,7 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             KeyCode::Down | KeyCode::Char('j') => app.contact_picker_move(1),
             KeyCode::Home => app.contact_picker_move(-PAGE_JUMP),
             KeyCode::End => app.contact_picker_move(PAGE_JUMP),
+            KeyCode::Char('a' | 'A') => app.open_contact_add(),
             KeyCode::Enter => contact_enter(ctx, app),
             _ => {}
         }
@@ -1761,6 +1804,11 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             KeyCode::Home => app.account_picker_move(-PAGE_JUMP),
             KeyCode::End => app.account_picker_move(PAGE_JUMP),
             KeyCode::Enter => apply_account_picker(ctx, app),
+            KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                if let Some(idx) = app.selected_account_picker() {
+                    account_cmd(ctx, app, Some("delete".to_string()), Some(idx.to_string()));
+                }
+            }
             _ => {}
         }
         return false;
@@ -7028,6 +7076,39 @@ fn contact_enter(ctx: &Ctx, app: &mut App) {
     }
 }
 
+/// Enter in the new-contact form: save name → address for this network.
+/// A bad address leaves the form open on the address field so it can be
+/// fixed rather than retyped; the list behind it is reloaded on success.
+fn submit_contact_add(ctx: &Ctx, app: &mut App) {
+    let network = nodes::network_of(app.network_idx);
+    let (name, addr) = {
+        let Some(form) = app.contact_add.as_ref() else {
+            return;
+        };
+        (form.name.trim().to_string(), form.addr.trim().to_string())
+    };
+    if name.is_empty() {
+        app.focus = Some(tui::Focus::ContactName);
+        toast_err(ctx, "enter a name for the contact");
+        return;
+    }
+    match contacts::add(network, &name, &addr) {
+        Ok(c) => {
+            app.cancel_contact_add();
+            app.reload_contacts();
+            let fp = address_fingerprint(&c.address).unwrap_or_default();
+            toast(
+                ctx,
+                format!("{} saved · {fp}", theme::clip(&c.name, contacts::NAME_MAX)),
+            );
+        }
+        Err(e) => {
+            app.focus = Some(tui::Focus::ContactAddr);
+            toast_err(ctx, e);
+        }
+    }
+}
+
 /// `/note [text]`: a memo on the selected transaction. Blank clears it.
 /// Written through the wallet lock and saved at once — a note that only
 /// lived until the next redraw would be a lie; the file is where it lives.
@@ -7455,9 +7536,10 @@ fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<S
     };
     match action.as_deref().map(str::to_ascii_lowercase).as_deref() {
         None => {
-            let max = w.max_account();
             let cur = w.active_account;
-            let rows: Vec<tui::AccountRow> = (0..=max)
+            let rows: Vec<tui::AccountRow> = w
+                .accounts()
+                .into_iter()
                 .map(|i| tui::AccountRow {
                     index: i,
                     label: w.account_label(i).map(str::to_string),
@@ -7491,6 +7573,32 @@ fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<S
                 toast(ctx, format!("account #{cur} named {}", text.trim()));
             }
         }
+        Some("delete") | Some("del") | Some("rm") => {
+            let target = match label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => match s.parse::<u32>() {
+                    Ok(idx) => idx,
+                    Err(_) => {
+                        toast_err(ctx, "usage: /account delete [N]");
+                        return;
+                    }
+                },
+                None => w.active_account,
+            };
+            if target == 0 {
+                toast_err(ctx, "cannot delete primary account #0");
+                return;
+            }
+            if w.account_balance(target) > 0 {
+                toast_err(
+                    ctx,
+                    format!("account #{target} still has a balance — sweep or move funds first"),
+                );
+                return;
+            }
+            let acct_label = w.account_label(target).map(str::to_string);
+            drop(w);
+            app.open_delete_account_card(target, acct_label);
+        }
         Some(other) => match other.parse::<u32>() {
             Ok(idx) => {
                 w.switch_account(idx);
@@ -7501,9 +7609,55 @@ fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<S
                 toast(ctx, format!("switched to account #{idx}{name}"));
             }
             Err(_) => {
-                toast_err(ctx, "usage: /account [N | new <label> | name <label>]");
+                toast_err(
+                    ctx,
+                    "usage: /account [N | new <label> | name <label> | delete [N]]",
+                );
             }
         },
+    }
+}
+
+fn submit_delete_account(ctx: &Ctx, app: &mut App) {
+    let Some(card) = app.delete_account_card.as_ref() else {
+        return;
+    };
+    if card.password.is_empty() {
+        app.focus = Some(tui::Focus::DeleteAccountPassword);
+        app.note(Severity::Err, "the file password is required");
+        return;
+    }
+    let account = card.account;
+    let typed = Zeroizing::new(card.password.to_string());
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet) = wallet else {
+        app.cancel_delete_account_card();
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(mut w) = wallet.try_lock() else {
+        app.note(Severity::Err, "wallet busy scanning — try again");
+        return;
+    };
+    if wallet::check_password(&w, &typed).is_err() {
+        app.note(Severity::Err, "that is not the file password");
+        return;
+    }
+    match w.delete_account(account) {
+        Ok(()) => {
+            let _ = save(&w);
+            drop(w);
+            app.cancel_delete_account_card();
+            toast(ctx, format!("deleted account #{account}"));
+        }
+        Err(e) => {
+            app.note(Severity::Err, e);
+        }
     }
 }
 

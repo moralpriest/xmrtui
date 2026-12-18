@@ -208,6 +208,10 @@ pub struct WalletView {
     /// picked, or the newest one handed out. Empty before a wallet loads
     /// and when nothing has been issued.
     pub receive_address: String,
+    /// Receive addresses by minor: index 0 is the main address, then the
+    /// account-0 subaddresses. Cached so switching the receive pane never
+    /// waits for the wallet lock a scan holds while applying a batch.
+    pub receive_addresses: Vec<String>,
     /// How many subaddresses this wallet has handed out, so the pane can
     /// say which of them is on screen.
     pub issued: u32,
@@ -784,12 +788,16 @@ pub enum Focus {
     AddNodeUrl,
     AddNodeUser,
     AddNodePass,
+    // new contact form
+    ContactName,
+    ContactAddr,
     // /password card
     PwCurrent,
     PwNew,
     PwConfirm,
     // /seed card
     SeedPassword,
+    DeleteAccountPassword,
     // /request card
     ReqAmount,
     // /donate card
@@ -1139,6 +1147,16 @@ pub struct ContactPicker {
     pub sel: usize,
 }
 
+/// The address book's `a`: a name and an address, saved on Enter.
+/// Typed as text until the save, so a half-typed address never becomes
+/// a contact. The list stays open behind it, so esc goes back to the
+/// list rather than closing both.
+#[derive(Default)]
+pub struct ContactForm {
+    pub name: String,
+    pub addr: String,
+}
+
 /// The `/password` card: the current password, the new one, and the new
 /// one again. Kept apart from the unlock buffers so a half-typed change
 /// can never be submitted by the unlock form, and dropped whole when the
@@ -1157,6 +1175,14 @@ pub struct PasswordChange {
 /// the file password is for.
 #[derive(Default)]
 pub struct SeedCard {
+    pub password: Zeroizing<String>,
+}
+
+/// The `/account delete` confirmation card: asks for the file password
+/// before hiding an account and clearing its labels.
+pub struct DeleteAccountCard {
+    pub account: u32,
+    pub label: Option<String>,
     pub password: Zeroizing<String>,
 }
 
@@ -1321,6 +1347,9 @@ pub struct App {
     pub contacts: Vec<contacts::Contact>,
     /// Open `/contact` list, if any. Takes the arrows and Enter.
     pub contact_picker: Option<ContactPicker>,
+    /// The new-contact form (`a` in the list), if open. Modal while it
+    /// is up: the name and address are buffers, so no shortcut fires.
+    pub contact_add: Option<ContactForm>,
     /// The swap form's asset list, when it is open. It owns the keyboard:
     /// a letter typed here is a search, not a ticker in the field behind.
     pub asset_picker: Option<AssetPicker>,
@@ -1348,6 +1377,7 @@ pub struct App {
     /// Open `/seed` card, if any. Modal for the same reason as the
     /// password card: what it holds opens the wallet.
     pub seed_card: Option<SeedCard>,
+    pub delete_account_card: Option<DeleteAccountCard>,
     /// The words `/seed` revealed, shown until the card closes.
     pub seed_words: Option<Zeroizing<String>>,
     /// The `/request` amount card, if open. Modals own the keyboard, so
@@ -1593,6 +1623,7 @@ impl App {
             fiat_picker: None,
             contacts: Vec::new(),
             contact_picker: None,
+            contact_add: None,
             asset_picker: None,
             payout_picker: None,
             swap_assets: swap::builtin_assets(),
@@ -1602,6 +1633,7 @@ impl App {
             fiat_favorites: Vec::new(),
             pw_change: None,
             seed_card: None,
+            delete_account_card: None,
             seed_words: None,
             request_card: None,
             donate_card: None,
@@ -2129,6 +2161,7 @@ impl App {
         self.request_card = None;
         self.donate_card = None;
         self.add_node = None;
+        self.contact_add = None;
         self.view = WalletView::default();
         self.send_confirm = None;
         self.send_prebuilt = None;
@@ -2228,6 +2261,26 @@ impl App {
     pub fn cancel_seed_card(&mut self) {
         self.seed_card = None;
         self.seed_words = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// `/account delete`: ask for the file password before deleting an account.
+    pub fn open_delete_account_card(&mut self, account: u32, label: Option<String>) {
+        self.account_picker = None;
+        self.delete_account_card = Some(DeleteAccountCard {
+            account,
+            label,
+            password: Zeroizing::new(String::new()),
+        });
+        self.focus = Some(Focus::DeleteAccountPassword);
+        self.prompt.clear();
+        self.clear_note();
+    }
+
+    /// Drop the delete-account confirmation card and its typed password.
+    pub fn cancel_delete_account_card(&mut self) {
+        self.delete_account_card = None;
         self.focus = None;
         self.clear_note();
     }
@@ -2496,6 +2549,10 @@ impl App {
     pub fn close(&mut self) {
         // The seed card hides on esc even after the words are up, so the
         // second esc is not what puts them away.
+        if self.delete_account_card.is_some() {
+            self.cancel_delete_account_card();
+            return;
+        }
         if self.seed_card.is_some() {
             self.cancel_seed_card();
             return;
@@ -2559,6 +2616,9 @@ impl App {
     fn fields(&self) -> Vec<Focus> {
         // Once the words are up there is nothing left to type, so Tab has
         // no field to walk to.
+        if self.delete_account_card.is_some() {
+            return vec![Focus::DeleteAccountPassword];
+        }
         if self.seed_card.is_some() {
             return if self.seed_words.is_some() {
                 vec![]
@@ -2568,6 +2628,9 @@ impl App {
         }
         if self.pw_change.is_some() {
             return vec![Focus::PwCurrent, Focus::PwNew, Focus::PwConfirm];
+        }
+        if self.contact_add.is_some() {
+            return vec![Focus::ContactName, Focus::ContactAddr];
         }
         if self.add_node.is_some() {
             return vec![Focus::AddNodeUrl, Focus::AddNodeUser, Focus::AddNodePass];
@@ -2680,6 +2743,8 @@ impl App {
             Some(Focus::SwAmount) => self.swap.amount.is_empty(),
             Some(Focus::SwPayout) => self.swap.payout_addr.is_empty(),
             Some(Focus::NodeUrl) => self.node_url.is_empty(),
+            Some(Focus::ContactName) => self.contact_add.as_ref().is_none_or(|c| c.name.is_empty()),
+            Some(Focus::ContactAddr) => self.contact_add.as_ref().is_none_or(|c| c.addr.is_empty()),
             Some(Focus::AddNodeUrl) => self.add_node.as_ref().is_none_or(|c| c.url.is_empty()),
             Some(Focus::AddNodeUser) => self.add_node.as_ref().is_none_or(|c| c.user.is_empty()),
             Some(Focus::AddNodePass) => {
@@ -2748,11 +2813,16 @@ impl App {
             Focus::PwNew => return self.pw_change.as_mut().map(|p| &mut *p.new),
             Focus::PwConfirm => return self.pw_change.as_mut().map(|p| &mut *p.confirm),
             Focus::SeedPassword => return self.seed_card.as_mut().map(|c| &mut *c.password),
+            Focus::DeleteAccountPassword => {
+                return self.delete_account_card.as_mut().map(|c| &mut *c.password);
+            }
             Focus::ReqAmount => return self.request_card.as_mut().map(|r| &mut r.amount),
             Focus::DonateAmount => return self.donate_card.as_mut().map(|d| &mut d.amount),
             Focus::AddNodeUrl => return self.add_node.as_mut().map(|c| &mut c.url),
             Focus::AddNodeUser => return self.add_node.as_mut().map(|c| &mut c.user),
             Focus::AddNodePass => return self.add_node.as_mut().map(|c| &mut *c.password),
+            Focus::ContactName => return self.contact_add.as_mut().map(|c| &mut c.name),
+            Focus::ContactAddr => return self.contact_add.as_mut().map(|c| &mut c.addr),
             _ => {}
         }
         // In the batch form the two send fields belong to the selected
@@ -2781,11 +2851,14 @@ impl App {
             | Focus::PwNew
             | Focus::PwConfirm
             | Focus::SeedPassword
+            | Focus::DeleteAccountPassword
             | Focus::ReqAmount
             | Focus::DonateAmount
             | Focus::AddNodeUrl
             | Focus::AddNodeUser
-            | Focus::AddNodePass => return None,
+            | Focus::AddNodePass
+            | Focus::ContactName
+            | Focus::ContactAddr => return None,
         })
     }
 
@@ -2927,6 +3000,16 @@ impl App {
         self.receive_index
             .unwrap_or(self.view.known)
             .min(self.view.known)
+    }
+
+    /// Point the shown receive address at the cached one for the current
+    /// selection. Runs even while the wallet lock is busy, so the address
+    /// follows the label the moment ↑↓ or `/receive` moves it.
+    pub fn sync_receive_address(&mut self) {
+        let shown = self.receive_shown() as usize;
+        if let Some(addr) = self.view.receive_addresses.get(shown) {
+            self.view.receive_address.clone_from(addr);
+        }
     }
 
     /// The address on screen — which is also what `c` copies. Before a
@@ -3461,6 +3544,11 @@ impl App {
         Some(p.rows.get(p.sel).map(|r| r.index))
     }
 
+    pub fn selected_account_picker(&self) -> Option<u32> {
+        let p = self.account_picker.as_ref()?;
+        p.rows.get(p.sel).map(|r| r.index)
+    }
+
     pub fn cancel_account_picker(&mut self) {
         self.account_picker = None;
     }
@@ -3785,6 +3873,18 @@ impl App {
         self.contact_picker = Some(ContactPicker { sel: 0 });
         self.prompt.clear();
         self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    /// `a` in the address book: start a new contact. The list stays open
+    /// behind the form, so esc returns to it instead of closing both.
+    pub fn open_contact_add(&mut self) {
+        self.contact_add = Some(ContactForm::default());
+        self.focus = Some(Focus::ContactName);
+    }
+
+    pub fn cancel_contact_add(&mut self) {
+        self.contact_add = None;
         self.focus = None;
     }
 
@@ -4131,7 +4231,7 @@ impl App {
         } else if self.fiat_picker.is_some() {
             self.draw_fiat_picker(f, body);
         } else if self.contact_picker.is_some() {
-            self.draw_contact_picker(f, body);
+            cursor = self.draw_contact_picker(f, body);
         } else if self.asset_picker.is_some() {
             self.draw_asset_picker(f, body);
         } else if self.payout_picker.is_some() {
@@ -4140,6 +4240,8 @@ impl App {
             self.draw_node_opts(f, body);
         } else if self.donate_card.is_some() {
             cursor = self.draw_donate(f, body);
+        } else if self.delete_account_card.is_some() {
+            cursor = self.draw_delete_account(f, body);
         } else if self.seed_card.is_some() {
             cursor = self.draw_seed(f, body);
         } else if self.pw_change.is_some() {
@@ -4661,6 +4763,9 @@ impl App {
         }
         if self.pw_change.is_some() {
             return "tab field  enter change  esc cancel";
+        }
+        if self.delete_account_card.is_some() {
+            return "type the file password  enter deletes  esc cancels";
         }
         if self.seed_card.is_some() {
             return if self.seed_words.is_some() {
@@ -6272,6 +6377,55 @@ impl App {
     /// The `/seed` card: the password that stands between the terminal
     /// and the master secret, then the 25 words themselves. The words are
     /// the wallet, so this is the one card that is drawn as a warning.
+    fn draw_delete_account(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(dc) = &self.delete_account_card else {
+            return None;
+        };
+        let w = area.width.min(64);
+        let want = if self.note_get().is_some() { 11 } else { 9 };
+        let h = area.height.min(want);
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, card_area);
+        let inner = card_border(f, card_area, "delete account", theme::err());
+        let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
+        let mut form = Form::new(inner);
+        form.set_focus(self.focus);
+        let name = dc
+            .label
+            .as_deref()
+            .map(|l| format!(" ({l})"))
+            .unwrap_or_default();
+        form.raw(
+            &theme::clip(&format!("DELETE ACCOUNT #{}{name}", dc.account), text_w),
+            theme::err().add_modifier(Modifier::BOLD),
+        );
+        form.raw(
+            &theme::clip("enter the file password to confirm deletion", text_w),
+            theme::muted(),
+        );
+        form.blank();
+        form.field(
+            "password",
+            Focus::DeleteAccountPassword,
+            &dc.password,
+            true,
+        );
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        form.blank();
+        form.hint("enter deletes · esc cancels");
+        let (lines, cur) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cur
+    }
+
     fn draw_seed(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let Some(sc) = &self.seed_card else {
             return None;

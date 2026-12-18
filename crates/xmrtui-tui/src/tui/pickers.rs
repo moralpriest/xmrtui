@@ -46,7 +46,7 @@ impl App {
             return;
         };
         let total = picker.rows.len() + 1;
-        let w = 48u16.min(area.width);
+        let w = 54u16.min(area.width);
         let h = (total as u16 + 5).min(area.height);
         let rect = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
@@ -108,7 +108,7 @@ impl App {
             )));
         }
         form.blank();
-        form.dim("↑↓ pick · enter switch/create · esc close");
+        form.dim("↑↓ pick · enter switch/create · d delete · esc close");
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -574,15 +574,18 @@ impl App {
         );
     }
 
-    pub(super) fn draw_contact_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.contact_picker else {
-            return;
-        };
+    pub(super) fn draw_contact_picker(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let picker = self.contact_picker?;
         if area.height < 5 || area.width < 30 {
-            return;
+            return None;
         }
         let w = area.width.saturating_sub(4).clamp(30, 62);
-        let h = (self.contacts.len() as u16 + 5).min(area.height);
+        let h = if self.contact_add.is_some() {
+            9u16
+        } else {
+            self.contacts.len() as u16 + 5
+        }
+        .min(area.height);
         let rect = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
             area.y + area.height.saturating_sub(h) / 2,
@@ -590,13 +593,32 @@ impl App {
             h,
         );
         let inner = card(f, rect, crate::i18n::tr("contacts"));
+        if let Some(new) = self.contact_add.as_ref() {
+            let mut form = Form::new(inner);
+            form.set_focus(self.focus);
+            form.field(
+                crate::i18n::tr("name"),
+                Focus::ContactName,
+                &new.name,
+                false,
+            );
+            form.field(
+                crate::i18n::tr("address"),
+                Focus::ContactAddr,
+                &new.addr,
+                false,
+            );
+            form.blank();
+            form.hint(crate::i18n::tr("tab field  enter  esc back"));
+            let (lines, cursor) = form.finish();
+            f.render_widget(Paragraph::new(lines), inner);
+            return cursor;
+        }
         let mut form = Form::new(inner);
         if self.contacts.is_empty() {
             form.dim(crate::i18n::tr("no contacts on this network yet"));
             form.blank();
-            form.hint(crate::i18n::tr(
-                "add one with /contact add <name> <address>",
-            ));
+            form.hint(crate::i18n::tr("press a to add a contact · esc close"));
         } else {
             let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
             let top = picker.sel.saturating_sub(list_rows.saturating_sub(1)).min(
@@ -629,14 +651,15 @@ impl App {
             }
             form.blank();
             form.hint(if self.pane == Pane::Send {
-                crate::i18n::tr("↑↓ pick · enter fills the destination · esc close")
+                crate::i18n::tr("↑↓ pick · a add · enter fills the destination · esc close")
             } else {
-                crate::i18n::tr("↑↓ pick · enter copies the address · esc close")
+                crate::i18n::tr("↑↓ pick · a add · enter copies the address · esc close")
             });
         }
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         render_scrollbar(f, inner, self.contacts.len(), picker.sel);
+        None
     }
 
     pub(super) fn draw_help(&self, f: &mut Frame, area: Rect) {

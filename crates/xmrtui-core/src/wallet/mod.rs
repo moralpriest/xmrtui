@@ -751,6 +751,10 @@ pub struct OpenWallet {
     /// wallet built has one: it is what turns "I paid you" into a proof
     /// someone else can check without seeing the wallet.
     pub tx_keys: HashMap<[u8; 32], [u8; 32]>,
+    /// Account indices hidden by the user via `/account delete`.
+    /// Account 0 (primary) is never deleted. Switching back to an account
+    /// index un-deletes it.
+    pub deleted_accounts: HashSet<u32>,
     pub file: PathBuf,
     pub password: Zeroizing<String>,
     /// Exclusive lock on `<file>.lock`, held by [`open_locked`] for as
@@ -794,6 +798,7 @@ impl OpenWallet {
             frozen: HashSet::new(),
             output_labels: HashMap::new(),
             tx_keys: HashMap::new(),
+            deleted_accounts: HashSet::new(),
             file: PathBuf::new(),
             password: Zeroizing::new(String::new()),
             lock: None,
@@ -863,6 +868,7 @@ impl OpenWallet {
 
     /// Switch to `account`, widening scanner coverage if needed.
     pub fn switch_account(&mut self, account: u32) {
+        self.deleted_accounts.remove(&account);
         self.active_account = account;
         if account + 1 > self.subaddress_accounts {
             self.subaddress_accounts = account + 1;
@@ -875,6 +881,34 @@ impl OpenWallet {
                 self.registered = (self.subaddress_accounts, self.subaddress_lookahead);
             }
         }
+    }
+
+    /// Visible account indices in ascending order (always includes `#0`).
+    pub fn accounts(&self) -> Vec<u32> {
+        (0..=self.max_account())
+            .filter(|a| *a == 0 || !self.deleted_accounts.contains(a))
+            .collect()
+    }
+
+    /// Delete (hide and clear labels for) `account`.
+    ///
+    /// Primary account `#0` and accounts with an unspent balance cannot be
+    /// deleted. If `account` is currently active, switches back to `#0`.
+    pub fn delete_account(&mut self, account: u32) -> Result<(), String> {
+        if account == 0 {
+            return Err("cannot delete primary account #0".to_string());
+        }
+        if self.account_balance(account) > 0 {
+            return Err(format!(
+                "account #{account} still has a balance — sweep or move funds first"
+            ));
+        }
+        self.labels.retain(|&(a, _), _| a != account);
+        self.deleted_accounts.insert(account);
+        if self.active_account == account {
+            self.active_account = 0;
+        }
+        Ok(())
     }
 
     /// Create a new account at `max_account() + 1`, optionally label it, and
@@ -4156,6 +4190,14 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
         p.extend_from_slice(&key);
         key.zeroize();
     }
+    // Deleted account indices, sorted for reproducible files. Older files
+    // end at tx_keys and open with no deleted accounts.
+    let mut deleted_accounts: Vec<u32> = wallet.deleted_accounts.iter().copied().collect();
+    deleted_accounts.sort_unstable();
+    put_u64(&mut p, deleted_accounts.len() as u64);
+    for acct in deleted_accounts {
+        put_u64(&mut p, u64::from(acct));
+    }
 
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
@@ -4548,6 +4590,21 @@ pub fn open(
             tx_keys.insert(txid, key);
         }
     }
+    let mut deleted_accounts = HashSet::new();
+    let mut del_at = proof_at;
+    if tail_ok && del_at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut del_at).unwrap_or(0) as usize;
+        for _ in 0..n {
+            let Ok(acct) = get_u64(&pt, &mut del_at) else {
+                break;
+            };
+            if let Ok(a) = u32::try_from(acct) {
+                if a != 0 {
+                    deleted_accounts.insert(a);
+                }
+            }
+        }
+    }
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
     wallet.scanned = scanned;
@@ -4563,6 +4620,7 @@ pub fn open(
     wallet.frozen = frozen;
     wallet.output_labels = output_labels;
     wallet.tx_keys = tx_keys;
+    wallet.deleted_accounts = deleted_accounts;
     wallet.start_hint = start_hint;
     wallet.start_at_tip = start_at_tip;
     wallet.fast = fast;
