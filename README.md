@@ -617,11 +617,12 @@ exactly as chosen — no extra output is added to cover the amount or fee.
 Picks live for the session; names and freezes survive a rescan and a
 restart.
 
-`/donate [xmr]` (or `/tip`) is a tip form: type an amount on the card,
-and Enter sends it to the project's mainnet address through the normal
-review — the address is fixed and the quote, fee and change are shown
-before the second Enter signs and broadcasts. The QR carries the same
-amount, so a phone can pay the same tip. The card can be read before a
+`/donate [amount]` (or `/tip`) is a tip form: type an amount (XMR or
+fiat, converted at the loaded quote) on the card, and Enter sends it to
+the project's mainnet address through the normal review — the address is
+fixed and the quote, fee and change are shown before the second Enter
+signs and broadcasts. The QR carries the same amount, so a phone can pay
+the same tip. `^c` copies the address. The card can be read before a
 wallet is open, but paying needs one unlocked.
 
 Every screen renders as text, no terminal required:

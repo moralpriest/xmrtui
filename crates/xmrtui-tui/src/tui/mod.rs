@@ -2314,7 +2314,7 @@ impl App {
         self.clear_note();
     }
 
-    /// `/donate [xmr]`: the project's address, a QR of it, and how much
+    /// `/donate [amount]`: the project's address, a QR of it, and how much
     /// to send. The amount is prefilled from the command, so a decided
     /// tip is one key away from the review; Enter there still signs it.
     pub fn open_donate_card(&mut self, amount: Option<&str>) {
@@ -5971,7 +5971,8 @@ impl App {
         let Some(card_state) = &self.request_card else {
             return None;
         };
-        let amount = wallet::parse_xmr(&card_state.amount)
+        let quote = self.send_quote_for(&card_state.amount);
+        let amount = Self::parse_send_amount(&card_state.amount, quote)
             .ok()
             .filter(|p| *p > 0);
         // The code the Enter key would hand out, so the preview cannot
@@ -6037,6 +6038,14 @@ impl App {
             ),
             None if card_state.amount.trim().is_empty() => {
                 form.dim(crate::i18n::tr("empty clears the request"))
+            }
+            None if price::detect_currency(&card_state.amount)
+                .is_some_and(|ccy| quote.is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))) =>
+            {
+                let ccy = price::detect_currency(&card_state.amount)
+                    .unwrap_or("usd")
+                    .to_uppercase();
+                form.dim(&format!("fetching XMR/{ccy} price…"));
             }
             None => form.dim(crate::i18n::tr("not an amount yet")),
         }
@@ -6167,13 +6176,14 @@ impl App {
     }
 
     /// `/donate`: the project's address and the QR a phone can scan.
-    /// Not a pane and not a form — there is nothing to edit, so esc
-    /// leaves it and `c` copies the address.
+    /// The amount is editable (XMR or fiat), `esc` leaves it and `^c`
+    /// copies the address.
     fn draw_donate(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let Some(card_state) = &self.donate_card else {
             return None;
         };
-        let amount = wallet::parse_xmr(&card_state.amount)
+        let quote = self.send_quote_for(&card_state.amount);
+        let amount = Self::parse_send_amount(&card_state.amount, quote)
             .ok()
             .filter(|p| *p > 0);
         // The same link Enter would pay, so a phone scanning the card and
@@ -6228,7 +6238,15 @@ impl App {
                 theme::ok(),
             ),
             None if card_state.amount.trim().is_empty() => {
-                form.dim(crate::i18n::tr("type an amount in XMR"))
+                form.dim(crate::i18n::tr("type an amount in XMR or fiat"))
+            }
+            None if price::detect_currency(&card_state.amount)
+                .is_some_and(|ccy| quote.is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))) =>
+            {
+                let ccy = price::detect_currency(&card_state.amount)
+                    .unwrap_or("usd")
+                    .to_uppercase();
+                form.dim(&format!("fetching XMR/{ccy} price…"));
             }
             None => form.dim(crate::i18n::tr("not an amount yet")),
         }
@@ -6242,12 +6260,16 @@ impl App {
         for chunk in DONATE_ADDRESS.as_bytes().chunks(cw) {
             form.value(&String::from_utf8_lossy(chunk), theme::text());
         }
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
         form.blank();
         form.keys(&[
             ("enter", crate::i18n::tr("review the tip")),
             ("esc", crate::i18n::tr("cancel")),
         ]);
-        form.keys(&[("c", crate::i18n::tr("copy address"))]);
+        form.keys(&[("^c", crate::i18n::tr("copy address"))]);
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), text_rect);
         if let Some((qa, rows)) = qr_rect.zip(rows.as_ref()) {
@@ -6270,7 +6292,7 @@ impl App {
             if rows.len() > code.height as usize {
                 let mut short = Form::new(code);
                 short.dim(crate::i18n::tr("no room for the QR here"));
-                short.dim(crate::i18n::tr("c copies the address"));
+                short.dim(crate::i18n::tr("^c copies the address"));
                 let (lines, _) = short.finish();
                 f.render_widget(Paragraph::new(lines), code);
             } else {
@@ -6409,12 +6431,7 @@ impl App {
             theme::muted(),
         );
         form.blank();
-        form.field(
-            "password",
-            Focus::DeleteAccountPassword,
-            &dc.password,
-            true,
-        );
+        form.field("password", Focus::DeleteAccountPassword, &dc.password, true);
         if let Some((sev, msg)) = self.note_get() {
             form.blank();
             form.note(sev, msg);

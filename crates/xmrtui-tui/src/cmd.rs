@@ -63,7 +63,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "request",
-        desc: "ask for an amount — /request [xmr] opens the card (a)",
+        desc: "ask for an amount — /request [amount] opens the card (a)",
         locked_ok: false,
     },
     MenuItem {
@@ -73,7 +73,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "donate",
-        desc: "tip the project — /donate [xmr] (a normal send)",
+        desc: "tip the project — /donate [amount] (a normal send)",
         locked_ok: true,
     },
     MenuItem {
@@ -291,14 +291,14 @@ pub enum Parsed {
     Miner {
         threads: Option<String>,
     },
-    /// `/donate [xmr]`: a tip, sent through the normal review.
+    /// `/donate [amount]`: a tip, sent through the normal review.
     Donate {
         amount: Option<String>,
     },
     Receive {
         arg: Option<String>,
     },
-    /// `/request [xmr]`: the receive pane's QR asks for this amount. Bare
+    /// `/request [amount]`: the receive pane's QR asks for this amount. Bare
     /// clears it, which is also how a wrong amount is undone.
     Request {
         amount: Option<String>,
@@ -570,9 +570,13 @@ pub fn parse(input: &str) -> Option<Parsed> {
             }),
             _ => Some(Parsed::CheckUsage),
         },
-        "donate" | "tip" => Some(Parsed::Donate { amount: arg(0) }),
+        "donate" | "tip" => Some(Parsed::Donate {
+            amount: if rest.is_empty() { None } else { Some(rest) },
+        }),
         "receive" => Some(Parsed::Receive { arg: arg(0) }),
-        "request" => Some(Parsed::Request { amount: arg(0) }),
+        "request" => Some(Parsed::Request {
+            amount: if rest.is_empty() { None } else { Some(rest) },
+        }),
         "swap" => Some(Parsed::Swap),
         // `/nodes` is the name the unlock form's node row shows, so it
         // has to be a command: a hint nobody can type is a dead end.
@@ -736,6 +740,14 @@ mod tests {
         match parse("/tip 0.05").unwrap() {
             Parsed::Donate { amount } => assert_eq!(amount.as_deref(), Some("0.05")),
             _ => panic!("a tip with an amount"),
+        }
+        match parse("/donate 10 cad").unwrap() {
+            Parsed::Donate { amount } => assert_eq!(amount.as_deref(), Some("10 cad")),
+            _ => panic!("/donate 10 cad"),
+        }
+        match parse("/tip 10 us").unwrap() {
+            Parsed::Donate { amount } => assert_eq!(amount.as_deref(), Some("10 us")),
+            _ => panic!("/tip 10 us"),
         }
         // `/tor` is the short spelling of `/set tor`, offered on the
         // welcome screen too: choosing an onion node there is pointless
@@ -1075,6 +1087,14 @@ mod tests {
         match parse("/request 0.25").unwrap() {
             Parsed::Request { amount } => assert_eq!(amount.as_deref(), Some("0.25")),
             _ => panic!("/request"),
+        }
+        match parse("/request 10 cad").unwrap() {
+            Parsed::Request { amount } => assert_eq!(amount.as_deref(), Some("10 cad")),
+            _ => panic!("/request 10 cad"),
+        }
+        match parse("/request 10 us").unwrap() {
+            Parsed::Request { amount } => assert_eq!(amount.as_deref(), Some("10 us")),
+            _ => panic!("/request 10 us"),
         }
     }
 

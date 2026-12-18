@@ -119,6 +119,14 @@ impl Price {
             rest.trim()
         } else if let Some(rest) = strip_prefix_ci(text, &self.currency) {
             rest.trim()
+        } else if self.currency.eq_ignore_ascii_case("usd") {
+            if let Some(rest) = strip_suffix_ci(text, "us") {
+                rest.trim()
+            } else if let Some(rest) = strip_prefix_ci(text, "us") {
+                rest.trim()
+            } else {
+                return crate::wallet::parse_xmr(text);
+            }
         } else {
             // No marker in this currency: plain XMR, if it parses.
             return crate::wallet::parse_xmr(text);
@@ -153,6 +161,14 @@ impl Price {
             rest.trim()
         } else if let Some(rest) = strip_prefix_ci(text, &self.currency) {
             rest.trim()
+        } else if self.currency.eq_ignore_ascii_case("usd") {
+            if let Some(rest) = strip_suffix_ci(text, "us") {
+                rest.trim()
+            } else if let Some(rest) = strip_prefix_ci(text, "us") {
+                rest.trim()
+            } else {
+                return text.parse::<f64>().map_err(|_| "not a number".to_string());
+            }
         } else {
             return text.parse::<f64>().map_err(|_| "not a number".to_string());
         };
@@ -330,6 +346,9 @@ pub fn name(currency: &str) -> &'static str {
 /// we do not quote.
 pub fn currency(wanted: &str) -> Option<&'static str> {
     let wanted = wanted.trim();
+    if wanted.eq_ignore_ascii_case("us") {
+        return Some("usd");
+    }
     CURRENCIES
         .iter()
         .find(|(code, _, name)| {
@@ -339,8 +358,8 @@ pub fn currency(wanted: &str) -> Option<&'static str> {
 }
 
 /// Detect a supported fiat currency code from a typed amount like `20 cad`,
-/// `€50`, `CA$20`, `50 EUR`, or `$10`. Longer prefixes (e.g. `CA$`) are checked
-/// before single-character symbols (e.g. `$`) so `CA$20` resolves to `cad`.
+/// `10 us`, `€50`, `CA$20`, `50 EUR`, or `$10`. Longer prefixes (e.g. `CA$`) are
+/// checked before single-character symbols (e.g. `$`) so `CA$20` resolves to `cad`.
 pub fn detect_currency(text: &str) -> Option<&'static str> {
     let text = text.trim();
     if text.is_empty() {
@@ -351,6 +370,10 @@ pub fn detect_currency(text: &str) -> Option<&'static str> {
         if strip_suffix_ci(text, code).is_some() || strip_prefix_ci(text, code).is_some() {
             return Some(code);
         }
+    }
+    // Common shorthand: `10 us`, `10us`, `us 10` -> `usd`.
+    if strip_suffix_ci(text, "us").is_some() || strip_prefix_ci(text, "us").is_some() {
+        return Some("usd");
     }
     // Check multi-char symbols (e.g. `CA$`, `A$`, `CN¥`) before single-char symbols (`$`, `¥`).
     for &(code, sym, _) in CURRENCIES {
@@ -1000,6 +1023,11 @@ mod tests {
         assert_eq!(p.parse_amount("$50").unwrap(), 500_000_000_000);
         assert_eq!(p.parse_amount("$ 50").unwrap(), 500_000_000_000);
         assert_eq!(p.parse_amount("50 USD").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("10 us").unwrap(), 100_000_000_000);
+        assert_eq!(p.parse_amount("10us").unwrap(), 100_000_000_000);
+        assert_eq!(detect_currency("10 us"), Some("usd"));
+        assert_eq!(detect_currency("10 cad"), Some("cad"));
+        assert!(Price::looks_fiat("10 us"));
         assert_eq!(p.parse_amount("50usd").unwrap(), 500_000_000_000);
         assert_eq!(p.parse_amount("$1,250.50").unwrap(), 12_505_000_000_000);
         // A foreign symbol against a USD quote is not a USD amount.

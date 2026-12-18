@@ -1493,6 +1493,12 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         // key goes through the multiplexer first (herdr, tmux, screen),
         // and when that layer drops the bracketed-paste markers the seed
         // arrives as a burst of keystrokes instead of one paste.
+        // On the donation card `c` is an amount character (`10 cad`), so
+        // copying the fixed address moves to the conventional chord.
+        if app.donate_card.is_some() && matches!(code, KeyCode::Char('c' | 'C')) {
+            copy_donate(ctx);
+            return false;
+        }
         return match code {
             KeyCode::Char('v' | 'V') => {
                 paste_clipboard(ctx, app);
@@ -1623,16 +1629,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         return false;
     }
     // The donation card is a form too: the amount is a buffer, and Enter
-    // hands it to the send review rather than paying it directly. `c`
-    // still copies the address — it cannot be part of an amount, so the
-    // two never compete for the key.
+    // hands it to the send review rather than paying it directly. It takes
+    // fiat symbols and codes, so ordinary letters belong to the field;
+    // `^C` copies the fixed address instead.
     if app.donate_card.is_some() {
         match code {
             KeyCode::Esc => app.cancel_donate_card(),
             KeyCode::Enter => submit_donate(ctx, app),
             KeyCode::Backspace => app.backspace(),
-            KeyCode::Char('c' | 'C') => copy_donate(ctx),
-            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => app.type_char(c),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
             _ => {}
         }
         return false;
@@ -2433,7 +2440,7 @@ fn copy_key(ctx: &Ctx, app: &App) {
     }
 }
 
-/// `c` on the donation card: the project's address, not the wallet's,
+/// `^C` on the donation card: the project's address, not the wallet's,
 /// with the same fingerprint the copy toast shows everywhere else.
 fn copy_donate(ctx: &Ctx) {
     copy_osc52(tui::DONATE_ADDRESS);
@@ -2456,10 +2463,26 @@ fn submit_donate(ctx: &Ctx, app: &mut App) {
         return;
     }
     let text = card.amount.trim().to_string();
-    match wallet::parse_xmr(&text) {
+    let quote = app.send_quote_for(&text).cloned();
+    if let Some(ccy) = price::detect_currency(&text) {
+        if quote
+            .as_ref()
+            .is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))
+        {
+            app.note(
+                Severity::Info,
+                format!(
+                    "fetching XMR/{} price — try again in a moment",
+                    ccy.to_uppercase()
+                ),
+            );
+            return;
+        }
+    }
+    match App::parse_send_amount(&text, quote.as_ref()) {
         Ok(p) if p > 0 => {}
         _ => {
-            toast_err(ctx, "a tip needs an amount in XMR");
+            toast_err(ctx, "a tip needs an amount in XMR or fiat");
             return;
         }
     }
@@ -7169,7 +7192,23 @@ fn submit_request(ctx: &Ctx, app: &mut App) {
         );
         return;
     }
-    match wallet::parse_xmr(&text) {
+    let quote = app.send_quote_for(&text).cloned();
+    if let Some(ccy) = price::detect_currency(&text) {
+        if quote
+            .as_ref()
+            .is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))
+        {
+            app.note(
+                Severity::Info,
+                format!(
+                    "fetching XMR/{} price — try again in a moment",
+                    ccy.to_uppercase()
+                ),
+            );
+            return;
+        }
+    }
+    match App::parse_send_amount(&text, quote.as_ref()) {
         Ok(p) if p > 0 => {
             app.recv_amount = Some(p);
             app.cancel_request_card();
@@ -7860,10 +7899,16 @@ fn trim_num(v: f64) -> String {
 /// field a user can change while the estimate stays up, and creating a
 /// swap from the old number would order a different trade.
 fn ensure_send_fiat_price(ctx: &Ctx, app: &App) {
-    if app.pane != Pane::Send {
+    let text = if let Some(card) = app.request_card.as_ref() {
+        card.amount.as_str()
+    } else if let Some(card) = app.donate_card.as_ref() {
+        card.amount.as_str()
+    } else if app.pane == Pane::Send {
+        app.s_amount.as_str()
+    } else {
         return;
-    }
-    let Some(ccy) = price::detect_currency(&app.s_amount) else {
+    };
+    let Some(ccy) = price::detect_currency(text) else {
         return;
     };
     if app

@@ -101,7 +101,7 @@ Notes:
 | Locked transfer (`unlock` height) | yes | no | **no** | awkward | P2 |
 | Payment ID / integrated address | yes | no | **no** | good | P2 |
 | OpenAlias recipient | yes | yes | yes (DoH lookup before parsing) | good | — |
-| Amount typed in fiat | no | yes | yes (`$50`, `50 USD`; also in `/swap`) | good | — |
+| Amount typed in fiat | no | yes | yes (`$50`, `50 USD`, `10 us`; also in `/swap`, `/request`, `/donate`) | good | — |
 | Dust-change guard (`ignore-fractional-outputs`) | yes | no | **no** | good | P2 |
 | ~~Address book / contacts~~ | yes | yes | yes (`/contact`, `^O`) | good | — |
 | Open a tx in an explorer | no | no | yes (`o`) | good | — |

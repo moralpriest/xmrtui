@@ -318,11 +318,12 @@ filled in for history rows the scan already has but has not dated yet.
 Amounts are piconero (`u64`) everywhere in the core. XMR decimals exist
 only at the edges: parsing a typed amount and formatting for display or
 CSV. Formatting is exact, never a float. The send form additionally
-accepts a fiat amount — `$50`, `€ 50`, `50 USD` — converted at the
+accepts a fiat amount — `$50`, `€ 50`, `50 USD`, `10 us` — converted at the
 quote the title shows (`Price::parse_amount` in `price.rs`); the field
-previews the XMR it becomes and the review prints both numbers. A
-fiat-looking amount with no quote loaded, or in a different currency
-than the quote, is refused with the reason named.
+previews the XMR it becomes and the review prints both numbers. The
+request and donation cards accept the same fiat amounts against their
+loaded quote. A fiat-looking amount with no quote loaded, or in a
+different currency than the quote, is refused with the reason named.
 
 ## Sending
 
@@ -444,9 +445,10 @@ and a QR code.
   payer is never handed to another, even after a restart.
 - `↑↓` / `/receive main` / `/receive <n>` walks what exists, including
   subaddresses a CLI wallet created before xmrtui ever ran.
-- `a` (or `/request [xmr]`) opens the request card: an amount field,
-  the address it is for (`↑↓` walks the addresses), and the QR those two
-  produce, redrawn as the number is typed. Enter sets the request and
+- `a` (or `/request [amount]`) opens the request card: an amount field
+  (XMR or a fiat amount like `$50` / `10 us`), the address it is for
+  (`↑↓` walks the addresses), and the QR those two produce, redrawn as
+  the number is typed. Enter sets the request and
   closes the card, esc cancels. An empty field on Enter clears it. The
   pane then shows a `request` row, the QR carries
   `monero:<address>?tx_amount=1.5`, and `c` copies that link instead of
@@ -1141,9 +1143,9 @@ session only: locking clears it, because every line may name an address.
 | `/outputs` | coins: name one, freeze one, pick the ones a send spends (alias `/coins`) |
 | `/check <txid> <tx key> <address>` | verify a payment proof against the chain |
 | `/receive [new\|main\|N]` | show or mint an address |
-| `/request [xmr]` | request card: amount + address + QR (`a`; empty clears) |
+| `/request [amount]` | request card: amount + address + QR (`a`; empty clears) |
 | `/swap` | instant exchange |
-| `/donate [xmr]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
+| `/donate [amount]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
 | `/connect [label\|url\|local]` | pick a daemon (alias `/node`); `user:pass@` in the URL logs in |
 | `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths |
 | `/watch [status\|enable [mins]\|disable]` | one-command watch-only background sync & desktop payment notifications (Linux/macOS/Windows) |
@@ -1184,15 +1186,18 @@ one.
 
 ## Donations
 
-`/donate [xmr]` (or `/tip`) opens a card with the project's mainnet
-address, an amount to type, and a QR of the two — so a tip does not
-depend on typing 95 characters correctly. Enter hands the address and the
-amount to the normal send form and quotes it; the review's Enter is still
-what signs and broadcasts, so a tip is seen before it is paid. The
-destination is fixed: the card cannot be pointed at another address, and
-the amount is still the wallet's to refuse (bad amount, provisional
-balance, not enough funds). The card opens on the welcome screen for
-reading or scanning, but paying from it needs an unlocked wallet.
+`/donate [amount]` (or `/tip`) opens a card with the project's mainnet
+address, an amount to type (XMR or fiat, e.g. `$50` or `10 us`), and a
+QR of the two — so a tip does not depend on typing 95 characters
+correctly. A fiat amount converts at the loaded quote (fetching one when
+needed) and previews the XMR it becomes. Enter hands the address and the
+amount to the normal send form and quotes it; the review's Enter is
+still what signs and broadcasts, so a tip is seen before it is paid.
+`^c` copies the fixed address. The destination is fixed: the card cannot
+be pointed at another address, and the amount is still the wallet's to
+refuse (bad amount, provisional balance, not enough funds). The card
+opens on the welcome screen for reading or scanning, but paying from it
+needs an unlocked wallet.
 
 ```
 869qCzHTLkJEX4Q9B1KK8sdFroX1FQt1hWgojzVjSsAwDFrESZox3DeCGDNwcQTtR74jwawfAkKYh3WzHLPXT8C93XCtos6

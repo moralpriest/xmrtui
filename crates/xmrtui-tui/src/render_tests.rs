@@ -1127,6 +1127,27 @@ fn the_request_card_has_a_field_and_previews_the_code() {
     app.type_char('.');
     let out = draw(&app, 120, 40);
     assert!(out.contains("not an amount yet"), "half typed:\n{out}");
+
+    // Fiat amounts convert live at the loaded quote (`10 us`, `10 cad`).
+    app.view.xmr_price = Some(usd_price(100.0));
+    app.request_card.as_mut().unwrap().amount = "10 us".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("0.1 XMR"), "10 us:\n{out}");
+    assert!(out.contains('█'), "10 us QR:\n{out}");
+
+    // Another currency shows fetching until its quote arrives, then converts.
+    app.request_card.as_mut().unwrap().amount = "10 cad".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("fetching XMR/CAD"), "fetching cad:\n{out}");
+
+    app.send_fiat_price = Some(xmrtui_core::price::Price {
+        currency: "cad".to_string(),
+        per_xmr: 200.0,
+        at: 1_000,
+    });
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("0.05 XMR"), "10 cad:\n{out}");
+    assert!(out.contains('█'), "10 cad QR:\n{out}");
 }
 
 /// A short window cannot hold a request QR: a real 95-character address
@@ -3965,6 +3986,34 @@ mod keys {
         // esc leaves without sending anything.
         press(&ctx, &mut app, KeyCode::Esc);
         assert!(app.donate_card.is_none(), "esc drops the card");
+
+        // Fiat amounts convert live at the loaded quote and hand the typed
+        // text to the normal send form, which quotes it before the review.
+        app.view.xmr_price = Some(usd_price(100.0));
+        app.open_donate_card(Some("10 us"));
+        let out = draw(&app, 120, 30);
+        assert!(out.contains("0.1 XMR"), "10 us:\n{out}");
+        assert!(out.contains('█'), "10 us QR:\n{out}");
+        assert!(out.contains("^c copy address"), "copy hint:\n{out}");
+
+        app.open_donate_card(Some("10 cad"));
+        let out = draw(&app, 120, 30);
+        assert!(out.contains("fetching XMR/CAD"), "fetching cad:\n{out}");
+
+        app.send_fiat_price = Some(xmrtui_core::price::Price {
+            currency: "cad".to_string(),
+            per_xmr: 200.0,
+            at: 1_000,
+        });
+        let out = draw(&app, 120, 30);
+        assert!(out.contains("0.05 XMR"), "10 cad:\n{out}");
+        assert!(out.contains('█'), "10 cad QR:\n{out}");
+
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.donate_card.is_none(), "the fiat tip hands over");
+        assert_eq!(app.pane, Pane::Send);
+        assert_eq!(app.s_addr, crate::tui::DONATE_ADDRESS);
+        assert_eq!(app.s_amount, "10 cad");
     }
 
     /// `/seed` prints the wallet itself, so it asks for the file password
@@ -4937,6 +4986,40 @@ mod keys {
             KeyCode::Char('c'),
             KeyModifiers::CONTROL
         ));
+    }
+
+    #[test]
+    fn donate_card_takes_fiat_text_and_ctrl_c_copies() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.open_donate_card(None);
+        // `c` is part of a currency code on this card, not the copy key.
+        type_str(&ctx, &mut app, "10 cad");
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("10 cad")
+        );
+        // The chord copies the fixed address instead of quitting.
+        assert!(!crate::handle_key(
+            &ctx,
+            &mut app,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        ));
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("10 cad")
+        );
+        let note = ctx.shared.lock().unwrap().notice.clone();
+        assert!(note.contains("copied donation address"), "{note}");
+
+        // Symbols and spaces reach the buffer too.
+        app.open_donate_card(None);
+        type_str(&ctx, &mut app, "$25");
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("$25")
+        );
     }
 
     #[test]
