@@ -12,6 +12,7 @@ pub mod miner;
 pub mod node_auth;
 pub mod nodes;
 pub mod openalias;
+pub(crate) mod os_unit;
 pub mod price;
 pub mod session;
 pub mod swap;

@@ -690,67 +690,11 @@ pub fn service_state(network: &str) -> ServiceState {
     }
 }
 
-/// How long one `systemctl` call may take before it is killed. A user
-/// manager that is not answering must not hang its caller: a call from the
-/// event loop would freeze the TUI with the terminal still in raw mode, so
-/// every call is also made off that thread.
-const SYSTEMCTL_WAIT: Duration = Duration::from_secs(10);
-
-fn systemctl(args: &[&str]) -> Result<String, String> {
-    let shown = format!("systemctl --user {}", args.join(" "));
-    let mut child = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{shown}: {e}"))?;
-    // Both pipes are drained on their own threads: a full pipe would
-    // otherwise deadlock the wait below, and this wait has a deadline.
-    let out_reader = child.stdout.take().map(read_pipe);
-    let err_reader = child.stderr.take().map(read_pipe);
-    let deadline = std::time::Instant::now() + SYSTEMCTL_WAIT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                // Killing closes the pipes, so the reader threads finish on
-                // their own; a wedged bus is not worth waiting for.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{shown}: no answer after {}s",
-                    SYSTEMCTL_WAIT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("{shown}: {e}"));
-            }
-        }
-    };
-    let stdout = out_reader.and_then(|t| t.join().ok()).unwrap_or_default();
-    let stderr = err_reader.and_then(|t| t.join().ok()).unwrap_or_default();
-    if !status.success() {
-        let err = stderr.trim().to_string();
-        return Err(if err.is_empty() {
-            format!("{shown}: exited {status}")
-        } else {
-            err
-        });
-    }
-    Ok(stdout.trim().to_string())
-}
-
-fn read_pipe(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = pipe.read_to_string(&mut text);
-        text
-    })
-}
+#[cfg(target_os = "macos")]
+use crate::os_unit::launchctl;
+#[cfg(target_os = "windows")]
+use crate::os_unit::schtasks;
+use crate::os_unit::{exec_arg, systemctl, xml_escape};
 
 /// Write, enable and start the user service for `network`
 /// (systemd user unit on Linux, launchd agent on macOS, logon task on Windows).
@@ -875,14 +819,6 @@ pub fn remove_service(network: &str) -> Result<PathBuf, String> {
     }
 }
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 #[allow(dead_code)]
 fn home_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
@@ -943,23 +879,6 @@ fn launchd_plist(network: &str, exe: &Path, config: &Path) -> String {
     )
 }
 
-#[cfg(target_os = "macos")]
-fn launchctl(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("launchctl")
-        .args(args)
-        .output()
-        .map_err(|e| format!("launchctl {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("launchctl {}: exited {}", args.join(" "), out.status)
-        } else {
-            err
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 #[allow(dead_code)]
 pub fn windows_task_name(network: &str) -> String {
     format!("xmrtui-cuprate-{}", network.to_lowercase())
@@ -979,23 +898,6 @@ fn windows_cmd_script(network: &str, exe: &Path, config: &Path) -> String {
         exe.display(),
         config.display(),
     )
-}
-
-#[cfg(target_os = "windows")]
-fn schtasks(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("schtasks")
-        .args(args)
-        .output()
-        .map_err(|e| format!("schtasks {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("schtasks {}: exited {}", args.join(" "), out.status)
-        } else {
-            err
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// Whether something already answers on the node's RPC address — the cheap
@@ -1036,18 +938,6 @@ WantedBy=default.target\n",
     )
 }
 
-/// Quote one `ExecStart` word the way systemd reads it. A `%` starts a
-/// specifier and a `$` an environment variable, so both are doubled; the
-/// quotes keep spaces inside one argument.
-fn exec_arg(word: &str) -> String {
-    let escaped = word
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('%', "%%")
-        .replace('$', "$$");
-    format!("\"{escaped}\"")
-}
-
 /// If this process was started as the node child, run it and return the exit
 /// code. Returns `None` for a normal UI start. `main` calls this before any
 /// terminal setup.
@@ -1069,6 +959,8 @@ fn run_child(network: &str, config_path: &Path) -> i32 {
     // Same private default as cuprated's own binary: node keys and the
     // address book are not for other local users to read.
     #[cfg(unix)]
+    // SAFETY: `umask` is process-global and `run_child` is the single-threaded
+    // child entry point before the Tokio runtime or any worker threads start.
     unsafe {
         libc::umask(0o027);
     }
@@ -1194,6 +1086,8 @@ pub async fn launch(network: &str) -> Result<LocalNode, String> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
+        // SAFETY: `pre_exec` runs in the forked child before `exec`; `prctl`
+        // is async-signal-safe and the closure only reads `errno` on failure.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {

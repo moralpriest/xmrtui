@@ -97,6 +97,7 @@ pub const POPULAR_POOLS: &[(&str, &str)] = &[
 ];
 
 pub const DONATE_ADDRESS: &str = "869qCzHTLkJEX4Q9B1KK8sdFroX1FQt1hWgojzVjSsAwDFrESZox3DeCGDNwcQTtR74jwawfAkKYh3WzHLPXT8C93XCtos6";
+pub const DONATE_ALIAS: &str = "donate@xmrtui.com";
 
 /// How old a tip may be and still be treated as the chain head. Two
 /// minutes is Monero's block time: past that the head has probably moved,
@@ -777,6 +778,7 @@ pub enum Focus {
     SAddr,
     SAmount,
     SFrom,
+    SPassword,
     // swap pane
     SwFrom,
     SwTo,
@@ -1434,6 +1436,8 @@ pub struct App {
     /// a different intention.
     pub out_picked: std::collections::HashSet<[u8; 32]>,
     pub send_confirm: Option<SendConfirm>,
+    /// Wallet password typed on the send review screen to authorize broadcast.
+    pub s_password: zeroize::Zeroizing<String>,
     /// The unsigned transaction the quote was built from. Enter signs
     /// this, so the fee on screen is the fee paid even if the node's
     /// rate moved in between.
@@ -1589,7 +1593,71 @@ impl Drop for App {
     }
 }
 
+/// Identifies whichever modal overlay is currently open on [`App`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayKind {
+    Theme,
+    Lang,
+    Account,
+    Keys,
+    Fiat,
+    Contact,
+    Asset,
+    Payout,
+    Seed,
+    Request,
+    Donate,
+}
+
 impl App {
+    /// The highest-priority modal overlay currently open, if any.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn active_overlay(&self) -> Option<OverlayKind> {
+        if self.theme_picker.is_some() {
+            Some(OverlayKind::Theme)
+        } else if self.lang_picker.is_some() {
+            Some(OverlayKind::Lang)
+        } else if self.account_picker.is_some() {
+            Some(OverlayKind::Account)
+        } else if self.keys_card.is_some() {
+            Some(OverlayKind::Keys)
+        } else if self.fiat_picker.is_some() {
+            Some(OverlayKind::Fiat)
+        } else if self.contact_picker.is_some() {
+            Some(OverlayKind::Contact)
+        } else if self.asset_picker.is_some() {
+            Some(OverlayKind::Asset)
+        } else if self.payout_picker.is_some() {
+            Some(OverlayKind::Payout)
+        } else if self.seed_card.is_some() {
+            Some(OverlayKind::Seed)
+        } else if self.request_card.is_some() {
+            Some(OverlayKind::Request)
+        } else if self.donate_card.is_some() {
+            Some(OverlayKind::Donate)
+        } else {
+            None
+        }
+    }
+
+    /// Close every modal overlay in one call so opening a new modal cannot
+    /// leave a stale one underneath.
+    #[allow(dead_code)]
+    pub fn close_all_overlays(&mut self) {
+        self.theme_picker = None;
+        self.lang_picker = None;
+        self.account_picker = None;
+        self.keys_card = None;
+        self.fiat_picker = None;
+        self.contact_picker = None;
+        self.asset_picker = None;
+        self.payout_picker = None;
+        self.seed_card = None;
+        self.request_card = None;
+        self.donate_card = None;
+    }
     pub fn new() -> Self {
         Self {
             unlocked: false,
@@ -1660,6 +1728,7 @@ impl App {
             out_sel: 0,
             out_picked: std::collections::HashSet::new(),
             send_confirm: None,
+            s_password: zeroize::Zeroizing::new(String::new()),
             send_prebuilt: None,
             fee_level: wallet::FeeLevel::default(),
             swap: SwapState {
@@ -2125,6 +2194,7 @@ impl App {
         self.focus = None;
         self.show_tx = false;
         self.send_confirm = None;
+        zeroize::Zeroize::zeroize(&mut *self.s_password);
         self.send_prebuilt = None;
         if self.pane != Pane::Send {
             // The batch form belongs to that pane; the next send starts
@@ -2164,6 +2234,7 @@ impl App {
         self.contact_add = None;
         self.view = WalletView::default();
         self.send_confirm = None;
+        zeroize::Zeroize::zeroize(&mut *self.s_password);
         self.send_prebuilt = None;
         self.s_addr.clear();
         self.s_amount.clear();
@@ -2478,6 +2549,7 @@ impl App {
         let next = clamp(cur as i32 + delta, choices.len());
         self.s_from = choices[next].1.clone();
         self.send_confirm = None;
+        zeroize::Zeroize::zeroize(&mut *self.s_password);
         self.send_prebuilt = None;
     }
 
@@ -2666,7 +2738,13 @@ impl App {
             return fields;
         }
         match self.pane {
-            Pane::Send => vec![Focus::SAddr, Focus::SAmount, Focus::SFrom],
+            Pane::Send => {
+                if self.send_confirm.is_some() {
+                    vec![Focus::SPassword]
+                } else {
+                    vec![Focus::SAddr, Focus::SAmount, Focus::SFrom]
+                }
+            }
             // The amount comes last: Enter is how a quote is fetched, so
             // the field Tab lands on at the end has to be the one that
             // submits, not the payout, whose Enter opens a list.
@@ -2840,6 +2918,7 @@ impl App {
             Focus::SAddr => &mut self.s_addr,
             Focus::SAmount => &mut self.s_amount,
             Focus::SFrom => &mut self.s_from,
+            Focus::SPassword => &mut *self.s_password,
             Focus::SwFrom => &mut self.swap.from,
             Focus::SwTo => &mut self.swap.to,
             Focus::SwAmount => &mut self.swap.amount,
@@ -6253,7 +6332,7 @@ impl App {
         form.kv(crate::i18n::tr("network"), "mainnet", theme::muted());
         form.dim(crate::i18n::tr("a tip keeps the app free"));
         form.hairline();
-        form.heading("xmrtui");
+        form.heading(DONATE_ALIAS);
         // Chunked like the receive pane: an address is copied and
         // compared in pieces, not read as one 95-character line.
         let cw = ((text_rect.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
@@ -6269,7 +6348,12 @@ impl App {
             ("enter", crate::i18n::tr("review the tip")),
             ("esc", crate::i18n::tr("cancel")),
         ]);
-        form.keys(&[("^c", crate::i18n::tr("copy address"))]);
+        let copy_key = if card_state.amount.is_empty() {
+            "c"
+        } else {
+            "^c"
+        };
+        form.keys(&[(copy_key, crate::i18n::tr("copy address"))]);
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), text_rect);
         if let Some((qa, rows)) = qr_rect.zip(rows.as_ref()) {
@@ -7306,6 +7390,13 @@ impl App {
                     theme::muted(),
                 );
             }
+            form.blank();
+            form.field(
+                crate::i18n::tr("password"),
+                Focus::SPassword,
+                &self.s_password,
+                true,
+            );
         } else {
             let available_on = match &source {
                 Ok(s) if s.address().is_some() => format!(" on {}", s.label()),

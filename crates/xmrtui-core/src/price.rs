@@ -613,7 +613,9 @@ async fn fetch_kraken_quote(pair: &str) -> Result<f64, String> {
 /// new, which lets the caller keep its own aged quote and back off.
 pub async fn quote(ticker: &str, currency: &str) -> Result<Price, String> {
     let ticker = ticker.trim().to_ascii_lowercase();
-    let currency = currency.trim().to_ascii_lowercase();
+    let currency = self::currency(currency)
+        .ok_or_else(|| format!("unsupported currency: {}", currency.trim()))?
+        .to_string();
     if is_usd_stablecoin(&ticker) && currency == "usd" {
         return Ok(Price {
             currency,

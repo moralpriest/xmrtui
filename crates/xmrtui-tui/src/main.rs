@@ -158,6 +158,11 @@ pub struct Shared {
     /// refresh and turns them into the confirm screen, which is the only
     /// place a fee belongs — it is not a notice.
     pub send_draft: Option<(tui::SendConfirm, wallet::SendDraft)>,
+    /// Why a send quote or broadcast failed, taken by the next frame and
+    /// shown as a persistent note on the send form. The footer alone is
+    /// six seconds and a scan notice can overwrite it before the person
+    /// looks up from the form.
+    pub send_error: Option<String>,
     /// The file that was open last. A lock drops the wallet, not the
     /// name: the unlock form reopens this one without making anyone
     /// remember which of their wallets they had up.
@@ -333,6 +338,7 @@ impl Default for Shared {
             send_fiat_fetching: None,
             send_fiat_failed: None,
             send_draft: None,
+            send_error: None,
             pending_file: None,
             fiat: None,
             fiat_last: None,
@@ -807,7 +813,15 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
         if still_wanted {
             app.send_confirm = Some(c);
             app.send_prebuilt = Some(draft);
+            zeroize::Zeroize::zeroize(&mut *app.s_password);
+            app.focus = Some(tui::Focus::SPassword);
+            app.clear_note();
             sh.notice.clear();
+        }
+    }
+    if let Some(err) = sh.send_error.take() {
+        if app.pane == Pane::Send && app.send_confirm.is_none() {
+            app.note(Severity::Err, err);
         }
     }
     app.shared_notice(sh.notice_sev, &sh.notice);
@@ -818,6 +832,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     }
     if std::mem::take(&mut sh.sent) {
         app.on_sent();
+        app.clear_note();
     }
     app.view.tip = sh.tip;
     app.view.tip_seen = sh.tip_seen;
@@ -1637,13 +1652,23 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     }
     // The donation card is a form too: the amount is a buffer, and Enter
     // hands it to the send review rather than paying it directly. It takes
-    // fiat symbols and codes, so ordinary letters belong to the field;
-    // `^C` copies the fixed address instead.
+    // fiat symbols and codes (e.g. `10 cad`), so once an amount is being
+    // typed `c` belongs to the field and `^C` copies; when the field is
+    // empty, bare `c` copies the address too.
     if app.donate_card.is_some() {
         match code {
             KeyCode::Esc => app.cancel_donate_card(),
             KeyCode::Enter => submit_donate(ctx, app),
             KeyCode::Backspace => app.backspace(),
+            KeyCode::Char('c' | 'C')
+                if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && app
+                        .donate_card
+                        .as_ref()
+                        .is_some_and(|d| d.amount.is_empty()) =>
+            {
+                copy_donate(ctx)
+            }
             KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 app.type_char(c)
             }
@@ -5185,10 +5210,7 @@ async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) 
             return None;
         }
         let h = tip + 1;
-        w.restore_height = h;
-        w.scanned = h;
-        w.fast = None;
-        w.start_at_tip = false;
+        w.apply_start_height(h);
         let _ = save(&w);
         drop(w);
         shared.lock().unwrap_or_else(|e| e.into_inner()).say(
@@ -5199,10 +5221,7 @@ async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) 
     }
     match wallet::resolve_restore_start(url, &hint, tip).await {
         Ok(h) => {
-            w.restore_height = h;
-            w.scanned = h;
-            w.fast = None;
-            w.start_hint.clear();
+            w.apply_start_height(h);
             let _ = save(&w);
             drop(w);
             shared.lock().unwrap_or_else(|e| e.into_inner()).say(
@@ -6044,6 +6063,17 @@ fn resolve_openalias_async(
     });
 }
 
+/// Report a send quote/broadcast failure on the next frame as an in-pane
+/// note as well as the footer notice. The note stays until the send form
+/// changes or is retried, so a failure is never just a six-second flash
+/// the scan can overwrite.
+fn send_failed(shared: &Arc<Mutex<Shared>>, msg: impl Into<String>) {
+    let msg = msg.into();
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    sh.send_error = Some(msg.clone());
+    sh.say(Severity::Err, msg);
+}
+
 fn send_review(ctx: &Ctx, app: &mut App) {
     // A sweep is a send whose amount the wallet solves, so it shares the
     // review screen and nothing else: quoting it needs the inputs, not
@@ -6052,6 +6082,7 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         sweep_review(ctx, app);
         return;
     }
+    app.clear_note();
     let (wallet, network) = {
         let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         (sh.wallet.clone(), sh.network)
@@ -6138,10 +6169,7 @@ fn send_review(ctx: &Ctx, app: &mut App) {
             (sh.wallet.clone(), sh.daemon.clone(), sh.tip)
         };
         let (Some(wallet), Some(daemon)) = (wallet, daemon) else {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "no wallet/daemon");
+            send_failed(&shared, "no wallet/daemon");
             return;
         };
         // The scan holds this lock only while it applies a batch, never
@@ -6154,17 +6182,14 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         // change reads wrong afterwards. Refuse until the backfill joins
         // up.
         if w.is_partial() {
-            shared.lock().unwrap_or_else(|e| e.into_inner()).say(
-                Severity::Err,
+            send_failed(
+                &shared,
                 "still backfilling history — balance is provisional, retry when synced",
             );
             return;
         }
         if let Err(e) = w.validate_send_source(source) {
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .say(Severity::Err, e);
+            send_failed(&shared, e);
             return;
         }
         let own = w.address();
@@ -6173,13 +6198,10 @@ fn send_review(ctx: &Ctx, app: &mut App) {
             let s = a.to_string();
             s == own || own_source.as_deref() == Some(s.as_str())
         }) {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "refusing self-send (change handles that)");
+            send_failed(&shared, "refusing self-send (change handles that)");
             return;
         }
-        let mut cands: Vec<u64> = if picked.is_empty() {
+        let cands: Vec<u64> = if picked.is_empty() {
             w.outputs
                 .iter()
                 .filter(|o| {
@@ -6199,8 +6221,8 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                         .iter()
                         .any(|&i| !source.matches_tag(w.outputs[i].subaddress_tag()))
                     {
-                        shared.lock().unwrap_or_else(|e| e.into_inner()).say(
-                            Severity::Err,
+                        send_failed(
+                            &shared,
                             format!(
                                 "a picked output is not on {} — pick coins on that address or clear the source",
                                 source.label()
@@ -6211,15 +6233,11 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                     idxs.iter().map(|&i| w.outputs[i].amount).collect()
                 }
                 Err(e) => {
-                    shared
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .say(Severity::Err, e);
+                    send_failed(&shared, e);
                     return;
                 }
             }
         };
-        cands.sort_unstable();
         if cands.is_empty() {
             let msg = if source == wallet::SendSource::Aggregate {
                 "no unlocked outputs (10-block lock, or all frozen)".to_string()
@@ -6229,21 +6247,15 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                     source.label()
                 )
             };
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .say(Severity::Err, msg);
+            send_failed(&shared, msg);
             return;
         }
-        let take = if picked.is_empty() {
-            2.min(cands.len())
-        } else {
-            cands.len()
-        };
-        let inputs_sum: u64 = cands[..take].iter().sum();
+        // The build may use every unlocked output, not just the first
+        // two, so the quick balance check sums them all.
+        let inputs_sum: u64 = cands.iter().sum();
         if inputs_sum <= total {
-            shared.lock().unwrap_or_else(|e| e.into_inner()).say(
-                Severity::Err,
+            send_failed(
+                &shared,
                 if picked.is_empty() {
                     "amount exceeds unlocked balance"
                 } else {
@@ -6286,7 +6298,11 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                     draft,
                 ))
             }
-            Err(e) => sh.say(Severity::Err, format!("cannot quote a fee: {e}")),
+            Err(e) => {
+                let msg = format!("cannot quote a fee: {e}");
+                sh.send_error = Some(msg.clone());
+                sh.say(Severity::Err, msg);
+            }
         }
     });
 }
@@ -6295,6 +6311,7 @@ fn send_review(ctx: &Ctx, app: &mut App) {
 /// bound) to one address, with no change. The only input is the
 /// destination, so this is a much shorter path than [`send_review`].
 fn sweep_review(ctx: &Ctx, app: &mut App) {
+    app.clear_note();
     let (wallet, network) = {
         let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         (sh.wallet.clone(), sh.network)
@@ -6344,20 +6361,14 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
             (sh.wallet.clone(), sh.daemon.clone(), sh.tip)
         };
         let (Some(wallet), Some(daemon)) = (wallet, daemon) else {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "no wallet/daemon");
+            send_failed(&shared, "no wallet/daemon");
             return;
         };
         // Wait for a scanning batch rather than calling the wallet busy:
         // the lock is only held while a batch is applied.
         let w = wallet.lock().await;
         if let Err(e) = w.validate_send_source(source) {
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .say(Severity::Err, e);
+            send_failed(&shared, e);
             return;
         }
         // Sweeping to yourself pays a fee to move coins between your own
@@ -6365,15 +6376,12 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
         let dest_str = dest.to_string();
         let own_source = source.address().and_then(|i| w.address_for(Some(i)));
         if dest_str == w.address() || own_source.as_deref() == Some(dest_str.as_str()) {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "refusing to sweep to this wallet's address");
+            send_failed(&shared, "refusing to sweep to this wallet's address");
             return;
         }
         if w.is_partial() {
-            shared.lock().unwrap_or_else(|e| e.into_inner()).say(
-                Severity::Err,
+            send_failed(
+                &shared,
                 "still backfilling history — a sweep now could miss an old output",
             );
             return;
@@ -6420,12 +6428,51 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
                     draft,
                 ));
             }
-            Err(e) => sh.say(Severity::Err, format!("cannot price the sweep: {e}")),
+            Err(e) => {
+                let msg = format!("cannot price the sweep: {e}");
+                sh.send_error = Some(msg.clone());
+                sh.say(Severity::Err, msg);
+            }
         }
     });
 }
 
 fn send_broadcast(ctx: &Ctx, app: &mut App) {
+    if app.send_confirm.is_none() {
+        return;
+    }
+    if app.s_password.is_empty() {
+        app.focus = Some(tui::Focus::SPassword);
+        app.note(Severity::Err, "the wallet password is required");
+        return;
+    }
+    let typed = Zeroizing::new(app.s_password.to_string());
+    let wallet_arc = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet_arc) = wallet_arc else {
+        app.note(Severity::Err, "no wallet");
+        return;
+    };
+    match wallet_arc.try_lock() {
+        Ok(w) => {
+            if wallet::check_password(&w, &typed).is_err() {
+                zeroize::Zeroize::zeroize(&mut *app.s_password);
+                app.focus = Some(tui::Focus::SPassword);
+                app.note(Severity::Err, "wrong wallet password");
+                return;
+            }
+        }
+        Err(_) => {
+            app.note(Severity::Err, "wallet busy — press enter again");
+            return;
+        }
+    }
+    zeroize::Zeroize::zeroize(&mut *app.s_password);
+    app.focus = None;
     let c = match app.send_confirm.take() {
         Some(c) => c,
         None => return,
@@ -6442,6 +6489,10 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
         .filter_map(|(a, n)| MoneroAddress::from_str(network, a).ok().map(|p| (p, *n)))
         .collect();
     if payments.len() != c.recipients.len() {
+        app.note(
+            Severity::Err,
+            "a recipient address could not be parsed — review the send again",
+        );
         return;
     }
     // A sweep cannot be re-derived from the confirm screen: the amount
@@ -6462,10 +6513,7 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
             (sh.wallet.clone(), sh.daemon.clone(), sh.tip)
         };
         let (Some(wallet), Some(daemon)) = (wallet, daemon) else {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "no wallet/daemon");
+            send_failed(&shared, "no wallet/daemon");
             return;
         };
         let mut w = wallet.lock().await;
@@ -6516,12 +6564,7 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
                 // this is the moment the money actually left.
                 shared.lock().unwrap_or_else(|e| e.into_inner()).sent = true;
             }
-            Err(e) => {
-                shared
-                    .lock()
-                    .unwrap()
-                    .say(Severity::Err, format!("send failed: {e}"));
-            }
+            Err(e) => send_failed(&shared, format!("send failed: {e}")),
         }
     });
 }
@@ -8094,14 +8137,9 @@ fn swap_enter(ctx: &Ctx, app: &mut App) {
 
 fn swap_quote(ctx: &Ctx, app: &mut App) {
     let rail = app.swap.rail;
-    let cg = cyphergoat_client();
-    let ghost = swap::GhostSwap::from_env();
-    let (ready, no_key) = match rail {
-        swap::Rail::CypherGoat => (cg.ready(), swap::NO_KEY),
-        swap::Rail::GhostSwap => (ghost.ready(), swap::NO_KEY_GHOST),
-    };
-    if !ready {
-        app.swap.message = no_key.to_string();
+    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
+    if let Err(no_key) = router.require_ready(rail) {
+        app.swap.message = no_key;
         return;
     }
     let from = app.swap.from.to_lowercase();
@@ -8184,19 +8222,10 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
         // Ask about Tor first: a stopped proxy is the usual reason a quote
         // never starts, and a local connect says so in milliseconds
         // instead of a request timeout.
-        let quoted = async {
-            match rail {
-                swap::Rail::CypherGoat => {
-                    cg.preflight().await?;
-                    cg.quote(&from, &to, &from_net, &to_net, amount).await
-                }
-                swap::Rail::GhostSwap => {
-                    ghost.preflight().await?;
-                    ghost.quote(&from, &to, &from_net, &to_net, amount).await
-                }
-            }
-        };
-        let msg = match quoted.await {
+        let msg = match router
+            .quote(rail, &from, &to, &from_net, &to_net, amount)
+            .await
+        {
             Ok(rate) => {
                 let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.swap_rate = Some(rate);
@@ -8263,14 +8292,9 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     // The rail is the quote's, not the pane's current choice: the number
     // on screen was offered by one service and must be taken up there.
     let rail = rate.rail;
-    let cg = cyphergoat_client();
-    let ghost = swap::GhostSwap::from_env();
-    let (ready, no_key) = match rail {
-        swap::Rail::CypherGoat => (cg.ready(), swap::NO_KEY),
-        swap::Rail::GhostSwap => (ghost.ready(), swap::NO_KEY_GHOST),
-    };
-    if !ready {
-        app.swap.message = no_key.to_string();
+    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
+    if let Err(no_key) = router.require_ready(rail) {
+        app.swap.message = no_key;
         return;
     }
     let shared = ctx.shared.clone();
@@ -8279,31 +8303,20 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         // A swap is not repeated (it is not idempotent), so the proxy is
         // checked rather than retried: a stopped Tor fails here in
         // milliseconds with its own name.
-        let created = async {
-            match rail {
-                swap::Rail::CypherGoat => {
-                    cg.preflight().await?;
-                    cg.create(
-                        &rate.trade_id,
-                        &from,
-                        &to,
-                        &from_net,
-                        &to_net,
-                        rate.amount_from,
-                        &payout,
-                        &provider,
-                    )
-                    .await
-                }
-                swap::Rail::GhostSwap => {
-                    ghost.preflight().await?;
-                    ghost
-                        .create(&from, &to, &from_net, &to_net, rate.amount_from, &payout)
-                        .await
-                }
-            }
-        };
-        let msg = match created.await {
+        let msg = match router
+            .create(
+                rail,
+                &rate.trade_id,
+                &from,
+                &to,
+                &from_net,
+                &to_net,
+                rate.amount_from,
+                &payout,
+                &provider,
+            )
+            .await
+        {
             Ok(trade) => {
                 let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.swap_trade = Some(trade);
@@ -8331,22 +8344,9 @@ fn swap_refresh(ctx: &Ctx) {
         }
         (trade.rail, trade.trade_id)
     };
-    let cg = cyphergoat_client();
-    let ghost = swap::GhostSwap::from_env();
+    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
     ctx.rt.spawn(async move {
-        let read = async {
-            match rail {
-                swap::Rail::CypherGoat => {
-                    cg.preflight().await?;
-                    cg.status(&id).await
-                }
-                swap::Rail::GhostSwap => {
-                    ghost.preflight().await?;
-                    ghost.status(&id).await
-                }
-            }
-        };
-        match read.await {
+        match router.status(rail, &id).await {
             Ok(trade) => {
                 let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.swap_trade = Some(trade);

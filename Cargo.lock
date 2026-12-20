@@ -3919,8 +3919,6 @@ dependencies = [
 [[package]]
 name = "monero-daemon-rpc"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18939785564c3af3bb6a0fc8441f377be008379137aaed7f8479d661c419ca77"
 dependencies = [
  "hex",
  "monero-address 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",

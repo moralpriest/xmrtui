@@ -216,20 +216,6 @@ pub fn timer_name(network: &str) -> String {
     format!("xmrtui-watch-{network}.timer")
 }
 
-fn systemd_user_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("systemd").join("user");
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".config")
-        .join("systemd")
-        .join("user")
-}
-
 pub fn service_unit_path(network: &str) -> PathBuf {
     systemd_user_dir().join(service_name(network))
 }
@@ -320,15 +306,6 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-fn exec_arg(word: &str) -> String {
-    let escaped = word
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('%', "%%")
-        .replace('$', "$$");
-    format!("\"{escaped}\"")
-}
-
 fn service_unit(
     network: &str,
     exe: &Path,
@@ -376,30 +353,11 @@ WantedBy=timers.target\n",
     )
 }
 
-fn systemctl(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()
-        .map_err(|e| format!("systemctl --user {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("systemctl --user {}: exited {}", args.join(" "), out.status)
-        } else {
-            err
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
+#[cfg(target_os = "macos")]
+use crate::os_unit::launchctl;
+#[cfg(target_os = "windows")]
+use crate::os_unit::schtasks;
+use crate::os_unit::{exec_arg, systemctl, systemd_user_dir, xml_escape};
 
 // --- macOS launchd helpers --------------------------------------------------
 
@@ -468,23 +426,6 @@ fn launchd_plist(
     )
 }
 
-#[cfg(target_os = "macos")]
-fn launchctl(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("launchctl")
-        .args(args)
-        .output()
-        .map_err(|e| format!("launchctl {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("launchctl {}: exited {}", args.join(" "), out.status)
-        } else {
-            err
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 // --- Windows Task Scheduler & Toast helpers ---------------------------------
 
 #[allow(dead_code)]
@@ -533,23 +474,6 @@ $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{t
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('xmrtui').Show($toast)"
     )
-}
-
-#[cfg(target_os = "windows")]
-fn schtasks(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("schtasks")
-        .args(args)
-        .output()
-        .map_err(|e| format!("schtasks {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("schtasks {}: exited {}", args.join(" "), out.status)
-        } else {
-            err
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn cleanup_managed_files(network: &str) {

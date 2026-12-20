@@ -16,6 +16,7 @@ default-members = [
 # the client's crates or the cuprated git dependency.
 exclude = [
     "vendor/monero-simple-request-rpc",
+    "vendor/monero-daemon-rpc",
     "vendor/cuprate-address-book",
     "relay",
 ]
@@ -29,6 +30,13 @@ exclude = [
 [patch.crates-io]
 monero-simple-request-rpc = { path = "vendor/monero-simple-request-rpc" }
 
+# `monero-daemon-rpc` 0.2.0 writes `get_outs.bin`'s `amount` and
+# `get_output_distribution.bin`'s `amounts` as `u8` instead of `u64`.
+# monerod tolerates the odd tag; Cuprate's strict epee parser answers 500,
+# so decoy selection (and with it every send quote) failed against the
+# local node. The vendored copy only corrects those two encodings.
+monero-daemon-rpc = { path = "vendor/monero-daemon-rpc" }
+
 # `cuprated-0.1.0-preview` does not yet support static IP/CIDR ban lists.
 # The vendored copy of `cuprate-address-book` loads a `monerod`-format
 # `ban_list.txt` (via `CUPRATE_BAN_LIST` or `<peer_store_dir>/ban_list.txt`).
@@ -39,6 +47,8 @@ cuprate-address-book = { path = "vendor/cuprate-address-book" }
 #   cargo run -p xmrtui-tui -- --local-node
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+opt-level = "z"
 strip = "symbols"
+panic = "abort"

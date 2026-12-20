@@ -2742,6 +2742,30 @@ fn the_outputs_pane_marks_frozen_and_picked_coins() {
     );
 }
 
+/// A failed quote has to stay visible on the send form: the footer
+/// flash is only six seconds and a scan notice can overwrite it, which
+/// is how pressing Enter on a send could look like it did nothing.
+#[test]
+fn a_failed_send_quote_stays_on_the_send_form() {
+    use std::sync::{Arc, Mutex};
+
+    let shared = Arc::new(Mutex::new(crate::Shared::default()));
+    crate::send_failed(&shared, "cannot quote a fee: boom");
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    crate::refresh_view(&shared, &mut app);
+    let (sev, note) = app.note_get().expect("error note");
+    assert!(matches!(sev, crate::theme::Severity::Err));
+    assert!(note.contains("cannot quote a fee: boom"), "{note}");
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("cannot quote a fee: boom"), "{out}");
+
+    // The shared slot was consumed, so a later refresh does not duplicate
+    // or drop the note; it stays until the form changes or is retried.
+    crate::refresh_view(&shared, &mut app);
+    assert!(app.note_get().is_some());
+}
+
 #[test]
 fn send_review_shows_the_quoted_fee_and_the_change_separately() {
     let mut app = unlocked();
@@ -3949,6 +3973,10 @@ mod keys {
         app.open_donate_card(Some("0.05"));
         let out = draw(&app, 120, 30);
         assert!(out.contains("donate"), "card title:\n{out}");
+        assert!(
+            out.contains(crate::tui::DONATE_ALIAS),
+            "the OpenAlias is shown:\n{out}"
+        );
         assert!(out.contains("869qCzHT"), "the address is shown:\n{out}");
         assert!(out.contains("0.05"), "the amount is on the card:\n{out}");
         assert!(out.contains('█'), "a scannable code is drawn:\n{out}");
@@ -5040,13 +5068,24 @@ mod keys {
         let ctx = ctx();
         let mut app = unlocked();
         app.open_donate_card(None);
-        // `c` is part of a currency code on this card, not the copy key.
+        // With an empty amount field, bare `c` copies the address instead
+        // of typing into the field.
+        assert!(!press(&ctx, &mut app, KeyCode::Char('c')));
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("")
+        );
+        let note = ctx.shared.lock().unwrap().notice.clone();
+        assert!(note.contains("copied donation address"), "{note}");
+
+        // Once an amount is being typed, `c` is part of a currency code.
         type_str(&ctx, &mut app, "10 cad");
         assert_eq!(
             app.donate_card.as_ref().map(|c| c.amount.as_str()),
             Some("10 cad")
         );
         // The chord copies the fixed address instead of quitting.
+        ctx.shared.lock().unwrap().notice.clear();
         assert!(!crate::handle_key(
             &ctx,
             &mut app,

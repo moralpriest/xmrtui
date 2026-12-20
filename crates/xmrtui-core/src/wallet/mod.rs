@@ -773,6 +773,17 @@ impl Drop for OpenWallet {
 }
 
 impl OpenWallet {
+    /// Anchor a new or restored wallet at `height`, clearing any pending
+    /// start-at-tip flag, restore hint, or two-phase fast-scan state so the
+    /// scan invariant stays consistent across all callers.
+    pub fn apply_start_height(&mut self, height: u64) {
+        self.restore_height = height;
+        self.scanned = height;
+        self.fast = None;
+        self.start_at_tip = false;
+        self.start_hint.clear();
+    }
+
     pub fn new(keys: Keys, network: Network, restore_height: u64) -> Self {
         let scanner = Scanner::new(keys.view_pair());
         Self {
@@ -4053,7 +4064,7 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     if wallet.file.as_os_str().is_empty() {
         return Err("no wallet file set".to_string());
     }
-    let mut p = Vec::new();
+    let mut p = Zeroizing::new(Vec::new());
     p.push(network_byte(wallet.network));
     put_u64(&mut p, wallet.restore_height);
     put_u64(&mut p, wallet.scanned);
@@ -4211,7 +4222,7 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
         .encrypt(&Nonce::from(nonce), p.as_slice())
         .map_err(|e| format!("encrypt: {e}"))?;
     key.zeroize();
-    p.zeroize();
+    drop(p);
 
     let mut file = MAGIC.to_vec();
     file.extend_from_slice(&salt);
@@ -4220,7 +4231,37 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     if let Some(parent) = wallet.file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    std::fs::write(&wallet.file, file).map_err(|e| format!("write: {e}"))?;
+    let mut suffix = [0u8; 8];
+    rng.fill_bytes(&mut suffix);
+    let mut tmp_name = wallet.file.as_os_str().to_os_string();
+    tmp_name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
+    let tmp = PathBuf::from(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let write_res: Result<(), String> = (|| {
+        use std::io::Write as _;
+        let mut f = opts.open(&tmp).map_err(|e| format!("write: {e}"))?;
+        f.write_all(&file).map_err(|e| format!("write: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &wallet.file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename: {e}"));
+    }
     chmod_600(&wallet.file);
     Ok(())
 }
@@ -4230,7 +4271,7 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
 /// Shared by [`open`] and [`change_password`]: both need to know whether
 /// a password opens the file, and the magic/salt/nonce handling should
 /// only be written once.
-fn decrypt_file(path: &Path, password: &str) -> Result<Vec<u8>, String> {
+fn decrypt_file(path: &Path, password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let raw = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
     if raw.len() < 8 + 16 + 12 || &raw[..8] != MAGIC {
         return Err("not an xmrtui wallet file".to_string());
@@ -4243,6 +4284,7 @@ fn decrypt_file(path: &Path, password: &str) -> Result<Vec<u8>, String> {
     let pt = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|e| format!("cipher: {e}"))?
         .decrypt(&Nonce::from(nonce), &raw[36..])
+        .map(Zeroizing::new)
         .map_err(|_| "wrong password or corrupt file".to_string());
     key.zeroize();
     pt
@@ -4295,7 +4337,10 @@ pub fn open(
     let pt = decrypt_file(path, password)?;
 
     let mut pos = 0;
-    let network = network_from_byte(pt[pos])?;
+    let net_byte = *pt
+        .get(pos)
+        .ok_or_else(|| "wallet file truncated".to_string())?;
+    let network = network_from_byte(net_byte)?;
     pos += 1;
     if let Some(want) = address_check {
         if want != network {
@@ -4328,13 +4373,15 @@ pub fn open(
     let n_out = get_u64(&pt, &mut pos)?;
     let mut outputs = Vec::new();
     for _ in 0..n_out {
-        let len = get_u64(&pt, &mut pos)? as usize;
-        if pos + len > pt.len() {
-            return Err("wallet file truncated".to_string());
-        }
+        let len = usize::try_from(get_u64(&pt, &mut pos)?)
+            .map_err(|_| "wallet file truncated".to_string())?;
+        let end = pos
+            .checked_add(len)
+            .filter(|&e| e <= pt.len())
+            .ok_or_else(|| "wallet file truncated".to_string())?;
         let output =
-            WalletOutput::read(&mut &pt[pos..pos + len]).map_err(|_| "bad output".to_string())?;
-        pos += len;
+            WalletOutput::read(&mut &pt[pos..end]).map_err(|_| "bad output".to_string())?;
+        pos = end;
         let amount = get_u64(&pt, &mut pos)?;
         let seen_height = get_u64(&pt, &mut pos)?;
         if pos + 1 + 32 > pt.len() {
@@ -4381,12 +4428,14 @@ pub fn open(
         let mut tx_hash = [0u8; 32];
         tx_hash.copy_from_slice(&pt[pos..pos + 32]);
         pos += 32;
-        let llen = get_u64(&pt, &mut pos)? as usize;
-        if pos + llen > pt.len() {
-            return Err("wallet file truncated".to_string());
-        }
-        let label = String::from_utf8_lossy(&pt[pos..pos + llen]).into_owned();
-        pos += llen;
+        let llen = usize::try_from(get_u64(&pt, &mut pos)?)
+            .map_err(|_| "wallet file truncated".to_string())?;
+        let end = pos
+            .checked_add(llen)
+            .filter(|&e| e <= pt.len())
+            .ok_or_else(|| "wallet file truncated".to_string())?;
+        let label = String::from_utf8_lossy(&pt[pos..end]).into_owned();
+        pos = end;
         history.push(HistoryEntry {
             kind,
             height,
@@ -4403,12 +4452,15 @@ pub fn open(
     let mut start_hint = String::new();
     let mut start_at_tip = false;
     if pos < pt.len() {
-        let hlen = get_u64(&pt, &mut pos)? as usize;
-        if pos + hlen <= pt.len() {
-            start_hint = String::from_utf8_lossy(&pt[pos..pos + hlen]).into_owned();
-            pos += hlen;
-            start_at_tip = pos < pt.len() && pt[pos] != 0;
-            pos += 1;
+        let hlen = usize::try_from(get_u64(&pt, &mut pos)?)
+            .map_err(|_| "wallet file truncated".to_string())?;
+        if let Some(end) = pos.checked_add(hlen).filter(|&e| e <= pt.len()) {
+            start_hint = String::from_utf8_lossy(&pt[pos..end]).into_owned();
+            pos = end;
+            if pos < pt.len() {
+                start_at_tip = pt[pos] != 0;
+                pos += 1;
+            }
         }
     }
     let fast = if pos + 16 <= pt.len() {
@@ -4460,15 +4512,17 @@ pub fn open(
             if fee > 0 {
                 h.fee = Some(fee);
             }
-            let len = get_u64(&pt, &mut sent_at).unwrap_or(0) as usize;
+            let Ok(len) = usize::try_from(get_u64(&pt, &mut sent_at).unwrap_or(0)) else {
+                break;
+            };
             if len == 0 {
                 continue;
             }
-            if sent_at + len > pt.len() {
+            let Some(end) = sent_at.checked_add(len).filter(|&e| e <= pt.len()) else {
                 break;
-            }
-            h.hex = Some(String::from_utf8_lossy(&pt[sent_at..sent_at + len]).into_owned());
-            sent_at += len;
+            };
+            h.hex = Some(String::from_utf8_lossy(&pt[sent_at..end]).into_owned());
+            sent_at = end;
         }
     }
     // Notes ride after the fees section, keyed by transaction hash. A file
@@ -4490,13 +4544,16 @@ pub fn open(
             let mut hash = [0u8; 32];
             hash.copy_from_slice(&pt[notes_at..notes_at + 32]);
             notes_at += 32;
-            let len = get_u64(&pt, &mut notes_at).unwrap_or(0) as usize;
-            if notes_at + len > pt.len() {
+            let Ok(len) = usize::try_from(get_u64(&pt, &mut notes_at).unwrap_or(0)) else {
                 tail_ok = false;
                 break;
-            }
-            let note = String::from_utf8_lossy(&pt[notes_at..notes_at + len]).into_owned();
-            notes_at += len;
+            };
+            let Some(end) = notes_at.checked_add(len).filter(|&e| e <= pt.len()) else {
+                tail_ok = false;
+                break;
+            };
+            let note = String::from_utf8_lossy(&pt[notes_at..end]).into_owned();
+            notes_at = end;
             if let Some(h) = history.iter_mut().find(|h| h.tx_hash == hash) {
                 h.note = Some(note);
             }
@@ -7226,5 +7283,87 @@ mod tests {
         let fields: Vec<&str> = row.split(',').collect();
         assert_eq!(fields[3], "", "no height");
         assert_eq!(fields[4], "", "no block time");
+    }
+
+    /// `get_outs.bin` and `get_output_distribution.bin` must encode the
+    /// `amount`/`amounts` fields as `u64`: monerod tolerates the old
+    /// `u8` tag but Cuprate's strict epee parser answers 500, which broke
+    /// every send quote against the node this app can run itself.
+    #[test]
+    fn decoy_requests_encode_amounts_as_u64() {
+        use std::future::Future;
+        use std::sync::{Arc, Mutex};
+
+        use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
+        use monero_wallet::interface::{
+            EvaluateUnlocked, InterfaceError, ProvidesUnvalidatedDecoys,
+        };
+
+        type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+        #[derive(Clone, Default)]
+        struct Capture(Requests);
+
+        impl HttpTransport for Capture {
+            fn post(
+                &self,
+                route: &str,
+                body: Vec<u8>,
+                _response_size_limit: Option<usize>,
+            ) -> impl Send + Future<Output = Result<Vec<u8>, InterfaceError>> {
+                async move {
+                    self.0.lock().unwrap().push((route.to_string(), body));
+                    if route == "json_rpc" {
+                        Ok(b"{}".to_vec())
+                    } else {
+                        Err(InterfaceError::InternalError("captured".to_string()))
+                    }
+                }
+            }
+        }
+
+        let capture = Capture::default();
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let daemon = MoneroDaemon::new(capture.clone()).await.expect("daemon");
+            let _ =
+                <MoneroDaemon<Capture> as ProvidesUnvalidatedDecoys>::ringct_output_distribution(
+                    &daemon,
+                    0..=1,
+                )
+                .await;
+            let _ = <MoneroDaemon<Capture> as ProvidesUnvalidatedDecoys>::unlocked_ringct_outputs(
+                &daemon,
+                &[7],
+                EvaluateUnlocked::Normal,
+            )
+            .await;
+        });
+
+        let requests = capture.0.lock().unwrap();
+        let body = |route: &str| {
+            requests
+                .iter()
+                .find(|(r, _)| r == route)
+                .map(|(_, b)| b.clone())
+                .unwrap_or_else(|| panic!("no {route} request"))
+        };
+
+        let dist = body("get_output_distribution.bin");
+        let pos = dist
+            .windows(7)
+            .position(|w| w == b"amounts")
+            .expect("amounts key");
+        assert_eq!(dist[pos + 7], 5 | 0x80, "amounts must be a u64 array");
+        assert_eq!(dist[pos + 8], 1 << 2, "one amount requested");
+        assert_eq!(&dist[pos + 9..pos + 17], &[0u8; 8], "amount 0 as u64");
+
+        let outs = body("get_outs.bin");
+        let pos = outs
+            .windows(6)
+            .position(|w| w == b"amount")
+            .expect("amount key");
+        assert_eq!(outs[pos + 6], 5, "amount must be a u64");
+        assert_eq!(&outs[pos + 7..pos + 15], &[0u8; 8], "amount 0 as u64");
     }
 }

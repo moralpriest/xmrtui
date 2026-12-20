@@ -39,7 +39,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use xmrtui_core::{
     session::{self, Session},
-    swap::{self, CypherGoat, GhostSwap, Rail},
+    swap::{self, Rail, SwapRouter},
     wallet,
 };
 
@@ -72,8 +72,7 @@ struct State {
     /// the error rides along in the state and every spend refuses with
     /// it, rather than silently running uncapped.
     caps: Result<wallet::SpendCaps, String>,
-    cyphergoat: CypherGoat,
-    ghostswap: GhostSwap,
+    swaps: SwapRouter,
 }
 
 #[derive(Clone)]
@@ -307,11 +306,7 @@ impl XmrForAgents {
         // The swap client works with no wallet at all, so build it first
         // and let a wallet failure stay contained.
         swap::load_key_from_dotenv();
-        // A relay needs no key; a direct client needs the one just loaded.
-        let cyphergoat = CypherGoat::from_env();
-        // Read after the dotenv load above: only from `.env` or the
-        // environment, never a literal in the binary.
-        let ghostswap = GhostSwap::from_env();
+        let swaps = SwapRouter::from_env();
         let session = Session::from_env().await;
         let caps = wallet::SpendCaps::from_env();
         let reads = reads_enabled();
@@ -320,8 +315,7 @@ impl XmrForAgents {
                 session,
                 reads,
                 caps,
-                cyphergoat,
-                ghostswap,
+                swaps,
             })),
         }
     }
@@ -709,51 +703,21 @@ impl XmrForAgents {
             Err(e) => return failed(e),
         };
         let st = self.state.lock().await;
-        // The rail decides which credential and which service a quote
-        // comes from; a missing GhostSwap pair names its own variables.
-        let ready = match rail {
-            Rail::CypherGoat => st.cyphergoat.ready(),
-            Rail::GhostSwap => st.ghostswap.ready(),
-        };
-        if !ready {
-            return failed(match rail {
-                Rail::CypherGoat => swap::NO_KEY,
-                Rail::GhostSwap => swap::NO_KEY_GHOST,
-            });
-        }
-        let preflight = match rail {
-            Rail::CypherGoat => st.cyphergoat.preflight().await,
-            Rail::GhostSwap => st.ghostswap.preflight().await,
-        };
-        if let Err(e) = preflight {
+        if let Err(e) = st.swaps.require_ready(rail) {
             return failed(e);
         }
-
-        let rate = match rail {
-            Rail::CypherGoat => {
-                st.cyphergoat
-                    .quote(
-                        &from,
-                        &to,
-                        &swap::ticker_net(&from),
-                        &swap::ticker_net(&to),
-                        p.amount,
-                    )
-                    .await
-            }
-            Rail::GhostSwap => {
-                st.ghostswap
-                    .quote(
-                        &from,
-                        &to,
-                        &swap::ticker_net(&from),
-                        &swap::ticker_net(&to),
-                        p.amount,
-                    )
-                    .await
-            }
-        };
-        let rate = match rate {
+        let rate = match st
+            .swaps
+            .quote(
+                rail,
+                &from,
+                &to,
+                &swap::ticker_net(&from),
+                &swap::ticker_net(&to),
+                p.amount,
+            )
+            .await
+        {
             Ok(r) => r,
             Err(e) => return failed(format!("quote failed: {e}")),
         };
@@ -781,10 +745,7 @@ impl XmrForAgents {
             "best_provider": rate.provider,
             "rail": rail.name(),
             "quotes": quotes,
-            "note": match rail {
-                Rail::CypherGoat => swap::NOTE,
-                Rail::GhostSwap => swap::GHOST_NOTE,
-            },
+            "note": SwapRouter::note(rail),
         }))
     }
 
@@ -820,21 +781,7 @@ impl XmrForAgents {
             );
         }
         let st = self.state.lock().await;
-        let ready = match rail {
-            Rail::CypherGoat => st.cyphergoat.ready(),
-            Rail::GhostSwap => st.ghostswap.ready(),
-        };
-        if !ready {
-            return failed(match rail {
-                Rail::CypherGoat => swap::NO_KEY,
-                Rail::GhostSwap => swap::NO_KEY_GHOST,
-            });
-        }
-        let preflight = match rail {
-            Rail::CypherGoat => st.cyphergoat.preflight().await,
-            Rail::GhostSwap => st.ghostswap.preflight().await,
-        };
-        if let Err(e) = preflight {
+        if let Err(e) = st.swaps.require_ready(rail) {
             return failed(e);
         }
 
@@ -853,31 +800,18 @@ impl XmrForAgents {
             return failed("no payout address — pass payout_address, or open a wallet");
         }
 
-        let rate = match rail {
-            Rail::CypherGoat => {
-                st.cyphergoat
-                    .quote(
-                        &from,
-                        &to,
-                        &swap::ticker_net(&from),
-                        &swap::ticker_net(&to),
-                        p.amount,
-                    )
-                    .await
-            }
-            Rail::GhostSwap => {
-                st.ghostswap
-                    .quote(
-                        &from,
-                        &to,
-                        &swap::ticker_net(&from),
-                        &swap::ticker_net(&to),
-                        p.amount,
-                    )
-                    .await
-            }
-        };
-        let rate = match rate {
+        let rate = match st
+            .swaps
+            .quote(
+                rail,
+                &from,
+                &to,
+                &swap::ticker_net(&from),
+                &swap::ticker_net(&to),
+                p.amount,
+            )
+            .await
+        {
             Ok(r) => r,
             Err(e) => return failed(format!("quote failed: {e}")),
         };
@@ -889,35 +823,21 @@ impl XmrForAgents {
             .map(str::to_string)
             .unwrap_or_else(|| rate.provider.clone());
 
-        let trade = match rail {
-            Rail::CypherGoat => {
-                st.cyphergoat
-                    .create(
-                        &rate.trade_id,
-                        &from,
-                        &to,
-                        &swap::ticker_net(&from),
-                        &swap::ticker_net(&to),
-                        rate.amount_from,
-                        &payout,
-                        &provider,
-                    )
-                    .await
-            }
-            Rail::GhostSwap => {
-                st.ghostswap
-                    .create(
-                        &from,
-                        &to,
-                        &swap::ticker_net(&from),
-                        &swap::ticker_net(&to),
-                        rate.amount_from,
-                        &payout,
-                    )
-                    .await
-            }
-        };
-        let trade = match trade {
+        let trade = match st
+            .swaps
+            .create(
+                rail,
+                &rate.trade_id,
+                &from,
+                &to,
+                &swap::ticker_net(&from),
+                &swap::ticker_net(&to),
+                rate.amount_from,
+                &payout,
+                &provider,
+            )
+            .await
+        {
             Ok(t) => t,
             Err(e) => return failed(format!("create failed: {e}")),
         };
@@ -932,10 +852,7 @@ impl XmrForAgents {
             "you_receive": format!("{} {}", trade.amount_to, trade.ticker_to),
             "provider": trade.provider,
             "rail": rail.name(),
-            "note": match rail {
-                Rail::CypherGoat => swap::NOTE,
-                Rail::GhostSwap => swap::GHOST_NOTE,
-            },
+            "note": SwapRouter::note(rail),
         }))
     }
 
@@ -958,28 +875,10 @@ impl XmrForAgents {
                     Err(e) => return failed(e),
                 };
                 let st = self.state.lock().await;
-                let ready = match rail {
-                    Rail::CypherGoat => st.cyphergoat.ready(),
-                    Rail::GhostSwap => st.ghostswap.ready(),
-                };
-                if !ready {
-                    return failed(match rail {
-                        Rail::CypherGoat => swap::NO_KEY,
-                        Rail::GhostSwap => swap::NO_KEY_GHOST,
-                    });
-                }
-                let preflight = match rail {
-                    Rail::CypherGoat => st.cyphergoat.preflight().await,
-                    Rail::GhostSwap => st.ghostswap.preflight().await,
-                };
-                if let Err(e) = preflight {
+                if let Err(e) = st.swaps.require_ready(rail) {
                     return failed(e);
                 }
-                let read = match rail {
-                    Rail::CypherGoat => st.cyphergoat.status(id).await,
-                    Rail::GhostSwap => st.ghostswap.status(id).await,
-                };
-                match read {
+                match st.swaps.status(rail, id).await {
                     Ok(trade) => json_result(serde_json::json!({
                         "order_id": trade.trade_id,
                         "rail": rail.name(),
@@ -1226,8 +1125,10 @@ mod tests {
                 caps: Ok(wallet::SpendCaps::default()),
                 // Deterministic and keyless, so the ghost refusals below
                 // are testable whatever the developer's environment holds.
-                cyphergoat: CypherGoat::from_env(),
-                ghostswap: GhostSwap::new(String::new(), String::new()),
+                swaps: SwapRouter::new(
+                    swap::CypherGoat::from_env(),
+                    swap::GhostSwap::new(String::new(), String::new()),
+                ),
             })),
         };
         (server, dir)

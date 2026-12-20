@@ -72,11 +72,13 @@ pub fn parse_oa1_xmr(txt: &str, dnssec_verified: bool) -> Option<OpenAliasRecord
 
 /// Resolve an OpenAlias (`donate@getmonero.org`) via DNS-over-HTTPS.
 pub async fn resolve(input: &str) -> Result<OpenAliasRecord, String> {
+    if !looks_like_openalias(input) {
+        return Err("invalid OpenAlias".to_string());
+    }
     let domain = normalize_domain(input);
     if domain.is_empty() {
         return Err("empty OpenAlias".to_string());
     }
-    let url = format!("https://cloudflare-dns.com/dns-query?name={domain}&type=TXT");
     let builder = crate::tor::proxy_builder_result(
         crate::tor::client_builder()
             .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
@@ -86,7 +88,8 @@ pub async fn resolve(input: &str) -> Result<OpenAliasRecord, String> {
         .build()
         .map_err(|e| format!("openalias client: {e}"))?;
     let body = client
-        .get(&url)
+        .get("https://cloudflare-dns.com/dns-query")
+        .query(&[("name", domain.as_str()), ("type", "TXT")])
         .header("Accept", "application/dns-json")
         .send()
         .await

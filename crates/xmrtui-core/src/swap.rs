@@ -947,13 +947,7 @@ impl CypherGoat {
 
     fn build(base: String, api_key: String, relay: bool) -> Self {
         Self {
-            // Without a timeout reqwest waits indefinitely, which leaves
-            // the pane on "quoting…" instead of saying the rate is late.
-            client: crate::tor::proxy_builder(
-                crate::tor::client_builder().timeout(Duration::from_secs(20)),
-            )
-            .build()
-            .unwrap_or_default(),
+            client: swap_http_client(),
             base,
             api_key,
             relay,
@@ -1249,13 +1243,7 @@ impl GhostSwap {
 
     fn build(base: String, public_key: String, secret: String) -> Self {
         Self {
-            // Without a timeout reqwest waits indefinitely, which leaves
-            // the pane on "quoting…" instead of saying the rate is late.
-            client: crate::tor::proxy_builder(
-                crate::tor::client_builder().timeout(Duration::from_secs(20)),
-            )
-            .build()
-            .unwrap_or_default(),
+            client: swap_http_client(),
             base,
             public_key,
             secret,
@@ -1369,9 +1357,197 @@ impl GhostSwap {
 
     /// Track a swap by the id `GhostSwap` gave it.
     pub async fn status(&self, id: &str) -> Result<Trade, String> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("ghostswap: invalid swap id".to_string());
+        }
         let v = self.get(&format!("/v1/swaps/{id}")).await?;
         Ok(parse_ghost_trade(&v))
     }
+}
+
+/// Unified swap router owning both configured rail adapters.
+///
+/// Callers in `xmrtui-tui` and `xmrtui-mcp` cross this single seam instead of
+/// branching on [`Rail`] for credentials, Tor preflight, quotes, creates,
+/// status checks, and disclaimers.
+#[derive(Clone)]
+pub struct SwapRouter {
+    cyphergoat: CypherGoat,
+    ghostswap: GhostSwap,
+}
+
+impl SwapRouter {
+    /// Build a router from explicit rail clients (useful in tests).
+    #[must_use]
+    pub fn new(cyphergoat: CypherGoat, ghostswap: GhostSwap) -> Self {
+        Self {
+            cyphergoat,
+            ghostswap,
+        }
+    }
+
+    /// Build a router from the current process environment.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::new(CypherGoat::from_env(), GhostSwap::from_env())
+    }
+
+    /// Whether `rail` has the credentials (or relay) needed to send requests.
+    #[must_use]
+    pub fn ready(&self, rail: Rail) -> bool {
+        match rail {
+            Rail::CypherGoat => self.cyphergoat.ready(),
+            Rail::GhostSwap => self.ghostswap.ready(),
+        }
+    }
+
+    /// The missing-credentials message for `rail`.
+    #[must_use]
+    pub fn missing_key_message(rail: Rail) -> &'static str {
+        match rail {
+            Rail::CypherGoat => NO_KEY,
+            Rail::GhostSwap => NO_KEY_GHOST,
+        }
+    }
+
+    /// The counterparty/commission disclaimer for `rail`.
+    #[must_use]
+    pub fn note(rail: Rail) -> &'static str {
+        match rail {
+            Rail::CypherGoat => NOTE,
+            Rail::GhostSwap => GHOST_NOTE,
+        }
+    }
+
+    /// Fail fast with the rail's own missing-key message if `rail` is not ready.
+    pub fn require_ready(&self, rail: Rail) -> Result<(), String> {
+        if self.ready(rail) {
+            Ok(())
+        } else {
+            Err(Self::missing_key_message(rail).to_string())
+        }
+    }
+
+    /// Fail before a swap request when Tor is the route and its SOCKS port is down.
+    pub async fn preflight(&self, rail: Rail) -> Result<(), String> {
+        match rail {
+            Rail::CypherGoat => self.cyphergoat.preflight().await,
+            Rail::GhostSwap => self.ghostswap.preflight().await,
+        }
+    }
+
+    /// Request a quote on `rail` (running Tor preflight first).
+    pub async fn quote(
+        &self,
+        rail: Rail,
+        ticker_from: &str,
+        ticker_to: &str,
+        network_from: &str,
+        network_to: &str,
+        amount_from: f64,
+    ) -> Result<Rate, String> {
+        self.preflight(rail).await?;
+        match rail {
+            Rail::CypherGoat => {
+                self.cyphergoat
+                    .quote(
+                        ticker_from,
+                        ticker_to,
+                        network_from,
+                        network_to,
+                        amount_from,
+                    )
+                    .await
+            }
+            Rail::GhostSwap => {
+                self.ghostswap
+                    .quote(
+                        ticker_from,
+                        ticker_to,
+                        network_from,
+                        network_to,
+                        amount_from,
+                    )
+                    .await
+            }
+        }
+    }
+
+    /// Create a swap on `rail` (running Tor preflight first).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create(
+        &self,
+        rail: Rail,
+        estimate_id: &str,
+        ticker_from: &str,
+        ticker_to: &str,
+        network_from: &str,
+        network_to: &str,
+        amount_from: f64,
+        address: &str,
+        provider: &str,
+    ) -> Result<Trade, String> {
+        self.preflight(rail).await?;
+        match rail {
+            Rail::CypherGoat => {
+                self.cyphergoat
+                    .create(
+                        estimate_id,
+                        ticker_from,
+                        ticker_to,
+                        network_from,
+                        network_to,
+                        amount_from,
+                        address,
+                        provider,
+                    )
+                    .await
+            }
+            Rail::GhostSwap => {
+                self.ghostswap
+                    .create(
+                        ticker_from,
+                        ticker_to,
+                        network_from,
+                        network_to,
+                        amount_from,
+                        address,
+                    )
+                    .await
+            }
+        }
+    }
+
+    /// Fetch live status for `id` on `rail` (running Tor preflight first).
+    pub async fn status(&self, rail: Rail, id: &str) -> Result<Trade, String> {
+        self.preflight(rail).await?;
+        match rail {
+            Rail::CypherGoat => self.cyphergoat.status(id).await,
+            Rail::GhostSwap => self.ghostswap.status(id).await,
+        }
+    }
+}
+
+/// Build the HTTP client used by swap providers.
+///
+/// Without a timeout reqwest waits indefinitely, which leaves the pane on
+/// "quoting…" instead of saying the rate is late. If the primary builder
+/// fails, fall back to a client pinned to a dead SOCKS endpoint so Tor mode
+/// still fails closed rather than leaking over clearnet via `Client::default()`.
+fn swap_http_client() -> reqwest::Client {
+    crate::tor::proxy_builder(crate::tor::client_builder().timeout(Duration::from_secs(20)))
+        .build()
+        .unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .proxy(reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static proxy"))
+                .build()
+                .expect("dead-proxy fallback client")
+        })
 }
 
 /// Read a GhostSwap response: the error envelope names its reason, and
