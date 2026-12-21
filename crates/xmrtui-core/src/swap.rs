@@ -349,6 +349,22 @@ impl Asset {
 /// down — a chain added there is offerable here with no new build.
 pub const COINS_URL: &str = "https://cyphergoat.com/static/coins.json";
 
+/// CypherGoat's official Tor onion mirror for the same asset catalogue.
+/// Used when Tor is enabled so the catalogue request stays inside Tor
+/// without crossing an exit node.
+pub const COINS_URL_ONION: &str =
+    "http://cyphergmw4huw7jzhat3misfm5jj2m4nvafockqbj7i5rrlec6mobdid.onion/static/coins.json";
+
+/// Catalogue URL for `mode`: the `.onion` mirror while Tor routes requests,
+/// clearnet while Tor is off.
+#[must_use]
+pub fn coins_url(mode: crate::tor::Mode) -> &'static str {
+    match mode {
+        crate::tor::Mode::Off => COINS_URL,
+        crate::tor::Mode::On | crate::tor::Mode::Only => COINS_URL_ONION,
+    }
+}
+
 /// Parse that catalogue. Rows are one asset on one chain, so duplicates
 /// (the same ticker listed twice for the same chain) collapse and the
 /// order is by ticker then chain, which is how the list is browsed.
@@ -973,12 +989,16 @@ impl CypherGoat {
     /// build once knew and the service has dropped cannot be quoted, so
     /// offering it would only produce a request that fails.
     pub async fn assets(&self) -> Result<Vec<Asset>, String> {
+        self.assets_from(coins_url(crate::tor::mode())).await
+    }
+
+    async fn assets_from(&self, url: &str) -> Result<Vec<Asset>, String> {
         let res = self
             .client
-            .get(COINS_URL)
+            .get(url)
             .send()
             .await
-            .map_err(|e| unreachable(e, COINS_URL))?;
+            .map_err(|e| unreachable(e, url))?;
         let status = res.status();
         if !status.is_success() {
             return Err(format!("coins: HTTP {}", status.as_u16()));
@@ -2190,6 +2210,48 @@ mod tests {
         assert_eq!(direct.api_key, "k");
         assert_eq!(direct.base, API_BASE);
         assert!(!CypherGoat::new(String::new()).ready(), "no key, no swaps");
+    }
+
+    #[test]
+    fn catalogue_uses_cyphergoat_onion_whenever_tor_is_on() {
+        assert_eq!(coins_url(crate::tor::Mode::Off), COINS_URL);
+        assert_eq!(coins_url(crate::tor::Mode::On), COINS_URL_ONION);
+        assert_eq!(coins_url(crate::tor::Mode::Only), COINS_URL_ONION);
+        assert!(
+            crate::tor::is_onion(COINS_URL_ONION),
+            "onion catalogue must be a .onion host: {COINS_URL_ONION}"
+        );
+        assert!(COINS_URL_ONION.starts_with("http://"));
+        assert!(COINS_URL_ONION.ends_with("/static/coins.json"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Tor SOCKS proxy"]
+    async fn live_cyphergoat_onion_catalogue() {
+        let proxy = reqwest::Proxy::all(format!("socks5h://{}", crate::tor::socks_addr()))
+            .expect("tor socks proxy");
+        let client = crate::tor::client_builder()
+            .timeout(Duration::from_secs(20))
+            .proxy(proxy)
+            .build()
+            .expect("tor http client");
+        let cg = CypherGoat {
+            client,
+            base: API_BASE.to_string(),
+            api_key: String::new(),
+            relay: false,
+        };
+        let assets = cg
+            .assets_from(COINS_URL_ONION)
+            .await
+            .expect("onion coins.json");
+        assert!(
+            assets
+                .iter()
+                .any(|a| a.ticker == "xmr" && a.network == "xmr"),
+            "expected xmr in {} assets",
+            assets.len()
+        );
     }
 
     /// Through a relay the request carries no credential and no referral:

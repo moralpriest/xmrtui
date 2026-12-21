@@ -266,6 +266,10 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
 | `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (`0` = refuse all; neither cap set refuses all — see below) |
 | `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends |
 | `XMRTUI_ALLOW_UNCAPPED_SEND` | `1` opts into sends with no caps (default: refuse-all when no caps are set) |
+| `XMRTUI_ALLOWLIST` | comma/whitespace-separated destination addresses permitted for `send` |
+| `XMRTUI_ALLOWLIST_FILE` | file with one permitted destination address per line (`#` comments ignored) |
+| `XMRTUI_SEND_COOLDOWN_SECS` | minimum seconds between broadcast sends |
+| `XMRTUI_AUDIT_LOG` | path to a JSONL file recording `send` calls (including refusals) |
 | `XMRTUI_MCP_READS` | `1` enables wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`, `get_keys`, `get_tx_key`, `check_tx_key`); default off |
 | `CYPHERGOAT_API_KEY` | CypherGoat swap key; a `.env` in the launch directory wins |
 | `GHOSTSWAP_PUBLIC_KEY` + `GHOSTSWAP_SECRET` | GhostSwap partner pair for the `ghostswap` rail (`/set swap ghostswap` or MCP `rail`); both required, `.env` wins |
@@ -305,6 +309,7 @@ Example client entry:
 | `get_keys` | read-only, no sync. Address, network, view key, spend key (`null` if watch-only), `view_only`. Sensitive: call only when the owner asked for a key export. |
 | `get_tx_key` | read-only, no sync. The per-transaction key for a send this wallet built, plus its history row when present. Incoming payments have none. |
 | `check_tx_key` | read-only proof check against the chain: `txid`, `tx_key`, `address` in, amount, height, confirmations and `pending` out. Needs a connected daemon. |
+| `validate_address` | read-only, no sync, no network. Validates base58 checksum, network, and address type (`standard`/`subaddress`/`integrated`); works even when `XMRTUI_MCP_READS` is off. |
 | `quote_swap` | read-only. Best rate plus the provider list with each provider's identity-verification level. |
 | `create_swap` | **creates an order** and returns the deposit address. Nothing moves until funds are sent there. |
 | `send` | **moves real XMR.** Optional `from` picks one source address (`all`, `main`, `N`, `account/minor`) and returns change there. Checked against the caps, then syncs so the 10-block lock uses the current tip. Irreversible. |
@@ -525,7 +530,9 @@ format is xmrtui's own, not monero-wallet-cli's binary export.
 
 `^L` (or `/lock`) puts the keys away without quitting: the wallet is
 closed, and the unlock form comes back with the same file's name in it,
-asking for the password. The password is not kept — unlocking derives the
+asking for the password. `w` (or `^W`, or `/close`) does the same release
+but returns to the wallet list, ready to open the same or another wallet.
+The password is not kept — unlocking derives the
 keys again. Nothing needs remembering either, because the wallet locks
 itself after five idle minutes, measured from the last keystroke, click or
 paste rather than from the last repaint. `/set lock <seconds>` moves that

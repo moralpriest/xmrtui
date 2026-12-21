@@ -800,6 +800,7 @@ pub enum Focus {
     // /seed card
     SeedPassword,
     DeleteAccountPassword,
+    WalletFilePassword,
     // /request card
     ReqAmount,
     // /donate card
@@ -1188,6 +1189,22 @@ pub struct DeleteAccountCard {
     pub password: Zeroizing<String>,
 }
 
+/// What the file-password card will do once the password checks out.
+#[derive(Clone)]
+pub enum WalletFileAction {
+    Delete,
+    Rename { to: String },
+}
+
+/// The `/rm` and `/rename` confirmation card: asks for the file password
+/// before deleting or renaming a wallet file, which is the only copy of
+/// those keys on the machine.
+pub struct WalletFileCard {
+    pub name: String,
+    pub action: WalletFileAction,
+    pub password: Zeroizing<String>,
+}
+
 /// The `/request` card (and `a` on the receive pane): the amount to ask
 /// for and the address to ask it to. Text until Enter, like every other
 /// form here, so a half-typed number is never a request.
@@ -1380,6 +1397,9 @@ pub struct App {
     /// password card: what it holds opens the wallet.
     pub seed_card: Option<SeedCard>,
     pub delete_account_card: Option<DeleteAccountCard>,
+    /// `/rm` or `/rename` (or `d`/`r` on the shelf): ask for the file
+    /// password before deleting or renaming the wallet file.
+    pub wallet_file_card: Option<WalletFileCard>,
     /// The words `/seed` revealed, shown until the card closes.
     pub seed_words: Option<Zeroizing<String>>,
     /// The `/request` amount card, if open. Modals own the keyboard, so
@@ -1394,9 +1414,6 @@ pub struct App {
     /// `~/.xmrtui/wallets` listing for the /open picker.
     pub wallet_files: Vec<String>,
     pub wallet_sel: usize,
-    /// A `/rm` waiting for the same name a second time. Kept here because
-    /// the confirmation outlives the command line that started it.
-    pub rm_pending: Option<String>,
     // unlock buffers
     pub u_name: String,
     pub u_password: String,
@@ -1702,13 +1719,13 @@ impl App {
             pw_change: None,
             seed_card: None,
             delete_account_card: None,
+            wallet_file_card: None,
             seed_words: None,
             request_card: None,
             donate_card: None,
             add_node: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
-            rm_pending: None,
             u_name: "main".to_string(),
             u_password: String::new(),
             u_passphrase: String::new(),
@@ -2289,6 +2306,18 @@ impl App {
         }
     }
 
+    /// Close the wallet and return to the wallet list. Same scrubbing as
+    /// [`lock`](Self::lock), but no unlock form is left up: the next step
+    /// is picking a wallet from the shelf, not typing the same one's
+    /// password.
+    pub fn close_wallet(&mut self, name: Option<String>) {
+        self.lock(name);
+        self.form_open = false;
+        self.unlock_mode = UnlockMode::Create;
+        self.focus = None;
+        self.u_name.clear();
+    }
+
     // -- batch send ------------------------------------------------------
 
     /// `/password`: ask for the current password, then the new one twice.
@@ -2352,6 +2381,37 @@ impl App {
     /// Drop the delete-account confirmation card and its typed password.
     pub fn cancel_delete_account_card(&mut self) {
         self.delete_account_card = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// `/rm <name>` or `d` on the shelf: ask for the file password before
+    /// deleting the wallet file.
+    pub fn open_delete_wallet_card(&mut self, name: String) {
+        self.open_wallet_file_card(name, WalletFileAction::Delete);
+    }
+
+    /// `/rename <old> <new>` or `r` on the shelf: ask for the source
+    /// wallet's file password before renaming it.
+    pub fn open_rename_wallet_card(&mut self, from: String, to: String) {
+        self.open_wallet_file_card(from, WalletFileAction::Rename { to });
+    }
+
+    fn open_wallet_file_card(&mut self, name: String, action: WalletFileAction) {
+        self.wallet_file_card = Some(WalletFileCard {
+            name,
+            action,
+            password: Zeroizing::new(String::new()),
+        });
+        self.focus = Some(Focus::WalletFilePassword);
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.clear_note();
+    }
+
+    /// Drop the wallet-file confirmation card and its typed password.
+    pub fn cancel_wallet_file_card(&mut self) {
+        self.wallet_file_card = None;
         self.focus = None;
         self.clear_note();
     }
@@ -2625,6 +2685,10 @@ impl App {
             self.cancel_delete_account_card();
             return;
         }
+        if self.wallet_file_card.is_some() {
+            self.cancel_wallet_file_card();
+            return;
+        }
         if self.seed_card.is_some() {
             self.cancel_seed_card();
             return;
@@ -2690,6 +2754,9 @@ impl App {
         // no field to walk to.
         if self.delete_account_card.is_some() {
             return vec![Focus::DeleteAccountPassword];
+        }
+        if self.wallet_file_card.is_some() {
+            return vec![Focus::WalletFilePassword];
         }
         if self.seed_card.is_some() {
             return if self.seed_words.is_some() {
@@ -2894,6 +2961,9 @@ impl App {
             Focus::DeleteAccountPassword => {
                 return self.delete_account_card.as_mut().map(|c| &mut *c.password);
             }
+            Focus::WalletFilePassword => {
+                return self.wallet_file_card.as_mut().map(|c| &mut *c.password);
+            }
             Focus::ReqAmount => return self.request_card.as_mut().map(|r| &mut r.amount),
             Focus::DonateAmount => return self.donate_card.as_mut().map(|d| &mut d.amount),
             Focus::AddNodeUrl => return self.add_node.as_mut().map(|c| &mut c.url),
@@ -2931,6 +3001,7 @@ impl App {
             | Focus::PwConfirm
             | Focus::SeedPassword
             | Focus::DeleteAccountPassword
+            | Focus::WalletFilePassword
             | Focus::ReqAmount
             | Focus::DonateAmount
             | Focus::AddNodeUrl
@@ -4321,6 +4392,8 @@ impl App {
             cursor = self.draw_donate(f, body);
         } else if self.delete_account_card.is_some() {
             cursor = self.draw_delete_account(f, body);
+        } else if self.wallet_file_card.is_some() {
+            cursor = self.draw_wallet_file(f, body);
         } else if self.seed_card.is_some() {
             cursor = self.draw_seed(f, body);
         } else if self.pw_change.is_some() {
@@ -4804,7 +4877,7 @@ impl App {
     /// the same row stays readable.
     fn hints(&self) -> &'static str {
         if self.pending_backup.is_some() {
-            return "enter  acknowledge — these words are not saved anywhere else";
+            return "c copies  enter acknowledge — these words are not saved anywhere else";
         }
         if self.show_help {
             return "esc back";
@@ -4845,6 +4918,14 @@ impl App {
         }
         if self.delete_account_card.is_some() {
             return "type the file password  enter deletes  esc cancels";
+        }
+        if let Some(card) = &self.wallet_file_card {
+            return match card.action {
+                WalletFileAction::Delete => "type the file password  enter deletes  esc cancels",
+                WalletFileAction::Rename { .. } => {
+                    "type the file password  enter renames  esc cancels"
+                }
+            };
         }
         if self.seed_card.is_some() {
             return if self.seed_words.is_some() {
@@ -4894,12 +4975,14 @@ impl App {
             // The detail is its own screen: the dashboard toggles would
             // read as if they acted on it, and the way out is the one
             // key the card already names.
-            Pane::Balance if self.show_tx => "c copy  ·  o explorer  ·  enter / esc back",
-            Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  q quit",
-            Pane::Balance if !self.view.fiat_on && self.view.fiat.is_none() => {
-                "type /  ·  f fiat on  ·  s stealth  ·  q quit"
+            Pane::Balance if self.show_tx => {
+                "c copy  ·  o explorer  ·  w close  ·  enter / esc back"
             }
-            Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  q quit",
+            Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  w close  ·  q quit",
+            Pane::Balance if !self.view.fiat_on && self.view.fiat.is_none() => {
+                "type /  ·  f fiat on  ·  s stealth  ·  w close  ·  q quit"
+            }
+            Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  w close  ·  q quit",
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap if self.swap.trade.as_ref().is_some_and(|t| t.status.done()) => {
@@ -6527,6 +6610,61 @@ impl App {
         cur
     }
 
+    /// The `/rm` and `/rename` card: the file password stands between the
+    /// shelf and deleting or renaming the only copy of those keys on the
+    /// machine.
+    fn draw_wallet_file(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(card) = &self.wallet_file_card else {
+            return None;
+        };
+        let (border, title, lead, verb, style) = match &card.action {
+            WalletFileAction::Delete => (
+                "delete wallet",
+                format!("DELETE WALLET {}", card.name),
+                "enter the file password to confirm deletion".to_string(),
+                "deletes",
+                theme::err(),
+            ),
+            WalletFileAction::Rename { to } => (
+                "rename wallet",
+                format!("RENAME WALLET {} → {}", card.name, to),
+                "enter the file password to confirm rename".to_string(),
+                "renames",
+                theme::warn(),
+            ),
+        };
+        let w = area.width.min(64);
+        let want = if self.note_get().is_some() { 11 } else { 9 };
+        let h = area.height.min(want);
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, card_area);
+        let inner = card_border(f, card_area, border, style);
+        let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
+        let mut form = Form::new(inner);
+        form.set_focus(self.focus);
+        form.raw(
+            &theme::clip(&title, text_w),
+            style.add_modifier(Modifier::BOLD),
+        );
+        form.raw(&theme::clip(&lead, text_w), theme::muted());
+        form.blank();
+        form.field("password", Focus::WalletFilePassword, &card.password, true);
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        form.blank();
+        form.hint(&format!("enter {verb} · esc cancels"));
+        let (lines, cur) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cur
+    }
+
     fn draw_seed(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let Some(sc) = &self.seed_card else {
             return None;
@@ -6715,7 +6853,9 @@ impl App {
         } else {
             form.blank();
         }
-        form.hint("enter — i wrote them down (the wallet file is encrypted, but paper wins)");
+        form.hint(
+            "c copies  ·  enter — i wrote them down (the wallet file is encrypted, but paper wins)",
+        );
         let (lines, _) = form.finish();
         f.render_widget(block, area);
         f.render_widget(Paragraph::new(lines), inner);
@@ -9409,6 +9549,12 @@ const HELP: &[(&str, &str, &str, &str)] = &[
     ("⌃O", "address book", "/contact", "add · rm · list"),
     ("r", "re-test nodes", "a", "add a node"),
     ("⌃L", "lock now", "/set lock", "idle limit, 0 = off"),
+    (
+        "w / ⌃W",
+        "close to wallet list",
+        "/close",
+        "same, from the prompt",
+    ),
     ("/sweep", "empty the wallet", "below", "only small outputs"),
     (
         "type",
@@ -9419,8 +9565,8 @@ const HELP: &[(&str, &str, &str, &str)] = &[
 ];
 
 const HELP_LOCK: &[(&str, &str, &str, &str)] = &[
-    ("c", "create a wallet", "r", "rename the highlight"),
-    ("d", "delete — asks twice", "/open", "a name not listed"),
+    ("c", "create a wallet", "r", "rename — needs password"),
+    ("d", "delete — needs password", "/open", "a name not listed"),
     ("/restore", "recover from seed", "/node", "pick a daemon"),
     ("↑↓", "pick a wallet", "enter", "unlock it"),
     ("tab", "next field", "esc", "back"),

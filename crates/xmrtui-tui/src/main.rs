@@ -39,7 +39,7 @@ use monero_simple_request_rpc::SimpleRequestTransport;
 use monero_wallet::address::MoneroAddress;
 use ratatui_image::protocol::Protocol;
 use theme::Severity;
-use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane};
+use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane, WalletFileAction};
 use wallet::{
     apply_batch, build_and_send_from, change_password, default_file, draft_send_from, fetch_batch,
     next_batch, open_locked, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet, ScanPhase,
@@ -1503,9 +1503,15 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             }
         }
         // `^L` locks rather than redraws: the terminal repaints on its
-        // own, and the key is the fastest way to put the keys away.
+        // own, and the key is the fastest way to put the keys away. `^W`
+        // closes back to the wallet list instead of asking for the same
+        // file's password.
         if matches!(code, KeyCode::Char('l' | 'L')) {
             lock_wallet(ctx, app);
+            return false;
+        }
+        if matches!(code, KeyCode::Char('w' | 'W')) {
+            close_wallet(ctx, app);
             return false;
         }
         // The fiat list's two chords belong to the list, not the app: the
@@ -1545,9 +1551,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     // The seed gate takes the whole keyboard: Enter acknowledges, and
     // nothing may navigate away from an unbacked-up seed.
     if app.pending_backup.is_some() {
-        if code == KeyCode::Enter {
-            app.pending_backup = None;
-            app.backup_passphrase = false;
+        match code {
+            KeyCode::Enter => {
+                app.pending_backup = None;
+                app.backup_passphrase = false;
+            }
+            KeyCode::Char('c' | 'C') => {
+                if let Some(words) = app.pending_backup.as_deref() {
+                    copy_words(ctx, words);
+                }
+            }
+            _ => {}
         }
         return false;
     }
@@ -1642,6 +1656,18 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         match code {
             KeyCode::Esc => app.cancel_delete_account_card(),
             KeyCode::Enter => submit_delete_account(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        }
+        return false;
+    }
+    // Deleting or renaming a wallet file asks for its password first, so
+    // the card is modal until the password is typed or esc drops it.
+    if app.wallet_file_card.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_wallet_file_card(),
+            KeyCode::Enter => submit_wallet_file(app),
             KeyCode::Backspace => app.backspace(),
             KeyCode::Char(c) => app.type_char(c),
             _ => {}
@@ -1911,6 +1937,12 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             if idle(app) && !mods.intersects(KeyModifiers::ALT) && app.pane != Pane::Debug =>
         {
             true
+        }
+        // `w` closes the wallet to the wallet list, the same as `^W`.
+        // The debug console keeps its letters for its own commands.
+        KeyCode::Char('w') if app.unlocked && idle(app) && app.pane != Pane::Debug => {
+            close_wallet(ctx, app);
+            false
         }
         // `o` is the detail view's way out to a block explorer, and only
         // there: on a form it is a letter in an address.
@@ -3274,10 +3306,6 @@ async fn probe_node(url: String) -> tui::NodeHealth {
 fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
     app.prompt.clear();
     app.menu_sel = 0;
-    // A half-typed delete is stale the moment anything else is run.
-    if !matches!(c, cmd::Parsed::WalletDelete { .. }) {
-        app.rm_pending = None;
-    }
     match c {
         cmd::Parsed::WalletDelete { name } => wallet_delete(app, name),
         cmd::Parsed::WalletRename { from, to } => wallet_rename(app, from, to),
@@ -3372,6 +3400,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         // A route is not wallet state: choosing Tor before opening a file
         // is the normal order when the node is a `.onion`.
         cmd::Parsed::Tor { arg } => set_tor(ctx, app, arg.as_deref()),
+        cmd::Parsed::Close => app.note(Severity::Info, "no wallet is open — nothing to close"),
         cmd::Parsed::Quit => return true,
         _ => app.note(Severity::Err, "that needs an open wallet"),
     }
@@ -4112,6 +4141,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Seed => app.open_seed_card(),
         cmd::Parsed::Keys => export_keys_cmd(ctx, app),
         cmd::Parsed::Lock => lock_wallet(ctx, app),
+        cmd::Parsed::Close => close_wallet(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::Rescan { height } => rescan(ctx, height),
         cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "wallet already open"),
@@ -4785,7 +4815,7 @@ fn open_unlock_form(app: &mut App, mode: tui::UnlockMode) {
 
 /// `r` on the shelf: the old name is the argument already, so only the new
 /// one is typed. The command line is the editor for it — the same
-/// `/rename` handler applies the rules, and no second form has to exist.
+/// `/rename` handler applies the rules, then the password card confirms.
 fn rename_shelf_wallet(app: &mut App) {
     let Some(name) = app.wallet_files.get(app.wallet_sel).cloned() else {
         app.note(Severity::Err, "no wallet to rename — c creates one");
@@ -4796,9 +4826,9 @@ fn rename_shelf_wallet(app: &mut App) {
     app.menu_sel = 0;
 }
 
-/// `d` on the shelf: the highlight is the pointer, and the second press is
-/// the confirmation — the same `rm_pending` a typed `/rm` uses, so either
-/// way the file is named twice before it goes.
+/// `d` on the shelf: the highlight is the subject, and the password card
+/// is the confirmation — the same card a typed `/rm` opens, so either way
+/// the file password has to be entered before the keys are gone.
 fn delete_shelf_wallet(app: &mut App) {
     let Some(name) = app.wallet_files.get(app.wallet_sel).cloned() else {
         app.note(Severity::Err, "no wallet to delete — c creates one");
@@ -5060,9 +5090,10 @@ fn wallet_name_ok(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
-/// `/rm <name>`. The same line typed twice is the confirmation: a wallet
-/// file is the only copy of those keys on the machine, so pointing at a
-/// row and pressing Enter is too cheap a way to lose it.
+/// `/rm <name>`. The name opens the confirmation card, and the card asks
+/// for the file password: a wallet file is the only copy of those keys on
+/// the machine, so pointing at a row and pressing Enter is too cheap a way
+/// to lose it.
 fn wallet_delete(app: &mut App, name: Option<String>) {
     let Some(name) = name else {
         app.note(
@@ -5075,26 +5106,64 @@ fn wallet_delete(app: &mut App, name: Option<String>) {
         app.note(Severity::Err, format!("no wallet named {name}"));
         return;
     }
-    if app.rm_pending.as_deref() != Some(name.as_str()) {
-        app.rm_pending = Some(name.clone());
-        app.note(
-            Severity::Err,
-            format!("press d or type /rm {name} again to delete it — cannot be undone"),
-        );
+    app.open_delete_wallet_card(name);
+}
+
+/// Enter on the wallet-file card: check the file password against the
+/// encrypted file, then delete or rename it. A wrong or empty password
+/// leaves the file and the card alone.
+fn submit_wallet_file(app: &mut App) {
+    let Some(card) = app.wallet_file_card.as_ref() else {
+        return;
+    };
+    if card.password.is_empty() {
+        app.focus = Some(tui::Focus::WalletFilePassword);
+        app.note(Severity::Err, "the file password is required");
         return;
     }
-    app.rm_pending = None;
-    match std::fs::remove_file(wallet::default_file(&name)) {
-        Ok(()) => {
-            app.refresh_wallets();
-            app.note(Severity::Ok, format!("deleted {name}"));
+    let name = card.name.clone();
+    let action = card.action.clone();
+    let typed = Zeroizing::new(card.password.to_string());
+    let file = wallet::default_file(&name);
+    if wallet::check_password_path(&file, &typed).is_err() {
+        app.note(Severity::Err, "that is not the file password");
+        return;
+    }
+    match action {
+        WalletFileAction::Delete => match std::fs::remove_file(&file) {
+            Ok(()) => {
+                app.cancel_wallet_file_card();
+                app.refresh_wallets();
+                app.note(Severity::Ok, format!("deleted {name}"));
+            }
+            Err(e) => app.note(Severity::Err, format!("delete failed: {e}")),
+        },
+        WalletFileAction::Rename { to } => {
+            let target = wallet::default_file(&to);
+            // A file that appeared while the card was open is still not
+            // this rename's to replace.
+            if target.exists() {
+                app.note(Severity::Err, format!("{to} already exists"));
+                return;
+            }
+            match std::fs::rename(&file, &target) {
+                Ok(()) => {
+                    if app.u_name == name {
+                        app.u_name = to.clone();
+                    }
+                    app.cancel_wallet_file_card();
+                    app.refresh_wallets();
+                    app.note(Severity::Ok, format!("renamed {name} to {to}"));
+                }
+                Err(e) => app.note(Severity::Err, format!("rename failed: {e}")),
+            }
         }
-        Err(e) => app.note(Severity::Err, format!("delete failed: {e}")),
     }
 }
 
 /// `/rename <old> <new>`. Refused while a wallet is open (see
-/// `run_command`), so the file is not the one a save is aimed at.
+/// `run_command`), so the file is not the one a save is aimed at. The
+/// card asks for the source wallet's file password before moving it.
 fn wallet_rename(app: &mut App, from: Option<String>, to: Option<String>) {
     let (Some(from), Some(to)) = (from, to) else {
         app.note(Severity::Err, "usage: /rename <old> <new>");
@@ -5114,37 +5183,22 @@ fn wallet_rename(app: &mut App, from: Option<String>, to: Option<String>) {
         app.note(Severity::Err, format!("{to} already exists"));
         return;
     }
-    match std::fs::rename(wallet::default_file(&from), wallet::default_file(&to)) {
-        Ok(()) => {
-            if app.u_name == from {
-                app.u_name = to.clone();
-            }
-            app.refresh_wallets();
-            app.note(Severity::Ok, format!("renamed {from} to {to}"));
-        }
-        Err(e) => app.note(Severity::Err, format!("rename failed: {e}")),
-    }
+    app.open_rename_wallet_card(from, to);
 }
 
-/// Drop the wallet and put the unlock form back. The name is kept (in
-/// `Shared.pending_file`) so reopening is one password away from the
-/// same wallet; the password itself is not kept, because unlocking is
-/// what derives the keys again.
-fn lock_wallet(ctx: &Ctx, app: &mut App) {
-    if !app.unlocked {
-        return;
-    }
-    // A wallet created moments ago has its seed on screen and nowhere
-    // else. A lock would hide the only copy, so the gate stays until the
-    // seed is written down.
-    if app.pending_backup.is_some() {
-        return;
-    }
+/// Drop the open wallet from `Shared`: clear the cards that describe money
+/// in flight, save if the wallet is free, and return its name. `forget_file`
+/// also clears `pending_file` (closing to the wallet list); locking keeps
+/// it for the unlock form.
+fn release_wallet(ctx: &Ctx, forget_file: bool) -> Option<String> {
     let (file, wallet) = {
         let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         let wallet = sh.wallet.take();
         sh.wallet_identity = None;
         let file = sh.pending_file.clone();
+        if forget_file {
+            sh.pending_file = None;
+        }
         // A quoted send and a live swap both describe money in flight;
         // neither belongs on a screen that no longer has the keys.
         sh.send_draft = None;
@@ -5163,16 +5217,48 @@ fn lock_wallet(ctx: &Ctx, app: &mut App) {
         }
     }
     drop(wallet);
-    let name = file
-        .as_ref()
+    file.as_ref()
         .and_then(|f| f.file_stem())
         .and_then(|s| s.to_str())
-        .map(str::to_string);
+        .map(str::to_string)
+}
+
+/// A wallet created moments ago has its seed on screen and nowhere else.
+/// Locking or closing would hide the only copy, so the gate stays until
+/// the seed is written down.
+fn seed_gate_holds(app: &App) -> bool {
+    app.pending_backup.is_some()
+}
+
+/// Drop the wallet and put the unlock form back. The name is kept (in
+/// `Shared.pending_file`) so reopening is one password away from the
+/// same wallet; the password itself is not kept, because unlocking is
+/// what derives the keys again.
+fn lock_wallet(ctx: &Ctx, app: &mut App) {
+    if !app.unlocked || seed_gate_holds(app) {
+        return;
+    }
+    let name = release_wallet(ctx, false);
     app.lock(name);
     ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).say(
         Severity::Info,
         "wallet locked — enter the password to continue",
     );
+}
+
+/// Drop the wallet and return to the wallet list: the same release as
+/// locking, but no unlock form is left up, so the next step can be another
+/// wallet or the same one picked from the shelf.
+fn close_wallet(ctx: &Ctx, app: &mut App) {
+    if !app.unlocked || seed_gate_holds(app) {
+        return;
+    }
+    let name = release_wallet(ctx, true);
+    app.close_wallet(name);
+    ctx.shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .say(Severity::Info, "wallet closed — pick a wallet or type /");
 }
 
 // --- daemon + scan -----------------------------------------------------
@@ -7604,6 +7690,12 @@ fn copy_seed(ctx: &Ctx, app: &App) {
     let Some(words) = app.seed_words.as_deref() else {
         return;
     };
+    copy_words(ctx, words);
+}
+
+/// Put `words` on the terminal clipboard via OSC52 and clear it again after
+/// 30 seconds. Shared by the `/seed` card and the post-create backup gate.
+fn copy_words(ctx: &Ctx, words: &str) {
     copy_osc52(words);
     toast(
         ctx,

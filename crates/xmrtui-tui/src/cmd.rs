@@ -30,12 +30,12 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "rm",
-        desc: "delete a wallet file — /rm <name> (typed twice)",
+        desc: "delete a wallet file — /rm <name> (asks for the password)",
         locked_ok: true,
     },
     MenuItem {
         name: "rename",
-        desc: "rename a wallet file — /rename <old> <new>",
+        desc: "rename a wallet file — /rename <old> <new> (asks for the password)",
         locked_ok: true,
     },
     MenuItem {
@@ -166,6 +166,11 @@ pub const COMMANDS: &[MenuItem] = &[
     MenuItem {
         name: "lock",
         desc: "drop the keys, keep the wallet file — ⌃L",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "close",
+        desc: "close the wallet to the wallet list — w / ⌃W",
         locked_ok: false,
     },
     MenuItem {
@@ -411,6 +416,9 @@ pub enum Parsed {
     /// `/lock`. Same as `^L`: drop the wallet and ask for the password
     /// again.
     Lock,
+    /// `/close`. Same as `^W`: drop the wallet and return to the wallet
+    /// list.
+    Close,
     Save,
     Rescan {
         height: Option<String>,
@@ -647,6 +655,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "copy" => Some(Parsed::Copy),
         "password" => Some(Parsed::Password),
         "lock" => Some(Parsed::Lock),
+        "close" => Some(Parsed::Close),
         "save" => Some(Parsed::Save),
         "rescan" => Some(Parsed::Rescan { height: arg(0) }),
         "create" => Some(Parsed::UnlockMode(UnlockModeCmd::Create, None)),
@@ -680,6 +689,12 @@ mod tests {
         assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
         assert!(matches!(parse("/exit"), Some(Parsed::Quit)));
         assert!(matches!(parse("/seed"), Some(Parsed::Seed)));
+        assert!(matches!(parse("/lock"), Some(Parsed::Lock)));
+        assert!(matches!(parse("/close"), Some(Parsed::Close)));
+        assert!(filter_menu("close", true).iter().any(|m| m.name == "close"));
+        assert!(!filter_menu("close", false)
+            .iter()
+            .any(|m| m.name == "close"));
         // Both spellings open the same coin-control pane.
         assert!(matches!(parse("/outputs"), Some(Parsed::Outputs)));
         assert!(matches!(parse("/coins"), Some(Parsed::Outputs)));

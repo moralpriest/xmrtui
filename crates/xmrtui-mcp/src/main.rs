@@ -20,13 +20,23 @@
 //!   XMRTUI_DAILY_CAP      rolling-24h cap in XMR over broadcast sends
 //!   XMRTUI_ALLOW_UNCAPPED_SEND  set to 1 to allow sends with no caps
 //!                               (deliberate opt-in; default is refuse-all)
-//!   XMRTUI_MCP_READS      set to 1 to enable wallet read tools
-//!                         (default: reads disabled, wallet tools refuse)
+//!   XMRTUI_ALLOWLIST            comma/whitespace-separated destination
+//!                               addresses permitted for `send`
+//!   XMRTUI_ALLOWLIST_FILE       file with one permitted address per line
+//!   XMRTUI_SEND_COOLDOWN_SECS   minimum seconds between broadcast sends
+//!   XMRTUI_AUDIT_LOG            path to a JSONL file recording tool calls
+//!   XMRTUI_MCP_READS            set to 1 to enable wallet read tools
+//!                               (default: reads disabled, wallet tools refuse)
 //!
 //! A missing wallet is *not* fatal: the server starts and every tool says
 //! why it cannot work, which an agent can read and act on.
 
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use monero_address::{AddressType, MoneroAddress, Network};
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -56,9 +66,167 @@ const SCAN_BATCHES: u32 = 40;
 /// `list_transactions`, `new_subaddress`, `get_keys`, `get_tx_key`
 /// and `check_tx_key`.
 const MCP_READS_ENV: &str = "XMRTUI_MCP_READS";
+const ALLOWLIST_ENV: &str = "XMRTUI_ALLOWLIST";
+const ALLOWLIST_FILE_ENV: &str = "XMRTUI_ALLOWLIST_FILE";
+const SEND_COOLDOWN_ENV: &str = "XMRTUI_SEND_COOLDOWN_SECS";
+const AUDIT_LOG_ENV: &str = "XMRTUI_AUDIT_LOG";
 
 fn reads_enabled() -> bool {
     std::env::var(MCP_READS_ENV).ok().as_deref() == Some("1")
+}
+
+/// Load the optional destination address allowlist from `XMRTUI_ALLOWLIST`
+/// and/or `XMRTUI_ALLOWLIST_FILE`. Returns `Ok(None)` when neither is set,
+/// or `Err(...)` if a file cannot be read or an entry is not a valid Monero
+/// address — misconfiguration refuses sends loudly instead of failing open.
+fn load_allowlist_from_env() -> Result<Option<HashSet<String>>, String> {
+    let inline = std::env::var(ALLOWLIST_ENV).ok();
+    let file = std::env::var(ALLOWLIST_FILE_ENV).ok();
+    parse_allowlist(inline.as_deref(), file.as_deref())
+}
+
+fn parse_allowlist(
+    inline: Option<&str>,
+    file_path: Option<&str>,
+) -> Result<Option<HashSet<String>>, String> {
+    let mut raw: Vec<String> = Vec::new();
+    let mut configured = false;
+
+    if let Some(s) = inline.map(str::trim).filter(|s| !s.is_empty()) {
+        configured = true;
+        for part in s.split(|c: char| c == ',' || c.is_whitespace()) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if let Some(p) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        configured = true;
+        let content = std::fs::read_to_string(p)
+            .map_err(|e| format!("{ALLOWLIST_FILE_ENV} ({p}): {e}"))?;
+        for line in content.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            if !trimmed.is_empty() {
+                raw.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if !configured {
+        return Ok(None);
+    }
+
+    let mut set = HashSet::with_capacity(raw.len());
+    for addr in raw {
+        MoneroAddress::from_str_with_unchecked_network(&addr)
+            .map_err(|e| format!("invalid address in allowlist ({addr:?}): {e}"))?;
+        set.insert(addr);
+    }
+    Ok(Some(set))
+}
+
+/// Load the optional minimum cooldown between broadcast sends in seconds.
+fn load_cooldown_from_env() -> Result<Option<u64>, String> {
+    match std::env::var(SEND_COOLDOWN_ENV) {
+        Err(_) => Ok(None),
+        Ok(s) if s.trim().is_empty() => Ok(None),
+        Ok(s) => s
+            .trim()
+            .parse::<u64>()
+            .map(|v| (v > 0).then_some(v))
+            .map_err(|_| format!("{SEND_COOLDOWN_ENV}: expected non-negative integer seconds, got {s:?}")),
+    }
+}
+
+fn load_audit_log_from_env() -> Option<PathBuf> {
+    std::env::var(AUDIT_LOG_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Append a single JSONL audit record. Best-effort: never crashes a tool call
+/// or writes to stdout (which is the MCP stdio channel).
+fn write_audit(
+    path: Option<&Path>,
+    tool: &str,
+    args: serde_json::Value,
+    result: &Result<CallToolResult, McpError>,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    let (ok, error) = match result {
+        Ok(r) if r.is_error.unwrap_or(false) => {
+            let msg = r
+                .content
+                .first()
+                .and_then(|c| c.as_text())
+                .map(|t| t.text.clone());
+            (false, msg)
+        }
+        Ok(_) => (true, None),
+        Err(e) => (false, Some(e.to_string())),
+    };
+    let mut record = serde_json::json!({
+        "ts": wallet::now_unix(),
+        "tool": tool,
+        "ok": ok,
+        "args": args,
+    });
+    if let Some(err) = error {
+        record["error"] = serde_json::Value::String(err);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{record}");
+    }
+}
+
+/// Check the send cooldown against both in-memory `last_send_unix` and the
+/// wallet's broadcast history. Returns `Ok(())` or a refusal message.
+fn check_cooldown(
+    cooldown_secs: u64,
+    last_send_unix: Option<u64>,
+    history: &[wallet::HistoryEntry],
+    now: u64,
+) -> Result<(), String> {
+    let latest_history = history
+        .iter()
+        .filter(|h| matches!(h.kind, wallet::EntryKind::Out) && h.time > 0)
+        .map(|h| h.time)
+        .max();
+    let latest = match (last_send_unix, latest_history) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(last) = latest {
+        let elapsed = now.saturating_sub(last);
+        if elapsed < cooldown_secs {
+            let remaining = cooldown_secs - elapsed;
+            return Err(format!(
+                "cooldown active ({SEND_COOLDOWN_ENV}={cooldown_secs}s, retry in {remaining}s)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_network_name(s: &str) -> Result<Network, String> {
+    match s.trim().to_lowercase().as_str() {
+        "mainnet" | "main" => Ok(Network::Mainnet),
+        "stagenet" | "stage" => Ok(Network::Stagenet),
+        "testnet" | "test" => Ok(Network::Testnet),
+        other => Err(format!(
+            "network must be \"mainnet\", \"stagenet\", or \"testnet\", not {other:?}"
+        )),
+    }
 }
 
 struct State {
@@ -72,6 +240,15 @@ struct State {
     /// the error rides along in the state and every spend refuses with
     /// it, rather than silently running uncapped.
     caps: Result<wallet::SpendCaps, String>,
+    /// Optional destination address allowlist for `send`. Misconfiguration
+    /// refuses every send loudly.
+    allowlist: Result<Option<HashSet<String>>, String>,
+    /// Optional minimum seconds between broadcast sends.
+    cooldown_secs: Result<Option<u64>, String>,
+    /// Unix timestamp of the most recent broadcast send in this process.
+    last_send_unix: Option<u64>,
+    /// Optional JSONL audit log path.
+    audit_log: Option<PathBuf>,
     swaps: SwapRouter,
 }
 
@@ -173,6 +350,16 @@ struct CheckTxKeyParams {
     tx_key: String,
     /// Monero address the payment was sent to.
     address: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ValidateAddressParams {
+    /// Monero address to validate.
+    address: String,
+    /// Optional expected network: "mainnet", "stagenet", or "testnet".
+    /// Defaults to this wallet's network when a wallet is loaded.
+    #[serde(default)]
+    network: Option<String>,
 }
 
 // --- helpers ------------------------------------------------------------
@@ -309,12 +496,19 @@ impl XmrForAgents {
         let swaps = SwapRouter::from_env();
         let session = Session::from_env().await;
         let caps = wallet::SpendCaps::from_env();
+        let allowlist = load_allowlist_from_env();
+        let cooldown_secs = load_cooldown_from_env();
+        let audit_log = load_audit_log_from_env();
         let reads = reads_enabled();
         Self {
             state: Arc::new(Mutex::new(State {
                 session,
                 reads,
                 caps,
+                allowlist,
+                cooldown_secs,
+                last_send_unix: None,
+                audit_log,
                 swaps,
             })),
         }
@@ -933,12 +1127,71 @@ impl XmrForAgents {
     }
 
     #[tool(
-        description = "Send XMR from this wallet. Optional from selects the source (empty/all = whole wallet with change to main; main = main address only; N = account 0 subaddress N; account/minor for another account); change returns to the source. The amount is checked against the server's spend caps (see the caps field of get_balance; a refusal names the cap) before anything is synced, then the wallet syncs so the 10-block spend lock is evaluated against the current tip, and the transaction is built, signed, published and persisted. Returns the transaction hash."
+        description = "Validate a Monero address locally (base58 checksum, network, and address type: standard, subaddress, or integrated). Read-only, no sync, no network, and works even when wallet reads are disabled."
+    )]
+    async fn validate_address(
+        &self,
+        Parameters(p): Parameters<ValidateAddressParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let trimmed = p.address.trim();
+        let expected_net = match p.network.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => match parse_network_name(n) {
+                Ok(net) => Some(net),
+                Err(e) => return failed(e),
+            },
+            None => {
+                let st = self.state.lock().await;
+                st.session.as_ref().ok().map(|s| s.network)
+            }
+        };
+
+        match MoneroAddress::from_str_with_unchecked_network(trimmed) {
+            Ok(parsed) => {
+                let net = parsed.network();
+                let kind = match parsed.kind() {
+                    AddressType::Legacy | AddressType::Featured { subaddress: false, payment_id: None, .. } => "standard",
+                    AddressType::Subaddress | AddressType::Featured { subaddress: true, .. } => "subaddress",
+                    AddressType::LegacyIntegrated(_) | AddressType::Featured { payment_id: Some(_), .. } => "integrated",
+                };
+                let mut out = serde_json::json!({
+                    "valid": true,
+                    "network": session::network_name(net),
+                    "kind": kind,
+                });
+                if let Some(exp) = expected_net {
+                    out["expected_network"] = serde_json::Value::String(session::network_name(exp).to_string());
+                    out["network_matches"] = serde_json::Value::Bool(net == exp);
+                }
+                json_result(out)
+            }
+            Err(e) => json_result(serde_json::json!({
+                "valid": false,
+                "error": e.to_string(),
+            })),
+        }
+    }
+
+    #[tool(
+        description = "Send XMR from this wallet. Optional from selects the source (empty/all = whole wallet with change to main; main = main address only; N = account 0 subaddress N; account/minor for another account); change returns to the source. The amount is checked against the server's spend caps, optional address allowlist, and optional send cooldown before anything is synced, then the wallet syncs so the 10-block spend lock is evaluated against the current tip, and the transaction is built, signed, published and persisted. Returns the transaction hash."
     )]
     async fn send(
         &self,
         Parameters(p): Parameters<SendParams>,
     ) -> Result<CallToolResult, McpError> {
+        let audit_args = serde_json::json!({
+            "address": p.address.trim(),
+            "amount": p.amount,
+            "from": p.from,
+        });
+        let result = self.send_inner(p).await;
+        let audit_path = self.state.lock().await.audit_log.clone();
+        write_audit(audit_path.as_deref(), "send", audit_args, &result);
+        result
+    }
+}
+
+impl XmrForAgents {
+    async fn send_inner(&self, p: SendParams) -> Result<CallToolResult, McpError> {
         // Validate everything caller-controlled before taking the
         // state lock, so a malformed call never queues behind a sync.
         let amount = match wallet::parse_xmr(&p.amount) {
@@ -958,17 +1211,35 @@ impl XmrForAgents {
         if let Err(e) = &st.session {
             return failed(format!("wallet unavailable: {e}"));
         }
-        // The caps ride in the state so a misconfigured cap refuses
-        // every spend loudly instead of uncapping it silently. The
-        // check runs before the sync: a refusal costs no daemon work,
-        // and only sends that actually broadcast (recorded in
-        // history by the wallet itself) consume the daily allowance.
+        // Check allowlist, cooldown, and spend caps before any sync:
+        // a refusal costs no daemon work, and misconfiguration refuses
+        // loudly instead of failing open.
+        match &st.allowlist {
+            Err(e) => return failed(format!("address allowlist misconfigured: {e}")),
+            Ok(Some(allowed)) if !allowed.contains(&dest) => {
+                return failed(format!(
+                    "send refused: destination address is not in {ALLOWLIST_ENV} / {ALLOWLIST_FILE_ENV}"
+                ));
+            }
+            Ok(_) => {}
+        }
+        let cooldown = match &st.cooldown_secs {
+            Ok(c) => *c,
+            Err(e) => return failed(format!("send cooldown misconfigured: {e}")),
+        };
         let caps = match &st.caps {
             Ok(c) => *c,
             Err(e) => return failed(format!("spend caps misconfigured: {e}")),
         };
+        let now = wallet::now_unix();
+        let last_send = st.last_send_unix;
         let s = st.session.as_mut().expect("checked just above");
-        if let Err(e) = caps.check(amount, &s.wallet.history, wallet::now_unix()) {
+        if let Some(secs) = cooldown {
+            if let Err(e) = check_cooldown(secs, last_send, &s.wallet.history, now) {
+                return failed(format!("send refused: {e}"));
+            }
+        }
+        if let Err(e) = caps.check(amount, &s.wallet.history, now) {
             return failed(format!("send refused: {e}"));
         }
 
@@ -994,6 +1265,7 @@ impl XmrForAgents {
                 )
             }
         };
+        st.last_send_unix = Some(wallet::now_unix());
 
         json_result(serde_json::json!({
             "tx_hash": hex::encode(res.tx_hash),
@@ -1123,6 +1395,10 @@ mod tests {
                 session: Ok(session),
                 reads: true,
                 caps: Ok(wallet::SpendCaps::default()),
+                allowlist: Ok(None),
+                cooldown_secs: Ok(None),
+                last_send_unix: None,
+                audit_log: None,
                 // Deterministic and keyless, so the ghost refusals below
                 // are testable whatever the developer's environment holds.
                 swaps: SwapRouter::new(
@@ -1642,6 +1918,132 @@ mod tests {
             .unwrap();
         assert!(pinned.is_error.unwrap_or(false));
         assert!(text(&pinned).contains("provider"), "{}", text(&pinned));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn validate_address_checks_checksum_kind_and_network() {
+        let (server, dir) = agent().await;
+        // Works even when wallet reads are disabled.
+        server.state.lock().await.reads = false;
+
+        let main_addr = {
+            let st = server.state.lock().await;
+            st.session.as_ref().unwrap().address()
+        };
+
+        // Valid stagenet standard address (matches loaded wallet's network).
+        let ok = server
+            .validate_address(Parameters(ValidateAddressParams {
+                address: main_addr.clone(),
+                network: None,
+            }))
+            .await
+            .unwrap();
+        assert!(!ok.is_error.unwrap_or(false));
+        let v: serde_json::Value = serde_json::from_str(&text(&ok)).unwrap();
+        assert_eq!(v["valid"], true);
+        assert_eq!(v["network"], "Stagenet");
+        assert_eq!(v["kind"], "standard");
+        assert_eq!(v["network_matches"], true);
+
+        // Explicit wrong network reports network_matches: false.
+        let mismatch = server
+            .validate_address(Parameters(ValidateAddressParams {
+                address: main_addr,
+                network: Some("mainnet".to_string()),
+            }))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(&mismatch)).unwrap();
+        assert_eq!(v["valid"], true);
+        assert_eq!(v["network_matches"], false);
+
+        // Garbage address returns valid: false.
+        let bad = server
+            .validate_address(Parameters(ValidateAddressParams {
+                address: "not-a-monero-address".to_string(),
+                network: None,
+            }))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(&bad)).unwrap();
+        assert_eq!(v["valid"], false);
+        assert!(v["error"].is_string());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn allowlist_cooldown_and_audit_log_guard_sends() {
+        let (server, dir) = agent().await;
+        let main_addr = {
+            let st = server.state.lock().await;
+            st.session.as_ref().unwrap().address()
+        };
+
+        // Parsing: empty -> None, invalid -> Err, file + inline merge.
+        assert_eq!(parse_allowlist(None, None).unwrap(), None);
+        assert!(parse_allowlist(Some("bogus"), None).is_err());
+        let list_file = dir.join("allowlist.txt");
+        std::fs::write(&list_file, format!("# comment\n{main_addr}\n")).unwrap();
+        let parsed = parse_allowlist(None, list_file.to_str())
+            .unwrap()
+            .unwrap();
+        assert!(parsed.contains(&main_addr));
+
+        // Wire allowlist + audit log + uncapped spend caps on the server.
+        let audit_path = dir.join("audit.jsonl");
+        {
+            let mut st = server.state.lock().await;
+            st.caps = Ok(wallet::SpendCaps {
+                per_send: Some(wallet::PICO),
+                daily: None,
+            });
+            st.allowlist = Ok(Some(parsed));
+            st.audit_log = Some(audit_path.clone());
+        }
+
+        // Non-allowlisted destination is refused before sync and logged.
+        let msg = try_send(&server, "0.1").await;
+        assert!(msg.contains("XMRTUI_ALLOWLIST"), "{msg}");
+
+        let log = std::fs::read_to_string(&audit_path).unwrap();
+        let line: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(line["tool"], "send");
+        assert_eq!(line["ok"], false);
+        assert!(line["error"].as_str().unwrap().contains("XMRTUI_ALLOWLIST"));
+
+        // Allowlisted destination gets past allowlist, then hits cooldown.
+        {
+            let mut st = server.state.lock().await;
+            st.cooldown_secs = Ok(Some(60));
+            st.last_send_unix = Some(wallet::now_unix());
+        }
+        let r = server
+            .send(Parameters(SendParams {
+                address: main_addr.clone(),
+                amount: "0.1".to_string(),
+                from: None,
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("XMRTUI_SEND_COOLDOWN_SECS"), "{}", text(&r));
+
+        // Once cooldown has elapsed, it reaches the dead daemon's sync.
+        server.state.lock().await.last_send_unix = Some(wallet::now_unix().saturating_sub(120));
+        let r = server
+            .send(Parameters(SendParams {
+                address: main_addr,
+                amount: "0.1".to_string(),
+                from: None,
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("sync before send failed"), "{}", text(&r));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

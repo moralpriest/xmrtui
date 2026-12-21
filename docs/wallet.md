@@ -91,8 +91,9 @@ already filled in, so unlocking is one typed secret and no filename.
 
 On that screen the shelf has one key per action, acting on the highlighted
 file: `c` opens the create form, `r` starts a rename at the prompt with the
-old name already in it, and `d` deletes — pressed twice, because the file
-is the only copy of those keys. `/create`, `/rename` and `/rm` remain the
+old name already in it, and `d` deletes. Rename and delete both open a
+card that asks for that wallet's file password first, because the file is
+the only copy of those keys. `/create`, `/rename` and `/rm` remain the
 same actions spelled out.
 
 A create or restore form with a name that already exists says so as the
@@ -102,9 +103,10 @@ through. No wallet is ever replaced by creating over it — `/open` is how
 an existing file is used.
 
 Files are managed while no wallet is open, so nothing can be saved over
-the change: `/rm <name>` deletes one only when the same name is given a
-second time (`d` twice on the shelf is the same confirmation), and
-`/rename <old> <new>` refuses a name that already exists. A name is a file name, not a path — a separator or `..` is
+the change: `/rm <name>` (or `d` on the shelf) opens a confirmation card
+that deletes the file only after that wallet's file password is entered,
+and `/rename <old> <new>` asks for the old wallet's password before moving
+it, refusing a target name that already exists. A name is a file name, not a path — a separator or `..` is
 rejected rather than resolved.
 
 ### Container
@@ -253,7 +255,7 @@ existing per-output key-image field already holds the value, so the
 wallet file format gains no new section and older files still open. The
 format is not `monero-wallet-cli`'s binary export.
 
-Only one wallet is open per process. Locking drops it entirely.
+Only one wallet is open per process. Locking or closing drops it entirely.
 
 ## Locking
 
@@ -261,6 +263,10 @@ Only one wallet is open per process. Locking drops it entirely.
 keys are gone, and the unlock form returns with the same name filled in.
 The password is not kept; unlocking derives the keys again from encrypted
 keys on disk.
+
+`w`, `^W` or `/close` closes the wallet back to the wallet list instead:
+the same keys and screen state are scrubbed, but no unlock form is left
+up, so the next step is picking a wallet from the shelf or typing `/`.
 
 Auto-lock fires after five idle minutes by default. Idle is measured from
 the last keystroke, click or paste, not the last repaint, so a screen
@@ -1106,6 +1112,7 @@ row hides later in a language with long words.
 | `esc` | back to the balance |
 | `c` | copy the address or hash on screen |
 | `^L` | lock now |
+| `w` / `^W` | close to the wallet list |
 | `^A` / `^D` | add / remove a row in the batch send form |
 | `n` | new receive address |
 | `a` | amount to request on the receive pane; add a custom node (Node pane) |
@@ -1135,8 +1142,8 @@ session only: locking clears it, because every line may name an address.
 | Command | Effect |
 | --- | --- |
 | `/create`, `/restore`, `/open [name]` | get into a wallet |
-| `/rm <name>` | delete a wallet file (the name typed twice) |
-| `/rename <old> <new>` | rename a wallet file |
+| `/rm <name>` | delete a wallet file (asks for its file password) |
+| `/rename <old> <new>` | rename a wallet file (asks for its file password) |
 | `/lang [code]` | UI language: `en`, `es`, `fr`, `de`, `pt`, `ru`, `zh`, `ja`; bare for a picker |
 | `/send [amount] [address] [from <source>]` | one payment; `/send +` for several |
 | `/sweep <address> [below <xmr>] [tx <txid>] [from <source>]` | empty the wallet or one source, small outputs, or one transaction's outputs |
@@ -1168,6 +1175,7 @@ session only: locking clears it, because every line may name an address.
 | `/seed` | show the 25 words again (asks for the file password) |
 | `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
+| `/close` | drop the wallet and return to the wallet list (`w` / `^W`) |
 | `/save` | write the wallet now |
 | `/rescan <height\|YYYY-MM-DD>` | re-read the chain from a height or a date |
 | `/copy` | copy the address on screen |
