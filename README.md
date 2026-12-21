@@ -1,4 +1,8 @@
-# xmrtui
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/lockup-horizontal-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/logo/lockup-horizontal-light.svg">
+  <img alt="xmrtui" src="assets/logo/lockup-horizontal-dark.svg" width="320">
+</picture>
 
 ![xmrtui demo](assets/demo.gif)
 
