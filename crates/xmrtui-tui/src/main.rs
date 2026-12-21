@@ -98,8 +98,20 @@ const FAILOVER_ATTEMPTS: usize = 3;
 /// left behind rather than waited on. Onions get `ONION_PROBE_WAIT`.
 const FAILOVER_WAIT: Duration = Duration::from_secs(5);
 
+/// Immutable identity of the open wallet (`file`, `keys`, `network`),
+/// kept outside the wallet mutex so read-only cards (`/seed`, `/keys`)
+/// never wait behind an active scan batch. Cleared (and its keys zeroized)
+/// whenever the wallet is locked or replaced.
+#[derive(Clone)]
+pub struct WalletIdentity {
+    pub file: PathBuf,
+    pub keys: wallet::Keys,
+    pub network: Network,
+}
+
 pub struct Shared {
     pub wallet: Option<Arc<tokio::sync::Mutex<OpenWallet>>>,
+    pub wallet_identity: Option<WalletIdentity>,
     pub daemon: Option<Daemon>,
     pub daemon_url: String,
     /// The network `daemon_url` was dialled for. A stagenet host is not a
@@ -311,6 +323,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             wallet: None,
+            wallet_identity: None,
             daemon: None,
             daemon_url: String::new(),
             daemon_net: String::new(),
@@ -4961,6 +4974,11 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             let (daemon_url, daemon_net) = {
                 let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.network = network;
+                sh.wallet_identity = Some(WalletIdentity {
+                    file: w.file.clone(),
+                    keys: w.keys.clone(),
+                    network: w.network,
+                });
                 sh.wallet = Some(Arc::new(tokio::sync::Mutex::new(w)));
                 sh.pending_file = Some(opened);
                 sh.say(Severity::Ok, open_msg);
@@ -5125,6 +5143,7 @@ fn lock_wallet(ctx: &Ctx, app: &mut App) {
     let (file, wallet) = {
         let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         let wallet = sh.wallet.take();
+        sh.wallet_identity = None;
         let file = sh.pending_file.clone();
         // A quoted send and a live swap both describe money in flight;
         // neither belongs on a screen that no longer has the keys.
@@ -7499,17 +7518,41 @@ fn submit_seed(ctx: &Ctx, app: &mut App) {
         return;
     }
     let typed = Zeroizing::new(card.password.to_string());
-    let wallet = ctx
-        .shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .wallet
-        .clone();
+    let (wallet, identity) = {
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        (sh.wallet.clone(), sh.wallet_identity.clone())
+    };
     let Some(wallet) = wallet else {
         app.cancel_seed_card();
         toast_err(ctx, "open a wallet first");
         return;
     };
+    if let Some(id) = identity {
+        app.note(Severity::Info, "checking password…");
+        let shared = ctx.shared.clone();
+        ctx.rt.spawn(async move {
+            let file = id.file;
+            let mnemonic = id.keys.mnemonic();
+            let pw = typed;
+            let check =
+                tokio::task::spawn_blocking(move || wallet::check_password_path(&file, &pw))
+                    .await
+                    .unwrap_or_else(|_| Err("password check cancelled".to_string()));
+            let result = match check {
+                Err(_) => Err("that is not the file password".to_string()),
+                Ok(()) => mnemonic,
+            };
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh
+                .wallet
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &wallet))
+            {
+                sh.seed_result = Some(result);
+            }
+        });
+        return;
+    }
     if let Ok(w) = wallet.try_lock() {
         // The file's own error says "or corrupt file", which is a worrying
         // thing to read when all that happened is a typo in a password.
@@ -7589,16 +7632,23 @@ fn apply_account_picker(ctx: &Ctx, app: &mut App) {
 }
 
 fn export_keys_cmd(ctx: &Ctx, app: &mut App) {
-    let wallet = ctx
-        .shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .wallet
-        .clone();
+    let (wallet, identity) = {
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        (sh.wallet.clone(), sh.wallet_identity.clone())
+    };
     let Some(wallet) = wallet else {
         toast_err(ctx, "open a wallet first");
         return;
     };
+    if let Some(id) = identity {
+        app.clear_note();
+        app.keys_card = Some(tui::KeysCard {
+            address: id.keys.main_address(id.network),
+            view_hex: id.keys.view_hex(),
+            spend_hex: (!id.keys.is_view_only()).then(|| id.keys.spend_hex()),
+        });
+        return;
+    }
     if let Ok(w) = wallet.try_lock() {
         let address = w.address();
         let view_hex = w.keys.view_hex();

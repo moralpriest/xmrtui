@@ -5332,23 +5332,30 @@ mod keys {
         ow.file = tmp.clone();
         ow.password = zeroize::Zeroizing::new("secret-pw".to_string());
         xmrtui_core::wallet::save(&ow).expect("save temp wallet");
+        let identity = crate::WalletIdentity {
+            file: ow.file.clone(),
+            keys: ow.keys.clone(),
+            network: ow.network,
+        };
         let w = std::sync::Arc::new(tokio::sync::Mutex::new(ow));
-        ctx.shared.lock().unwrap().wallet = Some(w.clone());
+        {
+            let mut sh = ctx.shared.lock().unwrap();
+            sh.wallet = Some(w.clone());
+            sh.wallet_identity = Some(identity);
+        }
 
         // Hold the wallet lock to simulate an active scan batch.
-        let guard = w.try_lock().expect("lock wallet");
+        let _guard = w.try_lock().expect("lock wallet");
         app.open_seed_card();
         type_str(&ctx, &mut app, "secret-pw");
         press(&ctx, &mut app, KeyCode::Enter);
-        let (_, note) = app.note_get().expect("waiting note");
+        let (_, note) = app.note_get().expect("checking note");
         assert!(
-            !note.contains("busy"),
-            "must queue instead of failing busy: {note}"
+            !note.contains("busy") && !note.contains("waiting for scan batch"),
+            "must not block on scan batch: {note}"
         );
-        assert!(app.seed_words.is_none());
 
-        // Once the scan batch drops the lock, the queued check completes.
-        drop(guard);
+        // Completes without waiting for the scan batch to release the lock.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while app.seed_words.is_none() && std::time::Instant::now() < deadline {
             crate::refresh_view(&ctx.shared, &mut app);
@@ -5358,7 +5365,7 @@ mod keys {
         assert_eq!(
             app.seed_words.as_deref().map(String::as_str),
             Some(expected_words.as_str()),
-            "seed revealed after scan released lock"
+            "seed revealed while scan still holds wallet lock"
         );
     }
 
