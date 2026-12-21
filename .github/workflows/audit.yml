@@ -18,18 +18,21 @@ concurrency:
 # `checks: write` is what lets rustsec/audit-check publish its own check run;
 # `issues: write` is for the weekly scheduled run, which files an issue instead
 # of failing a commit.
-permissions:
-  contents: read
-  checks: write
-  issues: write
+permissions: {}
 
 jobs:
   client:
     name: client
     runs-on: ubuntu-22.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
@@ -44,8 +47,14 @@ jobs:
     name: relay
     runs-on: ubuntu-22.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:

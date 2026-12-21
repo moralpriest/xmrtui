@@ -104,8 +104,8 @@ fn parse_allowlist(
 
     if let Some(p) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
         configured = true;
-        let content = std::fs::read_to_string(p)
-            .map_err(|e| format!("{ALLOWLIST_FILE_ENV} ({p}): {e}"))?;
+        let content =
+            std::fs::read_to_string(p).map_err(|e| format!("{ALLOWLIST_FILE_ENV} ({p}): {e}"))?;
         for line in content.lines() {
             let trimmed = line.split('#').next().unwrap_or("").trim();
             if !trimmed.is_empty() {
@@ -136,7 +136,9 @@ fn load_cooldown_from_env() -> Result<Option<u64>, String> {
             .trim()
             .parse::<u64>()
             .map(|v| (v > 0).then_some(v))
-            .map_err(|_| format!("{SEND_COOLDOWN_ENV}: expected non-negative integer seconds, got {s:?}")),
+            .map_err(|_| {
+                format!("{SEND_COOLDOWN_ENV}: expected non-negative integer seconds, got {s:?}")
+            }),
     }
 }
 
@@ -1134,7 +1136,12 @@ impl XmrForAgents {
         Parameters(p): Parameters<ValidateAddressParams>,
     ) -> Result<CallToolResult, McpError> {
         let trimmed = p.address.trim();
-        let expected_net = match p.network.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expected_net = match p
+            .network
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(n) => match parse_network_name(n) {
                 Ok(net) => Some(net),
                 Err(e) => return failed(e),
@@ -1149,9 +1156,21 @@ impl XmrForAgents {
             Ok(parsed) => {
                 let net = parsed.network();
                 let kind = match parsed.kind() {
-                    AddressType::Legacy | AddressType::Featured { subaddress: false, payment_id: None, .. } => "standard",
-                    AddressType::Subaddress | AddressType::Featured { subaddress: true, .. } => "subaddress",
-                    AddressType::LegacyIntegrated(_) | AddressType::Featured { payment_id: Some(_), .. } => "integrated",
+                    AddressType::Legacy
+                    | AddressType::Featured {
+                        subaddress: false,
+                        payment_id: None,
+                        ..
+                    } => "standard",
+                    AddressType::Subaddress
+                    | AddressType::Featured {
+                        subaddress: true, ..
+                    } => "subaddress",
+                    AddressType::LegacyIntegrated(_)
+                    | AddressType::Featured {
+                        payment_id: Some(_),
+                        ..
+                    } => "integrated",
                 };
                 let mut out = serde_json::json!({
                     "valid": true,
@@ -1159,7 +1178,8 @@ impl XmrForAgents {
                     "kind": kind,
                 });
                 if let Some(exp) = expected_net {
-                    out["expected_network"] = serde_json::Value::String(session::network_name(exp).to_string());
+                    out["expected_network"] =
+                        serde_json::Value::String(session::network_name(exp).to_string());
                     out["network_matches"] = serde_json::Value::Bool(net == exp);
                 }
                 json_result(out)
@@ -1988,9 +2008,7 @@ mod tests {
         assert!(parse_allowlist(Some("bogus"), None).is_err());
         let list_file = dir.join("allowlist.txt");
         std::fs::write(&list_file, format!("# comment\n{main_addr}\n")).unwrap();
-        let parsed = parse_allowlist(None, list_file.to_str())
-            .unwrap()
-            .unwrap();
+        let parsed = parse_allowlist(None, list_file.to_str()).unwrap().unwrap();
         assert!(parsed.contains(&main_addr));
 
         // Wire allowlist + audit log + uncapped spend caps on the server.
@@ -2030,7 +2048,11 @@ mod tests {
             .await
             .unwrap();
         assert!(r.is_error.unwrap_or(false));
-        assert!(text(&r).contains("XMRTUI_SEND_COOLDOWN_SECS"), "{}", text(&r));
+        assert!(
+            text(&r).contains("XMRTUI_SEND_COOLDOWN_SECS"),
+            "{}",
+            text(&r)
+        );
 
         // Once cooldown has elapsed, it reaches the dead daemon's sync.
         server.state.lock().await.last_send_unix = Some(wallet::now_unix().saturating_sub(120));
