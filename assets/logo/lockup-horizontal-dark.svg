@@ -1,10 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 693 256" width="693" height="256" role="img" aria-labelledby="t">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 691 256" width="691" height="256" role="img" aria-labelledby="t">
   <title id="t">xmrtui horizontal lockup (dark)</title>
-  <g transform="translate(8.0 40.0) scale(0.6875)">
-  <circle cx="128" cy="128" r="105" fill="none" stroke="#FF6600" stroke-width="22"/>
-  <path fill="#F5F5F5" d="M74 74 L148 74 L148 54 L168 54 L168 94 L108 94 L160 128 L108 162 L168 162 L168 202 L148 202 L148 182 L74 182 L74 162 L132 128 L74 94 Z"/>
+  <g transform="translate(6.0 38.0) scale(0.7031)">
+  <defs><clipPath id="lh-dark"><rect x="36" y="36" width="184" height="184" rx="20"/></clipPath></defs>
+  <rect x="20" y="20" width="216" height="216" rx="34" fill="#141414" stroke="#FF6600" stroke-width="11"/>
+  <g clip-path="url(#lh-dark)">
+    <rect x="36" y="36" width="184" height="122" fill="#FF6600"/>
+    <rect x="36" y="158" width="184" height="62" fill="#4C4C4C"/>
+    <path fill="#F5F5F5" d="M62 76 H90 L130 117 L90 158 H62 L102 117 Z"/>
+    <rect x="134" y="138" width="54" height="20" fill="#F5F5F5"/>
   </g>
-<g transform="translate(218.0 189.3) scale(0.9200)" fill="none" stroke="#F5F5F5" stroke-width="18.0" stroke-linecap="butt" stroke-linejoin="miter">
+  </g>
+<g transform="translate(216.0 189.3) scale(0.9200)" fill="none" stroke="#F5F5F5" stroke-width="18.0" stroke-linecap="butt" stroke-linejoin="miter">
   <path d="M12 -96 L88 -4 M88 -96 L12 -4" transform="translate(-6.0 0)"/>
   <path d="M12 0 V-73 A18 18 0 0 1 48 -73 V0 M48 -73 A18 18 0 0 1 84 -73 V0" transform="translate(111.0 0)"/>
   <path d="M12 0 V-71 A20 20 0 0 1 32 -91 H46" transform="translate(227.0 0)"/>
