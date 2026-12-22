@@ -62,8 +62,11 @@ cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui
 cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-mcp
 ```
 
-A release is built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
-on a `v*` tag for Linux x86_64, macOS arm64, Windows x86_64, and Android arm64.
+A release is automated by [`.github/workflows/release.yml`](.github/workflows/release.yml).
+On `main`, conventional commits since the last tag pick the next semantic
+version, update every Cargo manifest and lockfile, regenerate
+[`CHANGELOG.md`](CHANGELOG.md) with matching release notes, tag the commit, and
+build Linux x86_64, macOS arm64, Windows x86_64, and Android arm64 binaries.
 Other platforms use the `cargo install` lines above.
 
 ### Android (Termux)

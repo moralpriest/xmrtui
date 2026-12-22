@@ -1370,8 +1370,10 @@ The first line is the prebuilt Linux x86_64 release, fetched by
 tag with `XMRTUI_VERSION`; `GITHUB_TOKEN` is only needed for a private fork.
 Every other platform uses the Cargo lines, from a checkout or with
 `cargo install --git … --locked -p xmrtui-tui`. The release workflow
-(.github/workflows/release.yml) runs only on a `v*` tag, because cuprated
-makes a cold build much too slow to run on every push.
+(.github/workflows/release.yml) runs on `main` and bumps the version, changelog
+and tag itself when release-worthy conventional commits land; manual runs can
+force a patch, minor or major bump. It does not run a cold cuprated build on
+every push that only touches docs, CI or chores.
 
 | Feature | Package | Effect |
 | --- | --- | --- |
