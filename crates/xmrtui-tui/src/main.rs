@@ -1436,6 +1436,199 @@ fn swap_amount_digit(app: &App, c: char) -> bool {
 
 /// Prompt owns the keyboard unless a field is focused.
 /// Returns true when the app should exit.
+/// Route a key event to whichever modal overlay [`App::active_overlay`]
+/// reports. Exhaustive over [`tui::OverlayKind`] so a new overlay cannot be
+/// added without wiring its key handling.
+fn handle_overlay_key(
+    ctx: &Ctx,
+    app: &mut App,
+    overlay: tui::OverlayKind,
+    code: KeyCode,
+    mods: KeyModifiers,
+) -> bool {
+    use tui::OverlayKind;
+    match overlay {
+        OverlayKind::Seed => match code {
+            KeyCode::Esc => app.cancel_seed_card(),
+            KeyCode::Enter => submit_seed(ctx, app),
+            KeyCode::Char('c' | 'C') if app.seed_words.is_some() => copy_seed(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        },
+        OverlayKind::Donate => match code {
+            KeyCode::Esc => app.cancel_donate_card(),
+            KeyCode::Enter => submit_donate(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char('c' | 'C')
+                if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && app
+                        .donate_card
+                        .as_ref()
+                        .is_some_and(|d| d.amount.is_empty()) =>
+            {
+                copy_donate(ctx)
+            }
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Request => match code {
+            KeyCode::Esc => app.cancel_request_card(),
+            KeyCode::Enter => submit_request(ctx, app),
+            KeyCode::Up => app.step_receive(-1),
+            KeyCode::Down => app.step_receive(1),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        },
+        OverlayKind::ContactAdd => match code {
+            KeyCode::Esc => app.cancel_contact_add(),
+            KeyCode::Enter => submit_contact_add(ctx, app),
+            KeyCode::Tab | KeyCode::Down => app.cycle_focus(),
+            KeyCode::BackTab | KeyCode::Up => app.cycle_focus_back(),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Contact => match code {
+            KeyCode::Esc => app.cancel_contact_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.contact_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.contact_picker_move(1),
+            KeyCode::Home => app.contact_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.contact_picker_move(PAGE_JUMP),
+            KeyCode::Char('a' | 'A') => app.open_contact_add(),
+            KeyCode::Enter => contact_enter(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Asset => match code {
+            KeyCode::Esc => {
+                if !app.asset_picker_escape() {
+                    app.cancel_asset_picker();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => app.asset_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.asset_picker_move(1),
+            KeyCode::PageUp => app.asset_picker_move(-PAGE_JUMP),
+            KeyCode::PageDown => app.asset_picker_move(PAGE_JUMP),
+            KeyCode::Home => app.asset_picker_goto(0),
+            KeyCode::End => app.asset_picker_goto(usize::MAX),
+            KeyCode::Enter => asset_enter(ctx, app),
+            KeyCode::Backspace => app.asset_picker_backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.asset_picker_type(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Payout => match code {
+            KeyCode::Esc => app.cancel_payout_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.payout_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.payout_picker_move(1),
+            KeyCode::Home => app.payout_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.payout_picker_move(PAGE_JUMP),
+            KeyCode::Enter => payout_enter(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Fiat => match code {
+            KeyCode::Esc => {
+                if !app.fiat_picker_escape() {
+                    app.cancel_fiat_picker();
+                }
+            }
+            KeyCode::Up => app.fiat_picker_move(-1),
+            KeyCode::Down => app.fiat_picker_move(1),
+            KeyCode::PageUp => app.fiat_picker_move(-FIAT_PAGE),
+            KeyCode::PageDown => app.fiat_picker_move(FIAT_PAGE),
+            KeyCode::Home => app.fiat_picker_goto(0),
+            KeyCode::End => app.fiat_picker_goto(usize::MAX),
+            KeyCode::Enter => fiat_enter(ctx, app),
+            KeyCode::Backspace => app.fiat_picker_backspace(),
+            KeyCode::Char('p' | 'P') if app.fiat_command_letter('p') => pin_fiat(ctx, app),
+            KeyCode::Char('s' | 'S') if app.fiat_command_letter('s') => sort_fiat(ctx, app),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.fiat_picker_type(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Keys => match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                app.keys_card = None;
+                app.clear_note();
+            }
+            KeyCode::Char('v') => {
+                if let Some(k) = app.keys_card.as_ref() {
+                    copy_osc52(&k.view_hex);
+                    toast(ctx, "copied private view key (auto-clears in 30s)");
+                    ctx.rt.spawn(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        copy_osc52("");
+                    });
+                }
+            }
+            KeyCode::Char('b') => match backup_wallet(ctx, None) {
+                Ok(msg) => app.note(Severity::Info, msg),
+                Err(e) => app.note(Severity::Err, e),
+            },
+            KeyCode::Char('s') => {
+                if let Some(k) = app.keys_card.as_ref() {
+                    if let Some(spend) = k.spend_hex.as_deref() {
+                        copy_osc52(spend);
+                        toast(ctx, "copied private spend key (auto-clears in 30s)");
+                        ctx.rt.spawn(async {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            copy_osc52("");
+                        });
+                    } else {
+                        toast_err(ctx, "watch-only wallet has no spend key");
+                    }
+                }
+            }
+            _ => {}
+        },
+        OverlayKind::Account => match code {
+            KeyCode::Esc => app.cancel_account_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.account_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.account_picker_move(1),
+            KeyCode::Home => app.account_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.account_picker_move(PAGE_JUMP),
+            KeyCode::Enter => apply_account_picker(ctx, app),
+            KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                if let Some(idx) = app.selected_account_picker() {
+                    account_cmd(ctx, app, Some("delete".to_string()), Some(idx.to_string()));
+                }
+            }
+            _ => {}
+        },
+        OverlayKind::Lang => match code {
+            KeyCode::Esc => app.cancel_lang_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.lang_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.lang_picker_move(1),
+            KeyCode::Home => app.lang_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.lang_picker_move(PAGE_JUMP),
+            KeyCode::Enter => {
+                if let Some(lang) = app.take_lang_picker() {
+                    i18n::save_current();
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
+                }
+            }
+            _ => {}
+        },
+        OverlayKind::Theme => match code {
+            KeyCode::Esc => app.cancel_theme_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.theme_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.theme_picker_move(1),
+            KeyCode::Home => app.theme_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.theme_picker_move(PAGE_JUMP),
+            KeyCode::Enter => keep_theme(ctx, app),
+            _ => {}
+        },
+    }
+    false
+}
+
 fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     if mods.contains(KeyModifiers::CONTROL) {
         // The send form's two chords. They only mean something while
@@ -1685,251 +1878,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
-    // The seed card holds the master secret, so it owns the keyboard for
-    // the same reason the password card does.
-    if app.seed_card.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_seed_card(),
-            KeyCode::Enter => submit_seed(ctx, app),
-            // Once the words are up there is no field to type into, so
-            // `c` takes the words instead of a letter for the password.
-            KeyCode::Char('c' | 'C') if app.seed_words.is_some() => copy_seed(ctx, app),
-            KeyCode::Backspace => app.backspace(),
-            KeyCode::Char(c) => app.type_char(c),
-            _ => {}
-        }
-        return false;
-    }
-    // The donation card is a form too: the amount is a buffer, and Enter
-    // hands it to the send review rather than paying it directly. It takes
-    // fiat symbols and codes (e.g. `10 cad`), so once an amount is being
-    // typed `c` belongs to the field and `^C` copies; when the field is
-    // empty, bare `c` copies the address too.
-    if app.donate_card.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_donate_card(),
-            KeyCode::Enter => submit_donate(ctx, app),
-            KeyCode::Backspace => app.backspace(),
-            KeyCode::Char('c' | 'C')
-                if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && app
-                        .donate_card
-                        .as_ref()
-                        .is_some_and(|d| d.amount.is_empty()) =>
-            {
-                copy_donate(ctx)
-            }
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.type_char(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    // The request card is a modal too: the amount is a buffer, so no
-    // shortcut may fire while it is open. ↑↓ picks the address the ask is
-    // for, which is the other input the card has.
-    if app.request_card.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_request_card(),
-            KeyCode::Enter => submit_request(ctx, app),
-            KeyCode::Up => app.step_receive(-1),
-            KeyCode::Down => app.step_receive(1),
-            KeyCode::Backspace => app.backspace(),
-            KeyCode::Char(c) => app.type_char(c),
-            _ => {}
-        }
-        return false;
-    }
-    // Naming a contact is typing, not commanding: the buffers are the
-    // name and address, so no shortcut fires and Enter saves. esc drops
-    // the form and returns to the list it was opened from.
-    if app.contact_add.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_contact_add(),
-            KeyCode::Enter => submit_contact_add(ctx, app),
-            KeyCode::Tab | KeyCode::Down => app.cycle_focus(),
-            KeyCode::BackTab | KeyCode::Up => app.cycle_focus_back(),
-            KeyCode::Backspace => app.backspace(),
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.type_char(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    // The address book is a modal list: arrows walk it, Enter uses the
-    // highlighted contact, `a` starts a new one, esc closes it.
-    if app.contact_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_contact_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.contact_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.contact_picker_move(1),
-            KeyCode::Home => app.contact_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.contact_picker_move(PAGE_JUMP),
-            KeyCode::Char('a' | 'A') => app.open_contact_add(),
-            KeyCode::Enter => contact_enter(ctx, app),
-            _ => {}
-        }
-        return false;
-    }
-    // The swap form's two lists are modals, and they own the keyboard:
-    // a letter typed here is a search, never a ticker in the field behind
-    // them.
-    if app.asset_picker.is_some() {
-        match code {
-            KeyCode::Esc => {
-                if !app.asset_picker_escape() {
-                    app.cancel_asset_picker();
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') => app.asset_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.asset_picker_move(1),
-            KeyCode::PageUp => app.asset_picker_move(-PAGE_JUMP),
-            KeyCode::PageDown => app.asset_picker_move(PAGE_JUMP),
-            KeyCode::Home => app.asset_picker_goto(0),
-            KeyCode::End => app.asset_picker_goto(usize::MAX),
-            KeyCode::Enter => asset_enter(ctx, app),
-            KeyCode::Backspace => app.asset_picker_backspace(),
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.asset_picker_type(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.payout_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_payout_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.payout_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.payout_picker_move(1),
-            KeyCode::Home => app.payout_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.payout_picker_move(PAGE_JUMP),
-            KeyCode::Enter => payout_enter(ctx, app),
-            _ => {}
-        }
-        return false;
-    }
-    // The fiat list is a modal too, and quieter than the theme picker:
-    // moving the highlight only moves the highlight, because a poll per
-    // row would be fifty requests to a rate-limited API.
-    if app.fiat_picker.is_some() {
-        match code {
-            KeyCode::Esc => {
-                // The first press clears the filter, the second closes.
-                if !app.fiat_picker_escape() {
-                    app.cancel_fiat_picker();
-                }
-            }
-            KeyCode::Up => app.fiat_picker_move(-1),
-            KeyCode::Down => app.fiat_picker_move(1),
-            KeyCode::PageUp => app.fiat_picker_move(-FIAT_PAGE),
-            KeyCode::PageDown => app.fiat_picker_move(FIAT_PAGE),
-            KeyCode::Home => app.fiat_picker_goto(0),
-            KeyCode::End => app.fiat_picker_goto(usize::MAX),
-            KeyCode::Enter => fiat_enter(ctx, app),
-            KeyCode::Backspace => app.fiat_picker_backspace(),
-            // `p` and `s` act as soon as they cannot be another letter
-            // of the search: `canadian` then `p` pins CAD and `swiss`
-            // then `s` sorts, while `php` and `pkr` still take the `p`
-            // they need.
-            KeyCode::Char('p' | 'P') if app.fiat_command_letter('p') => pin_fiat(ctx, app),
-            KeyCode::Char('s' | 'S') if app.fiat_command_letter('s') => sort_fiat(ctx, app),
-            // Everything else printable narrows the list, so `cad` is a
-            // search rather than a sequence of actions.
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.fiat_picker_type(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    // The theme picker is a modal: every palette it walks past is on
-    // screen, so Enter is the only key that may keep one and esc is the
-    // only way out without.
-    if app.keys_card.is_some() {
-        match code {
-            KeyCode::Esc | KeyCode::Enter => {
-                app.keys_card = None;
-                app.clear_note();
-            }
-            KeyCode::Char('v') => {
-                if let Some(k) = app.keys_card.as_ref() {
-                    copy_osc52(&k.view_hex);
-                    toast(ctx, "copied private view key (auto-clears in 30s)");
-                    ctx.rt.spawn(async {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        copy_osc52("");
-                    });
-                }
-            }
-            KeyCode::Char('b') => match backup_wallet(ctx, None) {
-                Ok(msg) => app.note(Severity::Info, msg),
-                Err(e) => app.note(Severity::Err, e),
-            },
-            KeyCode::Char('s') => {
-                if let Some(k) = app.keys_card.as_ref() {
-                    if let Some(spend) = k.spend_hex.as_deref() {
-                        copy_osc52(spend);
-                        toast(ctx, "copied private spend key (auto-clears in 30s)");
-                        ctx.rt.spawn(async {
-                            tokio::time::sleep(Duration::from_secs(30)).await;
-                            copy_osc52("");
-                        });
-                    } else {
-                        toast_err(ctx, "watch-only wallet has no spend key");
-                    }
-                }
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.account_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_account_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.account_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.account_picker_move(1),
-            KeyCode::Home => app.account_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.account_picker_move(PAGE_JUMP),
-            KeyCode::Enter => apply_account_picker(ctx, app),
-            KeyCode::Char('d' | 'D') | KeyCode::Delete => {
-                if let Some(idx) = app.selected_account_picker() {
-                    account_cmd(ctx, app, Some("delete".to_string()), Some(idx.to_string()));
-                }
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.lang_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_lang_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.lang_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.lang_picker_move(1),
-            KeyCode::Home => app.lang_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.lang_picker_move(PAGE_JUMP),
-            KeyCode::Enter => {
-                if let Some(lang) = app.take_lang_picker() {
-                    i18n::save_current();
-                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
-                }
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.theme_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_theme_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.theme_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.theme_picker_move(1),
-            KeyCode::Home => app.theme_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.theme_picker_move(PAGE_JUMP),
-            KeyCode::Enter => keep_theme(ctx, app),
-            _ => {}
-        }
-        return false;
+    if let Some(overlay) = app.active_overlay() {
+        return handle_overlay_key(ctx, app, overlay, code, mods);
     }
     match code {
         KeyCode::Esc => {

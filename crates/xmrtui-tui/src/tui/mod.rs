@@ -1640,49 +1640,50 @@ impl Drop for App {
 }
 
 /// Identifies whichever modal overlay is currently open on [`App`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
-    Theme,
-    Lang,
-    Account,
-    Keys,
-    Fiat,
+    Seed,
+    Donate,
+    Request,
+    ContactAdd,
     Contact,
     Asset,
     Payout,
-    Seed,
-    Request,
-    Donate,
+    Fiat,
+    Keys,
+    Account,
+    Lang,
+    Theme,
 }
 
 impl App {
     /// The highest-priority modal overlay currently open, if any.
-    #[allow(dead_code)]
     #[must_use]
     pub fn active_overlay(&self) -> Option<OverlayKind> {
-        if self.theme_picker.is_some() {
-            Some(OverlayKind::Theme)
-        } else if self.lang_picker.is_some() {
-            Some(OverlayKind::Lang)
-        } else if self.account_picker.is_some() {
-            Some(OverlayKind::Account)
-        } else if self.keys_card.is_some() {
-            Some(OverlayKind::Keys)
-        } else if self.fiat_picker.is_some() {
-            Some(OverlayKind::Fiat)
+        if self.seed_card.is_some() {
+            Some(OverlayKind::Seed)
+        } else if self.donate_card.is_some() {
+            Some(OverlayKind::Donate)
+        } else if self.request_card.is_some() {
+            Some(OverlayKind::Request)
+        } else if self.contact_add.is_some() {
+            Some(OverlayKind::ContactAdd)
         } else if self.contact_picker.is_some() {
             Some(OverlayKind::Contact)
         } else if self.asset_picker.is_some() {
             Some(OverlayKind::Asset)
         } else if self.payout_picker.is_some() {
             Some(OverlayKind::Payout)
-        } else if self.seed_card.is_some() {
-            Some(OverlayKind::Seed)
-        } else if self.request_card.is_some() {
-            Some(OverlayKind::Request)
-        } else if self.donate_card.is_some() {
-            Some(OverlayKind::Donate)
+        } else if self.fiat_picker.is_some() {
+            Some(OverlayKind::Fiat)
+        } else if self.keys_card.is_some() {
+            Some(OverlayKind::Keys)
+        } else if self.account_picker.is_some() {
+            Some(OverlayKind::Account)
+        } else if self.lang_picker.is_some() {
+            Some(OverlayKind::Lang)
+        } else if self.theme_picker.is_some() {
+            Some(OverlayKind::Theme)
         } else {
             None
         }
@@ -1697,6 +1698,7 @@ impl App {
         self.account_picker = None;
         self.keys_card = None;
         self.fiat_picker = None;
+        self.contact_add = None;
         self.contact_picker = None;
         self.asset_picker = None;
         self.payout_picker = None;
