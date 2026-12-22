@@ -37,7 +37,6 @@ use zeroize::Zeroizing;
 use monero_address::Network;
 use monero_simple_request_rpc::SimpleRequestTransport;
 use monero_wallet::address::MoneroAddress;
-use ratatui_image::protocol::Protocol;
 use theme::Severity;
 use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane, WalletFileAction};
 use wallet::{
@@ -1262,6 +1261,8 @@ fn play_sample(name: &str, bytes: &[u8]) {
         ("pw-play", &[]),
         ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
         ("mpv", &["--no-video", "--really-quiet"]),
+        ("play-audio", &[]),
+        ("termux-media-player", &["play"]),
     ];
     for (player, args) in PLAYERS {
         let Ok(mut child) = std::process::Command::new(player)
@@ -1329,20 +1330,18 @@ fn toast_err(ctx: &Ctx, msg: impl Into<String>) {
 
 /// Pre-encode the logo as unicode halfblocks — pure cells, no
 /// terminal-specific placement. Kitty placement doubled the logo on
-/// Ghostty (two stacked copies, one gray) and ratatui-image has no
-/// delete API, so stateful graphics aren't worth it for a static mark.
-/// None → block-art fallback.
-fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
+/// Ghostty (two stacked copies, one gray), so stateful graphics aren't
+/// worth it for a static mark. None → block-art fallback.
+fn init_logo() -> (Option<tui::Halfblocks>, Option<tui::Halfblocks>, String) {
     let img = match image::load_from_memory(include_bytes!("../assets/xmr-symbol.png")) {
         Ok(img) => img,
         Err(_) => return (None, None, "gfx: bad png (ascii)".to_string()),
     };
     // Composite transparent PNG onto the TUI background (0x1A1B1E) before
-    // handing to ratatui-image. The halfblocks encoder does `to_rgb8()`
-    // which drops alpha — transparent pixels would become black (0,0,0)
-    // and appear as black squares around the logo. Also pre-blends
-    // semi-transparent antialiased edges so Triangle filtering inside
-    // halfblocks (on RGB) produces correctly blended edge colors.
+    // encoding. `to_rgb8()` drops alpha — transparent pixels would become
+    // black (0,0,0) and appear as black squares around the logo. Also
+    // pre-blends semi-transparent antialiased edges so Triangle filtering
+    // (on RGB) produces correctly blended edge colors.
     const BG_R: u16 = 0x1A;
     const BG_G: u16 = 0x1B;
     const BG_B: u16 = 0x1E;
@@ -1365,15 +1364,25 @@ fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
             px[3] = 255;
         }
     }
-    let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
-    let composited = image::DynamicImage::ImageRgb8(rgb);
-    let encode = |w, h| {
-        ratatui_image::protocol::halfblocks::Halfblocks::new(
-            composited.clone(),
-            ratatui::layout::Size::new(w, h),
-        )
-        .ok()
-        .map(Protocol::Halfblocks)
+    let composited = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+    let encode = |w: u16, h: u16| {
+        let px = image::imageops::resize(
+            &composited,
+            u32::from(w),
+            u32::from(h) * 2,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut cells = Vec::with_capacity(usize::from(w) * usize::from(h));
+        for y in 0..u32::from(h) {
+            for x in 0..u32::from(w) {
+                cells.push((px.get_pixel(x, y * 2).0, px.get_pixel(x, y * 2 + 1).0));
+            }
+        }
+        Some(tui::Halfblocks {
+            width: w,
+            height: h,
+            cells,
+        })
     };
     let large = encode(tui::LOGO_W, tui::LOGO_H);
     let small = encode(tui::LOGO_SM_W, tui::LOGO_SM_H);
@@ -2359,6 +2368,7 @@ fn open_explorer(ctx: &Ctx, app: &App) {
             launchers.push(b);
         }
     }
+    launchers.push("termux-open-url".to_string());
     launchers.push("xdg-open".to_string());
     launchers.push("open".to_string());
     let launched = launchers.iter().any(|cmd| {
@@ -9491,6 +9501,7 @@ const CLIPBOARD_CMDS: &[(&str, &[&str])] = &[
     ("xclip", &["-o", "-selection", "clipboard"]),
     ("xsel", &["-b"]),
     ("pbpaste", &[]),
+    ("termux-clipboard-get", &[]),
 ];
 
 /// `ctrl+v`: read the clipboard ourselves instead of waiting for a paste

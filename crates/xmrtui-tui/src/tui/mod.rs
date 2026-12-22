@@ -28,8 +28,6 @@ use ratatui::{
     Frame,
 };
 
-use ratatui_image::{protocol::Protocol, Image as RatImage};
-
 use crate::{
     cmd,
     daemon::{ConnStatus, DaemonState},
@@ -149,6 +147,37 @@ pub const LOGO_H: u16 = 18;
 /// Side mark on the create/open form.
 pub const LOGO_SM_W: u16 = 22;
 pub const LOGO_SM_H: u16 = 10;
+
+/// A picture as unicode halfblocks: each cell is `▀` with the top pixel
+/// as foreground and the bottom pixel as background, so it draws on any
+/// terminal without a graphics protocol.
+#[derive(Clone, Debug)]
+pub struct Halfblocks {
+    pub width: u16,
+    pub height: u16,
+    /// Row-major `width * height` cells: `(top_rgb, bottom_rgb)`.
+    pub cells: Vec<([u8; 3], [u8; 3])>,
+}
+
+impl ratatui::widgets::Widget for &Halfblocks {
+    fn render(self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        let w = area.width.min(self.width);
+        let h = area.height.min(self.height);
+        for y in 0..h {
+            for x in 0..w {
+                let i = usize::from(y) * usize::from(self.width) + usize::from(x);
+                let Some(&([tr, tg, tb], [br, bg, bb])) = self.cells.get(i) else {
+                    return;
+                };
+                if let Some(cell) = buf.cell_mut((area.x + x, area.y + y)) {
+                    cell.set_char('▀')
+                        .set_fg(Color::Rgb(tr, tg, tb))
+                        .set_bg(Color::Rgb(br, bg, bb));
+                }
+            }
+        }
+    }
+}
 
 /// One unspent output as the `/outputs` pane lists it.
 ///
@@ -1543,9 +1572,9 @@ pub struct App {
     /// place. `None` while the card is closed.
     pub node_opts: Option<NodeOpts>,
     /// Dashboard mark. None = ASCII block art.
-    pub logo: Option<Protocol>,
+    pub logo: Option<Halfblocks>,
     /// Form side mark.
-    pub logo_sm: Option<Protocol>,
+    pub logo_sm: Option<Halfblocks>,
     /// Last keystroke, click or paste. Auto-lock measures from here, not
     /// from the last frame: a spinning redraw is not someone watching.
     pub last_input: Instant,
@@ -5843,7 +5872,7 @@ impl App {
         match proto {
             // halfblocks, picked at startup
             Some(proto) => {
-                f.render_widget(RatImage::new(proto), la);
+                f.render_widget(proto, la);
             }
             None => {
                 let lines: Vec<Line> = ASCII_LOGO

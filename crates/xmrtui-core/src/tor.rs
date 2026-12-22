@@ -185,7 +185,63 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    // On Android reqwest verifies through `rustls-platform-verifier`, which
+    // calls into Java over JNI and fails in a plain CLI process such as
+    // Termux. With the device's roots handed over, rustls verifies them
+    // itself and JNI is never touched.
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(android_root_certs().iter().cloned());
+    builder
+}
+
+/// The CA roots a Termux or Android CLI process can read, parsed once.
+#[cfg(target_os = "android")]
+fn android_root_certs() -> &'static [reqwest::Certificate] {
+    static CERTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+    CERTS.get_or_init(|| {
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        };
+        if let Some(f) = std::env::var_os("SSL_CERT_FILE") {
+            push_unique(f.into());
+        }
+        if let Some(prefix) = std::env::var_os("PREFIX") {
+            push_unique(PathBuf::from(prefix).join("etc/tls/cert.pem"));
+        }
+        push_unique("/data/data/com.termux/files/usr/etc/tls/cert.pem".into());
+        let mut dirs: Vec<PathBuf> = std::env::var_os("SSL_CERT_DIR")
+            .map(|d| std::env::split_paths(&d).collect())
+            .unwrap_or_default();
+        dirs.push("/apex/com.android.conscrypt/cacerts".into());
+        dirs.push("/system/etc/security/cacerts".into());
+        load_pem_certs_from_paths(&files, &dirs)
+    })
+}
+
+/// Every certificate in the PEM bundles at `files` and in the regular files
+/// directly inside `dirs`. Unreadable or malformed entries are skipped so
+/// one bad file cannot cost the rest.
+#[cfg(any(target_os = "android", test))]
+fn load_pem_certs_from_paths(files: &[PathBuf], dirs: &[PathBuf]) -> Vec<reqwest::Certificate> {
+    let dir_files = dirs
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file());
+    files
+        .iter()
+        .cloned()
+        .chain(dir_files)
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter_map(|pem| reqwest::Certificate::from_pem_bundle(&pem).ok())
+        .flatten()
+        .collect()
 }
 
 /// True for a daemon URL that can only be reached through Tor.
@@ -303,21 +359,14 @@ pub async fn start_local() -> Result<String, String> {
     if reachable().await.is_ok() {
         return Ok(format!("tor socks {socks} is already up"));
     }
-    let mut why: Vec<String> = Vec::new();
-    for args in [&["--user", "start", "tor"][..], &["start", "tor"][..]] {
-        match service("systemctl", args).await {
-            Ok(()) => {
-                if reachable().await.is_ok() {
-                    return Ok(format!("started the tor service — socks {socks} is up"));
-                }
-                why.push(format!(
-                    "systemctl {} started, but nothing answered",
-                    args.join(" ")
-                ));
-            }
-            Err(e) => why.push(e),
-        }
-    }
+    #[cfg(not(target_os = "android"))]
+    let why = match start_service(&socks).await {
+        Ok(up) => return Ok(up),
+        Err(why) => why,
+    };
+    // Android has no systemd: Termux goes straight to `tor` on `PATH`.
+    #[cfg(target_os = "android")]
+    let why: Vec<String> = Vec::new();
     let Some(port) = local_port(&socks) else {
         return Err(format!(
             "tor socks {socks} is not on this machine — start tor there"
@@ -402,8 +451,31 @@ fn start_lock() -> &'static tokio::sync::Mutex<()> {
     START.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// Try the system Tor service, user unit first. `Err` carries why each
+/// attempt did not bring the proxy up.
+#[cfg(not(target_os = "android"))]
+async fn start_service(socks: &str) -> Result<String, Vec<String>> {
+    let mut why = Vec::new();
+    for args in [&["--user", "start", "tor"][..], &["start", "tor"][..]] {
+        match service("systemctl", args).await {
+            Ok(()) => {
+                if reachable().await.is_ok() {
+                    return Ok(format!("started the tor service — socks {socks} is up"));
+                }
+                why.push(format!(
+                    "systemctl {} started, but nothing answered",
+                    args.join(" ")
+                ));
+            }
+            Err(e) => why.push(e),
+        }
+    }
+    Err(why)
+}
+
 /// Run a starter command to completion and keep its first error line, so a
 /// refused `systemctl` can be reported without the whole invocation.
+#[cfg(not(target_os = "android"))]
 async fn service(program: &str, args: &[&str]) -> Result<(), String> {
     let out = tokio::process::Command::new(program)
         .args(args)
@@ -1017,5 +1089,71 @@ mod tests {
             .await
             .expect_err("no proxy");
         assert!(err.contains("tor socks"), "{err}");
+    }
+
+    const CERT_A: &str = "-----BEGIN CERTIFICATE-----
+MIIBZTCCAQygAwIBAgIUDttCAEP5LaLRbrP76jTlNEMox08wCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNeG1ydHVpLXRlc3QtYTAgFw0yNjEyMjIwMjI1NTNaGA8yMTI2
+MTEyODAyMjU1M1owGDEWMBQGA1UEAwwNeG1ydHVpLXRlc3QtYTBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABOQFtkLI8VeY76Z3GsUahLid/74lUTReU6CaMiQMOFQa
+yp0FbKZJk4qAQ6M5X5yBf4kdDIFx3yDGtLhEQM/DgbajMjAwMB0GA1UdDgQWBBQW
+CWJ3DKYdpp2rPW0mB5trtLlB8zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMC
+A0cAMEQCIGN+Rvfeq9zP4X2gZFU8bJWLWq+4cuiYPD4pyEknw4YoAiBmMt1YDaUy
+jtNrXlxNA+IcZl5DX7WkbotjKgyboQKd/A==
+-----END CERTIFICATE-----
+";
+
+    const CERT_B: &str = "-----BEGIN CERTIFICATE-----
+MIIBZjCCAQygAwIBAgIURSxGKI0IpNiLkak8UW+NLr92EpYwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNeG1ydHVpLXRlc3QtYjAgFw0yNjEyMjIwMjI1NTNaGA8yMTI2
+MTEyODAyMjU1M1owGDEWMBQGA1UEAwwNeG1ydHVpLXRlc3QtYjBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABCEeOwPcwFyDBc5JcjF3WsVrYlS3T40told5eprEgC6j
+k8asC50n9UPgDM7Eg24jePVKmqayOX02JCCOCqTIzOWjMjAwMB0GA1UdDgQWBBQK
+PmLFKF3Fh+Wyt1CuVu2UgOfn7DAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMC
+A0gAMEUCIQCtvlvdxmkTLB50iKd9MKAVM7bSOiRYXUe5K/BS7r5ZmwIgdAfQsRYi
+/2grCX4qX756WtIoy8pFdZj4mpMHSz0TsQ8=
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn pem_bundle_files_yield_every_certificate() {
+        let dir = tmp("pem-bundle");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("cert.pem");
+        std::fs::write(&bundle, format!("{CERT_A}{CERT_B}")).unwrap();
+        let missing = dir.join("missing.pem");
+        let certs = load_pem_certs_from_paths(&[missing, bundle], &[]);
+        assert_eq!(certs.len(), 2);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn cert_dirs_are_scanned_and_text_headers_skipped() {
+        let dir = tmp("pem-dir");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        // Android's system store puts `openssl x509 -text` output above
+        // the PEM block in each file.
+        std::fs::write(
+            dir.join("1a2b3c4d.0"),
+            format!("Certificate:\n    Data:\n        Version: 3 (0x2)\n{CERT_A}"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("5e6f7a8b.0"), CERT_B).unwrap();
+        std::fs::write(
+            dir.join("broken.0"),
+            "-----BEGIN CERTIFICATE-----\n!!not base64!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nested").join("skipped.0"), CERT_A).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.join("nested").join("linked.pem");
+            std::fs::write(&target, CERT_A).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("linked.0")).unwrap();
+        }
+        let certs = load_pem_certs_from_paths(&[], &[dir.join("absent"), dir.clone()]);
+        let expected = if cfg!(unix) { 3 } else { 2 };
+        assert_eq!(certs.len(), expected);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

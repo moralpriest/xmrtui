@@ -5997,6 +5997,63 @@ fn every_palette_paints_every_glyph() {
     crate::theme::set(was);
 }
 
+fn halfblocks_fixture(w: u16, h: u16) -> crate::tui::Halfblocks {
+    crate::tui::Halfblocks {
+        width: w,
+        height: h,
+        cells: vec![([0xF2, 0x68, 0x22], [0x1A, 0x1B, 0x1E]); usize::from(w) * usize::from(h)],
+    }
+}
+
+#[test]
+fn halfblocks_paint_top_and_bottom_pixels_clipped_to_the_area() {
+    let mark = crate::tui::Halfblocks {
+        width: 3,
+        height: 2,
+        cells: (0u8..6).map(|i| ([i, 0, 0], [0, i, 0])).collect(),
+    };
+    let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 4, 4));
+    ratatui::widgets::Widget::render(&mark, ratatui::layout::Rect::new(1, 1, 2, 3), &mut buf);
+    assert_eq!(buf[(1, 1)].symbol(), "▀");
+    assert_eq!(buf[(1, 1)].fg, Color::Rgb(0, 0, 0));
+    assert_eq!(buf[(2, 2)].fg, Color::Rgb(4, 0, 0));
+    assert_eq!(buf[(2, 2)].bg, Color::Rgb(0, 4, 0));
+    assert_eq!(buf[(3, 1)].symbol(), " ", "the third column is clipped");
+    assert_eq!(buf[(1, 3)].symbol(), " ", "nothing below the mark");
+}
+
+/// Termux on a phone in portrait opens around 42-48 columns by 24 rows.
+/// The lock screen, the form with its mark, and every pane must draw there.
+#[test]
+fn termux_phone_sizes_draw_the_unlock_screen_and_every_pane() {
+    let with_marks = |mut app: App| {
+        app.logo = Some(halfblocks_fixture(crate::tui::LOGO_W, crate::tui::LOGO_H));
+        app.logo_sm = Some(halfblocks_fixture(
+            crate::tui::LOGO_SM_W,
+            crate::tui::LOGO_SM_H,
+        ));
+        app
+    };
+    let mut states: Vec<(String, App)> = vec![("welcome".into(), with_marks(App::new()))];
+    let mut form = with_marks(App::new());
+    form.form_open = true;
+    states.push(("unlock form".into(), form));
+    for (_, _, pane) in crate::tui::tab_spec(crate::i18n::Lang::En) {
+        let mut app = with_marks(unlocked());
+        app.set_pane(pane);
+        states.push((format!("{pane:?}"), app));
+    }
+    let mut debug = with_marks(unlocked());
+    debug.set_pane(Pane::Debug);
+    states.push(("Debug".into(), debug));
+    for (w, h) in [(42, 24), (48, 24)] {
+        for (name, app) in &states {
+            let out = draw(app, w, h);
+            assert!(!out.trim().is_empty(), "{name} at {w}x{h} drew nothing");
+        }
+    }
+}
+
 /// Every pane, list and card at every terminal size, including windows far
 /// smaller than anything a person would use. A draw that computes a row
 /// past the buffer panics inside ratatui, and a resize does not wait for a

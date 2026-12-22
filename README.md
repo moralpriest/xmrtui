@@ -22,21 +22,22 @@ for it, is in [`docs/missing-features.md`](docs/missing-features.md).
 
 ## Install
 
-Linux x86_64, as a release binary — no toolchain, no build:
+Linux x86_64 and Android arm64 (Termux), as a release binary, with no toolchain or build:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/moralpriest/xmrtui/main/install.sh | sh
 ```
 
 [`install.sh`](install.sh) reads the latest release from the GitHub API,
-downloads `xmrtui-<tag>-x86_64-unknown-linux-gnu.tar.gz` next to its
-`sha256`, checks the digest, and installs `xmrtui` and `xmrtui-mcp` into
-`~/.local/bin`. It prints the `PATH` line when that directory is not
-already on it. Three environment variables matter:
+downloads `xmrtui-<tag>-<target>.tar.gz` next to its `sha256`, checks the
+digest, and installs `xmrtui` and `xmrtui-mcp` into `~/.local/bin` (or
+`$PREFIX/bin` on Termux, which is already on `PATH`). It prints the `PATH`
+line when that directory is not already on it. Three environment variables
+matter:
 
 | Variable | Meaning |
 | --- | --- |
-| `XMRTUI_INSTALL_DIR` | install somewhere other than `~/.local/bin` |
+| `XMRTUI_INSTALL_DIR` | install somewhere other than `~/.local/bin` (or `$PREFIX/bin` on Termux) |
 | `XMRTUI_VERSION` | a tag (`v0.1.0`), or `latest` (the default) |
 | `GITHUB_TOKEN` | optional bearer token; raises the GitHub API rate limit |
 
@@ -62,9 +63,33 @@ cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui
 ```
 
 A release is built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
-on a `v*` tag; it runs one job, because the binary links cuprated and a full
-build is measured in tens of minutes. That is also why prebuilt releases cover
-Linux x86_64 only — other platforms use the `cargo install` lines above.
+on a `v*` tag for Linux x86_64, macOS arm64, Windows x86_64, and Android arm64.
+Other platforms use the `cargo install` lines above.
+
+### Android (Termux)
+
+On an arm64 phone running Termux, the same `install.sh` command downloads the
+prebuilt `aarch64-linux-android` release and installs `xmrtui` and `xmrtui-mcp`
+into `$PREFIX/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/moralpriest/xmrtui/main/install.sh | sh
+```
+
+To build from source inside Termux instead, install the toolchain and run Cargo:
+
+```bash
+pkg install rust clang cmake make
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-tui
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-mcp
+```
+
+Optional Termux packages enable device integration and Tor routing:
+
+- `pkg install termux-api` (with the Termux:API app) for clipboard paste,
+  payment notifications, and audio.
+- `pkg install tor` (or Orbot on `127.0.0.1:9050`) for `/tor on` and
+  `/tor only`.
 
 Then run `xmrtui`. Wallets go to `~/.xmrtui/wallets/`, and the app starts on
 the welcome screen even with no wallet and no node yet.

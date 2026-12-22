@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/moralpriest/xmrtui/main/install.sh | sh
 #
 # Environment:
-#   XMRTUI_INSTALL_DIR  where the binaries go       (default: ~/.local/bin)
+#   XMRTUI_INSTALL_DIR  where the binaries go       (default: ~/.local/bin, or $PREFIX/bin on Termux)
 #   XMRTUI_VERSION      release tag, or "latest"    (default: latest)
 #   GITHUB_TOKEN        read token, for a private fork (also raises the API limit)
 #
@@ -13,7 +13,30 @@ set -eu
 
 REPO="${XMRTUI_REPO:-moralpriest/xmrtui}"
 VERSION="${XMRTUI_VERSION:-latest}"
-BIN_DIR="${XMRTUI_INSTALL_DIR:-$HOME/.local/bin}"
+
+is_android=0
+case "$(uname -o 2>/dev/null || true)" in
+  Android) is_android=1 ;;
+esac
+case "${PREFIX:-}" in
+  *com.termux*) is_android=1 ;;
+esac
+if [ -d /data/data/com.termux/files/usr ]; then
+  is_android=1
+fi
+
+if [ -n "${XMRTUI_INSTALL_DIR:-}" ]; then
+  BIN_DIR="$XMRTUI_INSTALL_DIR"
+else
+  BIN_DIR="$HOME/.local/bin"
+  case "${PREFIX:-}" in
+    *com.termux*)
+      if [ -d "$PREFIX/bin" ]; then
+        BIN_DIR="$PREFIX/bin"
+      fi
+      ;;
+  esac
+fi
 
 say() { printf 'xmrtui: %s\n' "$*"; }
 fail() { printf 'xmrtui: %s\n' "$*" >&2; exit 1; }
@@ -52,17 +75,28 @@ asset_id() {
   '
 }
 
-case "$(uname -s)" in
+os=$(uname -s)
+arch=$(uname -m)
+
+case "$os" in
   Linux) ;;
-  *) fail "no prebuilt binary for $(uname -s); build from source:
+  *) fail "no prebuilt binary for $os; build from source:
   cargo install --git https://github.com/$REPO.git --locked -p xmrtui-tui" ;;
 esac
 
-case "$(uname -m)" in
-  x86_64 | amd64) target="x86_64-unknown-linux-gnu" ;;
-  *) fail "no prebuilt binary for $(uname -m); build from source:
+if [ "$is_android" -eq 1 ]; then
+  case "$arch" in
+    aarch64 | arm64) target="aarch64-linux-android" ;;
+    *) fail "no prebuilt binary for Android $arch; build from source:
   cargo install --git https://github.com/$REPO.git --locked -p xmrtui-tui" ;;
-esac
+  esac
+else
+  case "$arch" in
+    x86_64 | amd64) target="x86_64-unknown-linux-gnu" ;;
+    *) fail "no prebuilt binary for $arch; build from source:
+  cargo install --git https://github.com/$REPO.git --locked -p xmrtui-tui" ;;
+  esac
+fi
 
 if [ "$VERSION" = "latest" ]; then
   api="https://api.github.com/repos/$REPO/releases/latest"

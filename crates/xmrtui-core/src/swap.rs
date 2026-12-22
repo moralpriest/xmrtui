@@ -1562,7 +1562,7 @@ fn swap_http_client() -> reqwest::Client {
     crate::tor::proxy_builder(crate::tor::client_builder().timeout(Duration::from_secs(20)))
         .build()
         .unwrap_or_else(|_| {
-            reqwest::Client::builder()
+            crate::tor::client_builder()
                 .timeout(Duration::from_secs(20))
                 .proxy(reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static proxy"))
                 .build()
