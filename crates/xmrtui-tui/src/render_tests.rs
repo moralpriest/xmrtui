@@ -170,25 +170,34 @@ fn chrome_shows_identity_network_and_every_pane() {
     assert!(!out.contains("2 Send"), "send stays behind /:\n{out}");
 }
 
-/// The lock screen names the running version at the far right of the top
-/// row. The unlocked dashboard uses that space for sync counters.
+/// The lock card names the running version in the top-right corner of its
+/// border, opposite the `xmrtui` title on the same line. The unlocked
+/// dashboard has no launch card.
 #[test]
 fn launch_page_shows_the_version_in_the_top_right_corner() {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let app = App::new();
     for (w, h) in [(100, 24), (48, 24)] {
         let out = draw(&app, w, h);
-        let title = out.lines().next().expect("title row");
+        let border = out
+            .lines()
+            .find(|l| l.contains('╭') && l.contains("xmrtui"))
+            .expect("launch card border");
         assert!(
-            title.trim_end().ends_with(&version),
-            "version at the right edge ({w} cols): {title:?}"
+            border.contains(&version),
+            "version on the card border ({w} cols): {border:?}"
+        );
+        let title_at = border.find("xmrtui").expect("title");
+        let version_at = border.find(&version).expect("version");
+        assert!(
+            version_at > title_at,
+            "version sits opposite the title: {border:?}"
         );
     }
 
     let unlocked = unlocked();
     let out = draw(&unlocked, 100, 24);
-    let title = out.lines().next().expect("title row");
-    assert!(!title.contains(&version), "unlocked title: {title:?}");
+    assert!(!out.contains(&version), "unlocked dashboard: {out}");
 }
 
 /// The unlocked chrome names the node next to the sync state, and the

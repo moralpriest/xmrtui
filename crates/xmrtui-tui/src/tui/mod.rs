@@ -4877,10 +4877,6 @@ impl App {
         // tip/scanned can be read in the balance card. Chain segments are
         // trimmed from the end first; only if the quote alone still does
         // not fit does it yield.
-        // The lock screen has no sync counters to show, so its top-right
-        // corner names the running version instead.
-        let version_label = (!self.unlocked).then_some(concat!("v", env!("CARGO_PKG_VERSION")));
-        let version_extra = version_label.map_or(0, |v| v.chars().count() + 3);
         let fiat = v.fiat.as_deref();
         let mut left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
         let mut right_text = right.join(" · ");
@@ -4891,9 +4887,7 @@ impl App {
                 (_, None) => chain.to_string(),
             }
         };
-        while left_w + with_fiat(&right_text, fiat).chars().count() + 3 + version_extra
-            > area.width as usize
-        {
+        while left_w + with_fiat(&right_text, fiat).chars().count() + 3 > area.width as usize {
             if right.pop().is_some() {
                 right_text = right.join(" · ");
             } else {
@@ -4906,24 +4900,14 @@ impl App {
         // rate on screen.
         if fiat.is_some()
             && node_appended
-            && left_w + with_fiat(&right_text, fiat).chars().count() + 3 + version_extra
-                > area.width as usize
+            && left_w + with_fiat(&right_text, fiat).chars().count() + 3 > area.width as usize
         {
             left.truncate(left.len().saturating_sub(2));
             left_w = left.iter().map(|s| s.content.chars().count()).sum();
         }
         let mut final_right = with_fiat(&right_text, fiat);
-        if fiat.is_some()
-            && left_w + final_right.chars().count() + 3 + version_extra > area.width as usize
-        {
+        if fiat.is_some() && left_w + final_right.chars().count() + 3 > area.width as usize {
             final_right = right_text.clone();
-        }
-        if let Some(version) = version_label {
-            final_right = if final_right.is_empty() {
-                version.to_string()
-            } else {
-                format!("{final_right} · {version}")
-            };
         }
         f.render_widget(Paragraph::new(Line::from(left)).style(theme::bar()), area);
         if !final_right.is_empty() {
@@ -5327,7 +5311,12 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, card_area, "xmrtui");
+        let inner = card_with_version(
+            f,
+            card_area,
+            "xmrtui",
+            concat!("v", env!("CARGO_PKG_VERSION")),
+        );
         let pad = inner.height.saturating_sub(content) / 2;
         let mut y = inner.y + pad;
         if show_logo {
@@ -9895,6 +9884,12 @@ fn card(f: &mut Frame, area: Rect, title: &str) -> Rect {
     card_pad(f, area, title, 2)
 }
 
+/// The same card with the version tucked into the top-right corner of the
+/// border, opposite the title on the launch screen.
+fn card_with_version(f: &mut Frame, area: Rect, title: &str, version: &str) -> Rect {
+    card_pad_with_right(f, area, title, Some(version), 2, theme::border())
+}
+
 /// The same card with a border that is not the resting colour — the hero
 /// uses it while a payment is flashing.
 fn card_border(f: &mut Frame, area: Rect, title: &str, border: Style) -> Rect {
@@ -9908,7 +9903,18 @@ fn card_pad(f: &mut Frame, area: Rect, title: &str, pad: u16) -> Rect {
 }
 
 fn card_pad_border(f: &mut Frame, area: Rect, title: &str, pad: u16, border: Style) -> Rect {
-    let block = Block::default()
+    card_pad_with_right(f, area, title, None, pad, border)
+}
+
+fn card_pad_with_right(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    right_title: Option<&str>,
+    pad: u16,
+    border: Style,
+) -> Rect {
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(border)
@@ -9919,6 +9925,16 @@ fn card_pad_border(f: &mut Frame, area: Rect, title: &str, pad: u16, border: Sty
             Span::raw(" "),
         ]))
         .padding(Padding::horizontal(pad));
+    if let Some(right) = right_title {
+        block = block.title_top(
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(right.to_string(), theme::muted()),
+                Span::raw(" "),
+            ])
+            .right_aligned(),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     inner
