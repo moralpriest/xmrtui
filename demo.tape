@@ -31,45 +31,71 @@ Enter
 Sleep 600ms
 Type "test"
 Enter
-Sleep 2.5s
 
-# Receive pane: subaddress + terminal QR
-Type "3"
-Sleep 2.2s
+# 1 Wallet: linger so balance, activity, fiat, and sync status are easy to read
+Sleep 4s
 
-# Send pane
+# 2 Send
 Type "2"
-Sleep 1.6s
+Sleep 1.8s
 Escape
 Sleep 300ms
 
-# Swap pane
+# 3 Receive: subaddress + terminal QR
+Type "3"
+Sleep 2.2s
+
+# 4 Swap
 Type "4"
 Sleep 1.8s
 Escape
 Sleep 300ms
 
-# Node pane: curated nodes & Tor status
+# 5 Outputs
+Type "5"
+Sleep 1.8s
+
+# 6 Node
 Type "6"
 Sleep 2s
 
-# Embedded local node (Cuprate) pane
+# 7 Local (embedded Cuprate node)
 Type "7"
-Sleep 1.6s
+Sleep 1.8s
 
-# Live theme switcher via command palette
+# 8 Miner
+Type "8"
+Sleep 1.8s
+
+# Slash command palette: browse options
+Type "/"
+Sleep 800ms
+Down
+Sleep 450ms
+Down
+Sleep 450ms
+Down
+Sleep 450ms
+Down
+Sleep 450ms
+Down
+Sleep 450ms
+Escape
+Sleep 400ms
+
+# Live theme switcher
 Type "/theme"
 Enter
-Sleep 900ms
+Sleep 800ms
 Down
-Sleep 650ms
+Sleep 600ms
 Down
-Sleep 650ms
+Sleep 600ms
 Down
-Sleep 650ms
+Sleep 600ms
 Escape
-Sleep 700ms
+Sleep 600ms
 
-# Back to Wallet dashboard for a clean loop
+# Back to 1 Wallet for a clean loop
 Type "1"
-Sleep 2s
+Sleep 2.5s
