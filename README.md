@@ -513,6 +513,9 @@ the payer reading their own screen — can compute the same eight without
 this program. A typo gets no fingerprint, because one would lend it the
 verification it does not have.
 
+`/network [mainnet|stagenet|testnet]` shows or switches the active
+network; bare `/network` opens a picker for the three.
+
 `/fee [low|normal|elevated|priority]` picks what the next send pays for
 speed; bare `/fee` opens a picker for the four, and the send pane names the
 one in force. Enter on the send form does not guess: it builds the
