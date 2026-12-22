@@ -79,24 +79,33 @@ os=$(uname -s)
 arch=$(uname -m)
 
 case "$os" in
-  Linux) ;;
-  *) fail "no prebuilt binary for $os; build from source:
+  Linux)
+    if [ "$is_android" -eq 1 ]; then
+      case "$arch" in
+        aarch64 | arm64) target="aarch64-linux-android" ;;
+        *) fail "no prebuilt binary for Android $arch; build from source:
   cargo install --git https://github.com/$REPO.git --locked -p xmrtui-tui" ;;
+      esac
+    else
+      case "$arch" in
+        x86_64 | amd64) target="x86_64-unknown-linux-gnu" ;;
+        *) fail "no prebuilt binary for $arch; build from source:
+  cargo install --git https://github.com/$REPO.git --locked -p xmrtui-tui" ;;
+      esac
+    fi
+    ;;
+  Darwin)
+    case "$arch" in
+      arm64 | aarch64) target="aarch64-apple-darwin" ;;
+      *) fail "no prebuilt binary for macOS $arch; build from source:
+  cargo install --git https://github.com/$REPO.git --locked -p xmrtui-tui" ;;
+    esac
+    ;;
+  *)
+    fail "no prebuilt binary for $os; build from source:
+  cargo install --git https://github.com/$REPO.git --locked -p xmrtui-tui"
+    ;;
 esac
-
-if [ "$is_android" -eq 1 ]; then
-  case "$arch" in
-    aarch64 | arm64) target="aarch64-linux-android" ;;
-    *) fail "no prebuilt binary for Android $arch; build from source:
-  cargo install --git https://github.com/$REPO.git --locked -p xmrtui-tui" ;;
-  esac
-else
-  case "$arch" in
-    x86_64 | amd64) target="x86_64-unknown-linux-gnu" ;;
-    *) fail "no prebuilt binary for $arch; build from source:
-  cargo install --git https://github.com/$REPO.git --locked -p xmrtui-tui" ;;
-  esac
-fi
 
 if [ "$VERSION" = "latest" ]; then
   api="https://api.github.com/repos/$REPO/releases/latest"

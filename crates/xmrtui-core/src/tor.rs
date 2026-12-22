@@ -81,8 +81,10 @@ impl Mode {
 }
 
 pub fn path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".xmrtui").join("tor")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("tor")
 }
 
 /// The configured mode, or `off` for a missing or unreadable file.
@@ -507,12 +509,16 @@ fn local_port(addr: &str) -> Option<u16> {
 /// Where a Tor this app starts keeps its state, next to the other XDG data
 /// so a system Tor's `/var/lib/tor` is never touched.
 fn data_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let base = std::env::var("XDG_DATA_HOME")
-        .ok()
+    let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{home}/.local/share"));
-    PathBuf::from(base).join("xmrtui").join("tor")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".local")
+                .join("share")
+        });
+    base.join("xmrtui").join("tor")
 }
 
 /// How much of the log tail is read for a bootstrap line. Tor writes its

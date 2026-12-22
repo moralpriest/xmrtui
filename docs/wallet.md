@@ -112,16 +112,24 @@ rejected rather than resolved.
 ### Container
 
 ```
-"XMRWAL01"    8 bytes, magic and layout version
+"XMRWAL02"    8 bytes, magic and layout version
+m_cost        4 bytes (u32 LE), Argon2id memory in KiB (default 65536 = 64 MiB)
+t_cost        4 bytes (u32 LE), Argon2id iterations (default 3)
+p_cost        4 bytes (u32 LE), Argon2id lanes (default 1)
 salt         16 bytes, fresh random per save
 nonce        12 bytes, fresh random per save
-ciphertext   ChaCha20-Poly1305 over the plaintext below
+ciphertext   ChaCha20-Poly1305 over the plaintext below, with the full
+             48-byte header authenticated as AEAD Associated Data (AAD)
 ```
 
-The key is `Argon2(password, salt, 32 bytes)` using the `argon2` crate's
-defaults (Argon2id, 19 MiB, 2 passes, 1 lane). The password is never
-written to disk, never logged, and is zeroized after the key is derived.
-Every save re-randomises salt and nonce and rewrites the whole file.
+The key is `Argon2id(password, salt, 32 bytes)` using the parameters stored in
+the header (default 64 MiB, 3 passes, 1 lane). Because the entire 48-byte
+header is bound as AEAD Associated Data, tampering with the magic or KDF
+parameters fails authentication. The password is never written to disk, never
+logged, and is zeroized after the key is derived; derived keys are best-effort
+locked in physical RAM (`mlock`/`VirtualLock`) and zeroized on drop. Every save
+re-randomises salt and nonce and atomically rewrites the file (`0600`, `fsync`,
+rename).
 
 ### Plaintext layout
 
@@ -151,14 +159,14 @@ In order:
 16. coin names, key image plus the text, sorted by key image
 17. tx keys, transaction hash plus the per-transaction secret key,
     sorted by hash — only sends this wallet built have one
+18. deleted account indices, sorted
 
 Notes are keyed by txid rather than row on purpose: a rescan rebuilds the
 history, and a note must follow its payment, not whatever now sits at
-that index.
+that index. Opening a file with unexpected trailing bytes fails loudly so
+an older binary cannot silently strip newer metadata on save.
 
-File permissions follow the process umask; the contents are encrypted
-regardless. Exports (below) are created `0600` because they are plain
-text.
+Wallet files and exports are created `0600` on Unix.
 
 ### Other files under `~/.xmrtui`
 

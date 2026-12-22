@@ -205,7 +205,7 @@ pub fn login_from_env() -> Option<Credentials> {
 }
 
 fn store_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let home = crate::home_dir()?;
     Some(PathBuf::from(home).join(".xmrtui").join("node-auth"))
 }
 

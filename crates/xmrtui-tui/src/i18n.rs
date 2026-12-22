@@ -82,7 +82,7 @@ pub fn set(lang: Lang) {
 }
 
 fn lang_file() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let home = xmrtui_core::home_dir()?;
     Some(std::path::PathBuf::from(home).join(".xmrtui").join("lang"))
 }
 

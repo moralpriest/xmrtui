@@ -22,7 +22,7 @@ for it, is in [`docs/missing-features.md`](docs/missing-features.md).
 
 ## Install
 
-Linux x86_64 and Android arm64 (Termux), as a release binary, with no toolchain or build:
+Linux x86_64, macOS arm64 (Apple Silicon), and Android arm64 (Termux), as a release binary, with no toolchain or build:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/moralpriest/xmrtui/main/install.sh | sh

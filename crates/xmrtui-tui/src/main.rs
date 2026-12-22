@@ -488,8 +488,9 @@ const QUIT_SAVE_WAIT: Duration = Duration::from_secs(2);
 /// next crash report is evidence instead of a memory of what was on
 /// screen. `~/.xmrtui/crash.log`, epoch seconds, appended.
 fn log_crash(info: &std::panic::PanicHookInfo<'_>) {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let dir = std::path::PathBuf::from(home).join(".xmrtui");
+    let dir = xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui");
     let _ = std::fs::create_dir_all(&dir);
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -524,6 +525,7 @@ fn main() -> io::Result<()> {
     // Before the runtime: scanning allocates a batch inside whichever
     // worker thread fetched it, and an uncapped glibc keeps that memory in
     // a per-thread arena forever.
+    xmrtui_core::harden_process();
     xmrtui_core::cap_malloc_arenas();
     // A panic mid-loop would otherwise leave the terminal in raw mode on
     // the alternate screen: restore it first, then let the default hook
@@ -4215,13 +4217,17 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
 /// parse. A theme is a preference, not state — a missing or unreadable
 /// file just means the default.
 fn theme_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".xmrtui").join("theme")
+    xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui")
+        .join("theme")
 }
 
 fn fee_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".xmrtui").join("fee")
+    xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui")
+        .join("fee")
 }
 
 /// The priority chosen last time, `normal` if none was ever chosen. A
@@ -4243,8 +4249,10 @@ fn save_fee_level(level: FeeLevel) {
 }
 
 fn fiat_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".xmrtui").join("fiat")
+    xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui")
+        .join("fiat")
 }
 
 fn fiat_favorites_path() -> std::path::PathBuf {
