@@ -99,3 +99,8 @@ Sleep 600ms
 # Back to 1 Wallet for a clean loop
 Type "1"
 Sleep 2.5s
+
+# Cleanly exit so no wallet lock is left behind
+Hide
+Type "q"
+Sleep 500ms
