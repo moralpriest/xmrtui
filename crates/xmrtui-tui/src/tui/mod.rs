@@ -4877,6 +4877,10 @@ impl App {
         // tip/scanned can be read in the balance card. Chain segments are
         // trimmed from the end first; only if the quote alone still does
         // not fit does it yield.
+        // The lock screen has no sync counters to show, so its top-right
+        // corner names the running version instead.
+        let version_label = (!self.unlocked).then_some(concat!("v", env!("CARGO_PKG_VERSION")));
+        let version_extra = version_label.map_or(0, |v| v.chars().count() + 3);
         let fiat = v.fiat.as_deref();
         let mut left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
         let mut right_text = right.join(" · ");
@@ -4887,7 +4891,9 @@ impl App {
                 (_, None) => chain.to_string(),
             }
         };
-        while left_w + with_fiat(&right_text, fiat).chars().count() + 3 > area.width as usize {
+        while left_w + with_fiat(&right_text, fiat).chars().count() + 3 + version_extra
+            > area.width as usize
+        {
             if right.pop().is_some() {
                 right_text = right.join(" · ");
             } else {
@@ -4900,14 +4906,24 @@ impl App {
         // rate on screen.
         if fiat.is_some()
             && node_appended
-            && left_w + with_fiat(&right_text, fiat).chars().count() + 3 > area.width as usize
+            && left_w + with_fiat(&right_text, fiat).chars().count() + 3 + version_extra
+                > area.width as usize
         {
             left.truncate(left.len().saturating_sub(2));
             left_w = left.iter().map(|s| s.content.chars().count()).sum();
         }
         let mut final_right = with_fiat(&right_text, fiat);
-        if fiat.is_some() && left_w + final_right.chars().count() + 3 > area.width as usize {
+        if fiat.is_some()
+            && left_w + final_right.chars().count() + 3 + version_extra > area.width as usize
+        {
             final_right = right_text.clone();
+        }
+        if let Some(version) = version_label {
+            final_right = if final_right.is_empty() {
+                version.to_string()
+            } else {
+                format!("{final_right} · {version}")
+            };
         }
         f.render_widget(Paragraph::new(Line::from(left)).style(theme::bar()), area);
         if !final_right.is_empty() {

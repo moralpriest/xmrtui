@@ -170,6 +170,27 @@ fn chrome_shows_identity_network_and_every_pane() {
     assert!(!out.contains("2 Send"), "send stays behind /:\n{out}");
 }
 
+/// The lock screen names the running version at the far right of the top
+/// row. The unlocked dashboard uses that space for sync counters.
+#[test]
+fn launch_page_shows_the_version_in_the_top_right_corner() {
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let app = App::new();
+    for (w, h) in [(100, 24), (48, 24)] {
+        let out = draw(&app, w, h);
+        let title = out.lines().next().expect("title row");
+        assert!(
+            title.trim_end().ends_with(&version),
+            "version at the right edge ({w} cols): {title:?}"
+        );
+    }
+
+    let unlocked = unlocked();
+    let out = draw(&unlocked, 100, 24);
+    let title = out.lines().next().expect("title row");
+    assert!(!title.contains(&version), "unlocked title: {title:?}");
+}
+
 /// The unlocked chrome names the node next to the sync state, and the
 /// hero line names it too. The lock screen already has its own node row.
 #[test]
