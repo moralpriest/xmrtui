@@ -4057,10 +4057,10 @@ fn argon_key(
     let res = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(password.as_bytes(), salt, &mut key)
         .map_err(|e| format!("argon2: {e}"));
-    if res.is_err() {
+    if let Err(e) = res {
         key.zeroize();
         crate::munlock_slice(&key);
-        return Err(res.unwrap_err());
+        return Err(e);
     }
     Ok(key)
 }

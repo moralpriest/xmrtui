@@ -3909,7 +3909,6 @@ impl App {
         };
         if idx < wallet::FeeLevel::ALL.len() {
             p.sel = idx;
-            let idx = p.sel;
             self.fee_level = wallet::FeeLevel::ALL[idx];
         }
     }
@@ -3966,7 +3965,6 @@ impl App {
         };
         if idx <= 2 {
             p.sel = idx;
-            let idx = p.sel;
             self.network_idx = idx;
         }
     }

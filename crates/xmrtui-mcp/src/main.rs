@@ -192,11 +192,17 @@ fn write_audit(
     match opts.open(path) {
         Ok(mut f) => {
             if let Err(e) = writeln!(f, "{record}") {
-                eprintln!("xmrtui-mcp: audit log write failed ({}): {e}", path.display());
+                eprintln!(
+                    "xmrtui-mcp: audit log write failed ({}): {e}",
+                    path.display()
+                );
             }
         }
         Err(e) => {
-            eprintln!("xmrtui-mcp: audit log open failed ({}): {e}", path.display());
+            eprintln!(
+                "xmrtui-mcp: audit log open failed ({}): {e}",
+                path.display()
+            );
         }
     }
 }

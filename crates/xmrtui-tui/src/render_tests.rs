@@ -4453,7 +4453,10 @@ mod keys {
         // instead of doing nothing.
         press(&ctx, &mut app, KeyCode::Esc);
         assert!(!app.unlocked, "esc closes the wallet");
-        assert!(!app.form_open, "back on the wallet list, not the unlock form");
+        assert!(
+            !app.form_open,
+            "back on the wallet list, not the unlock form"
+        );
         assert_eq!(app.unlock_mode, UnlockMode::Create);
     }
 
@@ -5842,7 +5845,10 @@ mod keys {
         assert!(app.prompt.is_empty(), "the command leaves the prompt");
         let text = draw(&app, 100, 30);
         for level in ["low", "normal", "elevated", "priority"] {
-            assert!(text.contains(level), "{level} missing from the picker:\n{text}");
+            assert!(
+                text.contains(level),
+                "{level} missing from the picker:\n{text}"
+            );
         }
         assert!(
             text.contains("● elevated"),
@@ -5901,7 +5907,10 @@ mod keys {
 
         // Walking previews the choice; Esc restores the original network.
         press(&ctx, &mut app, KeyCode::Down);
-        assert_eq!(app.network_idx, 2, "walking previews the highlighted network");
+        assert_eq!(
+            app.network_idx, 2,
+            "walking previews the highlighted network"
+        );
         press(&ctx, &mut app, KeyCode::Esc);
         assert!(app.network_picker.is_none());
         assert_eq!(app.network_idx, 1);

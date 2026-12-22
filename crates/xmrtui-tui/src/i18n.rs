@@ -83,7 +83,7 @@ pub fn set(lang: Lang) {
 
 fn lang_file() -> Option<std::path::PathBuf> {
     let home = xmrtui_core::home_dir()?;
-    Some(std::path::PathBuf::from(home).join(".xmrtui").join("lang"))
+    Some(home.join(".xmrtui").join("lang"))
 }
 
 /// Load the saved UI language from `~/.xmrtui/lang` if present.

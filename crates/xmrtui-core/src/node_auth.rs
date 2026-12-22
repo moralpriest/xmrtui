@@ -206,7 +206,7 @@ pub fn login_from_env() -> Option<Credentials> {
 
 fn store_path() -> Option<PathBuf> {
     let home = crate::home_dir()?;
-    Some(PathBuf::from(home).join(".xmrtui").join("node-auth"))
+    Some(home.join(".xmrtui").join("node-auth"))
 }
 
 type Store = BTreeMap<String, (String, String)>;
