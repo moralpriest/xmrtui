@@ -108,7 +108,6 @@ pub const FETCH_LANES: usize = 16;
 /// same call; 250 stays under a typical response cap either way.
 pub const FETCH_CHUNK: u64 = 250;
 const MAGIC: &[u8; 8] = b"XMRWAL02";
-const MAGIC_V1: &[u8; 8] = b"XMRWAL01";
 /// Header layout: 8B magic + 4B m_cost (KiB) + 4B t_cost + 4B p_cost + 16B salt + 12B nonce.
 const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 16 + 12;
 /// Production Argon2id KDF parameters: 64 MiB RAM, 3 passes, 1 lane.
@@ -4337,56 +4336,32 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
 /// only be written once.
 fn decrypt_file(path: &Path, password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let raw = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
-    if raw.len() >= HEADER_LEN && &raw[..8] == MAGIC {
-        let m_cost = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
-        let t_cost = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
-        let p_cost = u32::from_le_bytes(raw[16..20].try_into().expect("4 bytes"));
-        let mut salt = [0u8; 16];
-        let mut nonce = [0u8; 12];
-        salt.copy_from_slice(&raw[20..36]);
-        nonce.copy_from_slice(&raw[36..48]);
-        let header = &raw[..HEADER_LEN];
-        let mut key = argon_key(password, &salt, m_cost, t_cost, p_cost)?;
-        let pt = ChaCha20Poly1305::new_from_slice(&key)
-            .map_err(|e| format!("cipher: {e}"))?
-            .decrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: &raw[HEADER_LEN..],
-                    aad: header,
-                },
-            )
-            .map(Zeroizing::new)
-            .map_err(|_| "wrong password or corrupt file".to_string());
-        key.zeroize();
-        crate::munlock_slice(&key);
-        return pt;
+    if raw.len() < HEADER_LEN || &raw[..8] != MAGIC {
+        return Err("not an xmrtui wallet file".to_string());
     }
-    if raw.len() >= 8 + 16 + 12 && &raw[..8] == MAGIC_V1 {
-        let mut salt = [0u8; 16];
-        let mut nonce = [0u8; 12];
-        salt.copy_from_slice(&raw[8..24]);
-        nonce.copy_from_slice(&raw[24..36]);
-        let mut key = [0u8; 32];
-        crate::mlock_slice(&key);
-        let kdf_res = Argon2::default()
-            .hash_password_into(password.as_bytes(), &salt, &mut key)
-            .map_err(|e| format!("argon2: {e}"));
-        if let Err(e) = kdf_res {
-            key.zeroize();
-            crate::munlock_slice(&key);
-            return Err(e);
-        }
-        let pt = ChaCha20Poly1305::new_from_slice(&key)
-            .map_err(|e| format!("cipher: {e}"))?
-            .decrypt(&Nonce::from(nonce), &raw[36..])
-            .map(Zeroizing::new)
-            .map_err(|_| "wrong password or corrupt file".to_string());
-        key.zeroize();
-        crate::munlock_slice(&key);
-        return pt;
-    }
-    Err("not an xmrtui wallet file".to_string())
+    let m_cost = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
+    let t_cost = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
+    let p_cost = u32::from_le_bytes(raw[16..20].try_into().expect("4 bytes"));
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    salt.copy_from_slice(&raw[20..36]);
+    nonce.copy_from_slice(&raw[36..48]);
+    let header = &raw[..HEADER_LEN];
+    let mut key = argon_key(password, &salt, m_cost, t_cost, p_cost)?;
+    let pt = ChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|e| format!("cipher: {e}"))?
+        .decrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: &raw[HEADER_LEN..],
+                aad: header,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| "wrong password or corrupt file".to_string());
+    key.zeroize();
+    crate::munlock_slice(&key);
+    pt
 }
 
 /// Whether `password` is the one this wallet's file is encrypted with.
