@@ -514,7 +514,7 @@ this program. A typo gets no fingerprint, because one would lend it the
 verification it does not have.
 
 `/fee [low|normal|elevated|priority]` picks what the next send pays for
-speed; a bare `/fee` steps through the four, and the send pane names the
+speed; bare `/fee` opens a picker for the four, and the send pane names the
 one in force. Enter on the send form does not guess: it builds the
 transaction without signing or publishing it, and the review shows the
 fee that build reported and the change it returns, separately. The fee
@@ -556,7 +556,9 @@ format is xmrtui's own, not monero-wallet-cli's binary export.
 `^L` (or `/lock`) puts the keys away without quitting: the wallet is
 closed, and the unlock form comes back with the same file's name in it,
 asking for the password. `w` (or `^W`, or `/close`) does the same release
-but returns to the wallet list, ready to open the same or another wallet.
+but returns to the wallet list, ready to open the same or another wallet;
+`/open [name]` from an open wallet does the same release and opens that
+picker in one step.
 The password is not kept — unlocking derives the
 keys again. Nothing needs remembering either, because the wallet locks
 itself after five idle minutes, measured from the last keystroke, click or

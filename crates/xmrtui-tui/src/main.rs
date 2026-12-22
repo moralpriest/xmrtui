@@ -1625,6 +1625,24 @@ fn handle_overlay_key(
             KeyCode::Enter => keep_theme(ctx, app),
             _ => {}
         },
+        OverlayKind::Fee => match code {
+            KeyCode::Esc => app.cancel_fee_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.fee_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.fee_picker_move(1),
+            KeyCode::Home => app.fee_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.fee_picker_move(PAGE_JUMP),
+            KeyCode::Enter => fee_enter(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Network => match code {
+            KeyCode::Esc => app.cancel_network_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.network_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.network_picker_move(1),
+            KeyCode::Home => app.network_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.network_picker_move(PAGE_JUMP),
+            KeyCode::Enter => network_enter(ctx, app),
+            _ => {}
+        },
     }
     false
 }
@@ -1665,6 +1683,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             && app.contact_picker.is_none()
             && app.fiat_picker.is_none()
             && app.theme_picker.is_none()
+            && app.fee_picker.is_none()
+            && app.network_picker.is_none()
             && app.pw_change.is_none()
             && matches!(code, KeyCode::Char('o' | 'O'))
         {
@@ -1678,6 +1698,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             && app.pane == Pane::Swap
             && app.fiat_picker.is_none()
             && app.theme_picker.is_none()
+            && app.fee_picker.is_none()
+            && app.network_picker.is_none()
         {
             match code {
                 KeyCode::Char('n' | 'N') => {
@@ -1883,7 +1905,9 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     }
     match code {
         KeyCode::Esc => {
-            app.close();
+            if !app.close() {
+                close_wallet(ctx, app);
+            }
             false
         }
         // `?` is not a second door. It opens the same palette `/` does.
@@ -2264,6 +2288,14 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
                 app.theme_picker_goto(i);
                 keep_theme(ctx, app);
             }
+            Some(Click::Fee(i)) => {
+                app.fee_picker_goto(i);
+                fee_enter(ctx, app);
+            }
+            Some(Click::Network(i)) => {
+                app.network_picker_goto(i);
+                network_enter(ctx, app);
+            }
             // A currency row is the whole action: there is nothing to
             // preview, so a click that only moved the highlight would
             // need a second click to do anything.
@@ -2287,7 +2319,9 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
         },
         // Right-click is the back key: it closes the detail view, the
         // palette, or a pane, and never sends anything.
-        MouseEventKind::Down(MouseButton::Right) => app.close(),
+        MouseEventKind::Down(MouseButton::Right) => {
+            app.close();
+        }
         _ => {}
     }
 }
@@ -3271,37 +3305,11 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
     match c {
         cmd::Parsed::WalletDelete { name } => wallet_delete(app, name),
         cmd::Parsed::WalletRename { from, to } => wallet_rename(app, from, to),
-        cmd::Parsed::UnlockMode(m, name_arg) => {
-            open_unlock_form(
-                app,
-                match m {
-                    cmd::UnlockModeCmd::Create => tui::UnlockMode::Create,
-                    cmd::UnlockModeCmd::Restore => tui::UnlockMode::Restore,
-                    cmd::UnlockModeCmd::Open => tui::UnlockMode::Open,
-                },
-            );
-            app.focus = Some(match app.unlock_mode {
-                tui::UnlockMode::Restore => tui::Focus::USeed,
-                tui::UnlockMode::Open => {
-                    app.refresh_wallets();
-                    // An explicit `/open name` wins over the highlight. A
-                    // name with no file stays typed so Enter can report
-                    // it missing instead of opening something else.
-                    if let Some(name) = name_arg {
-                        app.u_name = name;
-                    }
-                    if let Some(i) = app.wallet_files.iter().position(|n| *n == app.u_name) {
-                        app.wallet_sel = i;
-                    }
-                    if app.wallet_files.is_empty() {
-                        tui::Focus::UName
-                    } else {
-                        tui::Focus::UPassword
-                    }
-                }
-                _ => tui::Focus::UName,
-            });
-        }
+        cmd::Parsed::UnlockMode(m, name_arg) => match m {
+            cmd::UnlockModeCmd::Open => open_wallet_picker(app, name_arg),
+            cmd::UnlockModeCmd::Create => open_unlock_form(app, tui::UnlockMode::Create),
+            cmd::UnlockModeCmd::Restore => open_unlock_form(app, tui::UnlockMode::Restore),
+        },
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Check {
             txid,
@@ -3765,18 +3773,27 @@ fn spawn_tor_poll(ctx: &Ctx) {
 
 /// `/fee [level]`: the priority the next quote and send are built at. It
 /// is a preference, so it works before a wallet is open — nothing about
-/// it needs keys, and choosing it early is the point.
+/// it needs keys, and choosing it early is the point. Bare `/fee` opens
+/// the picker; a named level applies straight away.
 fn set_fee_level(ctx: &Ctx, app: &mut App, arg: Option<&str>) {
-    let level = match arg {
-        Some(a) => match FeeLevel::from_name(a) {
-            Some(l) => l,
-            None => {
-                toast_err(ctx, "usage: /fee [low|normal|elevated|priority]");
-                return;
-            }
-        },
-        None => app.fee_level.next(),
+    let Some(a) = arg else {
+        app.open_fee_picker();
+        return;
     };
+    match FeeLevel::from_name(a) {
+        Some(level) => apply_fee_level(ctx, app, level),
+        None => toast_err(ctx, "usage: /fee [low|normal|elevated|priority]"),
+    }
+}
+
+/// Keep the highlighted priority from the picker.
+fn fee_enter(ctx: &Ctx, app: &mut App) {
+    if let Some(level) = app.take_fee_picker() {
+        apply_fee_level(ctx, app, level);
+    }
+}
+
+fn apply_fee_level(ctx: &Ctx, app: &mut App, level: FeeLevel) {
     // A screen already showing a quoted fee paid for the old level; keep
     // the two from disagreeing by dropping the quote.
     let quoted = app.send_confirm.take().is_some();
@@ -4106,7 +4123,10 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Close => close_wallet(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::Rescan { height } => rescan(ctx, height),
-        cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "wallet already open"),
+        cmd::Parsed::UnlockMode(cmd::UnlockModeCmd::Open, name) => {
+            switch_wallet(ctx, app, name)
+        }
+        cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "close the wallet first — /close"),
         // The file being deleted or renamed may be the one the wallet is
         // writing to; lock first, so nothing is saved over the change.
         cmd::Parsed::WalletDelete { .. } | cmd::Parsed::WalletRename { .. } => {
@@ -4127,18 +4147,32 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
         app.prompt.clear();
         return;
     }
-    let before = app.network_idx;
-    match arg.as_deref().map(|s| s.to_lowercase()).as_deref() {
-        Some("mainnet") | Some("main") => app.network_idx = 0,
-        Some("stagenet") | Some("stage") => app.network_idx = 1,
-        Some("testnet") | Some("test") => app.network_idx = 2,
-        Some(_) => {
+    let Some(arg) = arg else {
+        app.open_network_picker();
+        return;
+    };
+    let target = match arg.to_lowercase().as_str() {
+        "mainnet" | "main" => 0usize,
+        "stagenet" | "stage" => 1,
+        "testnet" | "test" => 2,
+        _ => {
             app.note(Severity::Err, "usage: /network mainnet|stagenet|testnet");
+            app.prompt.clear();
+            return;
         }
-        None => {
-            app.note(Severity::Info, format!("network: {}", app.network_name()));
-        }
+    };
+    apply_network(ctx, app, target, app.network_idx);
+    app.prompt.clear();
+}
+
+fn network_enter(ctx: &Ctx, app: &mut App) {
+    if let Some((chosen, origin)) = app.take_network_picker() {
+        apply_network(ctx, app, chosen, origin);
     }
+}
+
+fn apply_network(ctx: &Ctx, app: &mut App, target: usize, before: usize) {
+    app.network_idx = target.min(2);
     // A local node runs one chain, so a network change is the one case where
     // a running child cannot follow: stop it instead of leaving a mainnet
     // node under a stagenet screen. Its data stays, so switching back and
@@ -4160,7 +4194,6 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
             );
         }
     }
-    app.prompt.clear();
 }
 
 /// `~/.xmrtui/theme`: the last palette chosen, one name, no config file to
@@ -4779,6 +4812,41 @@ fn open_unlock_form(app: &mut App, mode: tui::UnlockMode) {
         tui::UnlockMode::Restore => tui::Focus::USeed,
         _ => tui::Focus::UName,
     });
+}
+
+/// Put the open-wallet picker on screen, with `name` typed if given.
+/// Shared by `/open` on the lock screen and while another wallet is open:
+/// the form is the same either way.
+fn open_wallet_picker(app: &mut App, name: Option<String>) {
+    open_unlock_form(app, tui::UnlockMode::Open);
+    app.refresh_wallets();
+    // An explicit `/open name` wins over the highlight. A name with no
+    // file stays typed so Enter can report it missing instead of opening
+    // something else.
+    if let Some(name) = name {
+        app.u_name = name;
+    }
+    if let Some(i) = app.wallet_files.iter().position(|n| *n == app.u_name) {
+        app.wallet_sel = i;
+    }
+    app.focus = Some(if app.wallet_files.is_empty() {
+        tui::Focus::UName
+    } else {
+        tui::Focus::UPassword
+    });
+}
+
+/// `/open` while a wallet is already open: drop it (saving first, the
+/// same release `/close` uses) and put the picker up for another. The
+/// seed gate still wins: an unbacked-up seed must not leave the screen.
+fn switch_wallet(ctx: &Ctx, app: &mut App, name: Option<String>) {
+    if seed_gate_holds(app) {
+        toast_err(ctx, "back up the seed first — /open waits");
+        return;
+    }
+    let old = release_wallet(ctx, true);
+    app.close_wallet(old);
+    open_wallet_picker(app, name);
 }
 
 /// `r` on the shelf: the old name is the argument already, so only the new

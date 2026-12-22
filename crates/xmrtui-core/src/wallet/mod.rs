@@ -2881,8 +2881,7 @@ impl FeeLevel {
         }
     }
 
-    /// The next level, wrapping. `/fee` with no argument steps through
-    /// them in this order.
+    /// The next level, wrapping.
     pub fn next(self) -> Self {
         match self {
             FeeLevel::Low => FeeLevel::Normal,

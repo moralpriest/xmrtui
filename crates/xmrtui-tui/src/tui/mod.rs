@@ -352,6 +352,10 @@ pub enum Hit {
     Theme(usize),
     /// Row of the `/lang` picker.
     Lang(usize),
+    /// Row of the `/fee` picker.
+    Fee(usize),
+    /// Row of the `/network` picker.
+    Network(usize),
     /// Row of the `/account` picker.
     Account(usize),
     /// Row of the `/fiat` picker.
@@ -384,6 +388,10 @@ pub enum Hit {
 pub enum Click {
     /// A click on the `/lang` list applies that language.
     Lang(usize),
+    /// A click on the `/fee` list applies that priority.
+    Fee(usize),
+    /// A click on the `/network` list applies that network.
+    Network(usize),
     /// A click on the `/account` list switches to or creates an account.
     Account(usize),
     /// Run the palette command now highlighted (`App::menu_sel`).
@@ -869,6 +877,20 @@ pub struct LangPicker {
 pub struct ThemePicker {
     pub sel: usize,
     /// Palette in use when the picker opened; esc puts it back.
+    origin: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct FeePicker {
+    pub sel: usize,
+    /// Priority in use when the picker opened; esc puts it back.
+    origin: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct NetworkPicker {
+    pub sel: usize,
+    /// Network in use when the picker opened; esc puts it back.
     origin: usize,
 }
 
@@ -1382,6 +1404,10 @@ pub struct App {
     /// Open `/themes` list, if any. Takes the arrows and Enter.
     pub theme_picker: Option<ThemePicker>,
     pub lang_picker: Option<LangPicker>,
+    /// Open `/fee` list, if any. Takes the arrows and Enter.
+    pub fee_picker: Option<FeePicker>,
+    /// Open `/network` list, if any. Takes the arrows and Enter.
+    pub network_picker: Option<NetworkPicker>,
     pub account_picker: Option<AccountPicker>,
     pub keys_card: Option<KeysCard>,
     /// Bottom-up split debug drawer (toggled with `` ` ``) so live logs
@@ -1654,6 +1680,8 @@ pub enum OverlayKind {
     Account,
     Lang,
     Theme,
+    Fee,
+    Network,
 }
 
 impl App {
@@ -1684,6 +1712,10 @@ impl App {
             Some(OverlayKind::Lang)
         } else if self.theme_picker.is_some() {
             Some(OverlayKind::Theme)
+        } else if self.fee_picker.is_some() {
+            Some(OverlayKind::Fee)
+        } else if self.network_picker.is_some() {
+            Some(OverlayKind::Network)
         } else {
             None
         }
@@ -1695,6 +1727,8 @@ impl App {
     pub fn close_all_overlays(&mut self) {
         self.theme_picker = None;
         self.lang_picker = None;
+        self.fee_picker = None;
+        self.network_picker = None;
         self.account_picker = None;
         self.keys_card = None;
         self.fiat_picker = None;
@@ -1733,6 +1767,8 @@ impl App {
             node_net: None,
             theme_picker: None,
             lang_picker: None,
+            fee_picker: None,
+            network_picker: None,
             account_picker: None,
             keys_card: None,
             debug_drawer: false,
@@ -2707,43 +2743,44 @@ impl App {
         }
     }
 
-    /// `esc`: close help, else drop back to the balance pane. Also the
-    /// way out of the node picker on the unlock screen.
-    pub fn close(&mut self) {
+    /// `esc`: close help, else drop back to the balance pane. Returns false
+    /// when there was no inner layer left to unwind. Also the way out of the
+    /// node picker on the unlock screen.
+    pub fn close(&mut self) -> bool {
         // The seed card hides on esc even after the words are up, so the
         // second esc is not what puts them away.
         if self.delete_account_card.is_some() {
             self.cancel_delete_account_card();
-            return;
+            return true;
         }
         if self.wallet_file_card.is_some() {
             self.cancel_wallet_file_card();
-            return;
+            return true;
         }
         if self.seed_card.is_some() {
             self.cancel_seed_card();
-            return;
+            return true;
         }
         // The password card is the outermost layer: esc drops what was
         // typed and nothing else, exactly like the other modals.
         if self.pw_change.is_some() {
             self.cancel_password_change();
-            return;
+            return true;
         }
         if self.show_help {
             self.show_help = false;
-            return;
+            return true;
         }
         // Back out one layer at a time: a transaction detail returns to
         // the list it came from, a list narrowed by `/find` shows the
         // whole history again, and only then does esc leave the pane.
         if self.show_tx {
             self.show_tx = false;
-            return;
+            return true;
         }
         if self.hist_filter.is_some() {
             self.hist_filter = None;
-            return;
+            return true;
         }
         // On the lock screen the prompt only ever holds a command, so esc
         // puts a half-typed one down before it dismisses the form behind
@@ -2751,21 +2788,32 @@ impl App {
         if !self.unlocked && !self.prompt.is_empty() {
             self.prompt.clear();
             self.menu_sel = 0;
-            return;
+            return true;
         }
         // A batch is a form, not a pane: esc leaves the form first, so a
         // half-typed batch is not thrown away by the same key that
         // should only put the cursor down.
         if self.s_multi && self.focus.is_some() {
             self.focus = None;
-            return;
+            return true;
         }
         // With a trade up, esc puts the cursor down before it leaves the
         // pane: the deposit card is the subject, and Tab is how the form
         // comes back.
         if self.pane == Pane::Swap && self.swap.trade.is_some() && self.focus.is_some() {
             self.focus = None;
-            return;
+            return true;
+        }
+        // Already at the balance with nothing open over it: there is no
+        // inner layer left, so the caller may back out of the wallet.
+        if self.pane == Pane::Balance
+            && self.lock_pane.is_none()
+            && !self.form_open
+            && self.focus.is_none()
+            && self.prompt.is_empty()
+            && !self.s_multi
+        {
+            return false;
         }
         self.lock_pane = None;
         self.form_open = false;
@@ -2775,6 +2823,7 @@ impl App {
         self.menu_sel = 0;
         self.clear_note();
         self.pane = Pane::Balance;
+        true
     }
 
     /// The fields of whichever surface owns the keyboard. The visible
@@ -3046,6 +3095,14 @@ impl App {
     /// `↑↓` / page. The palette owns the arrows while it is open,
     /// otherwise they move the current pane's selection.
     pub fn nav(&mut self, delta: i32) {
+        if self.network_picker.is_some() {
+            self.network_picker_move(delta);
+            return;
+        }
+        if self.fee_picker.is_some() {
+            self.fee_picker_move(delta);
+            return;
+        }
         if self.theme_picker.is_some() {
             self.theme_picker_move(delta);
             return;
@@ -3454,6 +3511,8 @@ impl App {
             }
             Hit::Theme(i) => Some(Click::Theme(i)),
             Hit::Lang(i) => Some(Click::Lang(i)),
+            Hit::Fee(i) => Some(Click::Fee(i)),
+            Hit::Network(i) => Some(Click::Network(i)),
             Hit::Account(i) => Some(Click::Account(i)),
             Hit::Fiat(i) => {
                 self.fiat_picker_goto(i);
@@ -3814,6 +3873,117 @@ impl App {
     pub fn take_theme_picker(&mut self) -> Option<&'static str> {
         let picker = self.theme_picker.take()?;
         theme::at(picker.sel).map(|p| p.name)
+    }
+
+    // -- fee priority ----------------------------------------------------
+
+    /// Open `/fee` on the priority in force: walking the list previews it
+    /// on the send pane, Enter keeps it and esc puts the old one back.
+    pub fn open_fee_picker(&mut self) {
+        let cur = wallet::FeeLevel::ALL
+            .iter()
+            .position(|l| *l == self.fee_level)
+            .unwrap_or(1);
+        self.fee_picker = Some(FeePicker {
+            sel: cur,
+            origin: cur,
+        });
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    pub fn fee_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.fee_picker.as_mut() else {
+            return;
+        };
+        let n = wallet::FeeLevel::ALL.len();
+        p.sel = (p.sel as i32 + delta).clamp(0, n.saturating_sub(1) as i32) as usize;
+        let idx = p.sel;
+        self.fee_level = wallet::FeeLevel::ALL[idx];
+    }
+
+    pub fn fee_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.fee_picker.as_mut() else {
+            return;
+        };
+        if idx < wallet::FeeLevel::ALL.len() {
+            p.sel = idx;
+            let idx = p.sel;
+            self.fee_level = wallet::FeeLevel::ALL[idx];
+        }
+    }
+
+    /// Close the picker and return the priority to keep.
+    pub fn take_fee_picker(&mut self) -> Option<wallet::FeeLevel> {
+        let p = self.fee_picker.take()?;
+        let level = wallet::FeeLevel::ALL
+            .get(p.sel)
+            .copied()
+            .unwrap_or_default();
+        self.fee_level = level;
+        Some(level)
+    }
+
+    /// `esc`: a priority walked past on the way is not the user's choice,
+    /// so put the one that was running back.
+    pub fn cancel_fee_picker(&mut self) {
+        if let Some(p) = self.fee_picker.take() {
+            self.fee_level = wallet::FeeLevel::ALL
+                .get(p.origin)
+                .copied()
+                .unwrap_or_default();
+        }
+    }
+
+    // -- network ---------------------------------------------------------
+
+    /// Open `/network` on the network in force: walking previews the
+    /// choice, Enter keeps it and esc puts the old network back.
+    pub fn open_network_picker(&mut self) {
+        let cur = self.network_idx.min(2);
+        self.network_picker = Some(NetworkPicker {
+            sel: cur,
+            origin: cur,
+        });
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    pub fn network_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.network_picker.as_mut() else {
+            return;
+        };
+        p.sel = (p.sel as i32 + delta).clamp(0, 2) as usize;
+        let idx = p.sel;
+        self.network_idx = idx;
+    }
+
+    pub fn network_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.network_picker.as_mut() else {
+            return;
+        };
+        if idx <= 2 {
+            p.sel = idx;
+            let idx = p.sel;
+            self.network_idx = idx;
+        }
+    }
+
+    /// Close the picker and return `(chosen, original)` networks.
+    pub fn take_network_picker(&mut self) -> Option<(usize, usize)> {
+        let p = self.network_picker.take()?;
+        let chosen = p.sel.min(2);
+        self.network_idx = chosen;
+        Some((chosen, p.origin.min(2)))
+    }
+
+    /// `esc`: put back the network the picker opened on.
+    pub fn cancel_network_picker(&mut self) {
+        if let Some(p) = self.network_picker.take() {
+            self.network_idx = p.origin.min(2);
+        }
     }
 
     // -- fiat ------------------------------------------------------------
@@ -4405,6 +4575,10 @@ impl App {
             self.draw_theme_picker(f, body);
         } else if self.lang_picker.is_some() {
             self.draw_lang_picker(f, body);
+        } else if self.fee_picker.is_some() {
+            self.draw_fee_picker(f, body);
+        } else if self.network_picker.is_some() {
+            self.draw_network_picker(f, body);
         } else if self.account_picker.is_some() {
             self.draw_account_picker(f, body);
         } else if self.keys_card.is_some() {
@@ -4776,8 +4950,18 @@ impl App {
         for (i, m) in matches.iter().enumerate().skip(top).take(visible) {
             let active = i == sel;
             let name = format!("/{}", m.name);
+            let mut desc_text = crate::i18n::tr(m.desc).to_string();
+            let extra: Vec<String> = m
+                .aliases()
+                .iter()
+                .filter(|a| !desc_text.contains(&format!("/{a}")))
+                .map(|a| format!("/{a}"))
+                .collect();
+            if !extra.is_empty() {
+                desc_text.push_str(&format!(" (aliases: {})", extra.join(", ")));
+            }
             let desc = theme::clip(
-                crate::i18n::tr(m.desc),
+                &desc_text,
                 (row_w as usize).saturating_sub(name.chars().count().max(11) + 3),
             );
             let (name_st, desc_st) = if active {
@@ -4893,6 +5077,8 @@ impl App {
             && self.account_picker.is_none()
             && self.theme_picker.is_none()
             && self.lang_picker.is_none()
+            && self.fee_picker.is_none()
+            && self.network_picker.is_none()
             && self.asset_picker.is_none()
             && self.payout_picker.is_none()
             && self.contact_picker.is_none()
@@ -4929,7 +5115,11 @@ impl App {
         if self.account_picker.is_some() {
             return "↑↓ pick  enter switch/create  esc close";
         }
-        if self.theme_picker.is_some() || self.lang_picker.is_some() {
+        if self.theme_picker.is_some()
+            || self.lang_picker.is_some()
+            || self.fee_picker.is_some()
+            || self.network_picker.is_some()
+        {
             return "↑↓ preview  enter apply  esc cancel";
         }
         if self.asset_picker.is_some() {
@@ -5009,11 +5199,11 @@ impl App {
             Pane::Balance if self.show_tx => {
                 "c copy  ·  o explorer  ·  w close  ·  enter / esc back"
             }
-            Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  w close  ·  q quit",
+            Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  w/esc close  ·  q quit",
             Pane::Balance if !self.view.fiat_on && self.view.fiat.is_none() => {
-                "type /  ·  f fiat on  ·  s stealth  ·  w close  ·  q quit"
+                "type /  ·  f fiat on  ·  s stealth  ·  w/esc close  ·  q quit"
             }
-            Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  w close  ·  q quit",
+            Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  w/esc close  ·  q quit",
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap if self.swap.trade.as_ref().is_some_and(|t| t.status.done()) => {
