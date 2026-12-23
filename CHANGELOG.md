@@ -4,6 +4,26 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.2](https://github.com/moralpriest/xmrtui/compare/v0.1.1...v0.1.2) - 2026-12-23
+
+### Bug Fixes
+- **install,docs**: Fail-closed SHA-256 check, valid cargo install syntax, and 13 MCP tools (#28) ([15c96ce](https://github.com/moralpriest/xmrtui/commit/15c96ce4862ef20a9ef60e1e0b7927c268eae09d))
+
+### Build & CI
+- Silence intentional shellcheck SC2016 in release credential helper ([373aacb](https://github.com/moralpriest/xmrtui/commit/373aacbb59fba00672b2693a0a6f204c3a2720c7))
+- Bump actions/attest-build-provenance from 2.4.0 to 4.2.2 (#24) ([e15a581](https://github.com/moralpriest/xmrtui/commit/e15a5813dbb327a7e23cecf39688225ec0fa4055))
+- Bump docker/setup-buildx-action from 3.12.0 to 4.4.1 (#2) ([7fb552e](https://github.com/moralpriest/xmrtui/commit/7fb552e4f774b3864b06ec20ae46418a666bc6c2))
+- Bump sigstore/cosign-installer from 3.10.1 to 4.1.4 (#22) ([e080e9f](https://github.com/moralpriest/xmrtui/commit/e080e9f653601a629bc5212034dc41a978177a47))
+- Bump docker/build-push-action from 6.19.2 to 7.4.0 (#21) ([ab973d2](https://github.com/moralpriest/xmrtui/commit/ab973d2306cabd2d393912ff8e72047ec64f94fd))
+
+### Testing
+- **tui**: Allow slow CI hosts to finish the seed reveal check ([3148078](https://github.com/moralpriest/xmrtui/commit/31480789aef7c3d5bb40e56c7ecbe655a5c78370))
+
+### Other Changes
+- Bump digest_auth from 0.3.1 to 0.4.0 (#26) ([8d779b4](https://github.com/moralpriest/xmrtui/commit/8d779b4eb2520191ca5ee0f32c9c532585a65556))
+- Bump rmcp from 3.14.0 to 3.16.0 (#25) ([fc7947a](https://github.com/moralpriest/xmrtui/commit/fc7947af7d87f953ca01dd5b39f2a6384e28b405))
+- Bump toml_edit from 0.25.21+spec-1.1.0 to 0.25.22+spec-1.1.0 (#27) ([cb49a33](https://github.com/moralpriest/xmrtui/commit/cb49a33d14275b5e432acbe64cd3b6534f32819b))
+
 ## [0.1.1](https://github.com/moralpriest/xmrtui/compare/v0.1.0...v0.1.1) - 2026-12-23
 
 ### Bug Fixes
