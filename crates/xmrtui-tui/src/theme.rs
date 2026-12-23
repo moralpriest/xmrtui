@@ -564,6 +564,9 @@ pub fn wrap_words(s: &str, width: usize) -> Vec<String> {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

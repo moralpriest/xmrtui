@@ -3,12 +3,46 @@
 use super::*;
 
 impl App {
-    pub(super) fn draw_keys_card(&self, f: &mut Frame, area: Rect) {
-        let Some(card_data) = self.keys_card.as_ref() else {
-            return;
-        };
-        let w = 78u16.min(area.width);
-        let h = 13u16.min(area.height);
+    pub(super) fn draw_keys_card(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        if let Some(card_data) = self.keys_card.as_ref() {
+            let w = 78u16.min(area.width);
+            let h = 13u16.min(area.height);
+            let rect = Rect::new(
+                area.x + area.width.saturating_sub(w) / 2,
+                area.y + area.height.saturating_sub(h) / 2,
+                w,
+                h,
+            );
+            f.render_widget(Clear, rect);
+            let inner = card(f, rect, "keys");
+            let mut form = Form::new(inner);
+            let max_w = inner.width.saturating_sub(14) as usize;
+            form.kv(
+                "address",
+                &theme::clip(&card_data.address, max_w),
+                theme::text(),
+            );
+            form.blank();
+            form.kv("view key", &card_data.view_hex, theme::accent_soft());
+            match card_data.spend_hex.as_deref() {
+                Some(spend) => form.kv("spend key", spend, theme::err()),
+                None => form.kv("spend key", "none (watch-only)", theme::muted()),
+            }
+            form.blank();
+            form.dim("never share your spend key — closing wipes it from screen");
+            form.dim("b backup  ·  v copy view key  ·  s copy spend key  ·  esc close");
+            if let Some((sev, msg)) = self.note_get() {
+                form.blank();
+                form.note(sev, msg);
+            }
+            let (lines, _) = form.finish();
+            f.render_widget(Paragraph::new(lines), inner);
+            return None;
+        }
+        let auth = self.keys_auth.as_ref()?;
+        let w = area.width.min(68);
+        let want = if self.note_get().is_some() { 11 } else { 9 };
+        let h = area.height.min(want);
         let rect = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
             area.y + area.height.saturating_sub(h) / 2,
@@ -17,28 +51,31 @@ impl App {
         );
         f.render_widget(Clear, rect);
         let inner = card(f, rect, "keys");
+        let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
         let mut form = Form::new(inner);
-        let max_w = inner.width.saturating_sub(14) as usize;
-        form.kv(
-            "address",
-            &theme::clip(&card_data.address, max_w),
-            theme::text(),
+        form.set_focus(self.focus);
+        form.raw(
+            &theme::clip("PRIVATE VIEW AND SPEND KEYS", text_w),
+            theme::err().add_modifier(Modifier::BOLD),
+        );
+        form.raw(
+            &theme::clip(
+                "the file password again — anyone at this keyboard could read them",
+                text_w,
+            ),
+            theme::muted(),
         );
         form.blank();
-        form.kv("view key", &card_data.view_hex, theme::accent_soft());
-        match card_data.spend_hex.as_deref() {
-            Some(spend) => form.kv("spend key", spend, theme::err()),
-            None => form.kv("spend key", "none (watch-only)", theme::muted()),
-        }
-        form.blank();
-        form.dim("never share your spend key — closing wipes it from screen");
-        form.dim("b backup  ·  v copy view key  ·  s copy spend key  ·  esc close");
+        form.field("password", Focus::KeysPassword, &auth.password, true);
         if let Some((sev, msg)) = self.note_get() {
             form.blank();
             form.note(sev, msg);
         }
-        let (lines, _) = form.finish();
+        form.blank();
+        form.hint(crate::i18n::tr("enter reveals them · esc cancels"));
+        let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
+        cursor
     }
 
     pub(super) fn draw_account_picker(&self, f: &mut Frame, area: Rect) {
@@ -69,7 +106,7 @@ impl App {
                 row.label
                     .as_deref()
                     .unwrap_or(if row.index == 0 { "primary" } else { "unnamed" });
-            let bal = format!("{} XMR", format_xmr_short(row.balance));
+            let bal = format!("{} XMR", self.xmr(row.balance));
             let line = format!("{marker}#{}  {:<16}  {bal}", row.index, name);
             if selected {
                 form.lines.push(Line::from(Span::styled(
@@ -608,7 +645,11 @@ impl App {
         } else {
             "esc clear"
         };
-        let head = format!("{}/{} · enter · ", picker.sel + 1, rows.len());
+        let head = format!(
+            "{}/{} · enter · ",
+            if rows.is_empty() { 0 } else { picker.sel + 1 },
+            rows.len()
+        );
         // Name the key that works right now: the chord while typing, the
         // plain letter once the search can no longer take it. A hint that
         // says `p` while `p` is a search letter would be a lie.
@@ -728,7 +769,7 @@ impl App {
                     format!(
                         " {} {:<name_w$}  {}",
                         if active { theme::SEL } else { " " },
-                        c.name,
+                        theme::clip(&c.name, name_w),
                         theme::clip(&c.address, addr_w),
                     ),
                     if active { theme::chip() } else { theme::text() },

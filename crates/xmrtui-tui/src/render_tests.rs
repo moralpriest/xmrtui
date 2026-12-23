@@ -1951,7 +1951,10 @@ fn the_fiat_hint_buttons_are_clickable() {
     draw(&app, 100, 40);
     let (x, y) = find_hit(&app, 100, 40, |h| matches!(h, Hit::FiatSort)).expect("sort button");
     assert_eq!(app.click(x, y), Some(Click::FiatSort));
-    assert!(app.fiat_alpha(), "the click sorted the list");
+    // `click` returns the intent without toggling so `handle_mouse` ->
+    // `sort_fiat` performs the single toggle instead of double-toggling.
+    assert!(!app.fiat_alpha(), "click alone does not pre-toggle");
+    assert_eq!(app.toggle_fiat_sort(), Some(true), "handler toggles once");
     draw(&app, 100, 40);
     let (x, y) = find_hit(&app, 100, 40, |h| matches!(h, Hit::FiatPin)).expect("pin button");
     assert_eq!(app.click(x, y), Some(Click::FiatPin));
@@ -3637,7 +3640,7 @@ fn the_password_caret_stays_on_the_password_line() {
     app.unlock_mode = crate::tui::UnlockMode::Open;
     app.wallet_files.clear();
     app.focus = Some(Focus::UPassword);
-    app.u_password = "pw".to_string();
+    app.u_password = Zeroizing::new("pw".to_string());
     let (text, at) = draw_with_cursor(&app, 100, 24);
     let at = at.expect("a caret in the focused field");
     let row = text.lines().nth(at.y as usize).expect("the caret's row");
@@ -3876,10 +3879,12 @@ fn shot() {
     println!("\n=== UNLOCK with wallets ===\n{}", draw(&shelf, 100, 24));
     let mut restore = App::new();
     restore.unlock_mode = crate::tui::UnlockMode::Restore;
-    restore.u_seed = "washing thirsty occur lectures tuesday fainted toxic adapt abnormal \
+    restore.u_seed = Zeroizing::new(
+        "washing thirsty occur lectures tuesday fainted toxic adapt abnormal \
         memoir nylon mostly building shrugged online ember northern ruby woes dauntless boil \
         family illness inroads northern"
-        .to_string();
+            .to_string(),
+    );
     restore.focus = Some(Focus::USeed);
     println!(
         "\n=== RESTORE (100x24, long seed) ===\n{}",
@@ -4042,7 +4047,11 @@ mod keys {
         app.form_open = true;
         app.focus = Some(Focus::UPassword);
         type_str(&ctx, &mut app, "pw/");
-        assert_eq!(app.u_password, "pw/", "a slash after text is a character");
+        assert_eq!(
+            app.u_password.as_str(),
+            "pw/",
+            "a slash after text is a character"
+        );
         assert!(app.prompt.is_empty(), "no command started mid-password");
     }
 
@@ -4507,7 +4516,7 @@ mod keys {
         let ctx = ctx();
         let mut app = unlocked();
         app.unlocked = true;
-        app.pending_backup = Some("one two three".to_string());
+        app.pending_backup = Some(Zeroizing::new("one two three".to_string()));
         press(&ctx, &mut app, KeyCode::Char('3'));
         assert_eq!(app.pane, Pane::Balance, "pane switch is blocked");
         assert_eq!(app.prompt, "", "keystrokes are swallowed");
@@ -4520,7 +4529,7 @@ mod keys {
         let ctx = ctx();
         let mut app = unlocked();
         app.unlocked = true;
-        app.pending_backup = Some("one two three".to_string());
+        app.pending_backup = Some(Zeroizing::new("one two three".to_string()));
         let out = draw(&app, 120, 30);
         assert!(out.contains("c copies"), "says how to copy them:\n{out}");
         press(&ctx, &mut app, KeyCode::Char('c'));
@@ -4533,6 +4542,10 @@ mod keys {
             );
         }
         assert!(app.pending_backup.is_some(), "a copy keeps the gate up");
+        assert!(
+            app.clipboard_clear_at.is_some(),
+            "copying seed arms event-loop clipboard clear"
+        );
         assert_eq!(app.prompt, "", "and does not type into the prompt");
     }
 
@@ -4547,7 +4560,8 @@ mod keys {
             "washing thirsty occur lectures tuesday\r\nfainted toxic adapt   abnormal\n",
         );
         assert_eq!(
-            app.u_seed, "washing thirsty occur lectures tuesday fainted toxic adapt abnormal",
+            app.u_seed.as_str(),
+            "washing thirsty occur lectures tuesday fainted toxic adapt abnormal",
             "newlines and runs of spaces collapse to one line"
         );
         assert_eq!(app.u_seed.split_whitespace().count(), 9);
@@ -4568,7 +4582,7 @@ mod keys {
         let mut app = App::new();
         app.focus = Some(Focus::UName);
         app.u_name.clear();
-        app.pending_backup = Some("one two three".to_string());
+        app.pending_backup = Some(Zeroizing::new("one two three".to_string()));
         app.insert_text("hunter2");
         assert_eq!(app.u_name, "", "the gate swallows paste too");
     }
@@ -5766,6 +5780,9 @@ mod keys {
 
     #[test]
     fn seed_card_renders_colored_numbered_pills_and_checksum() {
+        let _guard = crate::theme::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut app = unlocked();
         app.unlocked = true;
         let words = (1..=25)
@@ -6072,6 +6089,9 @@ fn live_scan_reports_a_measured_eta() {
 /// starting on the palette that is actually applied.
 #[test]
 fn theme_picker_lists_every_theme_and_marks_the_current_one() {
+    let _guard = crate::theme::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let was = crate::theme::palette().name;
     crate::theme::set("ember");
     let mut app = unlocked();
@@ -6160,6 +6180,9 @@ fn the_contact_form_takes_a_name_and_an_address() {
 
 #[test]
 fn every_palette_paints_every_glyph() {
+    let _guard = crate::theme::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let was = crate::theme::palette().name;
     let panes = [
         Pane::Balance,
@@ -6465,12 +6488,12 @@ fn every_pane_and_card_draws_at_every_size() {
     ));
     states.push(("seed words".into(), words));
     let mut backup = unlocked();
-    backup.pending_backup = Some(
+    backup.pending_backup = Some(Zeroizing::new(
         (1..=25)
             .map(|i| format!("word{i}"))
             .collect::<Vec<_>>()
             .join(" "),
-    );
+    ));
     states.push(("backup gate".into(), backup));
 
     for (what, app) in &states {
@@ -6529,4 +6552,593 @@ fn the_tab_row_is_hidden_when_a_tab_would_not_fit() {
     let short = flat(draw(&app, need - 1, 30));
     assert!(!short.contains("1Wallet"), "{short}");
     assert!(!short.contains("8Miner"), "{short}");
+}
+
+// --- review findings regression tests ------------------------------------
+
+const REVIEW_TEST_ADDR: &str = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY";
+
+/// C2: Locking the wallet must clear `/keys` and every other overlay plus
+/// transient state (`out_picked`, `paid`, `paid_row`, `notify_paid`), and
+/// `draw()` must never render wallet-scoped overlays while locked.
+#[test]
+fn lock_clears_keys_card_and_overlays_never_render_over_lock_screen() {
+    let mut app = unlocked();
+    let secret_view = "aa".repeat(32);
+    let secret_spend = "bb".repeat(32);
+    app.keys_card = Some(crate::tui::KeysCard {
+        address: REVIEW_TEST_ADDR.to_string(),
+        view_hex: Zeroizing::new(secret_view.clone()),
+        spend_hex: Some(Zeroizing::new(secret_spend.clone())),
+    });
+    app.open_delete_account_card(1, Some("savings".into()));
+    app.account_picker = Some(crate::tui::AccountPicker {
+        sel: 0,
+        rows: vec![crate::tui::AccountRow {
+            index: 0,
+            label: Some("primary".into()),
+            balance: 1_000_000_000_000,
+        }],
+    });
+    app.out_picked.insert([0x42; 32]);
+    app.paid = Some((500_000_000_000, std::time::Instant::now()));
+    app.paid_row = Some("deadbeef".into());
+    app.notify_paid = Some(500_000_000_000);
+
+    app.lock(Some("main".into()));
+    assert!(!app.unlocked);
+    assert!(app.keys_card.is_none());
+    assert!(app.keys_auth.is_none());
+    assert!(app.delete_account_card.is_none());
+    assert!(app.account_picker.is_none());
+    assert!(app.out_picked.is_empty());
+    assert!(app.paid.is_none());
+    assert!(app.paid_row.is_none());
+    assert!(app.notify_paid.is_none());
+
+    let locked_frame = draw(&app, 100, 30);
+    assert!(!locked_frame.contains(&secret_view), "{locked_frame}");
+    assert!(!locked_frame.contains(&secret_spend), "{locked_frame}");
+
+    // Defense in depth: even if a wallet-scoped overlay is attached while
+    // locked, `draw()` and `active_overlay()` must refuse to expose it.
+    app.keys_card = Some(crate::tui::KeysCard {
+        address: REVIEW_TEST_ADDR.to_string(),
+        view_hex: Zeroizing::new(secret_view.clone()),
+        spend_hex: Some(Zeroizing::new(secret_spend.clone())),
+    });
+    assert!(app.active_overlay().is_none());
+    let guarded = draw(&app, 100, 30);
+    assert!(
+        !guarded.contains(&secret_view) && !guarded.contains(&secret_spend),
+        "keys_card must never render while locked:\n{guarded}"
+    );
+}
+
+/// C3: `/keys` prompts for the file password first and reveals private keys
+/// only after `check_password_path` succeeds.
+#[test]
+fn keys_command_requires_password_before_revealing_keys() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let dir = std::env::temp_dir().join(format!(
+        "xmrtui-keys-auth-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wallet_file = dir.join("test.xmrw");
+    let keys = xmrtui_core::wallet::Keys::generate_mnemonic().0;
+    let expected_view = keys.view_hex();
+    let expected_spend = keys.spend_hex();
+    let mut w =
+        xmrtui_core::wallet::OpenWallet::new(keys.clone(), monero_address::Network::Mainnet, 0);
+    w.file = wallet_file.clone();
+    w.password = Zeroizing::new("correct-horse-battery".to_string());
+    xmrtui_core::wallet::save(&w).expect("save wallet");
+
+    let ctx = crate::Ctx {
+        rt: tokio::runtime::Runtime::new().unwrap(),
+        shared: std::sync::Arc::new(std::sync::Mutex::new(crate::Shared::default())),
+        stop: crate::Stop::new(),
+        price_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+        local_on_open: std::sync::atomic::AtomicBool::new(false),
+        local_off: true,
+    };
+    {
+        let mut sh = ctx.shared.lock().unwrap();
+        sh.wallet_identity = Some(crate::WalletIdentity {
+            file: wallet_file.clone(),
+            keys,
+            network: monero_address::Network::Mainnet,
+        });
+        sh.wallet = Some(std::sync::Arc::new(tokio::sync::Mutex::new(w)));
+    }
+    let mut app = unlocked();
+
+    // Run `/keys`: must open the password prompt, NOT reveal keys immediately.
+    crate::export_keys_cmd(&ctx, &mut app);
+    assert!(app.keys_auth.is_some(), "keys password prompt opened");
+    assert!(app.keys_card.is_none(), "keys not yet revealed");
+    assert_eq!(app.focus, Some(Focus::KeysPassword));
+    let prompt_frame = draw(&app, 100, 30);
+    assert!(
+        prompt_frame.contains("password")
+            && !prompt_frame.contains(expected_view.as_str())
+            && !prompt_frame.contains(expected_spend.as_str()),
+        "prompt must hide private keys:\n{prompt_frame}"
+    );
+
+    // Wrong password must NOT reveal keys.
+    for c in "wrong-password".chars() {
+        crate::handle_key(&ctx, &mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    crate::handle_key(&ctx, &mut app, KeyCode::Enter, KeyModifiers::NONE);
+    for _ in 0..100 {
+        crate::refresh_view(&ctx.shared, &mut app);
+        if app
+            .note_get()
+            .is_some_and(|(_, m)| m.contains("not the file password"))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        app.keys_card.is_none(),
+        "wrong password must not reveal keys"
+    );
+    assert!(
+        app.note_get()
+            .is_some_and(|(_, m)| m.contains("not the file password")),
+        "wrong password reports error"
+    );
+
+    // Clear and enter the right password: keys reveal after verification.
+    if let Some(auth) = app.keys_auth.as_mut() {
+        zeroize::Zeroize::zeroize(&mut *auth.password);
+    }
+    for c in "correct-horse-battery".chars() {
+        crate::handle_key(&ctx, &mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    crate::handle_key(&ctx, &mut app, KeyCode::Enter, KeyModifiers::NONE);
+    for _ in 0..100 {
+        crate::refresh_view(&ctx.shared, &mut app);
+        if app.keys_card.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(app.keys_card.is_some(), "valid password reveals keys card");
+    assert!(app.keys_auth.is_none(), "password prompt cleared on reveal");
+    let revealed = draw(&app, 100, 30);
+    assert!(
+        revealed.contains(&expected_view[..40]) && revealed.contains(&expected_spend[..40]),
+        "revealed card shows view and spend keys:\n{revealed}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// H13: Stealth mode must redact sensitive data across all 8 audited panes
+/// (`draw_tx`, `draw_swap`, `draw_send`, `draw_account_picker`, `draw_miner`,
+/// `draw_request`, `draw_outputs`, `draw_debug`).
+#[test]
+fn stealth_mode_masks_all_eight_audited_panes() {
+    use crate::tui::{AccountPicker, AccountRow, HistoryRow, OutputRow, SendConfirm};
+
+    // 1. draw_tx
+    let mut tx_app = unlocked();
+    tx_app.stealth = true;
+    tx_app.show_tx = true;
+    tx_app.view.history = vec![HistoryRow {
+        kind: '-',
+        amount: 2_500_000_000_000,
+        height: 3_100_000,
+        time: 1_700_000_000,
+        tx_hash: "aa".repeat(32),
+        label: "sent to secret-merchant".into(),
+        note: Some("rent for apartment 4B".into()),
+        fee: Some(40_000_000),
+        tx_key: Some("cc".repeat(32)),
+        subaddress: Some((0, 1)),
+        sub_name: Some("payroll".into()),
+        fiat: Some("$420.00".into()),
+        fiat_value: Some(420.0),
+        raw: None,
+    }];
+    let out = draw(&tx_app, 100, 40);
+    for leaked in [
+        "secret-merchant",
+        "rent for apartment 4B",
+        "payroll",
+        &"cc".repeat(16),
+        "$420.00",
+    ] {
+        assert!(!out.contains(leaked), "draw_tx leaked {leaked:?}:\n{out}");
+    }
+
+    // 2. draw_swap (live trade + quotes + suppressed QR)
+    let mut swap_app = unlocked();
+    swap_app.stealth = true;
+    swap_app.set_pane(Pane::Swap);
+    swap_app.swap.from = "btc".into();
+    swap_app.swap.to = "xmr".into();
+    swap_app.swap.amount = "1.2345".into();
+    swap_app.swap.payout_addr = REVIEW_TEST_ADDR.into();
+    swap_app.swap.trade = Some(xmrtui_core::swap::Trade {
+        trade_id: "tr-123".into(),
+        rail: xmrtui_core::swap::Rail::CypherGoat,
+        provider: "exch".into(),
+        ticker_from: "btc".into(),
+        ticker_to: "xmr".into(),
+        amount_from: 1.2345,
+        amount_to: 98.7654,
+        deposit_addr: "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh".into(),
+        deposit_memo: "secret-memo-999".into(),
+        payout_addr: REVIEW_TEST_ADDR.into(),
+        status: xmrtui_core::swap::TradeStatus::Waiting,
+    });
+    let out = draw(&swap_app, 110, 40);
+    for leaked in [
+        "1.2345",
+        "98.7654",
+        "bc1qxy2kgd",
+        "secret-memo-999",
+        &REVIEW_TEST_ADDR[..16],
+        "▄",
+        "▀",
+    ] {
+        assert!(!out.contains(leaked), "draw_swap leaked {leaked:?}:\n{out}");
+    }
+
+    // 3. draw_send (form unlocked/picked + SendConfirm review)
+    let mut send_app = unlocked();
+    send_app.stealth = true;
+    send_app.set_pane(Pane::Send);
+    send_app.view.unlocked = 7_654_000_000_000;
+    send_app.view.outputs = vec![OutputRow {
+        key_image: [1u8; 32],
+        amount: 3_210_000_000_000,
+        height: 3_000_000,
+        subaddress: None,
+        label: String::new(),
+        frozen: false,
+    }];
+    send_app.out_picked.insert([1u8; 32]);
+    let out = draw(&send_app, 100, 35);
+    assert!(!out.contains("7.654"), "draw_send leaked unlocked:\n{out}");
+    assert!(!out.contains("3.21"), "draw_send leaked picked:\n{out}");
+
+    send_app.send_confirm = Some(SendConfirm {
+        request: vec![(REVIEW_TEST_ADDR.into(), "1.5".into())],
+        recipients: vec![(REVIEW_TEST_ADDR.into(), 1_500_000_000_000)],
+        total: 1_500_000_000_000,
+        inputs_sum: 3_210_000_000_000,
+        n_inputs: 1,
+        fee: 30_000_000,
+        change: 1_709_970_000_000,
+        priority: xmrtui_core::wallet::FeeLevel::Normal,
+        sweep: false,
+        sweep_tx: None,
+        sweep_below: None,
+        picked_inputs: 1,
+        source: xmrtui_core::wallet::SendSource::Aggregate,
+    });
+    let out = draw(&send_app, 100, 35);
+    for leaked in [
+        &REVIEW_TEST_ADDR[..16],
+        "1.5 XMR",
+        "3.21 XMR",
+        "1.70997",
+        "0.00003",
+    ] {
+        assert!(
+            !out.contains(leaked),
+            "SendConfirm leaked {leaked:?}:\n{out}"
+        );
+    }
+
+    // 4. draw_account_picker
+    let mut acct_app = unlocked();
+    acct_app.stealth = true;
+    acct_app.account_picker = Some(AccountPicker {
+        sel: 0,
+        rows: vec![AccountRow {
+            index: 0,
+            label: Some("primary".into()),
+            balance: 12_345_000_000_000,
+        }],
+    });
+    let out = draw(&acct_app, 100, 30);
+    assert!(
+        !out.contains("12.345"),
+        "draw_account_picker leaked balance:\n{out}"
+    );
+
+    // 5. draw_miner
+    let mut miner_app = unlocked();
+    miner_app.stealth = true;
+    miner_app.set_pane(Pane::Miner);
+    let out = draw(&miner_app, 100, 30);
+    assert!(
+        !out.contains(&REVIEW_TEST_ADDR[..16]),
+        "draw_miner leaked payout address:\n{out}"
+    );
+
+    // 6. draw_request
+    let mut req_app = unlocked();
+    req_app.stealth = true;
+    req_app.open_request_card(Some("4.321"));
+    let out = draw(&req_app, 100, 30);
+    assert!(
+        !out.contains("4.321 XMR"),
+        "draw_request leaked asks-for amount:\n{out}"
+    );
+
+    // 7. draw_outputs
+    let mut out_app = unlocked();
+    out_app.stealth = true;
+    out_app.set_pane(Pane::Outputs);
+    out_app.view.labels.insert((0, 1), "secret-sub".into());
+    out_app.view.outputs = vec![OutputRow {
+        key_image: [2u8; 32],
+        amount: 9_876_000_000_000,
+        height: 3_000_001,
+        subaddress: Some((0, 1)),
+        label: "salary-october".into(),
+        frozen: false,
+    }];
+    let out = draw(&out_app, 100, 30);
+    for leaked in ["salary-october", "secret-sub", "9.876"] {
+        assert!(
+            !out.contains(leaked),
+            "draw_outputs leaked {leaked:?}:\n{out}"
+        );
+    }
+
+    // 8. draw_debug
+    let mut dbg_app = unlocked();
+    dbg_app.stealth = true;
+    dbg_app.set_pane(Pane::Debug);
+    dbg_app.flash(
+        crate::theme::Severity::Info,
+        "sent 9.99 XMR to secret-recipient",
+    );
+    let out = draw(&dbg_app, 100, 30);
+    assert!(
+        !out.contains("secret-recipient"),
+        "draw_debug leaked log in stealth mode:\n{out}"
+    );
+    assert!(
+        out.contains("log hidden in stealth mode"),
+        "draw_debug notes hidden log:\n{out}"
+    );
+}
+
+/// H18: Backtick in `Focus::SPassword` must type into the password buffer
+/// instead of toggling the debug drawer.
+#[test]
+fn backtick_in_send_password_types_character_instead_of_toggling_debug_drawer() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let ctx = crate::Ctx {
+        rt: tokio::runtime::Runtime::new().unwrap(),
+        shared: std::sync::Arc::new(std::sync::Mutex::new(crate::Shared::default())),
+        stop: crate::Stop::new(),
+        price_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+        local_on_open: std::sync::atomic::AtomicBool::new(false),
+        local_off: true,
+    };
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    app.focus = Some(Focus::SPassword);
+    assert!(!app.debug_drawer);
+    crate::handle_key(&ctx, &mut app, KeyCode::Char('`'), KeyModifiers::NONE);
+    assert_eq!(app.s_password.as_str(), "`");
+    assert!(
+        !app.debug_drawer,
+        "backtick in focused password field must not open debug drawer"
+    );
+}
+
+/// H16: Explorer launch is refused when `tor::Mode::Only` is active.
+#[test]
+fn open_explorer_refuses_in_tor_only_mode() {
+    let ctx = crate::Ctx {
+        rt: tokio::runtime::Runtime::new().unwrap(),
+        shared: std::sync::Arc::new(std::sync::Mutex::new(crate::Shared::default())),
+        stop: crate::Stop::new(),
+        price_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+        local_on_open: std::sync::atomic::AtomicBool::new(false),
+        local_off: true,
+    };
+    let mut app = unlocked();
+    app.tor = xmrtui_core::tor::Mode::Only;
+    app.view.history = vec![crate::tui::HistoryRow {
+        kind: '+',
+        amount: 1_000_000_000_000,
+        height: 100,
+        time: 1_700_000_000,
+        tx_hash: "ab".repeat(32),
+        label: "received".into(),
+        note: None,
+        fee: None,
+        tx_key: None,
+        subaddress: None,
+        sub_name: None,
+        fiat: None,
+        fiat_value: None,
+        raw: None,
+    }];
+    app.show_tx = true;
+    crate::open_explorer(&ctx, &app);
+    let sh = ctx.shared.lock().unwrap();
+    assert!(
+        sh.notice.contains("tor only"),
+        "expected tor-only refusal toast, got: {:?}",
+        sh.notice
+    );
+}
+
+/// H14: `release_wallet` bumps generation, stops `miner_control`, and clears
+/// transient fields (`paid`, `sent`, `send_error`, `resolved_openalias`).
+#[test]
+fn release_wallet_bumps_gen_stops_miner_and_clears_transients() {
+    let ctx = crate::Ctx {
+        rt: tokio::runtime::Runtime::new().unwrap(),
+        shared: std::sync::Arc::new(std::sync::Mutex::new(crate::Shared::default())),
+        stop: crate::Stop::new(),
+        price_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+        local_on_open: std::sync::atomic::AtomicBool::new(false),
+        local_off: true,
+    };
+    let ctl = std::sync::Arc::new(xmrtui_core::miner::Control::new());
+    let gen_before;
+    {
+        let mut sh = ctx.shared.lock().unwrap();
+        gen_before = sh.gen;
+        sh.miner_control = Some(std::sync::Arc::clone(&ctl));
+        sh.miner_running = true;
+        sh.paid = Some((123, std::time::Instant::now()));
+        sh.sent = true;
+        sh.send_error = Some("stale err".into());
+        sh.resolved_openalias = Some(crate::ResolvedOpenAlias {
+            alias: "alice.org".into(),
+            row: None,
+            address: REVIEW_TEST_ADDR.into(),
+            msg: "ok".into(),
+        });
+    }
+    let _ = crate::release_wallet(&ctx, true);
+    assert!(ctl.stopped(), "release_wallet stops active miner");
+    let sh = ctx.shared.lock().unwrap();
+    assert!(sh.gen > gen_before, "release_wallet bumps generation");
+    assert!(!sh.miner_running);
+    assert!(sh.paid.is_none());
+    assert!(!sh.sent);
+    assert!(sh.send_error.is_none());
+    assert!(sh.resolved_openalias.is_none());
+}
+
+/// M18: UTF-8 multi-byte host names and narrow stealth address chunks must
+/// never panic or emit broken UTF-8 replacement characters (`\u{FFFD}`).
+#[test]
+fn utf8_host_and_narrow_stealth_chunks_do_not_panic_or_corrupt_glyphs() {
+    let mut app = unlocked();
+    app.stealth = true;
+    app.set_pane(Pane::Receive);
+    let narrow_recv = draw(&app, 40, 24);
+    assert!(
+        !narrow_recv.contains('\u{FFFD}'),
+        "narrow stealth receive must not split bullet glyph:\n{narrow_recv}"
+    );
+    app.open_request_card(Some("1"));
+    let narrow_req = draw(&app, 40, 24);
+    assert!(
+        !narrow_req.contains('\u{FFFD}'),
+        "narrow stealth request must not split bullet glyph:\n{narrow_req}"
+    );
+    app.cancel_request_card();
+    // Long multi-byte node host in Node pane exercises `host_text`.
+    app.set_pane(Pane::Node);
+    app.node_url = format!("http://{}.example.org:18081", "ñ".repeat(30));
+    let node_frame = draw(&app, 100, 30);
+    assert!(!node_frame.contains('\u{FFFD}'), "{node_frame}");
+}
+
+/// M22 + H9 + L10 + L11: `draw_miner` shows primary address, `miner_toggle`
+/// allows pool mining without a daemon, `App::close` & `select_send_source`
+/// clear `s_password`/`send_confirm`, cursor stays in bounds on long input,
+/// empty fiat picker shows `0/0`, and `resolved_openalias` ignores stale edits.
+#[test]
+fn miner_openalias_cursor_and_empty_fiat_regressions() {
+    // draw_miner uses primary view.address, not subaddress shown on receive
+    let mut app = unlocked();
+    app.view.receive_address =
+        "888tNkZrPN6JsEgekjMnABU4TBzc2Dt29EPAvkRxbANsAnjyPbb3iQ1YBRk1UXcdRsiKc9dhwMVgN5S9cQUiyoogDavup3H"
+            .into();
+    app.set_pane(Pane::Miner);
+    let miner_out = draw(&app, 110, 30);
+    assert!(
+        miner_out.contains(&REVIEW_TEST_ADDR[..16]),
+        "miner pane shows primary address:\n{miner_out}"
+    );
+    assert!(
+        !miner_out.contains("888tNkZrPN6JsEge"),
+        "miner pane must not show subaddress:\n{miner_out}"
+    );
+
+    // H9: select_send_source and close() zeroize s_password & drop send_confirm
+    let mut send_app = unlocked();
+    send_app.set_pane(Pane::Send);
+    send_app.s_password = Zeroizing::new("super-secret".into());
+    send_app.send_confirm = Some(crate::tui::SendConfirm {
+        request: vec![],
+        recipients: vec![],
+        total: 1,
+        inputs_sum: 2,
+        n_inputs: 1,
+        fee: 1,
+        change: 0,
+        priority: xmrtui_core::wallet::FeeLevel::Normal,
+        sweep: false,
+        sweep_tx: None,
+        sweep_below: None,
+        picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Aggregate,
+    });
+    send_app.select_send_source(0);
+    assert!(send_app.s_password.is_empty());
+    assert!(send_app.send_confirm.is_none());
+
+    send_app.s_password = Zeroizing::new("another-secret".into());
+    assert!(send_app.close());
+    assert!(send_app.s_password.is_empty());
+
+    // L10: cursor X stays within card bounds on long scrolled input
+    let mut cur_app = unlocked();
+    cur_app.set_pane(Pane::Send);
+    cur_app.focus = Some(Focus::SAddr);
+    cur_app.s_addr = "4".repeat(120);
+    let (_, pos) = draw_with_cursor(&cur_app, 60, 24);
+    let pos = pos.expect("focused field cursor");
+    assert!(pos.x < 60, "cursor x {} must stay within width 60", pos.x);
+
+    // L11: empty fiat picker shows 0/0 instead of 1/0
+    let mut fiat_app = unlocked();
+    fiat_app.open_fiat_picker(Some("usd"));
+    for c in "zzzznotacurrency".chars() {
+        fiat_app.fiat_picker_type(c);
+    }
+    let fiat_out = draw(&fiat_app, 100, 30);
+    assert!(
+        fiat_out.contains("0/0"),
+        "empty fiat picker must show 0/0:\n{fiat_out}"
+    );
+    assert!(!fiat_out.contains("1/0"), "must not show 1/0:\n{fiat_out}");
+
+    // M22: resolved_openalias ignores stale reply when user edited s_addr
+    let ctx = crate::Ctx {
+        rt: tokio::runtime::Runtime::new().unwrap(),
+        shared: std::sync::Arc::new(std::sync::Mutex::new(crate::Shared::default())),
+        stop: crate::Stop::new(),
+        price_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+        local_on_open: std::sync::atomic::AtomicBool::new(false),
+        local_off: true,
+    };
+    let mut oa_app = unlocked();
+    oa_app.s_addr = "bob.org".into();
+    ctx.shared.lock().unwrap().resolved_openalias = Some(crate::ResolvedOpenAlias {
+        alias: "alice.org".into(),
+        row: None,
+        address: REVIEW_TEST_ADDR.into(),
+        msg: "resolved alice.org".into(),
+    });
+    crate::refresh_view(&ctx.shared, &mut oa_app);
+    assert_eq!(
+        oa_app.s_addr, "bob.org",
+        "stale OpenAlias reply must not overwrite edited destination"
+    );
 }

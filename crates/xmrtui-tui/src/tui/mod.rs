@@ -836,12 +836,20 @@ pub enum Focus {
     PwConfirm,
     // /seed card
     SeedPassword,
+    // /keys card
+    KeysPassword,
     DeleteAccountPassword,
     WalletFilePassword,
     // /request card
     ReqAmount,
     // /donate card
     DonateAmount,
+}
+
+/// `/keys`: password gate shown before revealing private view/spend keys.
+#[derive(Default)]
+pub struct KeysAuth {
+    pub password: Zeroizing<String>,
 }
 
 /// `/themes`: a modal list where moving the highlight re-skins the whole
@@ -999,10 +1007,21 @@ pub struct NodeHealth {
 /// for the `tor` mark readable.
 fn host_text(host: &str) -> String {
     const KEEP: usize = 40;
-    if host.len() <= KEEP {
+    let chars: Vec<char> = host.chars().collect();
+    if chars.len() <= KEEP {
         return host.to_string();
     }
-    format!("{}…{}", &host[..8], &host[host.len() - 24..])
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 24..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Split `s` into character chunks of at most `w` chars (UTF-8 safe, so
+/// multi-byte characters like `'•'` are never sliced mid-codepoint).
+fn char_chunks(s: &str, w: usize) -> Vec<String> {
+    let w = w.max(1);
+    let chars: Vec<char> = s.chars().collect();
+    chars.chunks(w).map(|c| c.iter().collect()).collect()
 }
 
 /// `842ms` / `1.8s` — a number that fits the probe column and reads at a
@@ -1409,6 +1428,7 @@ pub struct App {
     /// Open `/network` list, if any. Takes the arrows and Enter.
     pub network_picker: Option<NetworkPicker>,
     pub account_picker: Option<AccountPicker>,
+    pub keys_auth: Option<KeysAuth>,
     pub keys_card: Option<KeysCard>,
     /// Bottom-up split debug drawer (toggled with `` ` ``) so live logs
     /// stay visible beneath the active pane.
@@ -1439,7 +1459,7 @@ pub struct App {
     /// Cached fiat price for the current swap sell coin (lowercase ticker, price),
     /// so typing `$10` or `10 usd` works when selling BTC, ETH, LTC, USDT, etc.
     pub swap_sell_price: Option<(String, price::Price)>,
-    /// Cached XMR/<currency> quote when typing a non-default fiat currency in `/send`.
+    /// Cached `XMR/<currency>` quote when typing a non-default fiat currency in `/send`.
     pub send_fiat_price: Option<price::Price>,
     /// Currencies pinned to the top of that list, in the order they were
     /// pinned. A preference, not wallet state: it is read from disk at
@@ -1471,10 +1491,10 @@ pub struct App {
     pub wallet_sel: usize,
     // unlock buffers
     pub u_name: String,
-    pub u_password: String,
+    pub u_password: Zeroizing<String>,
     /// Seed offset, not the file password. Empty = a plain seed.
-    pub u_passphrase: String,
-    pub u_seed: String,
+    pub u_passphrase: Zeroizing<String>,
+    pub u_seed: Zeroizing<String>,
     pub u_height: String,
     pub u_daemon: String,
     pub network_idx: usize,
@@ -1636,7 +1656,10 @@ pub struct App {
     pub view: WalletView,
     pub swap_paid_for: Option<String>,
     /// Fresh seed shown once after creation. Enter acknowledges.
-    pub pending_backup: Option<String>,
+    pub pending_backup: Option<Zeroizing<String>>,
+    /// Deadline to emit an empty OSC 52 clipboard clear synchronously on
+    /// the event loop after copying sensitive keys, seed words, or proofs.
+    pub clipboard_clear_at: Option<Instant>,
     /// Whether that seed was created with a passphrase, which the backup
     /// screen has to mention: the words alone restore a different wallet.
     pub backup_passphrase: bool,
@@ -1656,11 +1679,11 @@ pub struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.u_password);
-        zeroize::Zeroize::zeroize(&mut self.u_passphrase);
-        zeroize::Zeroize::zeroize(&mut self.u_seed);
+        zeroize::Zeroize::zeroize(&mut *self.u_password);
+        zeroize::Zeroize::zeroize(&mut *self.u_passphrase);
+        zeroize::Zeroize::zeroize(&mut *self.u_seed);
         if let Some(ref mut words) = self.pending_backup {
-            zeroize::Zeroize::zeroize(words);
+            zeroize::Zeroize::zeroize(&mut **words);
         }
     }
 }
@@ -1686,27 +1709,29 @@ pub enum OverlayKind {
 
 impl App {
     /// The highest-priority modal overlay currently open, if any.
+    /// Wallet-scoped overlays are ignored while locked so they can neither
+    /// render over nor capture keys from the lock screen.
     #[must_use]
     pub fn active_overlay(&self) -> Option<OverlayKind> {
-        if self.seed_card.is_some() {
+        if self.unlocked && self.seed_card.is_some() {
             Some(OverlayKind::Seed)
-        } else if self.donate_card.is_some() {
+        } else if self.unlocked && self.donate_card.is_some() {
             Some(OverlayKind::Donate)
-        } else if self.request_card.is_some() {
+        } else if self.unlocked && self.request_card.is_some() {
             Some(OverlayKind::Request)
-        } else if self.contact_add.is_some() {
+        } else if self.unlocked && self.contact_add.is_some() {
             Some(OverlayKind::ContactAdd)
-        } else if self.contact_picker.is_some() {
+        } else if self.unlocked && self.contact_picker.is_some() {
             Some(OverlayKind::Contact)
-        } else if self.asset_picker.is_some() {
+        } else if self.unlocked && self.asset_picker.is_some() {
             Some(OverlayKind::Asset)
-        } else if self.payout_picker.is_some() {
+        } else if self.unlocked && self.payout_picker.is_some() {
             Some(OverlayKind::Payout)
         } else if self.fiat_picker.is_some() {
             Some(OverlayKind::Fiat)
-        } else if self.keys_card.is_some() {
+        } else if self.unlocked && (self.keys_card.is_some() || self.keys_auth.is_some()) {
             Some(OverlayKind::Keys)
-        } else if self.account_picker.is_some() {
+        } else if self.unlocked && self.account_picker.is_some() {
             Some(OverlayKind::Account)
         } else if self.lang_picker.is_some() {
             Some(OverlayKind::Lang)
@@ -1721,15 +1746,20 @@ impl App {
         }
     }
 
+    /// Schedule an OSC 52 clipboard clear in 30 seconds on the event loop.
+    pub fn arm_clipboard_clear(&mut self) {
+        self.clipboard_clear_at = Some(Instant::now() + Duration::from_secs(30));
+    }
+
     /// Close every modal overlay in one call so opening a new modal cannot
     /// leave a stale one underneath.
-    #[allow(dead_code)]
     pub fn close_all_overlays(&mut self) {
         self.theme_picker = None;
         self.lang_picker = None;
         self.fee_picker = None;
         self.network_picker = None;
         self.account_picker = None;
+        self.keys_auth = None;
         self.keys_card = None;
         self.fiat_picker = None;
         self.contact_add = None;
@@ -1737,8 +1767,14 @@ impl App {
         self.asset_picker = None;
         self.payout_picker = None;
         self.seed_card = None;
+        self.seed_words = None;
         self.request_card = None;
         self.donate_card = None;
+        self.pw_change = None;
+        self.delete_account_card = None;
+        self.wallet_file_card = None;
+        self.node_opts = None;
+        self.add_node = None;
     }
     pub fn new() -> Self {
         Self {
@@ -1770,6 +1806,7 @@ impl App {
             fee_picker: None,
             network_picker: None,
             account_picker: None,
+            keys_auth: None,
             keys_card: None,
             debug_drawer: false,
             fiat_picker: None,
@@ -1794,9 +1831,9 @@ impl App {
             wallet_files: Vec::new(),
             wallet_sel: 0,
             u_name: "main".to_string(),
-            u_password: String::new(),
-            u_passphrase: String::new(),
-            u_seed: String::new(),
+            u_password: Zeroizing::new(String::new()),
+            u_passphrase: Zeroizing::new(String::new()),
+            u_seed: Zeroizing::new(String::new()),
             u_height: String::new(),
             u_daemon: String::new(),
             network_idx: 0,
@@ -1873,6 +1910,7 @@ impl App {
             view: WalletView::default(),
             swap_paid_for: None,
             pending_backup: None,
+            clipboard_clear_at: None,
             backup_passphrase: false,
             log: Vec::new(),
             log_scroll: 0,
@@ -2248,7 +2286,8 @@ impl App {
             .status
             .at
             .map(|t| t.elapsed() < Duration::from_secs(STATUS_SECS))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && (!self.stealth || self.status.text.starts_with("stealth"));
         if show && !self.status.text.is_empty() {
             let s = &self.status;
             spans.push(Span::raw(" "));
@@ -2306,16 +2345,17 @@ impl App {
     /// same wallet.
     pub fn lock(&mut self, name: Option<String>) {
         self.unlocked = false;
-        // A half-typed password change must not outlive the keys it was
-        // about to re-encrypt, and a revealed seed is the wallet in plain
-        // text: both go with the keys.
-        self.pw_change = None;
-        self.seed_card = None;
-        self.seed_words = None;
-        self.request_card = None;
-        self.donate_card = None;
-        self.add_node = None;
-        self.contact_add = None;
+        // Drop every modal overlay (including `/keys`, pickers, node opts,
+        // password change, seed, and wallet/account confirmation cards) so
+        // no secret or wallet-scoped overlay can survive over the lock screen.
+        self.close_all_overlays();
+        self.show_help = false;
+        self.out_picked.clear();
+        self.paid = None;
+        self.paid_row = None;
+        self.notify_paid = None;
+        self.chime = false;
+        self.send_chime = false;
         self.view = WalletView::default();
         self.send_confirm = None;
         zeroize::Zeroize::zeroize(&mut *self.s_password);
@@ -2356,9 +2396,9 @@ impl App {
         self.log.clear();
         self.status.text.clear();
         self.status.last.clear();
-        zeroize::Zeroize::zeroize(&mut self.u_password);
-        zeroize::Zeroize::zeroize(&mut self.u_passphrase);
-        zeroize::Zeroize::zeroize(&mut self.u_seed);
+        zeroize::Zeroize::zeroize(&mut *self.u_password);
+        zeroize::Zeroize::zeroize(&mut *self.u_passphrase);
+        zeroize::Zeroize::zeroize(&mut *self.u_seed);
         self.u_daemon = self.node_url.clone();
         // The shelf behind the form is what a fresh start would show, so
         // a wallet created or renamed in this session is already on it.
@@ -2417,7 +2457,7 @@ impl App {
     /// done its job and is dropped rather than kept beside the seed.
     pub fn show_seed(&mut self, words: Zeroizing<String>) {
         if let Some(card) = self.seed_card.as_mut() {
-            card.password.clear();
+            zeroize::Zeroize::zeroize(&mut *card.password);
         }
         self.seed_words = Some(words);
         self.focus = None;
@@ -2428,6 +2468,35 @@ impl App {
     pub fn cancel_seed_card(&mut self) {
         self.seed_card = None;
         self.seed_words = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// `/keys`: ask for the file password before revealing private view/spend keys.
+    pub fn open_keys_card(&mut self) {
+        self.keys_auth = Some(KeysAuth::default());
+        self.keys_card = None;
+        self.focus = Some(Focus::KeysPassword);
+        self.prompt.clear();
+        self.clear_note();
+    }
+
+    /// Show the keys after password verification succeeds, zeroizing the
+    /// typed password.
+    pub fn show_keys(&mut self, card: KeysCard) {
+        if let Some(auth) = self.keys_auth.as_mut() {
+            zeroize::Zeroize::zeroize(&mut *auth.password);
+        }
+        self.keys_auth = None;
+        self.keys_card = Some(card);
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// Drop the keys password prompt, the revealed keys, and any note.
+    pub fn cancel_keys_card(&mut self) {
+        self.keys_auth = None;
+        self.keys_card = None;
         self.focus = None;
         self.clear_note();
     }
@@ -2687,6 +2756,7 @@ impl App {
             self.focus = Some(Focus::SFrom);
             self.s_from = spec.clone();
             self.send_confirm = None;
+            zeroize::Zeroize::zeroize(&mut *self.s_password);
             self.send_prebuilt = None;
         }
     }
@@ -2747,8 +2817,21 @@ impl App {
     /// when there was no inner layer left to unwind. Also the way out of the
     /// node picker on the unlock screen.
     pub fn close(&mut self) -> bool {
-        // The seed card hides on esc even after the words are up, so the
-        // second esc is not what puts them away.
+        // Dismiss active modals, cards, and pickers in the same top-down
+        // precedence order as `handle_key` and `draw`.
+        if self.node_opts.is_some() {
+            self.close_node_opts();
+            return true;
+        }
+        if self.add_node.is_some() {
+            self.cancel_add_node();
+            return true;
+        }
+        // The password card is modal: esc drops what was typed and nothing else.
+        if self.pw_change.is_some() {
+            self.cancel_password_change();
+            return true;
+        }
         if self.delete_account_card.is_some() {
             self.cancel_delete_account_card();
             return true;
@@ -2757,14 +2840,62 @@ impl App {
             self.cancel_wallet_file_card();
             return true;
         }
+        // The seed card hides on esc even after the words are up, so the
+        // second esc is not what puts them away.
         if self.seed_card.is_some() {
             self.cancel_seed_card();
             return true;
         }
-        // The password card is the outermost layer: esc drops what was
-        // typed and nothing else, exactly like the other modals.
-        if self.pw_change.is_some() {
-            self.cancel_password_change();
+        if self.donate_card.is_some() {
+            self.cancel_donate_card();
+            return true;
+        }
+        if self.request_card.is_some() {
+            self.cancel_request_card();
+            return true;
+        }
+        if self.contact_add.is_some() {
+            self.cancel_contact_add();
+            return true;
+        }
+        if self.contact_picker.is_some() {
+            self.cancel_contact_picker();
+            return true;
+        }
+        if self.asset_picker.is_some() {
+            self.cancel_asset_picker();
+            return true;
+        }
+        if self.payout_picker.is_some() {
+            self.cancel_payout_picker();
+            return true;
+        }
+        if self.fiat_picker.is_some() {
+            self.cancel_fiat_picker();
+            return true;
+        }
+        if self.keys_card.is_some() || self.keys_auth.is_some() {
+            self.cancel_keys_card();
+            return true;
+        }
+        if self.account_picker.is_some() {
+            self.cancel_account_picker();
+            return true;
+        }
+        if self.lang_picker.is_some() {
+            self.cancel_lang_picker();
+            return true;
+        }
+        if self.theme_picker.is_some() {
+            self.cancel_theme_picker();
+            return true;
+        }
+        if self.fee_picker.is_some() {
+            self.cancel_fee_picker();
+            return true;
+        }
+        if self.network_picker.is_some() {
+            self.cancel_network_picker();
             return true;
         }
         if self.show_help {
@@ -2819,6 +2950,9 @@ impl App {
         self.form_open = false;
         self.show_tx = false;
         self.focus = None;
+        self.send_confirm = None;
+        self.send_prebuilt = None;
+        zeroize::Zeroize::zeroize(&mut *self.s_password);
         self.prompt.clear();
         self.menu_sel = 0;
         self.clear_note();
@@ -2843,6 +2977,13 @@ impl App {
                 vec![]
             } else {
                 vec![Focus::SeedPassword]
+            };
+        }
+        if self.keys_auth.is_some() || self.keys_card.is_some() {
+            return if self.keys_card.is_some() {
+                vec![]
+            } else {
+                vec![Focus::KeysPassword]
             };
         }
         if self.pw_change.is_some() {
@@ -2986,7 +3127,10 @@ impl App {
         // The backup gate owns the keyboard; a stray paste must not type
         // into a form the user cannot see. The same goes for a revealed
         // seed, whose card has no field left to type into.
-        if self.pending_backup.is_some() || (self.seed_card.is_some() && self.focus.is_none()) {
+        if self.pending_backup.is_some()
+            || (self.seed_card.is_some() && self.focus.is_none())
+            || self.keys_card.is_some()
+        {
             return;
         }
         // A clipboard can hold megabytes; a field only ever needs a line.
@@ -3038,6 +3182,7 @@ impl App {
             Focus::PwNew => return self.pw_change.as_mut().map(|p| &mut *p.new),
             Focus::PwConfirm => return self.pw_change.as_mut().map(|p| &mut *p.confirm),
             Focus::SeedPassword => return self.seed_card.as_mut().map(|c| &mut *c.password),
+            Focus::KeysPassword => return self.keys_auth.as_mut().map(|c| &mut *c.password),
             Focus::DeleteAccountPassword => {
                 return self.delete_account_card.as_mut().map(|c| &mut *c.password);
             }
@@ -3058,9 +3203,9 @@ impl App {
         let row = self.s_row.min(self.s_rows.len().saturating_sub(1));
         Some(match f {
             Focus::UName => &mut self.u_name,
-            Focus::UPassword => &mut self.u_password,
-            Focus::UPassphrase => &mut self.u_passphrase,
-            Focus::USeed => &mut self.u_seed,
+            Focus::UPassword => &mut *self.u_password,
+            Focus::UPassphrase => &mut *self.u_passphrase,
+            Focus::USeed => &mut *self.u_seed,
             Focus::UHeight => &mut self.u_height,
             Focus::UDaemon => &mut self.u_daemon,
             Focus::SAddr if self.s_multi => &mut self.s_rows[row].addr,
@@ -3080,6 +3225,7 @@ impl App {
             | Focus::PwNew
             | Focus::PwConfirm
             | Focus::SeedPassword
+            | Focus::KeysPassword
             | Focus::DeleteAccountPassword
             | Focus::WalletFilePassword
             | Focus::ReqAmount
@@ -3518,10 +3664,7 @@ impl App {
                 self.fiat_picker_goto(i);
                 Some(Click::Fiat(i))
             }
-            Hit::FiatSort => {
-                self.toggle_fiat_sort();
-                Some(Click::FiatSort)
-            }
+            Hit::FiatSort => Some(Click::FiatSort),
             Hit::FiatPin => Some(Click::FiatPin),
             Hit::FiatStar(i) => {
                 // The star pins the row under the pointer, not whichever
@@ -3652,7 +3795,7 @@ impl App {
             return false;
         };
         self.u_name = name;
-        self.u_password.clear();
+        zeroize::Zeroize::zeroize(&mut *self.u_password);
         self.unlock_mode = UnlockMode::Open;
         self.form_open = true;
         self.focus = Some(Focus::UPassword);
@@ -4566,45 +4709,48 @@ impl App {
         };
         let body = pane_body;
 
+        // Draw overlays in the exact same precedence order as `handle_key`
+        // and `active_overlay`, guarding wallet-scoped overlays behind
+        // `self.unlocked` so they can never render over the lock screen.
         let mut cursor = None;
         if self.pending_backup.is_some() {
             self.draw_backup(f, body);
-        } else if self.theme_picker.is_some() {
-            self.draw_theme_picker(f, body);
+        } else if self.unlocked && self.node_opts.is_some() {
+            self.draw_node_opts(f, body);
+        } else if self.add_node.is_some() {
+            cursor = self.draw_add_node(f, body);
+        } else if self.unlocked && self.pw_change.is_some() {
+            cursor = self.draw_password(f, body);
+        } else if self.unlocked && self.delete_account_card.is_some() {
+            cursor = self.draw_delete_account(f, body);
+        } else if self.wallet_file_card.is_some() {
+            cursor = self.draw_wallet_file(f, body);
+        } else if self.unlocked && self.seed_card.is_some() {
+            cursor = self.draw_seed(f, body);
+        } else if self.unlocked && self.donate_card.is_some() {
+            cursor = self.draw_donate(f, body);
+        } else if self.unlocked && self.request_card.is_some() {
+            cursor = self.draw_request(f, body);
+        } else if self.unlocked && (self.contact_add.is_some() || self.contact_picker.is_some()) {
+            cursor = self.draw_contact_picker(f, body);
+        } else if self.unlocked && self.asset_picker.is_some() {
+            self.draw_asset_picker(f, body);
+        } else if self.unlocked && self.payout_picker.is_some() {
+            self.draw_payout_picker(f, body);
+        } else if self.fiat_picker.is_some() {
+            self.draw_fiat_picker(f, body);
+        } else if self.unlocked && (self.keys_card.is_some() || self.keys_auth.is_some()) {
+            cursor = self.draw_keys_card(f, body);
+        } else if self.unlocked && self.account_picker.is_some() {
+            self.draw_account_picker(f, body);
         } else if self.lang_picker.is_some() {
             self.draw_lang_picker(f, body);
+        } else if self.theme_picker.is_some() {
+            self.draw_theme_picker(f, body);
         } else if self.fee_picker.is_some() {
             self.draw_fee_picker(f, body);
         } else if self.network_picker.is_some() {
             self.draw_network_picker(f, body);
-        } else if self.account_picker.is_some() {
-            self.draw_account_picker(f, body);
-        } else if self.keys_card.is_some() {
-            self.draw_keys_card(f, body);
-        } else if self.fiat_picker.is_some() {
-            self.draw_fiat_picker(f, body);
-        } else if self.contact_picker.is_some() {
-            cursor = self.draw_contact_picker(f, body);
-        } else if self.asset_picker.is_some() {
-            self.draw_asset_picker(f, body);
-        } else if self.payout_picker.is_some() {
-            self.draw_payout_picker(f, body);
-        } else if self.node_opts.is_some() {
-            self.draw_node_opts(f, body);
-        } else if self.donate_card.is_some() {
-            cursor = self.draw_donate(f, body);
-        } else if self.delete_account_card.is_some() {
-            cursor = self.draw_delete_account(f, body);
-        } else if self.wallet_file_card.is_some() {
-            cursor = self.draw_wallet_file(f, body);
-        } else if self.seed_card.is_some() {
-            cursor = self.draw_seed(f, body);
-        } else if self.pw_change.is_some() {
-            cursor = self.draw_password(f, body);
-        } else if self.request_card.is_some() {
-            cursor = self.draw_request(f, body);
-        } else if self.add_node.is_some() {
-            cursor = self.draw_add_node(f, body);
         } else if self.show_help {
             self.draw_help(f, body);
         } else if !self.unlocked {
@@ -5071,6 +5217,7 @@ impl App {
             && self.lock_pane.is_none()
             && !self.form_open
             && self.fiat_picker.is_none()
+            && self.keys_auth.is_none()
             && self.keys_card.is_none()
             && self.account_picker.is_none()
             && self.theme_picker.is_none()
@@ -5082,6 +5229,8 @@ impl App {
             && self.contact_picker.is_none()
             && self.node_opts.is_none()
             && self.donate_card.is_none()
+            && self.delete_account_card.is_none()
+            && self.wallet_file_card.is_none()
             && self.seed_card.is_none()
             && self.pw_change.is_none()
             && self.request_card.is_none()
@@ -5109,6 +5258,9 @@ impl App {
         }
         if self.keys_card.is_some() {
             return "b backup  ·  v copy view key  ·  s copy spend key  ·  esc close";
+        }
+        if self.keys_auth.is_some() {
+            return "type the file password  enter reveals  esc cancels";
         }
         if self.account_picker.is_some() {
             return "↑↓ pick  enter switch/create  esc close";
@@ -6038,6 +6190,13 @@ impl App {
         if log_area.height == 0 {
             return None;
         }
+        if self.stealth {
+            f.render_widget(
+                Paragraph::new(Line::styled("  log hidden in stealth mode", theme::muted())),
+                Rect::new(log_area.x, log_area.y, log_area.width, 1),
+            );
+            return None;
+        }
         let shown = log_area.height as usize;
         let end = self.log.len().saturating_sub(self.log_scroll);
         let start = end.saturating_sub(shown);
@@ -6419,7 +6578,7 @@ impl App {
         match amount {
             Some(p) => form.kv(
                 crate::i18n::tr("asks for"),
-                &format!("{} XMR", wallet::format_xmr_short(p)),
+                &format!("{} XMR", self.xmr(p)),
                 theme::ok(),
             ),
             None if card_state.amount.trim().is_empty() => {
@@ -6449,8 +6608,8 @@ impl App {
             form.dim(crate::i18n::tr("no address yet"));
         } else {
             let w = ((text_rect.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
-            for chunk in addr.as_bytes().chunks(w) {
-                form.value(&String::from_utf8_lossy(chunk), theme::text());
+            for chunk in char_chunks(&addr, w) {
+                form.value(&chunk, theme::text());
             }
         }
         if let Some((sev, msg)) = self.note_get() {
@@ -6643,8 +6802,8 @@ impl App {
         // Chunked like the receive pane: an address is copied and
         // compared in pieces, not read as one 95-character line.
         let cw = ((text_rect.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
-        for chunk in DONATE_ADDRESS.as_bytes().chunks(cw) {
-            form.value(&String::from_utf8_lossy(chunk), theme::text());
+        for chunk in char_chunks(DONATE_ADDRESS, cw) {
+            form.value(&chunk, theme::text());
         }
         if let Some((sev, msg)) = self.note_get() {
             form.blank();
@@ -7034,7 +7193,7 @@ impl App {
     // -- seed backup -----------------------------------------------------
 
     fn draw_backup(&self, f: &mut Frame, area: Rect) {
-        let words = self.pending_backup.as_deref().unwrap_or("");
+        let words = self.pending_backup.as_deref().map_or("", String::as_str);
         // The one bordered box in the app: this gate is deliberately
         // modal, and a frame is the clearest way to say "stop here".
         let block = Block::default()
@@ -7166,24 +7325,29 @@ impl App {
                 theme::text(),
             );
         }
-        form.kv(
-            crate::i18n::tr("label"),
-            &theme::clip(&h.label, 60),
-            theme::muted(),
-        );
+        let label_shown = if self.stealth {
+            HIDDEN.to_string()
+        } else {
+            theme::clip(&h.label, 60)
+        };
+        form.kv(crate::i18n::tr("label"), &label_shown, theme::muted());
         if let Some(note) = &h.note {
-            // The note is the row's own prose, so it gets the normal text
-            // colour: `label` is the wallet's word for what happened, the
-            // note is the person's. Wrapped by characters, because 200
-            // characters of prose are read, not clipped.
-            let w = ((inner.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 60);
-            let chars: Vec<char> = note.chars().collect();
-            for (i, part) in chars.chunks(w).enumerate() {
-                let text: String = part.iter().collect();
-                if i == 0 {
-                    form.kv(crate::i18n::tr("note"), &text, theme::text());
-                } else {
-                    form.value(&text, theme::text());
+            if self.stealth {
+                form.kv(crate::i18n::tr("note"), HIDDEN, theme::muted());
+            } else {
+                // The note is the row's own prose, so it gets the normal text
+                // colour: `label` is the wallet's word for what happened, the
+                // note is the person's. Wrapped by characters, because 200
+                // characters of prose are read, not clipped.
+                let w = ((inner.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 60);
+                let chars: Vec<char> = note.chars().collect();
+                for (i, part) in chars.chunks(w).enumerate() {
+                    let text: String = part.iter().collect();
+                    if i == 0 {
+                        form.kv(crate::i18n::tr("note"), &text, theme::text());
+                    } else {
+                        form.value(&text, theme::text());
+                    }
                 }
             }
         }
@@ -7205,26 +7369,27 @@ impl App {
         } else {
             (crate::i18n::tr("from"), crate::i18n::tr("to"))
         };
-        let own_label = if h.subaddress.is_some() {
+        let own_label = if self.stealth {
+            HIDDEN.to_string()
+        } else if h.subaddress.is_some() {
             h.sub_label()
         } else {
             crate::i18n::tr("main").to_string()
         };
         form.kv(own, &own_label, theme::muted());
         if let Some(addr) = self.view.selected_address.as_deref().map(|a| self.addr(a)) {
-            let addr = &addr;
             // Same fixed chunks as the receive pane: an address is copied
             // in pieces, and the pieces should line up.
             let w = ((inner.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
-            for chunk in addr.as_bytes().chunks(w) {
-                form.value(&String::from_utf8_lossy(chunk), theme::text());
+            for chunk in char_chunks(&addr, w) {
+                form.value(&chunk, theme::text());
             }
         }
         form.kv(other, crate::i18n::tr("not on chain"), theme::muted());
         form.blank();
         form.heading(crate::i18n::tr("hash"));
-        for chunk in h.tx_hash.as_bytes().chunks(40) {
-            form.raw(&String::from_utf8_lossy(chunk), theme::text());
+        for chunk in char_chunks(&h.tx_hash, 40) {
+            form.raw(&chunk, theme::text());
         }
         // The tx key is the half of a proof nobody else has: it is only
         // shown for a payment this wallet built, and only it can make the
@@ -7232,8 +7397,12 @@ impl App {
         if let Some(key) = &h.tx_key {
             form.blank();
             form.heading(crate::i18n::tr("tx key"));
-            for chunk in key.as_bytes().chunks(64) {
-                form.value(&String::from_utf8_lossy(chunk), theme::text());
+            if self.stealth {
+                form.value(HIDDEN, theme::muted());
+            } else {
+                for chunk in char_chunks(key, 64) {
+                    form.value(&chunk, theme::text());
+                }
             }
             form.dim("p copies txid, key and address as a proof");
         }
@@ -7356,11 +7525,11 @@ impl App {
                         format!(
                             "{} {}",
                             theme::CROSS,
-                            crate::trf!("exceeds unlocked {}", format_xmr_short(available))
+                            crate::trf!("exceeds unlocked {}", self.xmr(available))
                         ),
                         theme::err(),
                     )),
-                    (_, Some(p)) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
+                    (_, Some(p)) => Some((format!("= {} XMR", self.xmr(p)), theme::ok())),
                     (_, None) if fetch_ccy.is_some() => Some((
                         format!(
                             "fetching XMR/{} price…",
@@ -7390,7 +7559,7 @@ impl App {
                 crate::i18n::tr("total"),
                 &format!(
                     "{} XMR{}{}",
-                    format_xmr_short(total),
+                    self.xmr(total),
                     if total > available {
                         crate::i18n::tr(" — exceeds unlocked")
                     } else {
@@ -7419,7 +7588,7 @@ impl App {
             // The one comparison a person can make on 95 base58 characters.
             // Shown only once the address parses: a fingerprint of a typo
             // would give the typo an air of verification.
-            if !addr.is_empty() && wallet::addr_valid(net, addr) {
+            if !self.stealth && !addr.is_empty() && wallet::addr_valid(net, addr) {
                 if let Some(fp) = address_fingerprint(addr) {
                     form.dim(&format!("{fp}  ·  {} chars", addr.chars().count()));
                 }
@@ -7451,22 +7620,22 @@ impl App {
                             "{} {} {} XMR",
                             theme::CROSS,
                             crate::i18n::tr("exceeds unlocked"),
-                            format_xmr_short(available)
+                            self.xmr(available)
                         ),
                         theme::err(),
                     )),
                     Ok(p) => {
-                        if !price::Price::looks_fiat(amt) {
+                        if !self.stealth && !price::Price::looks_fiat(amt) {
                             if let Some(q) = v.xmr_price.as_ref() {
                                 Some((
-                                    format!("= {} XMR · ≈ {}", format_xmr_short(p), q.value(p)),
+                                    format!("= {} XMR · ≈ {}", self.xmr(p), q.value(p)),
                                     theme::ok(),
                                 ))
                             } else {
-                                Some((format!("= {} XMR", format_xmr_short(p)), theme::ok()))
+                                Some((format!("= {} XMR", self.xmr(p)), theme::ok()))
                             }
                         } else {
-                            Some((format!("= {} XMR", format_xmr_short(p)), theme::ok()))
+                            Some((format!("= {} XMR", self.xmr(p)), theme::ok()))
                         }
                     }
                     Err(_) => Some((
@@ -7526,11 +7695,14 @@ impl App {
                 Some((crate::i18n::tr("all addresses").to_string(), theme::muted()))
             }
             Ok(s) => {
-                let name = s
-                    .address()
-                    .and_then(|(a, m)| v.labels.get(&(a, m)))
-                    .map(|l| format!(" · {l}"))
-                    .unwrap_or_default();
+                let name = if self.stealth {
+                    String::new()
+                } else {
+                    s.address()
+                        .and_then(|(a, m)| v.labels.get(&(a, m)))
+                        .map(|l| format!(" · {l}"))
+                        .unwrap_or_default()
+                };
                 Some((
                     format!("{} {}{}", theme::TICK, s.label(), name),
                     theme::ok(),
@@ -7659,16 +7831,21 @@ impl App {
                     form.kv(crate::i18n::tr("from"), &c.source.label(), theme::text());
                 }
                 for (i, (addr, amount)) in c.recipients.iter().enumerate() {
+                    let shown_addr = if self.stealth {
+                        HIDDEN.to_string()
+                    } else {
+                        theme::clip(addr, 46)
+                    };
                     form.kv_end(
                         &format!("{}. {}", i + 1, crate::i18n::tr("to")),
-                        &theme::clip(addr, 46),
+                        &shown_addr,
                         theme::text(),
-                        Some((format!("{} XMR", format_xmr_short(*amount)), theme::text())),
+                        Some((format!("{} XMR", self.xmr(*amount)), theme::text())),
                     );
                 }
                 form.kv(
                     crate::i18n::tr("total"),
-                    &format!("{} XMR", format_xmr_short(c.total)),
+                    &format!("{} XMR", self.xmr(c.total)),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
             } else {
@@ -7695,31 +7872,40 @@ impl App {
                     form.kv(crate::i18n::tr("from"), &c.source.label(), theme::text());
                 }
                 let dest = c.recipients.first().map(|r| r.0.as_str()).unwrap_or("");
-                form.kv(crate::i18n::tr("to"), &theme::clip(dest, 62), theme::text());
-                if let Some(fp) = address_fingerprint(dest) {
-                    form.kv(crate::i18n::tr("verify"), &fp, theme::muted());
+                let shown_dest = if self.stealth {
+                    HIDDEN.to_string()
+                } else {
+                    theme::clip(dest, 62)
+                };
+                form.kv(crate::i18n::tr("to"), &shown_dest, theme::text());
+                if !self.stealth {
+                    if let Some(fp) = address_fingerprint(dest) {
+                        form.kv(crate::i18n::tr("verify"), &fp, theme::muted());
+                    }
                 }
                 form.kv(
                     crate::i18n::tr("amount"),
-                    &format!("{} XMR", format_xmr_short(c.total)),
+                    &format!("{} XMR", self.xmr(c.total)),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
             }
             // Show the fiat equivalent of the total on review whenever a quote
             // is active, for both single and batch sends/sweeps.
-            if let Some(p) = &v.xmr_price {
-                form.kv(
-                    crate::i18n::tr("fiat"),
-                    &format!("≈ {}", p.value(c.total)),
-                    theme::muted(),
-                );
+            if !self.stealth {
+                if let Some(p) = &v.xmr_price {
+                    form.kv(
+                        crate::i18n::tr("fiat"),
+                        &format!("≈ {}", p.value(c.total)),
+                        theme::muted(),
+                    );
+                }
             }
             form.kv(
                 crate::i18n::tr("inputs"),
                 &format!(
                     "{} · {} XMR{}",
                     c.n_inputs,
-                    format_xmr_short(c.inputs_sum),
+                    self.xmr(c.inputs_sum),
                     if c.picked_inputs > 0 {
                         format!(" · {} {}", c.picked_inputs, crate::i18n::tr("picked"))
                     } else {
@@ -7730,7 +7916,7 @@ impl App {
             );
             form.kv(
                 crate::i18n::tr("fee"),
-                &format!("{} XMR · {}", format_xmr_short(c.fee), c.priority.name()),
+                &format!("{} XMR · {}", self.xmr(c.fee), c.priority.name()),
                 theme::text(),
             );
             if c.sweep {
@@ -7750,7 +7936,7 @@ impl App {
                 };
                 form.kv(
                     crate::i18n::tr("change"),
-                    &crate::trf!("{} XMR back to {}", format_xmr_short(c.change), back),
+                    &crate::trf!("{} XMR back to {}", self.xmr(c.change), back),
                     theme::muted(),
                 );
             }
@@ -7768,7 +7954,7 @@ impl App {
             };
             form.kv(
                 crate::i18n::tr("unlocked"),
-                &format!("{} XMR{}", format_xmr_short(available), available_on),
+                &format!("{} XMR{}", self.xmr(available), available_on),
                 theme::muted(),
             );
             if !self.out_picked.is_empty() {
@@ -7788,7 +7974,7 @@ impl App {
                         } else {
                             crate::i18n::tr("outputs")
                         },
-                        format_xmr_short(total)
+                        self.xmr(total)
                     ),
                     theme::accent_soft(),
                 );
@@ -7897,26 +8083,33 @@ impl App {
                 } else {
                     theme::text()
                 };
+                let label_text = if self.stealth && !o.label.is_empty() {
+                    HIDDEN.to_string()
+                } else {
+                    o.label.clone()
+                };
+                let sub_text = wallet::sub_label_named(
+                    o.subaddress,
+                    if self.stealth {
+                        None
+                    } else {
+                        o.subaddress
+                            .and_then(|i| self.view.labels.get(&i))
+                            .map(String::as_str)
+                    },
+                );
                 Row::new(vec![
                     Cell::from(Span::styled(format!("{} XMR", self.xmr(o.amount)), base)),
                     Cell::from(Span::styled(theme::num(o.height), theme::muted())),
                     Cell::from(Span::styled(
-                        o.label.clone(),
-                        if o.label.is_empty() {
+                        label_text,
+                        if o.label.is_empty() || self.stealth {
                             theme::muted()
                         } else {
                             theme::text()
                         },
                     )),
-                    Cell::from(Span::styled(
-                        wallet::sub_label_named(
-                            o.subaddress,
-                            o.subaddress
-                                .and_then(|i| self.view.labels.get(&i))
-                                .map(String::as_str),
-                        ),
-                        theme::muted(),
-                    )),
+                    Cell::from(Span::styled(sub_text, theme::muted())),
                     Cell::from(Span::styled(
                         if o.frozen {
                             crate::i18n::tr("frozen")
@@ -8075,8 +8268,8 @@ impl App {
             // read aloud and copied in pieces, so the pieces line up
             // under the value column.
             let w = ((text_area.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
-            for chunk in addr.as_bytes().chunks(w) {
-                form.value(&String::from_utf8_lossy(chunk), theme::text());
+            for chunk in char_chunks(&addr, w) {
+                form.value(&chunk, theme::text());
             }
         }
         // A request is the address plus an amount: the QR then carries a
@@ -8106,9 +8299,13 @@ impl App {
                 form.kv(
                     &wallet::sub_label_named(
                         h.subaddress,
-                        h.subaddress
-                            .and_then(|i| self.view.labels.get(&i))
-                            .map(String::as_str),
+                        if self.stealth {
+                            None
+                        } else {
+                            h.subaddress
+                                .and_then(|i| self.view.labels.get(&i))
+                                .map(String::as_str)
+                        },
                     ),
                     &format!("{} XMR", self.xmr(h.amount)),
                     theme::text(),
@@ -8371,10 +8568,19 @@ impl App {
             } else {
                 s.payout_addr.clone()
             };
-            let own_label = self.receive_label();
+            let own_label = if self.stealth {
+                HIDDEN.to_string()
+            } else {
+                self.receive_label()
+            };
+            let masked_payout = if self.stealth && !payout.is_empty() {
+                HIDDEN.to_string()
+            } else {
+                payout.clone()
+            };
             let (shown, style, end) = if fallback {
                 let (text, toggle) = if s.show_payout_addr {
-                    (payout.as_str(), "^a label")
+                    (masked_payout.as_str(), "^a label")
                 } else {
                     (own_label.as_str(), "^a address")
                 };
@@ -8385,7 +8591,7 @@ impl App {
                 };
                 (text, theme::muted(), Some((annotation, theme::muted())))
             } else {
-                (payout.as_str(), theme::text(), None)
+                (masked_payout.as_str(), theme::text(), None)
             };
             form.field_end_tint(
                 crate::i18n::tr("receive to"),
@@ -8407,7 +8613,9 @@ impl App {
                 .rate
                 .as_ref()
                 .is_some_and(|r| r.min_from > 0.0 && typed > 0.0 && typed < r.min_from);
-            let note: Option<(String, Style)> = if under_min {
+            let note: Option<(String, Style)> = if self.stealth {
+                None
+            } else if under_min {
                 let min = s.rate.as_ref().map(|r| r.min_from).unwrap_or(0.0);
                 Some((
                     format!("min {} {}", crate::trim_num(min), s.from.to_uppercase()),
@@ -8430,7 +8638,7 @@ impl App {
                 crate::i18n::t("field.sell_amount"),
                 Focus::SwAmount,
                 &s.amount,
-                false,
+                self.stealth,
                 note,
             );
             let (lines, cursor) = form.finish();
@@ -8454,14 +8662,21 @@ impl App {
             let mut best = Form::new(row(mid_area.y + 1, 1));
             match &s.rate {
                 Some(r) => {
+                    let amt_str = if self.stealth {
+                        HIDDEN.to_string()
+                    } else {
+                        format!("{:.4}", r.amount_to)
+                    };
                     let mut text = crate::trf!(
                         "best · you get {} {} via {}",
-                        format!("{:.4}", r.amount_to),
+                        amt_str,
                         s.to.to_uppercase(),
                         r.provider
                     );
-                    if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(r.amount_to)) {
-                        let _ = write!(text, "  {fiat}");
+                    if !self.stealth {
+                        if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(r.amount_to)) {
+                            let _ = write!(text, "  {fiat}");
+                        }
                     }
                     best.raw(&text, theme::ok().add_modifier(Modifier::BOLD));
                 }
@@ -8509,9 +8724,15 @@ impl App {
                                 1 => theme::warn(),
                                 _ => theme::err(),
                             };
-                            let mut got = format!("{:.4} {}", q.amount_to, s.to.to_uppercase());
-                            if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(q.amount_to)) {
-                                let _ = write!(got, "  {fiat}");
+                            let mut got = if self.stealth {
+                                format!("{HIDDEN} {}", s.to.to_uppercase())
+                            } else {
+                                format!("{:.4} {}", q.amount_to, s.to.to_uppercase())
+                            };
+                            if !self.stealth {
+                                if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(q.amount_to)) {
+                                    let _ = write!(got, "  {fiat}");
+                                }
                             }
                             Row::new(vec![
                                 Cell::from(theme::clip(&q.provider, 15)),
@@ -8563,12 +8784,17 @@ impl App {
         let tail_area = rows[2];
         // Only a live trade has a deposit to make. A closed one keeps its
         // id and address for the record, but a scannable code would point
-        // a wallet at an address the trade no longer wants money at.
-        let payload = s
-            .trade
-            .as_ref()
-            .filter(|t| !t.status.done())
-            .map(|t| swap::deposit_uri(&t.ticker_from, &t.deposit_addr, t.amount_from));
+        // a wallet at an address the trade no longer wants money at. Under
+        // stealth mode, suppress the scannable QR completely so a camera
+        // cannot read the deposit address or amount off screen.
+        let payload = (!self.stealth)
+            .then(|| {
+                s.trade
+                    .as_ref()
+                    .filter(|t| !t.status.done())
+                    .map(|t| swap::deposit_uri(&t.ticker_from, &t.deposit_addr, t.amount_from))
+            })
+            .flatten();
         // Both dimensions, not just the width: `qr_rows_fitted` hands back
         // the trimmed code even when it is still too tall, and drawing it
         // past the bottom of the buffer panics inside ratatui.
@@ -8577,16 +8803,19 @@ impl App {
             (cols > 0 && tail_area.width >= cols + 24 && rows.len() <= tail_area.height as usize)
                 .then_some(rows)
         };
-        let qr = payload
-            .as_deref()
-            .and_then(|p| qr_rows_fitted(p, tail_area.height))
-            .and_then(&qr_fits)
-            .or_else(|| {
-                s.trade
-                    .as_ref()
-                    .filter(|t| !t.status.done())
-                    .and_then(|t| qr_rows_quiet(t.deposit_addr.trim(), false).and_then(&qr_fits))
-            });
+        let qr = if self.stealth {
+            None
+        } else {
+            payload
+                .as_deref()
+                .and_then(|p| qr_rows_fitted(p, tail_area.height))
+                .and_then(&qr_fits)
+                .or_else(|| {
+                    s.trade.as_ref().filter(|t| !t.status.done()).and_then(|t| {
+                        qr_rows_quiet(t.deposit_addr.trim(), false).and_then(&qr_fits)
+                    })
+                })
+        };
         let qr_cols = qr.as_ref().map(|r| qr_width(r)).unwrap_or(0);
         let (text_area, qr_area) = if qr.is_some() {
             let c = Layout::horizontal([
@@ -8649,26 +8878,41 @@ impl App {
                 {
                     let to = if t.payout_addr.is_empty() {
                         String::new()
+                    } else if self.stealth {
+                        format!(" to {HIDDEN}")
                     } else {
                         format!(" to {}", theme::clip(&t.payout_addr, 24))
                     };
+                    let amt = if self.stealth {
+                        HIDDEN.to_string()
+                    } else {
+                        t.amount_to.to_string()
+                    };
                     tail.kv(
                         crate::i18n::tr("received"),
-                        &format!("{} {}{}", t.amount_to, t.ticker_to.to_uppercase(), to),
+                        &format!("{amt} {}{to}", t.ticker_to.to_uppercase()),
                         theme::text(),
                     );
                 }
             } else {
-                let send_fiat = self.xmr_fiat(
-                    t.ticker_from
-                        .eq_ignore_ascii_case("xmr")
-                        .then_some(t.amount_from),
-                );
+                let send_fiat = if self.stealth {
+                    None
+                } else {
+                    self.xmr_fiat(
+                        t.ticker_from
+                            .eq_ignore_ascii_case("xmr")
+                            .then_some(t.amount_from),
+                    )
+                };
+                let amt_from = if self.stealth {
+                    HIDDEN.to_string()
+                } else {
+                    t.amount_from.to_string()
+                };
                 tail.kv(
                     crate::i18n::tr("send exactly"),
                     &format!(
-                        "{} {}{}",
-                        t.amount_from,
+                        "{amt_from} {}{}",
                         t.ticker_from.to_uppercase(),
                         send_fiat.map(|f| format!("  {f}")).unwrap_or_default()
                     ),
@@ -8677,17 +8921,25 @@ impl App {
                 // The trade parsed from CypherGoat's reply carries the
                 // payout estimate too; showing it is what makes the fiat
                 // suffix on this side mean something.
-                let got_fiat = self.xmr_fiat(
-                    t.ticker_to
-                        .eq_ignore_ascii_case("xmr")
-                        .then_some(t.amount_to),
-                );
+                let got_fiat = if self.stealth {
+                    None
+                } else {
+                    self.xmr_fiat(
+                        t.ticker_to
+                            .eq_ignore_ascii_case("xmr")
+                            .then_some(t.amount_to),
+                    )
+                };
                 if t.amount_to > 0.0 && !t.ticker_to.is_empty() {
+                    let amt_to = if self.stealth {
+                        HIDDEN.to_string()
+                    } else {
+                        t.amount_to.to_string()
+                    };
                     tail.kv(
                         crate::i18n::tr("you get"),
                         &format!(
-                            "{} {}{}",
-                            t.amount_to,
+                            "{amt_to} {}{}",
                             t.ticker_to.to_uppercase(),
                             got_fiat.map(|f| format!("  {f}")).unwrap_or_default()
                         ),
@@ -8701,15 +8953,16 @@ impl App {
             // a wide window spends one row on it rather than three.
             let chunk_w =
                 ((text_area.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 60);
-            for chunk in deposit.as_bytes().chunks(chunk_w) {
-                tail.raw(&String::from_utf8_lossy(chunk), addr_style);
+            for chunk in char_chunks(&deposit, chunk_w) {
+                tail.raw(&chunk, addr_style);
             }
             if !t.deposit_memo.is_empty() && !compact && !done {
-                tail.kv(
-                    crate::i18n::tr("memo"),
-                    &theme::clip(&t.deposit_memo, 50),
-                    theme::text(),
-                );
+                let memo = if self.stealth {
+                    HIDDEN.to_string()
+                } else {
+                    theme::clip(&t.deposit_memo, 50)
+                };
+                tail.kv(crate::i18n::tr("memo"), &memo, theme::text());
             }
             if !compact {
                 tail.blank();
@@ -8988,7 +9241,7 @@ impl App {
             rows[0].height,
         );
         f.render_stateful_widget(table, table_area, &mut state);
-        render_scrollbar(f, table_area, self.node_rows().len(), self.node_sel);
+        render_scrollbar(f, table_area, choices, self.node_sel);
         // The header takes the first line, then one line per node from
         // whichever row the table scrolled to.
         let offset = state.offset();
@@ -9431,12 +9684,16 @@ impl App {
                 theme::accent_soft(),
             );
         }
-        // The address the coinbase pays: the shown one, because that is
-        // the address the user is looking at and would expect to be paid.
-        let addr = self.shown_address();
+        // The primary address the coinbase actually pays (monerod's template
+        // call requires a standard address, never a subaddress).
+        let addr = self.addr(&self.view.address);
         form.kv(
             crate::i18n::tr("payout"),
-            if addr.is_empty() { "—" } else { &addr },
+            if self.view.address.is_empty() {
+                "—"
+            } else {
+                &addr
+            },
             theme::muted(),
         );
         if let Some(pool) = self.miner_pool.as_deref() {
@@ -10202,7 +10459,7 @@ impl Form {
             .saturating_sub(VALUE_X as usize)
             .saturating_sub(end_w)
             .max(4);
-        let (raw, skip) = Self::tail(value, field_w);
+        let (raw, _skip) = Self::tail(value, field_w);
         let shown = if secret {
             "*".repeat(raw.chars().count())
         } else {
@@ -10220,10 +10477,13 @@ impl Form {
         spans.push(self.label(label));
         spans.push(Span::styled(shown, vstyle));
         if focused {
-            self.cursor = Some(Position::new(
-                self.x + VALUE_X + (skip + shown_len) as u16,
-                self.y,
-            ));
+            let max_x = self.x.saturating_add(self.w.saturating_sub(1));
+            let cursor_x = self
+                .x
+                .saturating_add(VALUE_X)
+                .saturating_add(shown_len as u16)
+                .min(max_x);
+            self.cursor = Some(Position::new(cursor_x, self.y));
         }
         if let Some((txt, st)) = end {
             let pad = (self.w as usize)
@@ -10423,6 +10683,7 @@ mod tests {
     /// back what was running, and only Enter keeps a palette.
     #[test]
     fn theme_picker_previews_live_and_only_enter_keeps() {
+        let _guard = theme::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         theme::set("ember");
         let mut app = App::new();
         app.open_theme_picker();
