@@ -1325,6 +1325,29 @@ impl ServerHandler for XmrForAgents {}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--help" || a == "-h")
+    {
+        println!(
+            "\
+xmrtui-mcp — MCP server for the xmrtui Monero wallet and swap rail
+
+USAGE:
+    xmrtui-mcp
+
+The server speaks MCP over stdio and is configured through the environment
+(see README.md). -V/--version prints the version."
+        );
+        return Ok(());
+    }
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--version" || a == "-V")
+    {
+        println!("xmrtui-mcp {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     xmrtui_core::harden_process();
     // stdio is the protocol channel, so nothing else may write to stdout.
     let server = XmrForAgents::new().await;

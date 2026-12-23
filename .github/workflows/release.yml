@@ -134,7 +134,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          lookup-only: true
+          shared-key: release-${{ matrix.target }}
 
       - name: Android NDK toolchain
         if: matrix.target == 'aarch64-linux-android'
@@ -144,7 +144,10 @@ jobs:
       # build needs only a C compiler, but this keeps both paths working.
       - name: System dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+        run: |
+          if ! dpkg -s build-essential pkg-config libssl-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+          fi
 
       - name: Build
         if: ${{ !matrix.cross }}

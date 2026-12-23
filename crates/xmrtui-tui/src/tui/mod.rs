@@ -5311,7 +5311,12 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, card_area, "xmrtui");
+        let inner = card_with_version(
+            f,
+            card_area,
+            "xmrtui",
+            concat!("v", env!("CARGO_PKG_VERSION")),
+        );
         let pad = inner.height.saturating_sub(content) / 2;
         let mut y = inner.y + pad;
         if show_logo {
@@ -9879,6 +9884,12 @@ fn card(f: &mut Frame, area: Rect, title: &str) -> Rect {
     card_pad(f, area, title, 2)
 }
 
+/// The same card with the version tucked into the top-right corner of the
+/// border, opposite the title on the launch screen.
+fn card_with_version(f: &mut Frame, area: Rect, title: &str, version: &str) -> Rect {
+    card_pad_with_right(f, area, title, Some(version), 2, theme::border())
+}
+
 /// The same card with a border that is not the resting colour — the hero
 /// uses it while a payment is flashing.
 fn card_border(f: &mut Frame, area: Rect, title: &str, border: Style) -> Rect {
@@ -9892,7 +9903,18 @@ fn card_pad(f: &mut Frame, area: Rect, title: &str, pad: u16) -> Rect {
 }
 
 fn card_pad_border(f: &mut Frame, area: Rect, title: &str, pad: u16, border: Style) -> Rect {
-    let block = Block::default()
+    card_pad_with_right(f, area, title, None, pad, border)
+}
+
+fn card_pad_with_right(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    right_title: Option<&str>,
+    pad: u16,
+    border: Style,
+) -> Rect {
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(border)
@@ -9903,6 +9925,16 @@ fn card_pad_border(f: &mut Frame, area: Rect, title: &str, pad: u16, border: Sty
             Span::raw(" "),
         ]))
         .padding(Padding::horizontal(pad));
+    if let Some(right) = right_title {
+        block = block.title_top(
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(right.to_string(), theme::muted()),
+                Span::raw(" "),
+            ])
+            .right_aligned(),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     inner
