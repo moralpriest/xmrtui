@@ -82,8 +82,8 @@ pub fn set(lang: Lang) {
 }
 
 fn lang_file() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::PathBuf::from(home).join(".xmrtui").join("lang"))
+    let home = xmrtui_core::home_dir()?;
+    Some(home.join(".xmrtui").join("lang"))
 }
 
 /// Load the saved UI language from `~/.xmrtui/lang` if present.
@@ -290,6 +290,24 @@ pub(crate) fn t_for(lang: Lang, key: &str) -> &'static str {
         (Lang::Ru, "card.themes") => "темы",
         (Lang::Zh, "card.themes") => "主题",
         (Lang::Ja, "card.themes") => "テーマ",
+
+        (Lang::En, "card.fee") => "fee",
+        (Lang::Es, "card.fee") => "comisión",
+        (Lang::Fr, "card.fee") => "frais",
+        (Lang::De, "card.fee") => "Gebühr",
+        (Lang::Pt, "card.fee") => "taxa",
+        (Lang::Ru, "card.fee") => "комиссия",
+        (Lang::Zh, "card.fee") => "手续费",
+        (Lang::Ja, "card.fee") => "手数料",
+
+        (Lang::En, "card.network") => "network",
+        (Lang::Es, "card.network") => "red",
+        (Lang::Fr, "card.network") => "réseau",
+        (Lang::De, "card.network") => "Netz",
+        (Lang::Pt, "card.network") => "rede",
+        (Lang::Ru, "card.network") => "сеть",
+        (Lang::Zh, "card.network") => "网络",
+        (Lang::Ja, "card.network") => "ネットワーク",
 
         // Hero & status
         (Lang::En, "hero.available") => "Available balance",
@@ -714,9 +732,9 @@ const STRINGS: &[(&str, [&str; 7])] = &[
     ("type the file password  enter reveals  esc cancels", ["escribe la contraseña del archivo  enter revela  esc cancela", "tapez le mot de passe  entrée révèle  esc annule", "Dateipasswort tippen  enter zeigt  esc bricht ab", "digite a senha do arquivo  enter revela  esc cancela", "пароль файла  enter покажет  esc отмена", "输入文件密码  enter 显示  esc 取消", "ファイルのパスワード  enter 表示  esc 取消"]),
     ("tab field  enter change  esc cancel", ["tab campo  enter cambiar  esc cancelar", "tab champ  entrée changer  esc annuler", "tab Feld  enter ändern  esc abbrechen", "tab campo  enter mudar  esc cancelar", "tab поле  enter сменить  esc отмена", "tab 字段  enter 更改  esc 取消", "tab 項目  enter 変更  esc 取消"]),
     ("tab field  enter connect  esc cancel", ["tab campo  enter conectar  esc cancelar", "tab champ  entrée connecter  esc annuler", "tab Feld  enter verbinden  esc abbrechen", "tab campo  enter conectar  esc cancelar", "tab поле  enter подключить  esc отмена", "tab 字段  enter 连接  esc 取消", "tab 項目  enter 接続  esc 取消"]),
-    ("type /  ·  s stealth off  ·  w close  ·  q quit", ["escribe /  ·  s privacidad off  ·  w cerrar  ·  q salir", "tapez /  ·  s discret off  ·  w fermer  ·  q quitter", "tippe /  ·  s Stealth aus  ·  w schließen  ·  q beenden", "digite /  ·  s sigilo off  ·  w fechar  ·  q sai", "введите /  ·  s скрытность выкл  ·  w закрыть  ·  q выход", "输入 /  ·  s 隐身 关闭  ·  w 关闭钱包  ·  q 退出", "/  ·  s ステルス オフ  ·  w 閉じる  ·  q 終了"]),
-    ("type /  ·  f fiat on  ·  s stealth  ·  w close  ·  q quit", ["escribe /  ·  f fiat on  ·  s privacidad  ·  w cerrar  ·  q salir", "tapez /  ·  f fiat on  ·  s discret  ·  w fermer  ·  q quitter", "tippe /  ·  f Fiat an  ·  s Stealth  ·  w schließen  ·  q beenden", "digite /  ·  f fiat on  ·  s sigilo  ·  w fechar  ·  q sair", "введите /  ·  f фиат вкл  ·  s скрытность  ·  w закрыть  ·  q выход", "输入 /  ·  f 法币 开  ·  s 隐身  ·  w 关闭钱包  ·  q 退出", "/  ·  f 法定通貨 オン  ·  s ステルス  ·  w 閉じる  ·  q 終了"]),
-    ("type /  ·  f fiat off  ·  s stealth  ·  w close  ·  q quit", ["escribe /  ·  f fiat off  ·  s privacidad  ·  w cerrar  ·  q salir", "tapez /  ·  f fiat off  ·  s discret  ·  w fermer  ·  q quitter", "tippe /  ·  f Fiat aus  ·  s Stealth  ·  w schließen  ·  q beenden", "digite /  ·  f fiat off  ·  s sigilo  ·  w fechar  ·  q sair", "введите /  ·  f фиат выкл  ·  s скрытность  ·  w закрыть  ·  q выход", "输入 /  ·  f 法币 关  ·  s 隐身  ·  w 关闭钱包  ·  q 退出", "/  ·  f 法定通貨 オフ  ·  s ステルス  ·  w 閉じる  ·  q 終了"]),
+    ("type /  ·  s stealth off  ·  w/esc close  ·  q quit", ["escribe /  ·  s privacidad off  ·  w/esc cerrar  ·  q salir", "tapez /  ·  s discret off  ·  w/esc fermer  ·  q quitter", "tippe /  ·  s Stealth aus  ·  w/esc schließen  ·  q beenden", "digite /  ·  s sigilo off  ·  w/esc fechar  ·  q sai", "введите /  ·  s скрытность выкл  ·  w/esc закрыть  ·  q выход", "输入 /  ·  s 隐身 关闭  ·  w/esc 关闭钱包  ·  q 退出", "/  ·  s ステルス オフ  ·  w/esc 閉じる  ·  q 終了"]),
+    ("type /  ·  f fiat on  ·  s stealth  ·  w/esc close  ·  q quit", ["escribe /  ·  f fiat on  ·  s privacidad  ·  w/esc cerrar  ·  q salir", "tapez /  ·  f fiat on  ·  s discret  ·  w/esc fermer  ·  q quitter", "tippe /  ·  f Fiat an  ·  s Stealth  ·  w/esc schließen  ·  q beenden", "digite /  ·  f fiat on  ·  s sigilo  ·  w/esc fechar  ·  q sair", "введите /  ·  f фиат вкл  ·  s скрытность  ·  w/esc закрыть  ·  q выход", "输入 /  ·  f 法币 开  ·  s 隐身  ·  w/esc 关闭钱包  ·  q 退出", "/  ·  f 法定通貨 オン  ·  s ステルス  ·  w/esc 閉じる  ·  q 終了"]),
+    ("type /  ·  f fiat off  ·  s stealth  ·  w/esc close  ·  q quit", ["escribe /  ·  f fiat off  ·  s privacidad  ·  w/esc cerrar  ·  q salir", "tapez /  ·  f fiat off  ·  s discret  ·  w/esc fermer  ·  q quitter", "tippe /  ·  f Fiat aus  ·  s Stealth  ·  w/esc schließen  ·  q beenden", "digite /  ·  f fiat off  ·  s sigilo  ·  w/esc fechar  ·  q sair", "введите /  ·  f фиат выкл  ·  s скрытность  ·  w/esc закрыть  ·  q выход", "输入 /  ·  f 法币 关  ·  s 隐身  ·  w/esc 关闭钱包  ·  q 退出", "/  ·  f 法定通貨 オフ  ·  s ステルス  ·  w/esc 閉じる  ·  q 終了"]),
     ("c copy  ·  o explorer  ·  w close  ·  enter / esc back", ["c copiar  ·  o explorador  ·  w cerrar  ·  enter / esc volver", "c copier  ·  o explorateur  ·  w fermer  ·  entrée / esc retour", "c kopieren  ·  o Explorer  ·  w schließen  ·  enter / esc zurück", "c copiar  ·  o explorador  ·  w fechar  ·  enter / esc voltar", "c копировать  ·  o обозреватель  ·  w закрыть  ·  enter / esc назад", "c 复制  ·  o 浏览器  ·  w 关闭钱包  ·  enter / esc 返回", "c コピー  ·  o エクスプローラー  ·  w 閉じる  ·  enter / esc 戻る"]),
     ("↑↓ pick  enter unlock  ·  c create  r rename  d delete  ·  q quit", ["↑↓ elegir  enter abrir  ·  c crear  r renombrar  d borrar  ·  q salir", "↑↓ choisir  entrée ouvrir  ·  c créer  r renommer  d supprimer  ·  q quitter", "↑↓ wählen  enter öffnen  ·  c erstellen  r umbenennen  d löschen  ·  q beenden", "↑↓ escolher  enter abrir  ·  c criar  r renomear  d excluir  ·  q sair", "↑↓ выбрать  enter открыть  ·  c создать  r переименовать  d удалить  ·  q выход", "↑↓ 选择  enter 打开  ·  c 创建  r 重命名  d 删除  ·  q 退出", "↑↓ 選択  enter 開く  ·  c 作成  r 名前変更  d 削除  ·  q 終了"]),
     ("Clear", ["Limpiar", "Effacer", "Leeren", "Limpar", "Очистить", "清除", "クリア"]),
@@ -976,6 +994,8 @@ mod tests {
             "card.miner",
             "card.language",
             "card.themes",
+            "card.fee",
+            "card.network",
             "hero.available",
             "hero.unlocked",
             "status.up_to_date",

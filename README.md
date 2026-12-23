@@ -22,21 +22,22 @@ for it, is in [`docs/missing-features.md`](docs/missing-features.md).
 
 ## Install
 
-Linux x86_64, as a release binary — no toolchain, no build:
+Linux x86_64, macOS arm64 (Apple Silicon), and Android arm64 (Termux), as a release binary, with no toolchain or build:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/moralpriest/xmrtui/main/install.sh | sh
 ```
 
 [`install.sh`](install.sh) reads the latest release from the GitHub API,
-downloads `xmrtui-<tag>-x86_64-unknown-linux-gnu.tar.gz` next to its
-`sha256`, checks the digest, and installs `xmrtui` and `xmrtui-mcp` into
-`~/.local/bin`. It prints the `PATH` line when that directory is not
-already on it. Three environment variables matter:
+downloads `xmrtui-<tag>-<target>.tar.gz` next to its `sha256`, checks the
+digest, and installs `xmrtui` and `xmrtui-mcp` into `~/.local/bin` (or
+`$PREFIX/bin` on Termux, which is already on `PATH`). It prints the `PATH`
+line when that directory is not already on it. Three environment variables
+matter:
 
 | Variable | Meaning |
 | --- | --- |
-| `XMRTUI_INSTALL_DIR` | install somewhere other than `~/.local/bin` |
+| `XMRTUI_INSTALL_DIR` | install somewhere other than `~/.local/bin` (or `$PREFIX/bin` on Termux) |
 | `XMRTUI_VERSION` | a tag (`v0.1.0`), or `latest` (the default) |
 | `GITHUB_TOKEN` | optional bearer token; raises the GitHub API rate limit |
 
@@ -61,10 +62,37 @@ cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui
 cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-mcp
 ```
 
-A release is built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
-on a `v*` tag; it runs one job, because the binary links cuprated and a full
-build is measured in tens of minutes. That is also why prebuilt releases cover
-Linux x86_64 only — other platforms use the `cargo install` lines above.
+A release is automated by [`.github/workflows/release.yml`](.github/workflows/release.yml).
+On `main`, conventional commits since the last tag pick the next semantic
+version, update every Cargo manifest and lockfile, regenerate
+[`CHANGELOG.md`](CHANGELOG.md) with matching release notes, tag the commit, and
+build Linux x86_64, macOS arm64, Windows x86_64, and Android arm64 binaries.
+Other platforms use the `cargo install` lines above.
+
+### Android (Termux)
+
+On an arm64 phone running Termux, the same `install.sh` command downloads the
+prebuilt `aarch64-linux-android` release and installs `xmrtui` and `xmrtui-mcp`
+into `$PREFIX/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/moralpriest/xmrtui/main/install.sh | sh
+```
+
+To build from source inside Termux instead, install the toolchain and run Cargo:
+
+```bash
+pkg install rust clang cmake make
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-tui
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-mcp
+```
+
+Optional Termux packages enable device integration and Tor routing:
+
+- `pkg install termux-api` (with the Termux:API app) for clipboard paste,
+  payment notifications, and audio.
+- `pkg install tor` (or Orbot on `127.0.0.1:9050`) for `/tor on` and
+  `/tor only`.
 
 Then run `xmrtui`. Wallets go to `~/.xmrtui/wallets/`, and the app starts on
 the welcome screen even with no wallet and no node yet.
@@ -488,8 +516,11 @@ the payer reading their own screen — can compute the same eight without
 this program. A typo gets no fingerprint, because one would lend it the
 verification it does not have.
 
+`/network [mainnet|stagenet|testnet]` shows or switches the active
+network; bare `/network` opens a picker for the three.
+
 `/fee [low|normal|elevated|priority]` picks what the next send pays for
-speed; a bare `/fee` steps through the four, and the send pane names the
+speed; bare `/fee` opens a picker for the four, and the send pane names the
 one in force. Enter on the send form does not guess: it builds the
 transaction without signing or publishing it, and the review shows the
 fee that build reported and the change it returns, separately. The fee
@@ -531,7 +562,9 @@ format is xmrtui's own, not monero-wallet-cli's binary export.
 `^L` (or `/lock`) puts the keys away without quitting: the wallet is
 closed, and the unlock form comes back with the same file's name in it,
 asking for the password. `w` (or `^W`, or `/close`) does the same release
-but returns to the wallet list, ready to open the same or another wallet.
+but returns to the wallet list, ready to open the same or another wallet;
+`/open [name]` from an open wallet does the same release and opens that
+picker in one step.
 The password is not kept — unlocking derives the
 keys again. Nothing needs remembering either, because the wallet locks
 itself after five idle minutes, measured from the last keystroke, click or

@@ -45,6 +45,11 @@ cryptonight-rs = { version = "0.2", optional = true }
 # rev), so the C++ build is shared, not duplicated. BSD-3.
 randomx-rs = { git = "https://github.com/Cuprate/randomx-rs", rev = "76c2385" }
 
+# Android outside Termux has no `/etc/ssl/certs` for `openssl-probe` to
+# find, so HTTPS daemon RPCs fall back to the bundled Mozilla roots.
+[target.'cfg(target_os = "android")'.dependencies]
+monero-simple-request-rpc = { version = "0.1", features = ["webpki-roots"] }
+
 [features]
 default = []
 seed-passphrase = ["dep:cryptonight-rs"]

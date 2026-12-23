@@ -1,51 +1,100 @@
 name: release
 
-# Pushing a v* tag builds the prebuilt binaries install.sh downloads, smoke-tests
-# the packaged archives, attests SLSA provenance, and publishes a GitHub release.
-# A manual workflow_dispatch runs the full build + package + smoke-test dry-run
-# without creating or modifying a GitHub release.
+# Releases are automatic on main: conventional commits since the last tag decide
+# the next semantic version, update every Cargo manifest and lockfile, prepend a
+# readable section to CHANGELOG.md, commit and tag vX.Y.Z, then build and publish
+# the prebuilt binaries with that changelog as the release notes.
+#
+# workflow_dispatch can force a bump (patch/minor/major) or let auto decide.
+# Pushes that only touch docs/chores/CI do not trigger a release.
 #
 # Every action is pinned to a commit, not a tag: a tag can be moved under a
 # repository that is otherwise unchanged. Dependabot bumps the pins.
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (auto reads conventional commits)
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+        default: auto
 
 permissions: {}
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   prepare:
-    name: Prepare draft release
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Prepare release
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      released: ${{ steps.release.outputs.released }}
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Create draft release if missing
+      - name: Prepare changelog, version and notes
+        id: release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          BUMP: ${{ inputs.bump || 'auto' }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
         run: |
           set -eu
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --draft \
-              --title "$TAG" \
-              --generate-notes \
-              --verify-tag
-          fi
+          python3 .github/scripts/release.py \
+            --bump "$BUMP" \
+            --notes-file "$NOTES_FILE" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Commit, tag and push release
+        if: steps.release.outputs.released == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --local credential.helper '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+          git add CHANGELOG.md crates/xmrtui-core/Cargo.toml crates/xmrtui-tui/Cargo.toml \
+            crates/xmrtui-mcp/Cargo.toml relay/Cargo.toml Cargo.lock relay/Cargo.lock
+          git commit -m "chore(release): $TAG"
+          git tag -a "$TAG" -m "xmrtui $TAG"
+          git push --atomic origin "HEAD:main" "refs/tags/$TAG"
+
+      - name: Create draft release
+        if: steps.release.outputs.released == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          set -eu
+          gh release create "$TAG" \
+            --draft \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE" \
+            --verify-tag
+          gh release upload "$TAG" CHANGELOG.md
 
   build:
     name: ${{ matrix.target }}
     needs: [prepare]
-    if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
+    if: needs.prepare.outputs.released == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     permissions:
@@ -66,39 +115,64 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
+          # Termux on arm64 phones. Cross-built with the runner's NDK, so
+          # the binary is inspected rather than run.
+          - target: aarch64-linux-android
+            os: ubuntu-22.04
+            archive: tar.gz
+            cross: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.tag }}
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          lookup-only: true
+          shared-key: release-${{ matrix.target }}
+
+      - name: Android NDK toolchain
+        if: matrix.target == 'aarch64-linux-android'
+        run: .github/scripts/android-env.sh
 
       # openssl-sys and the Monero C in seed-passphrase builds; the default
       # build needs only a C compiler, but this keeps both paths working.
       - name: System dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+        run: |
+          if ! dpkg -s build-essential pkg-config libssl-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+          fi
 
       - name: Build
+        if: ${{ !matrix.cross }}
         run: cargo build --release --locked -p xmrtui-tui -p xmrtui-mcp
+
+      - name: Build (cross)
+        if: ${{ matrix.cross }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --target "$TARGET" --release --locked -p xmrtui-tui -p xmrtui-mcp
 
       - name: Package & smoke-test (Unix)
         if: runner.os != 'Windows'
         env:
           TARGET: ${{ matrix.target }}
-          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dry-run' }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CROSS: ${{ matrix.cross && 'true' || 'false' }}
         run: |
           set -eu
           asset="xmrtui-${TAG}-${TARGET}"
+          bins=target/release
+          [ "$CROSS" = true ] && bins="target/${TARGET}/release"
           mkdir -p "dist/${asset}"
-          cp target/release/xmrtui target/release/xmrtui-mcp "dist/${asset}/"
-          cp README.md LICENSE SECURITY.md "dist/${asset}/"
+          cp "$bins/xmrtui" "$bins/xmrtui-mcp" "dist/${asset}/"
+          cp README.md CHANGELOG.md LICENSE SECURITY.md "dist/${asset}/"
           tar -C dist -czf "dist/${asset}.tar.gz" "${asset}"
           if command -v sha256sum >/dev/null 2>&1; then
             ( cd dist && sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256" && sha256sum -c "${asset}.tar.gz.sha256" )
@@ -107,9 +181,27 @@ jobs:
           fi
           smoke="$(mktemp -d)"
           tar -xzf "dist/${asset}.tar.gz" -C "$smoke"
-          "$smoke/${asset}/xmrtui" --help >/dev/null
-          "$smoke/${asset}/xmrtui-mcp" --help >/dev/null
+          if [ "$CROSS" = true ]; then
+            # Bionic's libc.so must be loaded dynamically and libc++ linked
+            # in statically: Termux has no libc++_shared.so on the loader path.
+            for bin in xmrtui xmrtui-mcp; do
+              needed="$("$ANDROID_LLVM_BIN/llvm-readelf" --needed-libs "$smoke/${asset}/$bin" |
+                sed -n 's/^[[:space:]]*\([^[:space:]]*\.so[^[:space:]]*\)[[:space:]]*$/\1/p')"
+              echo "$bin needs: $needed"
+              echo "$needed" | grep -qx 'libc.so' || { echo "$bin: libc.so not needed" >&2; exit 1; }
+              for lib in $needed; do
+                case "$lib" in
+                  libc.so | libm.so | libdl.so | liblog.so | libstdc++.so) ;;
+                  *) echo "$bin: unexpected dependency $lib" >&2; exit 1 ;;
+                esac
+              done
+            done
+          else
+            "$smoke/${asset}/xmrtui" --help >/dev/null
+            "$smoke/${asset}/xmrtui-mcp" --help >/dev/null
+          fi
           test -f "$smoke/${asset}/SECURITY.md"
+          test -f "$smoke/${asset}/CHANGELOG.md"
           rm -rf "$smoke"
           ls -lh dist
 
@@ -118,13 +210,13 @@ jobs:
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
-          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dry-run' }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
           $asset = "xmrtui-$($env:TAG)-$($env:TARGET)"
           New-Item -ItemType Directory -Force -Path "dist/$asset" | Out-Null
           Copy-Item target/release/xmrtui.exe, target/release/xmrtui-mcp.exe "dist/$asset/"
-          Copy-Item README.md, LICENSE, SECURITY.md "dist/$asset/"
+          Copy-Item README.md, CHANGELOG.md, LICENSE, SECURITY.md "dist/$asset/"
           Compress-Archive -Path "dist/$asset" -DestinationPath "dist/$asset.zip"
           $hash = (Get-FileHash "dist/$asset.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $asset.zip" | Out-File -Encoding ascii "dist/$asset.zip.sha256"
@@ -136,6 +228,7 @@ jobs:
           & "$smoke/$asset/xmrtui-mcp.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "$smoke/$asset/SECURITY.md")) { throw "Missing SECURITY.md" }
+          if (-not (Test-Path "$smoke/$asset/CHANGELOG.md")) { throw "Missing CHANGELOG.md" }
           Remove-Item -Recurse -Force $smoke
           Get-ChildItem dist
 
@@ -143,7 +236,6 @@ jobs:
       # attestation is what proves it: it binds this repository, commit and
       # workflow run to the digest, and `gh attestation verify` checks it.
       - name: Attest provenance
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
@@ -151,11 +243,10 @@ jobs:
             dist/*.${{ matrix.archive }}.sha256
 
       - name: Upload to draft release
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
           ARCHIVE: ${{ matrix.archive }}
         run: |
           set -eu
@@ -166,7 +257,7 @@ jobs:
   publish:
     name: Publish release
     needs: [prepare, build]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.prepare.outputs.released == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -175,12 +266,15 @@ jobs:
       - name: Verify assets and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -eu
-          count="$(gh release view "$TAG" --json assets --jq '.assets | length')"
-          if [ "$count" -lt 6 ]; then
-            echo "Expected at least 6 release assets, found $count" >&2
+          names="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          count="$(printf '%s\n' "$names" | grep -c . || true)"
+          if [ "$count" -lt 9 ]; then
+            echo "Expected at least 9 release assets, found $count" >&2
             exit 1
           fi
+          printf '%s\n' "$names" | grep -qx 'CHANGELOG.md' ||
+            { echo "Release $TAG is missing the CHANGELOG.md asset" >&2; exit 1; }
           gh release edit "$TAG" --draft=false

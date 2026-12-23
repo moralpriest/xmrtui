@@ -120,9 +120,9 @@ fn parse_allowlist(
 
     let mut set = HashSet::with_capacity(raw.len());
     for addr in raw {
-        MoneroAddress::from_str_with_unchecked_network(&addr)
+        let parsed = MoneroAddress::from_str_with_unchecked_network(&addr)
             .map_err(|e| format!("invalid address in allowlist ({addr:?}): {e}"))?;
-        set.insert(addr);
+        set.insert(parsed.to_string());
     }
     Ok(Some(set))
 }
@@ -182,12 +182,28 @@ fn write_audit(
     if let Some(err) = error {
         record["error"] = serde_json::Value::String(err);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
     {
-        let _ = writeln!(f, "{record}");
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(mut f) => {
+            if let Err(e) = writeln!(f, "{record}") {
+                eprintln!(
+                    "xmrtui-mcp: audit log write failed ({}): {e}",
+                    path.display()
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "xmrtui-mcp: audit log open failed ({}): {e}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -981,9 +997,7 @@ impl XmrForAgents {
             return failed(e);
         }
 
-        // Payout defaults to this wallet. The refund address is always
-        // this wallet's, so a failed swap comes back to us rather than
-        // vanishing into a third party's custody.
+        // Payout defaults to this wallet when `payout_address` is omitted.
         let wallet_addr = st.session.as_ref().map(|s| s.address()).unwrap_or_default();
         let payout = p
             .payout_address
@@ -1226,6 +1240,9 @@ impl XmrForAgents {
             },
         };
         let dest = p.address.trim().to_string();
+        let dest_canonical = MoneroAddress::from_str_with_unchecked_network(&dest)
+            .map(|parsed| parsed.to_string())
+            .unwrap_or_else(|_| dest.clone());
 
         let mut st = self.state.lock().await;
         if let Err(e) = &st.session {
@@ -1236,7 +1253,7 @@ impl XmrForAgents {
         // loudly instead of failing open.
         match &st.allowlist {
             Err(e) => return failed(format!("address allowlist misconfigured: {e}")),
-            Ok(Some(allowed)) if !allowed.contains(&dest) => {
+            Ok(Some(allowed)) if !allowed.contains(&dest_canonical) => {
                 return failed(format!(
                     "send refused: destination address is not in {ALLOWLIST_ENV} / {ALLOWLIST_FILE_ENV}"
                 ));
@@ -1302,13 +1319,36 @@ impl XmrForAgents {
 
 #[tool_handler(
     name = "xmrtui",
-    version = "0.1.1",
     instructions = "A private Monero wallet and a non-custodial CypherGoat swap rail, plus a GhostSwap rail (rail: \"ghostswap\" on quote_swap/create_swap, needs GHOSTSWAP_PUBLIC_KEY and GHOSTSWAP_SECRET; GhostSwap is the counterparty and holds the deposit mid-swap, unlike CypherGoat which holds nothing). Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress, get_keys, get_tx_key, check_tx_key) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; get_keys exposes private keys and must only be called when the owner asked for a key export. quote_swap and swap_status are read-only and need no such opt-in. swap_status lists saved orders (metadata only, empty when /set swap-save is off) or checks one live by order_id. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
 )]
 impl ServerHandler for XmrForAgents {}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--help" || a == "-h")
+    {
+        println!(
+            "\
+xmrtui-mcp — MCP server for the xmrtui Monero wallet and swap rail
+
+USAGE:
+    xmrtui-mcp
+
+The server speaks MCP over stdio and is configured through the environment
+(see README.md). -V/--version prints the version."
+        );
+        return Ok(());
+    }
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--version" || a == "-V")
+    {
+        println!("xmrtui-mcp {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    xmrtui_core::harden_process();
     // stdio is the protocol channel, so nothing else may write to stdout.
     let server = XmrForAgents::new().await;
     let service = server.serve(stdio()).await?;
@@ -1880,10 +1920,10 @@ mod tests {
         // 150 + 100 > 200: refused by the daily cap.
         let msg = try_send(&server, "0.0000000001").await;
         assert!(msg.contains("XMRTUI_DAILY_CAP"), "{msg}");
-        // 150 + 50 = 200 exactly: allowed past the caps (then the
+        // 150 + 1 fee + 49 = 200 exactly: allowed past the caps (then the
         // dead daemon's sync stops it). The refusal above added no
         // history row, so it consumed none of the allowance.
-        let msg = try_send(&server, "0.00000000005").await;
+        let msg = try_send(&server, "0.000000000049").await;
         assert!(msg.contains("sync before send failed"), "{msg}");
 
         let _ = std::fs::remove_dir_all(&dir);
