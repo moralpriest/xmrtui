@@ -28,8 +28,6 @@ use ratatui::{
     Frame,
 };
 
-use ratatui_image::{protocol::Protocol, Image as RatImage};
-
 use crate::{
     cmd,
     daemon::{ConnStatus, DaemonState},
@@ -149,6 +147,37 @@ pub const LOGO_H: u16 = 18;
 /// Side mark on the create/open form.
 pub const LOGO_SM_W: u16 = 22;
 pub const LOGO_SM_H: u16 = 10;
+
+/// A picture as unicode halfblocks: each cell is `▀` with the top pixel
+/// as foreground and the bottom pixel as background, so it draws on any
+/// terminal without a graphics protocol.
+#[derive(Clone, Debug)]
+pub struct Halfblocks {
+    pub width: u16,
+    pub height: u16,
+    /// Row-major `width * height` cells: `(top_rgb, bottom_rgb)`.
+    pub cells: Vec<([u8; 3], [u8; 3])>,
+}
+
+impl ratatui::widgets::Widget for &Halfblocks {
+    fn render(self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        let w = area.width.min(self.width);
+        let h = area.height.min(self.height);
+        for y in 0..h {
+            for x in 0..w {
+                let i = usize::from(y) * usize::from(self.width) + usize::from(x);
+                let Some(&([tr, tg, tb], [br, bg, bb])) = self.cells.get(i) else {
+                    return;
+                };
+                if let Some(cell) = buf.cell_mut((area.x + x, area.y + y)) {
+                    cell.set_char('▀')
+                        .set_fg(Color::Rgb(tr, tg, tb))
+                        .set_bg(Color::Rgb(br, bg, bb));
+                }
+            }
+        }
+    }
+}
 
 /// One unspent output as the `/outputs` pane lists it.
 ///
@@ -323,6 +352,10 @@ pub enum Hit {
     Theme(usize),
     /// Row of the `/lang` picker.
     Lang(usize),
+    /// Row of the `/fee` picker.
+    Fee(usize),
+    /// Row of the `/network` picker.
+    Network(usize),
     /// Row of the `/account` picker.
     Account(usize),
     /// Row of the `/fiat` picker.
@@ -355,6 +388,10 @@ pub enum Hit {
 pub enum Click {
     /// A click on the `/lang` list applies that language.
     Lang(usize),
+    /// A click on the `/fee` list applies that priority.
+    Fee(usize),
+    /// A click on the `/network` list applies that network.
+    Network(usize),
     /// A click on the `/account` list switches to or creates an account.
     Account(usize),
     /// Run the palette command now highlighted (`App::menu_sel`).
@@ -800,6 +837,7 @@ pub enum Focus {
     // /seed card
     SeedPassword,
     DeleteAccountPassword,
+    WalletFilePassword,
     // /request card
     ReqAmount,
     // /donate card
@@ -839,6 +877,20 @@ pub struct LangPicker {
 pub struct ThemePicker {
     pub sel: usize,
     /// Palette in use when the picker opened; esc puts it back.
+    origin: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct FeePicker {
+    pub sel: usize,
+    /// Priority in use when the picker opened; esc puts it back.
+    origin: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct NetworkPicker {
+    pub sel: usize,
+    /// Network in use when the picker opened; esc puts it back.
     origin: usize,
 }
 
@@ -1188,6 +1240,22 @@ pub struct DeleteAccountCard {
     pub password: Zeroizing<String>,
 }
 
+/// What the file-password card will do once the password checks out.
+#[derive(Clone)]
+pub enum WalletFileAction {
+    Delete,
+    Rename { to: String },
+}
+
+/// The `/rm` and `/rename` confirmation card: asks for the file password
+/// before deleting or renaming a wallet file, which is the only copy of
+/// those keys on the machine.
+pub struct WalletFileCard {
+    pub name: String,
+    pub action: WalletFileAction,
+    pub password: Zeroizing<String>,
+}
+
 /// The `/request` card (and `a` on the receive pane): the amount to ask
 /// for and the address to ask it to. Text until Enter, like every other
 /// form here, so a half-typed number is never a request.
@@ -1336,6 +1404,10 @@ pub struct App {
     /// Open `/themes` list, if any. Takes the arrows and Enter.
     pub theme_picker: Option<ThemePicker>,
     pub lang_picker: Option<LangPicker>,
+    /// Open `/fee` list, if any. Takes the arrows and Enter.
+    pub fee_picker: Option<FeePicker>,
+    /// Open `/network` list, if any. Takes the arrows and Enter.
+    pub network_picker: Option<NetworkPicker>,
     pub account_picker: Option<AccountPicker>,
     pub keys_card: Option<KeysCard>,
     /// Bottom-up split debug drawer (toggled with `` ` ``) so live logs
@@ -1380,6 +1452,9 @@ pub struct App {
     /// password card: what it holds opens the wallet.
     pub seed_card: Option<SeedCard>,
     pub delete_account_card: Option<DeleteAccountCard>,
+    /// `/rm` or `/rename` (or `d`/`r` on the shelf): ask for the file
+    /// password before deleting or renaming the wallet file.
+    pub wallet_file_card: Option<WalletFileCard>,
     /// The words `/seed` revealed, shown until the card closes.
     pub seed_words: Option<Zeroizing<String>>,
     /// The `/request` amount card, if open. Modals own the keyboard, so
@@ -1394,9 +1469,6 @@ pub struct App {
     /// `~/.xmrtui/wallets` listing for the /open picker.
     pub wallet_files: Vec<String>,
     pub wallet_sel: usize,
-    /// A `/rm` waiting for the same name a second time. Kept here because
-    /// the confirmation outlives the command line that started it.
-    pub rm_pending: Option<String>,
     // unlock buffers
     pub u_name: String,
     pub u_password: String,
@@ -1526,9 +1598,9 @@ pub struct App {
     /// place. `None` while the card is closed.
     pub node_opts: Option<NodeOpts>,
     /// Dashboard mark. None = ASCII block art.
-    pub logo: Option<Protocol>,
+    pub logo: Option<Halfblocks>,
     /// Form side mark.
-    pub logo_sm: Option<Protocol>,
+    pub logo_sm: Option<Halfblocks>,
     /// Last keystroke, click or paste. Auto-lock measures from here, not
     /// from the last frame: a spinning redraw is not someone watching.
     pub last_input: Instant,
@@ -1594,49 +1666,56 @@ impl Drop for App {
 }
 
 /// Identifies whichever modal overlay is currently open on [`App`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
-    Theme,
-    Lang,
-    Account,
-    Keys,
-    Fiat,
+    Seed,
+    Donate,
+    Request,
+    ContactAdd,
     Contact,
     Asset,
     Payout,
-    Seed,
-    Request,
-    Donate,
+    Fiat,
+    Keys,
+    Account,
+    Lang,
+    Theme,
+    Fee,
+    Network,
 }
 
 impl App {
     /// The highest-priority modal overlay currently open, if any.
-    #[allow(dead_code)]
     #[must_use]
     pub fn active_overlay(&self) -> Option<OverlayKind> {
-        if self.theme_picker.is_some() {
-            Some(OverlayKind::Theme)
-        } else if self.lang_picker.is_some() {
-            Some(OverlayKind::Lang)
-        } else if self.account_picker.is_some() {
-            Some(OverlayKind::Account)
-        } else if self.keys_card.is_some() {
-            Some(OverlayKind::Keys)
-        } else if self.fiat_picker.is_some() {
-            Some(OverlayKind::Fiat)
+        if self.seed_card.is_some() {
+            Some(OverlayKind::Seed)
+        } else if self.donate_card.is_some() {
+            Some(OverlayKind::Donate)
+        } else if self.request_card.is_some() {
+            Some(OverlayKind::Request)
+        } else if self.contact_add.is_some() {
+            Some(OverlayKind::ContactAdd)
         } else if self.contact_picker.is_some() {
             Some(OverlayKind::Contact)
         } else if self.asset_picker.is_some() {
             Some(OverlayKind::Asset)
         } else if self.payout_picker.is_some() {
             Some(OverlayKind::Payout)
-        } else if self.seed_card.is_some() {
-            Some(OverlayKind::Seed)
-        } else if self.request_card.is_some() {
-            Some(OverlayKind::Request)
-        } else if self.donate_card.is_some() {
-            Some(OverlayKind::Donate)
+        } else if self.fiat_picker.is_some() {
+            Some(OverlayKind::Fiat)
+        } else if self.keys_card.is_some() {
+            Some(OverlayKind::Keys)
+        } else if self.account_picker.is_some() {
+            Some(OverlayKind::Account)
+        } else if self.lang_picker.is_some() {
+            Some(OverlayKind::Lang)
+        } else if self.theme_picker.is_some() {
+            Some(OverlayKind::Theme)
+        } else if self.fee_picker.is_some() {
+            Some(OverlayKind::Fee)
+        } else if self.network_picker.is_some() {
+            Some(OverlayKind::Network)
         } else {
             None
         }
@@ -1648,9 +1727,12 @@ impl App {
     pub fn close_all_overlays(&mut self) {
         self.theme_picker = None;
         self.lang_picker = None;
+        self.fee_picker = None;
+        self.network_picker = None;
         self.account_picker = None;
         self.keys_card = None;
         self.fiat_picker = None;
+        self.contact_add = None;
         self.contact_picker = None;
         self.asset_picker = None;
         self.payout_picker = None;
@@ -1685,6 +1767,8 @@ impl App {
             node_net: None,
             theme_picker: None,
             lang_picker: None,
+            fee_picker: None,
+            network_picker: None,
             account_picker: None,
             keys_card: None,
             debug_drawer: false,
@@ -1702,13 +1786,13 @@ impl App {
             pw_change: None,
             seed_card: None,
             delete_account_card: None,
+            wallet_file_card: None,
             seed_words: None,
             request_card: None,
             donate_card: None,
             add_node: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
-            rm_pending: None,
             u_name: "main".to_string(),
             u_password: String::new(),
             u_passphrase: String::new(),
@@ -2289,6 +2373,18 @@ impl App {
         }
     }
 
+    /// Close the wallet and return to the wallet list. Same scrubbing as
+    /// [`lock`](Self::lock), but no unlock form is left up: the next step
+    /// is picking a wallet from the shelf, not typing the same one's
+    /// password.
+    pub fn close_wallet(&mut self, name: Option<String>) {
+        self.lock(name);
+        self.form_open = false;
+        self.unlock_mode = UnlockMode::Create;
+        self.focus = None;
+        self.u_name.clear();
+    }
+
     // -- batch send ------------------------------------------------------
 
     /// `/password`: ask for the current password, then the new one twice.
@@ -2352,6 +2448,37 @@ impl App {
     /// Drop the delete-account confirmation card and its typed password.
     pub fn cancel_delete_account_card(&mut self) {
         self.delete_account_card = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// `/rm <name>` or `d` on the shelf: ask for the file password before
+    /// deleting the wallet file.
+    pub fn open_delete_wallet_card(&mut self, name: String) {
+        self.open_wallet_file_card(name, WalletFileAction::Delete);
+    }
+
+    /// `/rename <old> <new>` or `r` on the shelf: ask for the source
+    /// wallet's file password before renaming it.
+    pub fn open_rename_wallet_card(&mut self, from: String, to: String) {
+        self.open_wallet_file_card(from, WalletFileAction::Rename { to });
+    }
+
+    fn open_wallet_file_card(&mut self, name: String, action: WalletFileAction) {
+        self.wallet_file_card = Some(WalletFileCard {
+            name,
+            action,
+            password: Zeroizing::new(String::new()),
+        });
+        self.focus = Some(Focus::WalletFilePassword);
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.clear_note();
+    }
+
+    /// Drop the wallet-file confirmation card and its typed password.
+    pub fn cancel_wallet_file_card(&mut self) {
+        self.wallet_file_card = None;
         self.focus = None;
         self.clear_note();
     }
@@ -2616,39 +2743,44 @@ impl App {
         }
     }
 
-    /// `esc`: close help, else drop back to the balance pane. Also the
-    /// way out of the node picker on the unlock screen.
-    pub fn close(&mut self) {
+    /// `esc`: close help, else drop back to the balance pane. Returns false
+    /// when there was no inner layer left to unwind. Also the way out of the
+    /// node picker on the unlock screen.
+    pub fn close(&mut self) -> bool {
         // The seed card hides on esc even after the words are up, so the
         // second esc is not what puts them away.
         if self.delete_account_card.is_some() {
             self.cancel_delete_account_card();
-            return;
+            return true;
+        }
+        if self.wallet_file_card.is_some() {
+            self.cancel_wallet_file_card();
+            return true;
         }
         if self.seed_card.is_some() {
             self.cancel_seed_card();
-            return;
+            return true;
         }
         // The password card is the outermost layer: esc drops what was
         // typed and nothing else, exactly like the other modals.
         if self.pw_change.is_some() {
             self.cancel_password_change();
-            return;
+            return true;
         }
         if self.show_help {
             self.show_help = false;
-            return;
+            return true;
         }
         // Back out one layer at a time: a transaction detail returns to
         // the list it came from, a list narrowed by `/find` shows the
         // whole history again, and only then does esc leave the pane.
         if self.show_tx {
             self.show_tx = false;
-            return;
+            return true;
         }
         if self.hist_filter.is_some() {
             self.hist_filter = None;
-            return;
+            return true;
         }
         // On the lock screen the prompt only ever holds a command, so esc
         // puts a half-typed one down before it dismisses the form behind
@@ -2656,21 +2788,32 @@ impl App {
         if !self.unlocked && !self.prompt.is_empty() {
             self.prompt.clear();
             self.menu_sel = 0;
-            return;
+            return true;
         }
         // A batch is a form, not a pane: esc leaves the form first, so a
         // half-typed batch is not thrown away by the same key that
         // should only put the cursor down.
         if self.s_multi && self.focus.is_some() {
             self.focus = None;
-            return;
+            return true;
         }
         // With a trade up, esc puts the cursor down before it leaves the
         // pane: the deposit card is the subject, and Tab is how the form
         // comes back.
         if self.pane == Pane::Swap && self.swap.trade.is_some() && self.focus.is_some() {
             self.focus = None;
-            return;
+            return true;
+        }
+        // Already at the balance with nothing open over it: there is no
+        // inner layer left, so the caller may back out of the wallet.
+        if self.pane == Pane::Balance
+            && self.lock_pane.is_none()
+            && !self.form_open
+            && self.focus.is_none()
+            && self.prompt.is_empty()
+            && !self.s_multi
+        {
+            return false;
         }
         self.lock_pane = None;
         self.form_open = false;
@@ -2680,6 +2823,7 @@ impl App {
         self.menu_sel = 0;
         self.clear_note();
         self.pane = Pane::Balance;
+        true
     }
 
     /// The fields of whichever surface owns the keyboard. The visible
@@ -2690,6 +2834,9 @@ impl App {
         // no field to walk to.
         if self.delete_account_card.is_some() {
             return vec![Focus::DeleteAccountPassword];
+        }
+        if self.wallet_file_card.is_some() {
+            return vec![Focus::WalletFilePassword];
         }
         if self.seed_card.is_some() {
             return if self.seed_words.is_some() {
@@ -2894,6 +3041,9 @@ impl App {
             Focus::DeleteAccountPassword => {
                 return self.delete_account_card.as_mut().map(|c| &mut *c.password);
             }
+            Focus::WalletFilePassword => {
+                return self.wallet_file_card.as_mut().map(|c| &mut *c.password);
+            }
             Focus::ReqAmount => return self.request_card.as_mut().map(|r| &mut r.amount),
             Focus::DonateAmount => return self.donate_card.as_mut().map(|d| &mut d.amount),
             Focus::AddNodeUrl => return self.add_node.as_mut().map(|c| &mut c.url),
@@ -2931,6 +3081,7 @@ impl App {
             | Focus::PwConfirm
             | Focus::SeedPassword
             | Focus::DeleteAccountPassword
+            | Focus::WalletFilePassword
             | Focus::ReqAmount
             | Focus::DonateAmount
             | Focus::AddNodeUrl
@@ -2944,6 +3095,14 @@ impl App {
     /// `↑↓` / page. The palette owns the arrows while it is open,
     /// otherwise they move the current pane's selection.
     pub fn nav(&mut self, delta: i32) {
+        if self.network_picker.is_some() {
+            self.network_picker_move(delta);
+            return;
+        }
+        if self.fee_picker.is_some() {
+            self.fee_picker_move(delta);
+            return;
+        }
         if self.theme_picker.is_some() {
             self.theme_picker_move(delta);
             return;
@@ -3352,6 +3511,8 @@ impl App {
             }
             Hit::Theme(i) => Some(Click::Theme(i)),
             Hit::Lang(i) => Some(Click::Lang(i)),
+            Hit::Fee(i) => Some(Click::Fee(i)),
+            Hit::Network(i) => Some(Click::Network(i)),
             Hit::Account(i) => Some(Click::Account(i)),
             Hit::Fiat(i) => {
                 self.fiat_picker_goto(i);
@@ -3712,6 +3873,115 @@ impl App {
     pub fn take_theme_picker(&mut self) -> Option<&'static str> {
         let picker = self.theme_picker.take()?;
         theme::at(picker.sel).map(|p| p.name)
+    }
+
+    // -- fee priority ----------------------------------------------------
+
+    /// Open `/fee` on the priority in force: walking the list previews it
+    /// on the send pane, Enter keeps it and esc puts the old one back.
+    pub fn open_fee_picker(&mut self) {
+        let cur = wallet::FeeLevel::ALL
+            .iter()
+            .position(|l| *l == self.fee_level)
+            .unwrap_or(1);
+        self.fee_picker = Some(FeePicker {
+            sel: cur,
+            origin: cur,
+        });
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    pub fn fee_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.fee_picker.as_mut() else {
+            return;
+        };
+        let n = wallet::FeeLevel::ALL.len();
+        p.sel = (p.sel as i32 + delta).clamp(0, n.saturating_sub(1) as i32) as usize;
+        let idx = p.sel;
+        self.fee_level = wallet::FeeLevel::ALL[idx];
+    }
+
+    pub fn fee_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.fee_picker.as_mut() else {
+            return;
+        };
+        if idx < wallet::FeeLevel::ALL.len() {
+            p.sel = idx;
+            self.fee_level = wallet::FeeLevel::ALL[idx];
+        }
+    }
+
+    /// Close the picker and return the priority to keep.
+    pub fn take_fee_picker(&mut self) -> Option<wallet::FeeLevel> {
+        let p = self.fee_picker.take()?;
+        let level = wallet::FeeLevel::ALL
+            .get(p.sel)
+            .copied()
+            .unwrap_or_default();
+        self.fee_level = level;
+        Some(level)
+    }
+
+    /// `esc`: a priority walked past on the way is not the user's choice,
+    /// so put the one that was running back.
+    pub fn cancel_fee_picker(&mut self) {
+        if let Some(p) = self.fee_picker.take() {
+            self.fee_level = wallet::FeeLevel::ALL
+                .get(p.origin)
+                .copied()
+                .unwrap_or_default();
+        }
+    }
+
+    // -- network ---------------------------------------------------------
+
+    /// Open `/network` on the network in force: walking previews the
+    /// choice, Enter keeps it and esc puts the old network back.
+    pub fn open_network_picker(&mut self) {
+        let cur = self.network_idx.min(2);
+        self.network_picker = Some(NetworkPicker {
+            sel: cur,
+            origin: cur,
+        });
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    pub fn network_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.network_picker.as_mut() else {
+            return;
+        };
+        p.sel = (p.sel as i32 + delta).clamp(0, 2) as usize;
+        let idx = p.sel;
+        self.network_idx = idx;
+    }
+
+    pub fn network_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.network_picker.as_mut() else {
+            return;
+        };
+        if idx <= 2 {
+            p.sel = idx;
+            self.network_idx = idx;
+        }
+    }
+
+    /// Close the picker and return `(chosen, original)` networks.
+    pub fn take_network_picker(&mut self) -> Option<(usize, usize)> {
+        let p = self.network_picker.take()?;
+        let chosen = p.sel.min(2);
+        self.network_idx = chosen;
+        Some((chosen, p.origin.min(2)))
+    }
+
+    /// `esc`: put back the network the picker opened on.
+    pub fn cancel_network_picker(&mut self) {
+        if let Some(p) = self.network_picker.take() {
+            self.network_idx = p.origin.min(2);
+        }
     }
 
     // -- fiat ------------------------------------------------------------
@@ -4303,6 +4573,10 @@ impl App {
             self.draw_theme_picker(f, body);
         } else if self.lang_picker.is_some() {
             self.draw_lang_picker(f, body);
+        } else if self.fee_picker.is_some() {
+            self.draw_fee_picker(f, body);
+        } else if self.network_picker.is_some() {
+            self.draw_network_picker(f, body);
         } else if self.account_picker.is_some() {
             self.draw_account_picker(f, body);
         } else if self.keys_card.is_some() {
@@ -4321,6 +4595,8 @@ impl App {
             cursor = self.draw_donate(f, body);
         } else if self.delete_account_card.is_some() {
             cursor = self.draw_delete_account(f, body);
+        } else if self.wallet_file_card.is_some() {
+            cursor = self.draw_wallet_file(f, body);
         } else if self.seed_card.is_some() {
             cursor = self.draw_seed(f, body);
         } else if self.pw_change.is_some() {
@@ -4672,8 +4948,18 @@ impl App {
         for (i, m) in matches.iter().enumerate().skip(top).take(visible) {
             let active = i == sel;
             let name = format!("/{}", m.name);
+            let mut desc_text = crate::i18n::tr(m.desc).to_string();
+            let extra: Vec<String> = m
+                .aliases()
+                .iter()
+                .filter(|a| !desc_text.contains(&format!("/{a}")))
+                .map(|a| format!("/{a}"))
+                .collect();
+            if !extra.is_empty() {
+                desc_text.push_str(&format!(" (aliases: {})", extra.join(", ")));
+            }
             let desc = theme::clip(
-                crate::i18n::tr(m.desc),
+                &desc_text,
                 (row_w as usize).saturating_sub(name.chars().count().max(11) + 3),
             );
             let (name_st, desc_st) = if active {
@@ -4789,6 +5075,8 @@ impl App {
             && self.account_picker.is_none()
             && self.theme_picker.is_none()
             && self.lang_picker.is_none()
+            && self.fee_picker.is_none()
+            && self.network_picker.is_none()
             && self.asset_picker.is_none()
             && self.payout_picker.is_none()
             && self.contact_picker.is_none()
@@ -4804,7 +5092,7 @@ impl App {
     /// the same row stays readable.
     fn hints(&self) -> &'static str {
         if self.pending_backup.is_some() {
-            return "enter  acknowledge — these words are not saved anywhere else";
+            return "c copies  enter acknowledge — these words are not saved anywhere else";
         }
         if self.show_help {
             return "esc back";
@@ -4825,7 +5113,11 @@ impl App {
         if self.account_picker.is_some() {
             return "↑↓ pick  enter switch/create  esc close";
         }
-        if self.theme_picker.is_some() || self.lang_picker.is_some() {
+        if self.theme_picker.is_some()
+            || self.lang_picker.is_some()
+            || self.fee_picker.is_some()
+            || self.network_picker.is_some()
+        {
             return "↑↓ preview  enter apply  esc cancel";
         }
         if self.asset_picker.is_some() {
@@ -4845,6 +5137,14 @@ impl App {
         }
         if self.delete_account_card.is_some() {
             return "type the file password  enter deletes  esc cancels";
+        }
+        if let Some(card) = &self.wallet_file_card {
+            return match card.action {
+                WalletFileAction::Delete => "type the file password  enter deletes  esc cancels",
+                WalletFileAction::Rename { .. } => {
+                    "type the file password  enter renames  esc cancels"
+                }
+            };
         }
         if self.seed_card.is_some() {
             return if self.seed_words.is_some() {
@@ -4894,12 +5194,14 @@ impl App {
             // The detail is its own screen: the dashboard toggles would
             // read as if they acted on it, and the way out is the one
             // key the card already names.
-            Pane::Balance if self.show_tx => "c copy  ·  o explorer  ·  enter / esc back",
-            Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  q quit",
-            Pane::Balance if !self.view.fiat_on && self.view.fiat.is_none() => {
-                "type /  ·  f fiat on  ·  s stealth  ·  q quit"
+            Pane::Balance if self.show_tx => {
+                "c copy  ·  o explorer  ·  w close  ·  enter / esc back"
             }
-            Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  q quit",
+            Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  w/esc close  ·  q quit",
+            Pane::Balance if !self.view.fiat_on && self.view.fiat.is_none() => {
+                "type /  ·  f fiat on  ·  s stealth  ·  w/esc close  ·  q quit"
+            }
+            Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  w/esc close  ·  q quit",
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap if self.swap.trade.as_ref().is_some_and(|t| t.status.done()) => {
@@ -5009,7 +5311,12 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, card_area, "xmrtui");
+        let inner = card_with_version(
+            f,
+            card_area,
+            "xmrtui",
+            concat!("v", env!("CARGO_PKG_VERSION")),
+        );
         let pad = inner.height.saturating_sub(content) / 2;
         let mut y = inner.y + pad;
         if show_logo {
@@ -5760,7 +6067,7 @@ impl App {
         match proto {
             // halfblocks, picked at startup
             Some(proto) => {
-                f.render_widget(RatImage::new(proto), la);
+                f.render_widget(proto, la);
             }
             None => {
                 let lines: Vec<Line> = ASCII_LOGO
@@ -6527,6 +6834,61 @@ impl App {
         cur
     }
 
+    /// The `/rm` and `/rename` card: the file password stands between the
+    /// shelf and deleting or renaming the only copy of those keys on the
+    /// machine.
+    fn draw_wallet_file(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(card) = &self.wallet_file_card else {
+            return None;
+        };
+        let (border, title, lead, verb, style) = match &card.action {
+            WalletFileAction::Delete => (
+                "delete wallet",
+                format!("DELETE WALLET {}", card.name),
+                "enter the file password to confirm deletion".to_string(),
+                "deletes",
+                theme::err(),
+            ),
+            WalletFileAction::Rename { to } => (
+                "rename wallet",
+                format!("RENAME WALLET {} → {}", card.name, to),
+                "enter the file password to confirm rename".to_string(),
+                "renames",
+                theme::warn(),
+            ),
+        };
+        let w = area.width.min(64);
+        let want = if self.note_get().is_some() { 11 } else { 9 };
+        let h = area.height.min(want);
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, card_area);
+        let inner = card_border(f, card_area, border, style);
+        let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
+        let mut form = Form::new(inner);
+        form.set_focus(self.focus);
+        form.raw(
+            &theme::clip(&title, text_w),
+            style.add_modifier(Modifier::BOLD),
+        );
+        form.raw(&theme::clip(&lead, text_w), theme::muted());
+        form.blank();
+        form.field("password", Focus::WalletFilePassword, &card.password, true);
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        form.blank();
+        form.hint(&format!("enter {verb} · esc cancels"));
+        let (lines, cur) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cur
+    }
+
     fn draw_seed(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let Some(sc) = &self.seed_card else {
             return None;
@@ -6715,7 +7077,9 @@ impl App {
         } else {
             form.blank();
         }
-        form.hint("enter — i wrote them down (the wallet file is encrypted, but paper wins)");
+        form.hint(
+            "c copies  ·  enter — i wrote them down (the wallet file is encrypted, but paper wins)",
+        );
         let (lines, _) = form.finish();
         f.render_widget(block, area);
         f.render_widget(Paragraph::new(lines), inner);
@@ -9409,6 +9773,12 @@ const HELP: &[(&str, &str, &str, &str)] = &[
     ("⌃O", "address book", "/contact", "add · rm · list"),
     ("r", "re-test nodes", "a", "add a node"),
     ("⌃L", "lock now", "/set lock", "idle limit, 0 = off"),
+    (
+        "w / ⌃W",
+        "close to wallet list",
+        "/close",
+        "same, from the prompt",
+    ),
     ("/sweep", "empty the wallet", "below", "only small outputs"),
     (
         "type",
@@ -9419,8 +9789,8 @@ const HELP: &[(&str, &str, &str, &str)] = &[
 ];
 
 const HELP_LOCK: &[(&str, &str, &str, &str)] = &[
-    ("c", "create a wallet", "r", "rename the highlight"),
-    ("d", "delete — asks twice", "/open", "a name not listed"),
+    ("c", "create a wallet", "r", "rename — needs password"),
+    ("d", "delete — needs password", "/open", "a name not listed"),
     ("/restore", "recover from seed", "/node", "pick a daemon"),
     ("↑↓", "pick a wallet", "enter", "unlock it"),
     ("tab", "next field", "esc", "back"),
@@ -9514,6 +9884,12 @@ fn card(f: &mut Frame, area: Rect, title: &str) -> Rect {
     card_pad(f, area, title, 2)
 }
 
+/// The same card with the version tucked into the top-right corner of the
+/// border, opposite the title on the launch screen.
+fn card_with_version(f: &mut Frame, area: Rect, title: &str, version: &str) -> Rect {
+    card_pad_with_right(f, area, title, Some(version), 2, theme::border())
+}
+
 /// The same card with a border that is not the resting colour — the hero
 /// uses it while a payment is flashing.
 fn card_border(f: &mut Frame, area: Rect, title: &str, border: Style) -> Rect {
@@ -9527,7 +9903,18 @@ fn card_pad(f: &mut Frame, area: Rect, title: &str, pad: u16) -> Rect {
 }
 
 fn card_pad_border(f: &mut Frame, area: Rect, title: &str, pad: u16, border: Style) -> Rect {
-    let block = Block::default()
+    card_pad_with_right(f, area, title, None, pad, border)
+}
+
+fn card_pad_with_right(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    right_title: Option<&str>,
+    pad: u16,
+    border: Style,
+) -> Rect {
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(border)
@@ -9538,6 +9925,16 @@ fn card_pad_border(f: &mut Frame, area: Rect, title: &str, pad: u16, border: Sty
             Span::raw(" "),
         ]))
         .padding(Padding::horizontal(pad));
+    if let Some(right) = right_title {
+        block = block.title_top(
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(right.to_string(), theme::muted()),
+                Span::raw(" "),
+            ])
+            .right_aligned(),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     inner
