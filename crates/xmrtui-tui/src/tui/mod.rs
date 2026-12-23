@@ -10,21 +10,23 @@
 //!   * values are clipped to their column instead of spilling over it
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
+    fmt::Write as _,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
+    symbols,
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState,
+        Block, BorderType, Borders, Cell, Clear, LineGauge, Padding, Paragraph, Row, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, Sparkline, Table, TableState, Tabs,
     },
     Frame,
 };
-
-use ratatui_image::{protocol::Protocol, Image as RatImage};
 
 use crate::{
     cmd,
@@ -38,6 +40,25 @@ use xmrtui_core::{
     wallet::{self, format_xmr_short, AddressBalance, ScanPhase},
 };
 use zeroize::Zeroizing;
+
+mod pickers;
+
+/// Render a slim right-edge Ratatui scrollbar when `total` rows exceed the
+/// visible viewport height, safely skipping empty/collapsed areas.
+pub(super) fn render_scrollbar(f: &mut Frame, area: Rect, total: usize, pos: usize) {
+    if area.width == 0 || area.height == 0 || total <= area.height.saturating_sub(1) as usize {
+        return;
+    }
+    let mut sb_state = ScrollbarState::new(total).position(pos);
+    let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("┃")
+        .track_style(theme::rule())
+        .thumb_style(theme::accent_soft());
+    f.render_stateful_widget(sb, area, &mut sb_state);
+}
 
 const STATUS_SECS: u64 = 6;
 
@@ -64,7 +85,17 @@ const SPIN_MS: u128 = 110;
 /// The project's donation address, shown by `/donate` with its QR so a
 /// supporter can scan or copy it instead of typing 95 characters. Mainnet
 /// only: a tip sent on a test network pays nobody.
+/// Curated Monero Stratum pools (`(label, host:port)`). `None` = solo daemon.
+pub const POPULAR_POOLS: &[(&str, &str)] = &[
+    ("P2Pool (local)", "127.0.0.1:3333"),
+    ("MoneroOcean", "gulf.moneroocean.stream:10128"),
+    ("SupportXMR", "pool.supportxmr.com:3333"),
+    ("HashVault", "pool.hashvault.pro:443"),
+    ("HeroMiners", "monero.herominers.com:1111"),
+];
+
 pub const DONATE_ADDRESS: &str = "869qCzHTLkJEX4Q9B1KK8sdFroX1FQt1hWgojzVjSsAwDFrESZox3DeCGDNwcQTtR74jwawfAkKYh3WzHLPXT8C93XCtos6";
+pub const DONATE_ALIAS: &str = "donate@xmrtui.com";
 
 /// How old a tip may be and still be treated as the chain head. Two
 /// minutes is Monero's block time: past that the head has probably moved,
@@ -76,6 +107,9 @@ const PAGE: i32 = 8;
 /// Five minutes is long enough to read a transaction and short enough
 /// that walking away from the terminal is not an unlocked wallet.
 pub const LOCK_AFTER: Duration = Duration::from_secs(300);
+/// How often the open `/local` pane asks systemd about the unit. Each ask
+/// is two `systemctl` processes; a redraw is not the right clock for it.
+pub const SERVICE_REFRESH: Duration = Duration::from_secs(3);
 
 /// Whether a wallet that last saw input at `last` should lock at `now`.
 /// A zero limit is off, which is why this is not a bare comparison:
@@ -114,6 +148,37 @@ pub const LOGO_H: u16 = 18;
 pub const LOGO_SM_W: u16 = 22;
 pub const LOGO_SM_H: u16 = 10;
 
+/// A picture as unicode halfblocks: each cell is `▀` with the top pixel
+/// as foreground and the bottom pixel as background, so it draws on any
+/// terminal without a graphics protocol.
+#[derive(Clone, Debug)]
+pub struct Halfblocks {
+    pub width: u16,
+    pub height: u16,
+    /// Row-major `width * height` cells: `(top_rgb, bottom_rgb)`.
+    pub cells: Vec<([u8; 3], [u8; 3])>,
+}
+
+impl ratatui::widgets::Widget for &Halfblocks {
+    fn render(self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        let w = area.width.min(self.width);
+        let h = area.height.min(self.height);
+        for y in 0..h {
+            for x in 0..w {
+                let i = usize::from(y) * usize::from(self.width) + usize::from(x);
+                let Some(&([tr, tg, tb], [br, bg, bb])) = self.cells.get(i) else {
+                    return;
+                };
+                if let Some(cell) = buf.cell_mut((area.x + x, area.y + y)) {
+                    cell.set_char('▀')
+                        .set_fg(Color::Rgb(tr, tg, tb))
+                        .set_bg(Color::Rgb(br, bg, bb));
+                }
+            }
+        }
+    }
+}
+
 /// One unspent output as the `/outputs` pane lists it.
 ///
 /// The key image is the identity: a rescan can renumber the wallet's
@@ -136,6 +201,8 @@ pub struct OutputRow {
 pub struct WalletView {
     pub loaded: bool,
     pub address: String,
+    pub active_account: u32,
+    pub account_label: Option<String>,
     pub balance: u64,
     pub unlocked: u64,
     pub scanned: u64,
@@ -171,6 +238,10 @@ pub struct WalletView {
     /// picked, or the newest one handed out. Empty before a wallet loads
     /// and when nothing has been issued.
     pub receive_address: String,
+    /// Receive addresses by minor: index 0 is the main address, then the
+    /// account-0 subaddresses. Cached so switching the receive pane never
+    /// waits for the wallet lock a scan holds while applying a batch.
+    pub receive_addresses: Vec<String>,
     /// How many subaddresses this wallet has handed out, so the pane can
     /// say which of them is on screen.
     pub issued: u32,
@@ -190,6 +261,11 @@ pub struct WalletView {
     /// What the frozen outputs are worth, so the pane can say it without
     /// summing rows the renderer already has.
     pub frozen_balance: u64,
+    /// Whether fiat quoting is currently enabled (`sh.fiat.is_some()`),
+    /// even before the first quote arrives from the network. Used by the
+    /// footer hint so `f` never advertises `f fiat on` while fiat is already
+    /// enabled and fetching.
+    pub fiat_on: bool,
     /// `1 XMR ≈ $123.40`, already formatted. Display only: a fiat number
     /// never sizes a send, so it is a string here rather than money.
     pub fiat: Option<String>,
@@ -274,6 +350,14 @@ pub enum Hit {
     HistorySort(HistSort),
     /// Row of the `/theme` picker.
     Theme(usize),
+    /// Row of the `/lang` picker.
+    Lang(usize),
+    /// Row of the `/fee` picker.
+    Fee(usize),
+    /// Row of the `/network` picker.
+    Network(usize),
+    /// Row of the `/account` picker.
+    Account(usize),
     /// Row of the `/fiat` picker.
     Fiat(usize),
     /// The picker's sort toggle and pin action, in its hint row.
@@ -287,17 +371,29 @@ pub enum Hit {
     NodeList,
     /// Row of the node list.
     Node(usize),
+    /// Top navigation tab: click switches pane.
+    Tab(Pane),
     /// Row of the swap pane's asset list (ticker + chain).
     Asset(usize),
     /// Row of the swap pane's receive-to list, including the row that
     /// hands out a new subaddress.
     Payout(usize),
+    /// Row of the send pane's inline `from` subaddress selector.
+    SendSource(usize),
 }
 
 /// What a click wants done that needs the event loop: running a command,
 /// saving a theme, or dialling a node.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Click {
+    /// A click on the `/lang` list applies that language.
+    Lang(usize),
+    /// A click on the `/fee` list applies that priority.
+    Fee(usize),
+    /// A click on the `/network` list applies that network.
+    Network(usize),
+    /// A click on the `/account` list switches to or creates an account.
+    Account(usize),
     /// Run the palette command now highlighted (`App::menu_sel`).
     Menu,
     /// Keep the theme at this index, which is also the current preview.
@@ -324,10 +420,13 @@ pub struct HistoryRow {
     pub kind: char, // '+' in, '-' out
     pub height: u64,
     pub amount: u64,
-    /// This transaction's worth at the quote on screen, already formatted
-    /// (`CA$144.32`). `None` when the price is off, so a row says nothing
-    /// rather than guessing at a rate nobody asked for.
+    /// This transaction's worth at the historical rate at its block
+    /// time, already formatted (`CA$144.32`). `None` when the price is
+    /// off or no rate was found, so a row says nothing rather than
+    /// guessing at a rate or printing zero.
     pub fiat: Option<String>,
+    /// The same worth as a number, for sorting the `fiat` column.
+    pub fiat_value: Option<f64>,
     pub tx_hash: String,
     pub label: String,
     /// `(account, minor)` of the subaddress involved, or None for the
@@ -374,19 +473,76 @@ impl HistoryRow {
 /// for it. Matching is a lowercase substring on purpose — a person typing
 /// `rent` should not have to think about globs.
 pub fn history_matches(row: &HistoryRow, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
+    let q = query.trim();
     if q.is_empty() {
         return true;
     }
-    row.tx_hash.to_lowercase().contains(&q)
-        || row.label.to_lowercase().contains(&q)
-        || row.sub_label().to_lowercase().contains(&q)
-        || row.height.to_string().contains(&q)
-        || format_xmr_short(row.amount).contains(&q)
+    // Allocation-free in the common case. The old version lowercased the
+    // query and every field: five fresh `String`s per row, re-done on
+    // every keystroke re-filter. ASCII (hashes, heights, amounts, most
+    // labels) compares byte-wise ignoring case; non-ASCII falls back to
+    // the exact old `to_lowercase().contains(..)` semantics. Height and
+    // amount are formatted into stack buffers, not `String`s.
+    let mut hbuf = [0u8; 20];
+    let mut abuf = [0u8; 40];
+    history_contains_ci(&row.tx_hash, q)
+        || history_contains_ci(&row.label, q)
+        || history_contains_ci(&row.sub_label(), q)
+        || history_contains_ci(history_u64_dec(row.height, &mut hbuf), q)
+        || history_contains_ci(history_xmr_short(row.amount, &mut abuf), q)
         || row
             .note
             .as_deref()
-            .is_some_and(|n| n.to_lowercase().contains(&q))
+            .is_some_and(|n| history_contains_ci(n, q))
+}
+
+fn history_contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn history_u64_dec(mut v: u64, buf: &mut [u8; 20]) -> &str {
+    let mut end = buf.len();
+    loop {
+        end -= 1;
+        buf[end] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[end..]).expect("digits are ascii")
+}
+
+fn history_xmr_short(pico: u64, buf: &mut [u8; 40]) -> &str {
+    // `wallet::format_xmr_short` semantics, stack-allocated.
+    let whole = pico / 1_000_000_000_000;
+    let mut frac = pico % 1_000_000_000_000;
+    let mut digits = [b'0'; 12];
+    for slot in digits.iter_mut().rev() {
+        *slot = b'0' + (frac % 10) as u8;
+        frac /= 10;
+    }
+    let mut frac_end = 12;
+    while frac_end > 0 && digits[frac_end - 1] == b'0' {
+        frac_end -= 1;
+    }
+    let mut wbuf = [0u8; 20];
+    let whole_s = history_u64_dec(whole, &mut wbuf);
+    let n = whole_s.len();
+    buf[..n].copy_from_slice(whole_s.as_bytes());
+    if frac_end == 0 {
+        return std::str::from_utf8(&buf[..n]).expect("digits are ascii");
+    }
+    buf[n] = b'.';
+    buf[n + 1..n + 1 + frac_end].copy_from_slice(&digits[..frac_end]);
+    std::str::from_utf8(&buf[..n + 1 + frac_end]).expect("digits are ascii")
 }
 
 /// Block explorer for a transaction on `network_idx`'s chain.
@@ -599,8 +755,38 @@ pub enum Pane {
     /// The Cuprate child this binary can run: state, height and where its
     /// chain and log live, on one screen instead of a table row.
     Local,
+    /// Solo mining: the template being searched, the hashrate, and the
+    /// blocks this run has found, on one screen.
+    Miner,
     Outputs,
     Debug,
+}
+
+/// The tab row: number key, screen name in `lang`, screen. One list for the
+/// draw, the click targets and the width the row needs.
+pub(crate) fn tab_spec(lang: crate::i18n::Lang) -> [(&'static str, &'static str, Pane); 8] {
+    [
+        ("1", crate::i18n::t_for(lang, "tab.wallet"), Pane::Balance),
+        ("2", crate::i18n::t_for(lang, "tab.send"), Pane::Send),
+        ("3", crate::i18n::t_for(lang, "tab.receive"), Pane::Receive),
+        ("4", crate::i18n::t_for(lang, "tab.swap"), Pane::Swap),
+        ("5", crate::i18n::t_for(lang, "tab.outputs"), Pane::Outputs),
+        ("6", crate::i18n::t_for(lang, "tab.node"), Pane::Node),
+        ("7", crate::i18n::t_for(lang, "tab.local"), Pane::Local),
+        ("8", crate::i18n::t_for(lang, "tab.miner"), Pane::Miner),
+    ]
+}
+
+/// Display width the whole tab row needs, dividers included. A tab is drawn
+/// as `" {num} {name} "`; the width comes from the rendered line, not from
+/// `chars().count()`, because a CJK name is two cells per character.
+pub(crate) fn tabs_width(lang: crate::i18n::Lang) -> u16 {
+    let spec = tab_spec(lang);
+    let tabs: u16 = spec
+        .iter()
+        .map(|(num, name, _)| Line::from(format!(" {num} {name} ")).width() as u16)
+        .sum();
+    tabs + spec.len() as u16 - 1
 }
 
 /// Longest paste an input field accepts. A 25-word seed is ~200 chars;
@@ -628,6 +814,8 @@ pub enum Focus {
     // send pane
     SAddr,
     SAmount,
+    SFrom,
+    SPassword,
     // swap pane
     SwFrom,
     SwTo,
@@ -635,12 +823,21 @@ pub enum Focus {
     SwPayout,
     // node pane
     NodeUrl,
+    // add node card
+    AddNodeUrl,
+    AddNodeUser,
+    AddNodePass,
+    // new contact form
+    ContactName,
+    ContactAddr,
     // /password card
     PwCurrent,
     PwNew,
     PwConfirm,
     // /seed card
     SeedPassword,
+    DeleteAccountPassword,
+    WalletFilePassword,
     // /request card
     ReqAmount,
     // /donate card
@@ -650,10 +847,50 @@ pub enum Focus {
 /// `/themes`: a modal list where moving the highlight re-skins the whole
 /// app behind it. Only Enter keeps the palette, because a preview the
 /// user walked past should not survive as their setting.
+#[derive(Clone)]
+pub struct KeysCard {
+    pub address: String,
+    pub view_hex: Zeroizing<String>,
+    pub spend_hex: Option<Zeroizing<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountRow {
+    pub index: u32,
+    pub label: Option<String>,
+    pub balance: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountPicker {
+    pub sel: usize,
+    pub rows: Vec<AccountRow>,
+}
+
+#[derive(Clone, Copy)]
+pub struct LangPicker {
+    pub sel: usize,
+    pub original: usize,
+}
+
 #[derive(Clone, Copy)]
 pub struct ThemePicker {
     pub sel: usize,
     /// Palette in use when the picker opened; esc puts it back.
+    origin: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct FeePicker {
+    pub sel: usize,
+    /// Priority in use when the picker opened; esc puts it back.
+    origin: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct NetworkPicker {
+    pub sel: usize,
+    /// Network in use when the picker opened; esc puts it back.
     origin: usize,
 }
 
@@ -746,7 +983,7 @@ impl TorState {
 }
 
 /// One row's answer from the Node pane's `r` re-test.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NodeHealth {
     pub url: String,
     /// Time to the node's height. Zero when `error` explains why there is
@@ -964,6 +1201,16 @@ pub struct ContactPicker {
     pub sel: usize,
 }
 
+/// The address book's `a`: a name and an address, saved on Enter.
+/// Typed as text until the save, so a half-typed address never becomes
+/// a contact. The list stays open behind it, so esc goes back to the
+/// list rather than closing both.
+#[derive(Default)]
+pub struct ContactForm {
+    pub name: String,
+    pub addr: String,
+}
+
 /// The `/password` card: the current password, the new one, and the new
 /// one again. Kept apart from the unlock buffers so a half-typed change
 /// can never be submitted by the unlock form, and dropped whole when the
@@ -985,6 +1232,30 @@ pub struct SeedCard {
     pub password: Zeroizing<String>,
 }
 
+/// The `/account delete` confirmation card: asks for the file password
+/// before hiding an account and clearing its labels.
+pub struct DeleteAccountCard {
+    pub account: u32,
+    pub label: Option<String>,
+    pub password: Zeroizing<String>,
+}
+
+/// What the file-password card will do once the password checks out.
+#[derive(Clone)]
+pub enum WalletFileAction {
+    Delete,
+    Rename { to: String },
+}
+
+/// The `/rm` and `/rename` confirmation card: asks for the file password
+/// before deleting or renaming a wallet file, which is the only copy of
+/// those keys on the machine.
+pub struct WalletFileCard {
+    pub name: String,
+    pub action: WalletFileAction,
+    pub password: Zeroizing<String>,
+}
+
 /// The `/request` card (and `a` on the receive pane): the amount to ask
 /// for and the address to ask it to. Text until Enter, like every other
 /// form here, so a half-typed number is never a request.
@@ -999,6 +1270,15 @@ pub struct RequestCard {
 #[derive(Default)]
 pub struct DonateCard {
     pub amount: String,
+}
+
+/// The Add node card (`a` in the Nodes pane): a host/URL and an optional
+/// login. The password is zeroized on drop like every other secret buffer.
+#[derive(Default)]
+pub struct AddNode {
+    pub url: String,
+    pub user: String,
+    pub password: Zeroizing<String>,
 }
 
 /// One editable line of the batch form. Kept as text until review, so a
@@ -1031,9 +1311,19 @@ pub struct SendConfirm {
     /// This is a sweep: the amount was solved from the inputs, there is
     /// no change, and broadcasting it empties the wallet.
     pub sweep: bool,
+    /// Set when the sweep is limited to the outputs of one transaction
+    /// (`/sweep <address> tx <txid>`): the wallet is not emptied then.
+    pub sweep_tx: Option<String>,
+    /// `/sweep … below <xmr>` the quote was priced with, so a quote for a
+    /// different bound is not mistaken for the form on screen.
+    pub sweep_below: Option<u64>,
     /// How many outputs were picked on `/outputs` to fund this quote.
     /// Zero means automatic selection, which is what the review says.
     pub picked_inputs: usize,
+    /// Which address funded the quote. Aggregate keeps the original
+    /// wallet-wide selection; an Address restricts inputs and change to
+    /// that subaddress (or the main address).
+    pub source: wallet::SendSource,
 }
 
 /// One line of the debug console. Notices used to overwrite each
@@ -1113,6 +1403,16 @@ pub struct App {
     pub node_net: Option<usize>,
     /// Open `/themes` list, if any. Takes the arrows and Enter.
     pub theme_picker: Option<ThemePicker>,
+    pub lang_picker: Option<LangPicker>,
+    /// Open `/fee` list, if any. Takes the arrows and Enter.
+    pub fee_picker: Option<FeePicker>,
+    /// Open `/network` list, if any. Takes the arrows and Enter.
+    pub network_picker: Option<NetworkPicker>,
+    pub account_picker: Option<AccountPicker>,
+    pub keys_card: Option<KeysCard>,
+    /// Bottom-up split debug drawer (toggled with `` ` ``) so live logs
+    /// stay visible beneath the active pane.
+    pub debug_drawer: bool,
     /// Open `/fiat` list, if any. Takes the arrows and Enter.
     pub fiat_picker: Option<FiatPicker>,
     /// The address book for this network, as last read from disk. It is
@@ -1121,6 +1421,9 @@ pub struct App {
     pub contacts: Vec<contacts::Contact>,
     /// Open `/contact` list, if any. Takes the arrows and Enter.
     pub contact_picker: Option<ContactPicker>,
+    /// The new-contact form (`a` in the list), if open. Modal while it
+    /// is up: the name and address are buffers, so no shortcut fires.
+    pub contact_add: Option<ContactForm>,
     /// The swap form's asset list, when it is open. It owns the keyboard:
     /// a letter typed here is a search, not a ticker in the field behind.
     pub asset_picker: Option<AssetPicker>,
@@ -1133,6 +1436,11 @@ pub struct App {
     /// Whether the catalogue has been asked for already. One read per run
     /// is enough: the list of chains does not change by the minute.
     pub swap_assets_fetched: bool,
+    /// Cached fiat price for the current swap sell coin (lowercase ticker, price),
+    /// so typing `$10` or `10 usd` works when selling BTC, ETH, LTC, USDT, etc.
+    pub swap_sell_price: Option<(String, price::Price)>,
+    /// Cached XMR/<currency> quote when typing a non-default fiat currency in `/send`.
+    pub send_fiat_price: Option<price::Price>,
     /// Currencies pinned to the top of that list, in the order they were
     /// pinned. A preference, not wallet state: it is read from disk at
     /// startup and written back by `p`, like the theme.
@@ -1143,6 +1451,10 @@ pub struct App {
     /// Open `/seed` card, if any. Modal for the same reason as the
     /// password card: what it holds opens the wallet.
     pub seed_card: Option<SeedCard>,
+    pub delete_account_card: Option<DeleteAccountCard>,
+    /// `/rm` or `/rename` (or `d`/`r` on the shelf): ask for the file
+    /// password before deleting or renaming the wallet file.
+    pub wallet_file_card: Option<WalletFileCard>,
     /// The words `/seed` revealed, shown until the card closes.
     pub seed_words: Option<Zeroizing<String>>,
     /// The `/request` amount card, if open. Modals own the keyboard, so
@@ -1152,12 +1464,11 @@ pub struct App {
     /// card and not a pane because the address is not the person's to
     /// choose; Enter hands the tip to the normal send review.
     pub donate_card: Option<DonateCard>,
+    /// `a` in the Nodes card: a host/URL plus optional username/password.
+    pub add_node: Option<AddNode>,
     /// `~/.xmrtui/wallets` listing for the /open picker.
     pub wallet_files: Vec<String>,
     pub wallet_sel: usize,
-    /// A `/rm` waiting for the same name a second time. Kept here because
-    /// the confirmation outlives the command line that started it.
-    pub rm_pending: Option<String>,
     // unlock buffers
     pub u_name: String,
     pub u_password: String,
@@ -1170,6 +1481,9 @@ pub struct App {
     // send buffers
     pub s_addr: String,
     pub s_amount: String,
+    /// `/send … from <subaddress>` or the send form's from field: empty
+    /// means the aggregate wallet, otherwise `main`, `N`, or `account/minor`.
+    pub s_from: String,
     /// The batch form: one row per recipient, entered with `/send +`.
     /// The single form above stays the default, so one payee reads the
     /// same as it always has.
@@ -1181,6 +1495,9 @@ pub struct App {
     /// `/sweep … below <xmr>`: only outputs at or below this size. `None`
     /// sweeps everything unlocked.
     pub sweep_below: Option<u64>,
+    /// `/sweep … tx <txid>`: only the outputs created by this transaction.
+    /// `None` sweeps every unlocked output (within `sweep_below`).
+    pub sweep_tx: Option<[u8; 32]>,
     /// Row the cursor is on. Only the selected row takes typing, which
     /// is what makes a batch editable line by line.
     pub s_row: usize,
@@ -1191,6 +1508,8 @@ pub struct App {
     /// a different intention.
     pub out_picked: std::collections::HashSet<[u8; 32]>,
     pub send_confirm: Option<SendConfirm>,
+    /// Wallet password typed on the send review screen to authorize broadcast.
+    pub s_password: zeroize::Zeroizing<String>,
     /// The unsigned transaction the quote was built from. Enter signs
     /// this, so the fee on screen is the fee paid even if the node's
     /// rate moved in between.
@@ -1223,6 +1542,13 @@ pub struct App {
     /// belongs to whichever node the wallet is dialled to — which, while a
     /// started node catches up, is deliberately still the remote.
     pub local_running: bool,
+    /// The node running now is this app's own child, not a unit under
+    /// systemd. It decides which log the pane points at: a child's stdout is
+    /// redirected to a file, a service's output goes to the journal.
+    pub local_child: bool,
+    /// The unit systemd reports running for the open network. A service also
+    /// answers `get_info`, so the pane shows the same numbers for it.
+    pub local_service_active: bool,
     pub local_tip: Option<u64>,
     /// Why the child's RPC last gave no height, and how long it has been up.
     /// A running node that has not answered is not "starting" for ever: the
@@ -1238,13 +1564,43 @@ pub struct App {
     /// The tail of the child's log, newest last: the only place its steps
     /// (peers, block download, cache init, a failed launch) are visible.
     pub local_log: Vec<String>,
+    /// What systemd says about the local node's user unit. Filled by a
+    /// background poll (never by a draw: a `systemctl` call is a process
+    /// spawn, and a wedged user manager must not touch the event loop).
+    pub local_service: local::ServiceState,
+    /// Solo mining, as the pane shows it: whether a run is live, the
+    /// template it is working, the measured hashrate, and why not when
+    /// it cannot start. Filled by the miner loop, never by a draw.
+    pub miner_running: bool,
+    /// Stratum pool `host:port` when pool mining, `None` for solo daemon mining.
+    pub miner_pool: Option<String>,
+    pub miner_threads: usize,
+    pub miner_height: Option<u64>,
+    pub miner_difficulty: u128,
+    pub miner_reward: u64,
+    pub miner_hashrate: f64,
+    pub miner_hashes: u64,
+    pub miner_total_hashes: u64,
+    pub miner_found: u64,
+    pub miner_rejected: u64,
+    pub miner_templates: u64,
+    pub miner_phase: String,
+    pub miner_last_block: Option<String>,
+    pub miner_seed_height: u64,
+    pub miner_seed_hash: [u8; 32],
+    pub miner_reserved_offset: u64,
+    pub miner_prev_hash: [u8; 32],
+    pub miner_elapsed: Duration,
+    pub miner_template_elapsed: Duration,
+    pub miner_workers_alive: usize,
+    pub miner_error: Option<String>,
     /// `/local` → `o`: every setting in the node's config file, editable in
     /// place. `None` while the card is closed.
     pub node_opts: Option<NodeOpts>,
     /// Dashboard mark. None = ASCII block art.
-    pub logo: Option<Protocol>,
+    pub logo: Option<Halfblocks>,
     /// Form side mark.
-    pub logo_sm: Option<Protocol>,
+    pub logo_sm: Option<Halfblocks>,
     /// Last keystroke, click or paste. Auto-lock measures from here, not
     /// from the last frame: a spinning redraw is not someone watching.
     pub last_input: Instant,
@@ -1257,9 +1613,22 @@ pub struct App {
     /// Ring the cash-register cue once per incoming payment. `/set sound
     /// off` mutes it.
     pub sound: bool,
+    /// Saved preference for the local Cuprate node: `None` means this
+    /// machine has never chosen, `Some(true)` prefers it at unlock,
+    /// `Some(false)` starts it only on request. A chain already on disk
+    /// makes local preferred even when this is `None`.
+    pub local_auto: Option<bool>,
     /// A sound is due. Played by the event loop, not by a draw: a render
     /// function that played it would play it once per frame.
     pub chime: bool,
+    /// The send cue is due: a send was broadcast. Kept apart from `chime`
+    /// so the two events cannot be confused by a listener or a test.
+    pub send_chime: bool,
+    /// A desktop notification is due (OSC 777), with the amount it
+    /// names. Sent by the event loop alongside the sound, and only
+    /// when sound is on: `/set sound off` means no interruptions at
+    /// all, not just a quieter one.
+    pub notify_paid: Option<u64>,
     /// The activity row the payment alert is about, held by transaction
     /// hash so it still points at the right row after a re-sort.
     pub paid_row: Option<String>,
@@ -1285,7 +1654,92 @@ pub struct App {
     hits: RefCell<Vec<(Rect, Hit)>>,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.u_password);
+        zeroize::Zeroize::zeroize(&mut self.u_passphrase);
+        zeroize::Zeroize::zeroize(&mut self.u_seed);
+        if let Some(ref mut words) = self.pending_backup {
+            zeroize::Zeroize::zeroize(words);
+        }
+    }
+}
+
+/// Identifies whichever modal overlay is currently open on [`App`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayKind {
+    Seed,
+    Donate,
+    Request,
+    ContactAdd,
+    Contact,
+    Asset,
+    Payout,
+    Fiat,
+    Keys,
+    Account,
+    Lang,
+    Theme,
+    Fee,
+    Network,
+}
+
 impl App {
+    /// The highest-priority modal overlay currently open, if any.
+    #[must_use]
+    pub fn active_overlay(&self) -> Option<OverlayKind> {
+        if self.seed_card.is_some() {
+            Some(OverlayKind::Seed)
+        } else if self.donate_card.is_some() {
+            Some(OverlayKind::Donate)
+        } else if self.request_card.is_some() {
+            Some(OverlayKind::Request)
+        } else if self.contact_add.is_some() {
+            Some(OverlayKind::ContactAdd)
+        } else if self.contact_picker.is_some() {
+            Some(OverlayKind::Contact)
+        } else if self.asset_picker.is_some() {
+            Some(OverlayKind::Asset)
+        } else if self.payout_picker.is_some() {
+            Some(OverlayKind::Payout)
+        } else if self.fiat_picker.is_some() {
+            Some(OverlayKind::Fiat)
+        } else if self.keys_card.is_some() {
+            Some(OverlayKind::Keys)
+        } else if self.account_picker.is_some() {
+            Some(OverlayKind::Account)
+        } else if self.lang_picker.is_some() {
+            Some(OverlayKind::Lang)
+        } else if self.theme_picker.is_some() {
+            Some(OverlayKind::Theme)
+        } else if self.fee_picker.is_some() {
+            Some(OverlayKind::Fee)
+        } else if self.network_picker.is_some() {
+            Some(OverlayKind::Network)
+        } else {
+            None
+        }
+    }
+
+    /// Close every modal overlay in one call so opening a new modal cannot
+    /// leave a stale one underneath.
+    #[allow(dead_code)]
+    pub fn close_all_overlays(&mut self) {
+        self.theme_picker = None;
+        self.lang_picker = None;
+        self.fee_picker = None;
+        self.network_picker = None;
+        self.account_picker = None;
+        self.keys_card = None;
+        self.fiat_picker = None;
+        self.contact_add = None;
+        self.contact_picker = None;
+        self.asset_picker = None;
+        self.payout_picker = None;
+        self.seed_card = None;
+        self.request_card = None;
+        self.donate_card = None;
+    }
     pub fn new() -> Self {
         Self {
             unlocked: false,
@@ -1312,22 +1766,33 @@ impl App {
             node_sel: 0,
             node_net: None,
             theme_picker: None,
+            lang_picker: None,
+            fee_picker: None,
+            network_picker: None,
+            account_picker: None,
+            keys_card: None,
+            debug_drawer: false,
             fiat_picker: None,
             contacts: Vec::new(),
             contact_picker: None,
+            contact_add: None,
             asset_picker: None,
             payout_picker: None,
             swap_assets: swap::builtin_assets(),
             swap_assets_fetched: false,
+            swap_sell_price: None,
+            send_fiat_price: None,
             fiat_favorites: Vec::new(),
             pw_change: None,
             seed_card: None,
+            delete_account_card: None,
+            wallet_file_card: None,
             seed_words: None,
             request_card: None,
             donate_card: None,
+            add_node: None,
             wallet_files: Vec::new(),
             wallet_sel: 0,
-            rm_pending: None,
             u_name: "main".to_string(),
             u_password: String::new(),
             u_passphrase: String::new(),
@@ -1337,14 +1802,17 @@ impl App {
             network_idx: 0,
             s_addr: String::new(),
             s_amount: String::new(),
+            s_from: String::new(),
             s_multi: false,
             s_rows: vec![SendRow::default()],
             sweeping: false,
             sweep_below: None,
+            sweep_tx: None,
             s_row: 0,
             out_sel: 0,
             out_picked: std::collections::HashSet::new(),
             send_confirm: None,
+            s_password: zeroize::Zeroizing::new(String::new()),
             send_prebuilt: None,
             fee_level: wallet::FeeLevel::default(),
             swap: SwapState {
@@ -1359,12 +1827,37 @@ impl App {
             tor: tor::mode(),
             tor_state: TorState::default(),
             local_running: false,
+            local_child: false,
+            local_service_active: false,
             local_tip: None,
             local_error: None,
             local_up: None,
             local_info: None,
             local_rate: 0.0,
             local_log: Vec::new(),
+            local_service: local::ServiceState::default(),
+            miner_running: false,
+            miner_pool: None,
+            miner_threads: 0,
+            miner_height: None,
+            miner_difficulty: 0,
+            miner_reward: 0,
+            miner_hashrate: 0.0,
+            miner_hashes: 0,
+            miner_total_hashes: 0,
+            miner_found: 0,
+            miner_rejected: 0,
+            miner_templates: 0,
+            miner_phase: String::new(),
+            miner_last_block: None,
+            miner_seed_height: 0,
+            miner_seed_hash: [0; 32],
+            miner_reserved_offset: 0,
+            miner_prev_hash: [0; 32],
+            miner_elapsed: Duration::ZERO,
+            miner_template_elapsed: Duration::ZERO,
+            miner_workers_alive: 0,
+            miner_error: None,
             node_opts: None,
             logo: None,
             logo_sm: None,
@@ -1372,7 +1865,10 @@ impl App {
             lock_after: LOCK_AFTER,
             paid: None,
             sound: true,
+            local_auto: None,
             chime: false,
+            send_chime: false,
+            notify_paid: None,
             paid_row: None,
             view: WalletView::default(),
             swap_paid_for: None,
@@ -1432,9 +1928,9 @@ impl App {
             "stalled".to_string()
         };
         if let Some(eta) = v.eta {
-            s.push_str(&format!("  ·  eta {}", eta_text(eta)));
+            let _ = write!(s, "  ·  eta {}", eta_text(eta));
         }
-        s.push_str(&format!("  ·  scanned {}", theme::num(v.scanned)));
+        let _ = write!(s, "  ·  scanned {}", theme::num(v.scanned));
         Some(s)
     }
 
@@ -1499,6 +1995,146 @@ impl App {
 
     // -- messages --------------------------------------------------------
 
+    /// Parse a send-form amount, which may be fiat (`$50`, `50 USD`)
+    /// when a quote is loaded. Plain numbers are XMR exactly as before;
+    /// a fiat-looking amount with no quote is refused here so the form
+    /// can say why, instead of `not a number`.
+    /// Pick the right XMR/fiat quote for a typed `/send` amount: prefers the
+    /// main `xmr_price` when its currency matches, otherwise falls back to
+    /// `send_fiat_price` (fetched on demand for `10 cad`, `15 usd`, `€20`, etc.).
+    pub fn send_quote_for(&self, text: &str) -> Option<&price::Price> {
+        let typed_ccy = price::detect_currency(text);
+        if let Some(p) = self.view.xmr_price.as_ref() {
+            if typed_ccy.is_none_or(|c| p.currency.eq_ignore_ascii_case(c)) {
+                return Some(p);
+            }
+        }
+        if let Some(p) = self.send_fiat_price.as_ref() {
+            if typed_ccy.is_none_or(|c| p.currency.eq_ignore_ascii_case(c)) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn parse_send_amount(text: &str, quote: Option<&price::Price>) -> Result<u64, String> {
+        match quote {
+            Some(p) => p.parse_amount(text),
+            None if price::Price::looks_fiat(text) => {
+                Err("fiat amount with no quote loaded — /fiat usd first, or type XMR".to_string())
+            }
+            None => wallet::parse_xmr(text),
+        }
+    }
+
+    /// Parse the swap form's amount, in the *sell* coin's units.
+    ///
+    /// A plain number is that coin, exactly as typing it today. A fiat
+    /// amount (`$50`, `50 USD`) converts through the on-screen XMR
+    /// quote — but only when the coin being sold *is* XMR: the app has
+    /// no BTC/USD feed, and a guessed cross-rate would quote a trade
+    /// the user never asked for. Selling anything else with a fiat
+    /// amount is refused naming the reason, and a fiat amount with no
+    /// quote loaded is refused like the send form refuses it.
+    /// Parse the swap form's amount, in the *sell* coin's units, for any
+    /// sell ticker. Uses the on-screen XMR quote when selling XMR, 1:1 USD
+    /// for USD stablecoins, or the cached sell-coin quote when available.
+    pub fn parse_swap_amount_for(
+        text: &str,
+        sell_ticker: &str,
+        sell_quote: Option<&(String, price::Price)>,
+        xmr_quote: Option<&price::Price>,
+    ) -> Result<f64, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(0.0);
+        }
+        if !price::Price::looks_fiat(text) {
+            return text.parse::<f64>().map_err(|_| "not a number".to_string());
+        }
+        let typed_ccy = price::detect_currency(text);
+        if let Some((ticker, p)) = sell_quote {
+            if ticker.eq_ignore_ascii_case(sell_ticker)
+                && typed_ccy.is_none_or(|c| p.currency.eq_ignore_ascii_case(c))
+            {
+                return p.parse_coin_amount(text);
+            }
+        }
+        if sell_ticker.eq_ignore_ascii_case("xmr") {
+            if let Some(p) = xmr_quote {
+                if typed_ccy.is_none_or(|c| p.currency.eq_ignore_ascii_case(c)) {
+                    let pico = p.parse_amount(text)?;
+                    return Ok(pico as f64 / wallet::PICO as f64);
+                }
+            }
+            if let Some(ccy) = typed_ccy {
+                return Err(format!(
+                    "fetching XMR/{} price — press enter to quote, or type XMR",
+                    ccy.to_uppercase()
+                ));
+            }
+            return Err(
+                "fiat amount with no quote loaded — /fiat usd first, or type XMR".to_string(),
+            );
+        }
+        if price::is_usd_stablecoin(sell_ticker) && typed_ccy == Some("usd") {
+            let usd = price::Price {
+                currency: "usd".to_string(),
+                per_xmr: 1.0,
+                at: 0,
+            };
+            if let Ok(units) = usd.parse_coin_amount(text) {
+                return Ok(units);
+            }
+        }
+        if price::coingecko_id(sell_ticker).is_some() {
+            let ccy = typed_ccy.unwrap_or("usd").to_uppercase();
+            Err(format!(
+                "fetching {}/{ccy} price — press enter to quote, or type the coin amount",
+                sell_ticker.to_uppercase()
+            ))
+        } else {
+            Err(format!(
+                "no fiat price feed for {} — type the coin amount",
+                sell_ticker.to_uppercase()
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    pub fn parse_swap_amount(
+        text: &str,
+        sell_xmr: bool,
+        quote: Option<&price::Price>,
+    ) -> Result<f64, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            // Zero, so callers keep saying "enter an amount first"
+            // rather than calling an empty field malformed.
+            return Ok(0.0);
+        }
+        if !price::Price::looks_fiat(text) {
+            // Plain number in the sell coin's units (or an error naming
+            // itself, via the f64 parse below).
+            return text.parse::<f64>().map_err(|_| "not a number".to_string());
+        }
+        if !sell_xmr {
+            return Err(
+                "a fiat amount needs the XMR price of what you're selling — flip the pair, or type the coin amount"
+                    .to_string(),
+            );
+        }
+        match quote {
+            Some(p) => {
+                let pico = p.parse_amount(text)?;
+                Ok(pico as f64 / wallet::PICO as f64)
+            }
+            None => {
+                Err("fiat amount with no quote loaded — /fiat usd first, or type XMR".to_string())
+            }
+        }
+    }
+
     /// Immediate status, always shown (command feedback, startup gfx).
     /// An incoming payment reached the screen. The footer states the
     /// amount, the hero flashes it, and the bell rings once unless it is
@@ -1513,6 +2149,17 @@ impl App {
             &format!("+{} XMR received", format_xmr_short(amount)),
         );
         self.chime |= self.sound;
+        if self.sound {
+            self.notify_paid = Some(amount);
+        }
+    }
+
+    /// A send left the app. The footer already names the tx and the fee;
+    /// the tick is the part you hear without looking at it. Broadcast is
+    /// the moment, not confirmation: a block is minutes later, the person
+    /// has moved on, and a cue then reads as a payment arriving.
+    pub fn on_sent(&mut self) {
+        self.send_chime |= self.sound;
     }
 
     /// Point the alert at the row it is about: the newest receive as the
@@ -1631,12 +2278,14 @@ impl App {
         self.focus = None;
         self.show_tx = false;
         self.send_confirm = None;
+        zeroize::Zeroize::zeroize(&mut *self.s_password);
         self.send_prebuilt = None;
         if self.pane != Pane::Send {
             // The batch form belongs to that pane; the next send starts
             // as the one-recipient form unless asked otherwise.
             self.sweeping = false;
             self.sweep_below = None;
+            self.sweep_tx = None;
             self.s_multi = false;
             self.s_rows.clear();
             self.s_rows.push(SendRow::default());
@@ -1665,13 +2314,18 @@ impl App {
         self.seed_words = None;
         self.request_card = None;
         self.donate_card = None;
+        self.add_node = None;
+        self.contact_add = None;
         self.view = WalletView::default();
         self.send_confirm = None;
+        zeroize::Zeroize::zeroize(&mut *self.s_password);
         self.send_prebuilt = None;
         self.s_addr.clear();
         self.s_amount.clear();
+        self.s_from.clear();
         self.sweeping = false;
         self.sweep_below = None;
+        self.sweep_tx = None;
         self.s_multi = false;
         self.s_rows = vec![SendRow::default()];
         self.s_row = 0;
@@ -1702,9 +2356,9 @@ impl App {
         self.log.clear();
         self.status.text.clear();
         self.status.last.clear();
-        self.u_password.clear();
-        self.u_passphrase.clear();
-        self.u_seed.clear();
+        zeroize::Zeroize::zeroize(&mut self.u_password);
+        zeroize::Zeroize::zeroize(&mut self.u_passphrase);
+        zeroize::Zeroize::zeroize(&mut self.u_seed);
         self.u_daemon = self.node_url.clone();
         // The shelf behind the form is what a fresh start would show, so
         // a wallet created or renamed in this session is already on it.
@@ -1717,6 +2371,18 @@ impl App {
             }
             self.u_name = name;
         }
+    }
+
+    /// Close the wallet and return to the wallet list. Same scrubbing as
+    /// [`lock`](Self::lock), but no unlock form is left up: the next step
+    /// is picking a wallet from the shelf, not typing the same one's
+    /// password.
+    pub fn close_wallet(&mut self, name: Option<String>) {
+        self.lock(name);
+        self.form_open = false;
+        self.unlock_mode = UnlockMode::Create;
+        self.focus = None;
+        self.u_name.clear();
     }
 
     // -- batch send ------------------------------------------------------
@@ -1766,6 +2432,57 @@ impl App {
         self.clear_note();
     }
 
+    /// `/account delete`: ask for the file password before deleting an account.
+    pub fn open_delete_account_card(&mut self, account: u32, label: Option<String>) {
+        self.account_picker = None;
+        self.delete_account_card = Some(DeleteAccountCard {
+            account,
+            label,
+            password: Zeroizing::new(String::new()),
+        });
+        self.focus = Some(Focus::DeleteAccountPassword);
+        self.prompt.clear();
+        self.clear_note();
+    }
+
+    /// Drop the delete-account confirmation card and its typed password.
+    pub fn cancel_delete_account_card(&mut self) {
+        self.delete_account_card = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
+    /// `/rm <name>` or `d` on the shelf: ask for the file password before
+    /// deleting the wallet file.
+    pub fn open_delete_wallet_card(&mut self, name: String) {
+        self.open_wallet_file_card(name, WalletFileAction::Delete);
+    }
+
+    /// `/rename <old> <new>` or `r` on the shelf: ask for the source
+    /// wallet's file password before renaming it.
+    pub fn open_rename_wallet_card(&mut self, from: String, to: String) {
+        self.open_wallet_file_card(from, WalletFileAction::Rename { to });
+    }
+
+    fn open_wallet_file_card(&mut self, name: String, action: WalletFileAction) {
+        self.wallet_file_card = Some(WalletFileCard {
+            name,
+            action,
+            password: Zeroizing::new(String::new()),
+        });
+        self.focus = Some(Focus::WalletFilePassword);
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.clear_note();
+    }
+
+    /// Drop the wallet-file confirmation card and its typed password.
+    pub fn cancel_wallet_file_card(&mut self) {
+        self.wallet_file_card = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
     /// `/request` or `a`: the amount and the address in one card, with
     /// the QR previewed from what has been typed so far. The amount is
     /// prefilled from the current request (or the typed argument), so
@@ -1795,7 +2512,7 @@ impl App {
         self.clear_note();
     }
 
-    /// `/donate [xmr]`: the project's address, a QR of it, and how much
+    /// `/donate [amount]`: the project's address, a QR of it, and how much
     /// to send. The amount is prefilled from the command, so a decided
     /// tip is one key away from the review; Enter there still signs it.
     pub fn open_donate_card(&mut self, amount: Option<&str>) {
@@ -1818,6 +2535,22 @@ impl App {
         self.clear_note();
     }
 
+    /// `a` in the Nodes card: a modal form for a custom host and optional
+    /// login, so credentials are not typed into the URL field.
+    pub fn open_add_node(&mut self) {
+        self.add_node = Some(AddNode::default());
+        self.focus = Some(Focus::AddNodeUrl);
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.clear_note();
+    }
+
+    pub fn cancel_add_node(&mut self) {
+        self.add_node = None;
+        self.focus = None;
+        self.clear_note();
+    }
+
     /// `↑↓` in the request card: which address the ask is for. Same list
     /// as the receive pane, so the two surfaces cannot disagree.
     pub fn step_receive(&mut self, delta: i32) {
@@ -1834,6 +2567,7 @@ impl App {
         // one, so asking for rows leaves sweep mode.
         self.sweeping = false;
         self.sweep_below = None;
+        self.sweep_tx = None;
         if !self.s_multi {
             let first = SendRow {
                 addr: self.s_addr.trim().to_string(),
@@ -1866,6 +2600,112 @@ impl App {
         }
         self.s_rows.remove(self.s_row);
         self.s_row = self.s_row.min(self.s_rows.len() - 1);
+    }
+
+    /// The send source parsed from the form's from field.
+    pub fn send_source(&self) -> Result<wallet::SendSource, String> {
+        wallet::SendSource::parse(&self.s_from)
+    }
+
+    /// Selectable `from` sources on the Send form: aggregate (`all`), `main`,
+    /// every known subaddress on account 0, and any other account/minor that
+    /// holds funds or carries a label.
+    fn send_source_choices(&self) -> Vec<(wallet::SendSource, String, Option<String>, u64, u64)> {
+        let v = &self.view;
+        let mut addrs: Vec<(u32, u32)> = vec![(0, 0)];
+        for m in 1..=v.known {
+            addrs.push((0, m));
+        }
+        for h in &v.holdings {
+            if let Some((a, m)) = h.subaddress {
+                addrs.push((a, m));
+            }
+        }
+        for o in &v.outputs {
+            if let Some((a, m)) = o.subaddress {
+                addrs.push((a, m));
+            }
+        }
+        for &(a, m) in v.labels.keys() {
+            addrs.push((a, m));
+        }
+        addrs.sort_unstable();
+        addrs.dedup();
+
+        let mut choices = Vec::with_capacity(addrs.len() + 1);
+        choices.push((
+            wallet::SendSource::Aggregate,
+            String::new(),
+            None,
+            v.unlocked,
+            v.balance,
+        ));
+        for (a, m) in addrs {
+            let source = wallet::SendSource::Address(a, m);
+            let spec = if a == 0 && m == 0 {
+                "main".to_string()
+            } else if a == 0 {
+                m.to_string()
+            } else {
+                format!("{a}/{m}")
+            };
+            let name = v.labels.get(&(a, m)).cloned();
+            let spendable = self.source_available(v, source);
+            let holding = v
+                .holdings
+                .iter()
+                .find(|h| source.matches_tag(h.subaddress))
+                .map(|h| h.amount)
+                .unwrap_or(spendable);
+            choices.push((source, spec, name, spendable, holding));
+        }
+        choices
+    }
+
+    /// Walk the send form's `from` subaddress list with ↑/↓ or wheel.
+    pub fn step_send_source(&mut self, delta: i32) {
+        let choices = self.send_source_choices();
+        if choices.is_empty() {
+            return;
+        }
+        let cur = self
+            .send_source()
+            .ok()
+            .and_then(|s| choices.iter().position(|(c, _, _, _, _)| *c == s))
+            .unwrap_or(0);
+        let next = clamp(cur as i32 + delta, choices.len());
+        self.s_from = choices[next].1.clone();
+        self.send_confirm = None;
+        zeroize::Zeroize::zeroize(&mut *self.s_password);
+        self.send_prebuilt = None;
+    }
+
+    /// Select one `from` choice by index (e.g. from a click on the inline list).
+    pub fn select_send_source(&mut self, idx: usize) {
+        let choices = self.send_source_choices();
+        if let Some((_, spec, _, _, _)) = choices.get(idx) {
+            self.focus = Some(Focus::SFrom);
+            self.s_from = spec.clone();
+            self.send_confirm = None;
+            self.send_prebuilt = None;
+        }
+    }
+
+    /// Unlocked balance the chosen source can spend. Aggregate uses the
+    /// wallet total; an address sums only that address's unlocked coins.
+    fn source_available(&self, v: &WalletView, source: wallet::SendSource) -> u64 {
+        if source == wallet::SendSource::Aggregate {
+            return v.unlocked;
+        }
+        v.outputs
+            .iter()
+            .filter(|o| {
+                source.matches_tag(o.subaddress)
+                    && !o.frozen
+                    && o.height + wallet::UNLOCK_WINDOW <= v.tip
+            })
+            .map(|o| o.amount)
+            .sum()
     }
 
     /// Rows that carry a payment. A blank row at the end is where the
@@ -1903,35 +2743,44 @@ impl App {
         }
     }
 
-    /// `esc`: close help, else drop back to the balance pane. Also the
-    /// way out of the node picker on the unlock screen.
-    pub fn close(&mut self) {
+    /// `esc`: close help, else drop back to the balance pane. Returns false
+    /// when there was no inner layer left to unwind. Also the way out of the
+    /// node picker on the unlock screen.
+    pub fn close(&mut self) -> bool {
         // The seed card hides on esc even after the words are up, so the
         // second esc is not what puts them away.
+        if self.delete_account_card.is_some() {
+            self.cancel_delete_account_card();
+            return true;
+        }
+        if self.wallet_file_card.is_some() {
+            self.cancel_wallet_file_card();
+            return true;
+        }
         if self.seed_card.is_some() {
             self.cancel_seed_card();
-            return;
+            return true;
         }
         // The password card is the outermost layer: esc drops what was
         // typed and nothing else, exactly like the other modals.
         if self.pw_change.is_some() {
             self.cancel_password_change();
-            return;
+            return true;
         }
         if self.show_help {
             self.show_help = false;
-            return;
+            return true;
         }
         // Back out one layer at a time: a transaction detail returns to
         // the list it came from, a list narrowed by `/find` shows the
         // whole history again, and only then does esc leave the pane.
         if self.show_tx {
             self.show_tx = false;
-            return;
+            return true;
         }
         if self.hist_filter.is_some() {
             self.hist_filter = None;
-            return;
+            return true;
         }
         // On the lock screen the prompt only ever holds a command, so esc
         // puts a half-typed one down before it dismisses the form behind
@@ -1939,14 +2788,32 @@ impl App {
         if !self.unlocked && !self.prompt.is_empty() {
             self.prompt.clear();
             self.menu_sel = 0;
-            return;
+            return true;
         }
         // A batch is a form, not a pane: esc leaves the form first, so a
         // half-typed batch is not thrown away by the same key that
         // should only put the cursor down.
         if self.s_multi && self.focus.is_some() {
             self.focus = None;
-            return;
+            return true;
+        }
+        // With a trade up, esc puts the cursor down before it leaves the
+        // pane: the deposit card is the subject, and Tab is how the form
+        // comes back.
+        if self.pane == Pane::Swap && self.swap.trade.is_some() && self.focus.is_some() {
+            self.focus = None;
+            return true;
+        }
+        // Already at the balance with nothing open over it: there is no
+        // inner layer left, so the caller may back out of the wallet.
+        if self.pane == Pane::Balance
+            && self.lock_pane.is_none()
+            && !self.form_open
+            && self.focus.is_none()
+            && self.prompt.is_empty()
+            && !self.s_multi
+        {
+            return false;
         }
         self.lock_pane = None;
         self.form_open = false;
@@ -1956,6 +2823,7 @@ impl App {
         self.menu_sel = 0;
         self.clear_note();
         self.pane = Pane::Balance;
+        true
     }
 
     /// The fields of whichever surface owns the keyboard. The visible
@@ -1964,6 +2832,12 @@ impl App {
     fn fields(&self) -> Vec<Focus> {
         // Once the words are up there is nothing left to type, so Tab has
         // no field to walk to.
+        if self.delete_account_card.is_some() {
+            return vec![Focus::DeleteAccountPassword];
+        }
+        if self.wallet_file_card.is_some() {
+            return vec![Focus::WalletFilePassword];
+        }
         if self.seed_card.is_some() {
             return if self.seed_words.is_some() {
                 vec![]
@@ -1973,6 +2847,12 @@ impl App {
         }
         if self.pw_change.is_some() {
             return vec![Focus::PwCurrent, Focus::PwNew, Focus::PwConfirm];
+        }
+        if self.contact_add.is_some() {
+            return vec![Focus::ContactName, Focus::ContactAddr];
+        }
+        if self.add_node.is_some() {
+            return vec![Focus::AddNodeUrl, Focus::AddNodeUser, Focus::AddNodePass];
         }
         if let Some(p) = self.lock_pane {
             return match p {
@@ -2005,11 +2885,18 @@ impl App {
             return fields;
         }
         match self.pane {
-            Pane::Send => vec![Focus::SAddr, Focus::SAmount],
+            Pane::Send => {
+                if self.send_confirm.is_some() {
+                    vec![Focus::SPassword]
+                } else {
+                    vec![Focus::SAddr, Focus::SAmount, Focus::SFrom]
+                }
+            }
             // The amount comes last: Enter is how a quote is fetched, so
             // the field Tab lands on at the end has to be the one that
             // submits, not the payout, whose Enter opens a list.
             Pane::Swap => vec![Focus::SwFrom, Focus::SwTo, Focus::SwPayout, Focus::SwAmount],
+            Pane::Node => vec![Focus::NodeUrl],
             _ => vec![],
         }
     }
@@ -2053,10 +2940,12 @@ impl App {
         }
     }
 
-    /// Whether the focused field has nothing typed yet. The lock screen
-    /// uses it to tell a `/` that starts a command from one that is a
-    /// character in a password: an empty field has no character to lose.
+    /// Whether the focused field has nothing typed yet. Used to tell a
+    /// `/` that starts a command from one that is a character inside a
+    /// password, subaddress spec (`0/1`), or URL: an empty field has no
+    /// character to lose.
     pub fn field_empty(&self) -> bool {
+        let row = self.s_row.min(self.s_rows.len().saturating_sub(1));
         match self.focus {
             None => true,
             Some(Focus::UName) => self.u_name.is_empty(),
@@ -2065,6 +2954,27 @@ impl App {
             Some(Focus::USeed) => self.u_seed.is_empty(),
             Some(Focus::UHeight) => self.u_height.is_empty(),
             Some(Focus::UDaemon) => self.u_daemon.is_empty(),
+            Some(Focus::SAddr) if self.s_multi => {
+                self.s_rows.get(row).is_some_and(|r| r.addr.is_empty())
+            }
+            Some(Focus::SAmount) if self.s_multi => {
+                self.s_rows.get(row).is_some_and(|r| r.amount.is_empty())
+            }
+            Some(Focus::SAddr) => self.s_addr.is_empty(),
+            Some(Focus::SAmount) => self.s_amount.is_empty(),
+            Some(Focus::SFrom) => self.s_from.is_empty(),
+            Some(Focus::SwFrom) => self.swap.from.is_empty(),
+            Some(Focus::SwTo) => self.swap.to.is_empty(),
+            Some(Focus::SwAmount) => self.swap.amount.is_empty(),
+            Some(Focus::SwPayout) => self.swap.payout_addr.is_empty(),
+            Some(Focus::NodeUrl) => self.node_url.is_empty(),
+            Some(Focus::ContactName) => self.contact_add.as_ref().is_none_or(|c| c.name.is_empty()),
+            Some(Focus::ContactAddr) => self.contact_add.as_ref().is_none_or(|c| c.addr.is_empty()),
+            Some(Focus::AddNodeUrl) => self.add_node.as_ref().is_none_or(|c| c.url.is_empty()),
+            Some(Focus::AddNodeUser) => self.add_node.as_ref().is_none_or(|c| c.user.is_empty()),
+            Some(Focus::AddNodePass) => {
+                self.add_node.as_ref().is_none_or(|c| c.password.is_empty())
+            }
             Some(_) => false,
         }
     }
@@ -2080,8 +2990,22 @@ impl App {
             return;
         }
         // A clipboard can hold megabytes; a field only ever needs a line.
-        let capped: String = text.chars().take(PASTE_MAX).collect();
-        let flat = capped.split_whitespace().collect::<Vec<_>>().join(" ");
+        // One allocation: capped + whitespace-collapsed in a single pass
+        // (the old code built a capped `String`, then a `Vec<&str>`, then
+        // the joined result).
+        let capped_len = text
+            .char_indices()
+            .nth(PASTE_MAX)
+            .map(|(i, _)| i)
+            .unwrap_or(text.len());
+        let capped = &text[..capped_len];
+        let mut flat = String::with_capacity(capped.len());
+        for (i, word) in capped.split_whitespace().enumerate() {
+            if i > 0 {
+                flat.push(' ');
+            }
+            flat.push_str(word);
+        }
         if flat.is_empty() {
             return;
         }
@@ -2114,8 +3038,19 @@ impl App {
             Focus::PwNew => return self.pw_change.as_mut().map(|p| &mut *p.new),
             Focus::PwConfirm => return self.pw_change.as_mut().map(|p| &mut *p.confirm),
             Focus::SeedPassword => return self.seed_card.as_mut().map(|c| &mut *c.password),
+            Focus::DeleteAccountPassword => {
+                return self.delete_account_card.as_mut().map(|c| &mut *c.password);
+            }
+            Focus::WalletFilePassword => {
+                return self.wallet_file_card.as_mut().map(|c| &mut *c.password);
+            }
             Focus::ReqAmount => return self.request_card.as_mut().map(|r| &mut r.amount),
             Focus::DonateAmount => return self.donate_card.as_mut().map(|d| &mut d.amount),
+            Focus::AddNodeUrl => return self.add_node.as_mut().map(|c| &mut c.url),
+            Focus::AddNodeUser => return self.add_node.as_mut().map(|c| &mut c.user),
+            Focus::AddNodePass => return self.add_node.as_mut().map(|c| &mut *c.password),
+            Focus::ContactName => return self.contact_add.as_mut().map(|c| &mut c.name),
+            Focus::ContactAddr => return self.contact_add.as_mut().map(|c| &mut c.addr),
             _ => {}
         }
         // In the batch form the two send fields belong to the selected
@@ -2132,6 +3067,8 @@ impl App {
             Focus::SAmount if self.s_multi => &mut self.s_rows[row].amount,
             Focus::SAddr => &mut self.s_addr,
             Focus::SAmount => &mut self.s_amount,
+            Focus::SFrom => &mut self.s_from,
+            Focus::SPassword => &mut *self.s_password,
             Focus::SwFrom => &mut self.swap.from,
             Focus::SwTo => &mut self.swap.to,
             Focus::SwAmount => &mut self.swap.amount,
@@ -2143,14 +3080,29 @@ impl App {
             | Focus::PwNew
             | Focus::PwConfirm
             | Focus::SeedPassword
+            | Focus::DeleteAccountPassword
+            | Focus::WalletFilePassword
             | Focus::ReqAmount
-            | Focus::DonateAmount => return None,
+            | Focus::DonateAmount
+            | Focus::AddNodeUrl
+            | Focus::AddNodeUser
+            | Focus::AddNodePass
+            | Focus::ContactName
+            | Focus::ContactAddr => return None,
         })
     }
 
     /// `↑↓` / page. The palette owns the arrows while it is open,
     /// otherwise they move the current pane's selection.
     pub fn nav(&mut self, delta: i32) {
+        if self.network_picker.is_some() {
+            self.network_picker_move(delta);
+            return;
+        }
+        if self.fee_picker.is_some() {
+            self.fee_picker_move(delta);
+            return;
+        }
         if self.theme_picker.is_some() {
             self.theme_picker_move(delta);
             return;
@@ -2191,6 +3143,13 @@ impl App {
                     } else {
                         self.log_scroll = self.log_scroll.saturating_sub(delta as usize);
                     }
+                }
+                // On the send `from` field, up/down walks the wallet's
+                // subaddresses (all, main, sub 1, …) so the user never has to
+                // memorise indices. Checked ahead of `s_multi` so batch sends
+                // can pick a source the same way.
+                Pane::Send if self.focus == Some(Focus::SFrom) => {
+                    self.step_send_source(delta);
                 }
                 // A batch is edited row by row, so up/down walk the rows
                 // instead of leaving the pane.
@@ -2281,6 +3240,16 @@ impl App {
             .min(self.view.known)
     }
 
+    /// Point the shown receive address at the cached one for the current
+    /// selection. Runs even while the wallet lock is busy, so the address
+    /// follows the label the moment ↑↓ or `/receive` moves it.
+    pub fn sync_receive_address(&mut self) {
+        let shown = self.receive_shown() as usize;
+        if let Some(addr) = self.view.receive_addresses.get(shown) {
+            self.view.receive_address.clone_from(addr);
+        }
+    }
+
     /// The address on screen — which is also what `c` copies. Before a
     /// wallet loads there is neither, and the caller gets an empty string
     /// rather than the main address of a wallet that isn't open.
@@ -2357,11 +3326,11 @@ impl App {
     /// One address, as the screen may show it. The send form keeps its
     /// buffer: a mask over a field being edited would hide the address
     /// the person is about to pay.
-    fn addr(&self, addr: &str) -> String {
+    fn addr<'a>(&self, addr: &'a str) -> Cow<'a, str> {
         if self.stealth {
-            HIDDEN.to_string()
+            Cow::Borrowed(HIDDEN)
         } else {
-            addr.to_string()
+            Cow::Borrowed(addr)
         }
     }
 
@@ -2391,14 +3360,25 @@ impl App {
                     .then(b.height.cmp(&a.height))
                     .then(a.tx_hash.cmp(&b.tx_hash))
             }),
-            // Worth is amount times a rate every row shares, so the two
-            // orders are the same list; only the label and the arrow in
-            // the header differ.
-            HistSort::Amount | HistSort::Fiat => rows.sort_by(|a, b| {
+            HistSort::Amount => rows.sort_by(|a, b| {
                 b.amount
                     .cmp(&a.amount)
                     .then(b.time.cmp(&a.time))
                     .then(a.tx_hash.cmp(&b.tx_hash))
+            }),
+            // Worth per row uses its own block-time rate, so it is not
+            // the amount order any more: rows with no price sort last.
+            HistSort::Fiat => rows.sort_by(|a, b| {
+                let key = |r: &HistoryRow| r.fiat_value;
+                match (key(a), key(b)) {
+                    (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+                .then(b.amount.cmp(&a.amount))
+                .then(b.time.cmp(&a.time))
+                .then(a.tx_hash.cmp(&b.tx_hash))
             }),
             HistSort::Address => rows.sort_by(|a, b| {
                 a.sub_label()
@@ -2530,6 +3510,10 @@ impl App {
                 Some(Click::Menu)
             }
             Hit::Theme(i) => Some(Click::Theme(i)),
+            Hit::Lang(i) => Some(Click::Lang(i)),
+            Hit::Fee(i) => Some(Click::Fee(i)),
+            Hit::Network(i) => Some(Click::Network(i)),
+            Hit::Account(i) => Some(Click::Account(i)),
             Hit::Fiat(i) => {
                 self.fiat_picker_goto(i);
                 Some(Click::Fiat(i))
@@ -2550,6 +3534,10 @@ impl App {
                 self.node_sel = i;
                 Some(Click::Node)
             }
+            Hit::Tab(p) => {
+                self.set_pane(p);
+                None
+            }
             Hit::Asset(i) => {
                 self.asset_picker_goto(i);
                 Some(Click::Asset)
@@ -2557,6 +3545,10 @@ impl App {
             Hit::Payout(i) => {
                 self.payout_picker_goto(i);
                 Some(Click::Payout)
+            }
+            Hit::SendSource(i) => {
+                self.select_send_source(i);
+                None
             }
             Hit::HistorySort(key) => {
                 self.sort_by(key);
@@ -2576,10 +3568,14 @@ impl App {
         }
     }
 
-    /// Wheel over the dashboard walks the activity list; over the debug
-    /// console it walks the log. Elsewhere it does nothing rather than
-    /// scrolling something that is not a list.
+    /// Wheel over the open `/` palette scrolls its commands; otherwise
+    /// over the dashboard it walks the activity list, over the debug
+    /// console it walks the log, and over receive it walks subaddresses.
     pub fn wheel(&mut self, up: bool) {
+        if self.menu_open() {
+            self.menu_move(if up { -1 } else { 1 });
+            return;
+        }
         match self.pane {
             Pane::Balance if self.unlocked && !self.show_tx => {
                 let n = self.view.history.len();
@@ -2599,6 +3595,9 @@ impl App {
                 let shown = self.receive_shown() as i32 + if up { -1 } else { 1 };
                 let next = clamp(shown, self.view.known as usize + 1);
                 self.receive_index = Some(next as u32);
+            }
+            Pane::Send if self.focus == Some(Focus::SFrom) => {
+                self.step_send_source(if up { -1 } else { 1 });
             }
             _ => {}
         }
@@ -2678,10 +3677,7 @@ impl App {
     // -- palette ---------------------------------------------------------
 
     pub fn menu_open(&self) -> bool {
-        self.lock_pane.is_none()
-            && self.naming.is_none()
-            && self.out_naming.is_none()
-            && self.prompt.starts_with('/')
+        self.naming.is_none() && self.out_naming.is_none() && self.prompt.starts_with('/')
     }
 
     // -- naming ----------------------------------------------------------
@@ -2741,12 +3737,16 @@ impl App {
     }
 
     pub fn menu_move(&mut self, delta: i32) {
-        let n = self.menu_matches().len().min(MENU_MAX);
+        let n = self.menu_matches().len();
         if n == 0 {
             self.menu_sel = 0;
             return;
         }
-        self.menu_sel = (self.menu_sel as i32 + delta).rem_euclid(n as i32) as usize;
+        if delta.abs() == 1 {
+            self.menu_sel = (self.menu_sel as i32 + delta).rem_euclid(n as i32) as usize;
+        } else {
+            self.menu_sel = clamp(self.menu_sel as i32 + delta, n);
+        }
     }
 
     // -- themes ----------------------------------------------------------
@@ -2754,6 +3754,92 @@ impl App {
     /// Open `/themes` on the palette in use: the first frame of the picker
     /// is the app as it already looks, so no highlight lies about what is
     /// applied.
+    pub fn open_account_picker(&mut self, rows: Vec<AccountRow>, active: u32) {
+        let sel = rows.iter().position(|r| r.index == active).unwrap_or(0);
+        self.account_picker = Some(AccountPicker { sel, rows });
+    }
+
+    pub fn account_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.account_picker.as_mut() else {
+            return;
+        };
+        // Last row is "+ new account".
+        let total = p.rows.len() + 1;
+        p.sel = (p.sel as i32 + delta).clamp(0, total.saturating_sub(1) as i32) as usize;
+    }
+
+    pub fn account_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.account_picker.as_mut() else {
+            return;
+        };
+        if idx <= p.rows.len() {
+            p.sel = idx;
+        }
+    }
+
+    /// Returns `Some(Some(index))` to switch to an existing account, or
+    /// `Some(None)` to create a new account.
+    pub fn take_account_picker(&mut self) -> Option<Option<u32>> {
+        let p = self.account_picker.take()?;
+        Some(p.rows.get(p.sel).map(|r| r.index))
+    }
+
+    pub fn selected_account_picker(&self) -> Option<u32> {
+        let p = self.account_picker.as_ref()?;
+        p.rows.get(p.sel).map(|r| r.index)
+    }
+
+    pub fn cancel_account_picker(&mut self) {
+        self.account_picker = None;
+    }
+
+    pub fn open_lang_picker(&mut self) {
+        let cur = crate::i18n::current() as usize;
+        self.lang_picker = Some(LangPicker {
+            sel: cur,
+            original: cur,
+        });
+    }
+
+    pub fn lang_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.lang_picker.as_mut() else {
+            return;
+        };
+        let n = crate::i18n::ALL.len();
+        p.sel = (p.sel as i32 + delta).clamp(0, n.saturating_sub(1) as i32) as usize;
+        crate::i18n::set(crate::i18n::ALL[p.sel]);
+    }
+
+    pub fn lang_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.lang_picker.as_mut() else {
+            return;
+        };
+        if idx < crate::i18n::ALL.len() {
+            p.sel = idx;
+            crate::i18n::set(crate::i18n::ALL[p.sel]);
+        }
+    }
+
+    pub fn take_lang_picker(&mut self) -> Option<crate::i18n::Lang> {
+        let p = self.lang_picker.take()?;
+        let lang = crate::i18n::ALL
+            .get(p.sel)
+            .copied()
+            .unwrap_or(crate::i18n::Lang::En);
+        crate::i18n::set(lang);
+        Some(lang)
+    }
+
+    pub fn cancel_lang_picker(&mut self) {
+        if let Some(p) = self.lang_picker.take() {
+            let orig = crate::i18n::ALL
+                .get(p.original)
+                .copied()
+                .unwrap_or(crate::i18n::Lang::En);
+            crate::i18n::set(orig);
+        }
+    }
+
     pub fn open_theme_picker(&mut self) {
         let i = theme::current();
         self.theme_picker = Some(ThemePicker { sel: i, origin: i });
@@ -2787,6 +3873,115 @@ impl App {
     pub fn take_theme_picker(&mut self) -> Option<&'static str> {
         let picker = self.theme_picker.take()?;
         theme::at(picker.sel).map(|p| p.name)
+    }
+
+    // -- fee priority ----------------------------------------------------
+
+    /// Open `/fee` on the priority in force: walking the list previews it
+    /// on the send pane, Enter keeps it and esc puts the old one back.
+    pub fn open_fee_picker(&mut self) {
+        let cur = wallet::FeeLevel::ALL
+            .iter()
+            .position(|l| *l == self.fee_level)
+            .unwrap_or(1);
+        self.fee_picker = Some(FeePicker {
+            sel: cur,
+            origin: cur,
+        });
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    pub fn fee_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.fee_picker.as_mut() else {
+            return;
+        };
+        let n = wallet::FeeLevel::ALL.len();
+        p.sel = (p.sel as i32 + delta).clamp(0, n.saturating_sub(1) as i32) as usize;
+        let idx = p.sel;
+        self.fee_level = wallet::FeeLevel::ALL[idx];
+    }
+
+    pub fn fee_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.fee_picker.as_mut() else {
+            return;
+        };
+        if idx < wallet::FeeLevel::ALL.len() {
+            p.sel = idx;
+            self.fee_level = wallet::FeeLevel::ALL[idx];
+        }
+    }
+
+    /// Close the picker and return the priority to keep.
+    pub fn take_fee_picker(&mut self) -> Option<wallet::FeeLevel> {
+        let p = self.fee_picker.take()?;
+        let level = wallet::FeeLevel::ALL
+            .get(p.sel)
+            .copied()
+            .unwrap_or_default();
+        self.fee_level = level;
+        Some(level)
+    }
+
+    /// `esc`: a priority walked past on the way is not the user's choice,
+    /// so put the one that was running back.
+    pub fn cancel_fee_picker(&mut self) {
+        if let Some(p) = self.fee_picker.take() {
+            self.fee_level = wallet::FeeLevel::ALL
+                .get(p.origin)
+                .copied()
+                .unwrap_or_default();
+        }
+    }
+
+    // -- network ---------------------------------------------------------
+
+    /// Open `/network` on the network in force: walking previews the
+    /// choice, Enter keeps it and esc puts the old network back.
+    pub fn open_network_picker(&mut self) {
+        let cur = self.network_idx.min(2);
+        self.network_picker = Some(NetworkPicker {
+            sel: cur,
+            origin: cur,
+        });
+        self.prompt.clear();
+        self.menu_sel = 0;
+        self.focus = None;
+    }
+
+    pub fn network_picker_move(&mut self, delta: i32) {
+        let Some(p) = self.network_picker.as_mut() else {
+            return;
+        };
+        p.sel = (p.sel as i32 + delta).clamp(0, 2) as usize;
+        let idx = p.sel;
+        self.network_idx = idx;
+    }
+
+    pub fn network_picker_goto(&mut self, idx: usize) {
+        let Some(p) = self.network_picker.as_mut() else {
+            return;
+        };
+        if idx <= 2 {
+            p.sel = idx;
+            self.network_idx = idx;
+        }
+    }
+
+    /// Close the picker and return `(chosen, original)` networks.
+    pub fn take_network_picker(&mut self) -> Option<(usize, usize)> {
+        let p = self.network_picker.take()?;
+        let chosen = p.sel.min(2);
+        self.network_idx = chosen;
+        Some((chosen, p.origin.min(2)))
+    }
+
+    /// `esc`: put back the network the picker opened on.
+    pub fn cancel_network_picker(&mut self) {
+        if let Some(p) = self.network_picker.take() {
+            self.network_idx = p.origin.min(2);
+        }
     }
 
     // -- fiat ------------------------------------------------------------
@@ -3030,6 +4225,18 @@ impl App {
         self.focus = None;
     }
 
+    /// `a` in the address book: start a new contact. The list stays open
+    /// behind the form, so esc returns to it instead of closing both.
+    pub fn open_contact_add(&mut self) {
+        self.contact_add = Some(ContactForm::default());
+        self.focus = Some(Focus::ContactName);
+    }
+
+    pub fn cancel_contact_add(&mut self) {
+        self.contact_add = None;
+        self.focus = None;
+    }
+
     /// Re-read this network's contacts from disk.
     pub fn reload_contacts(&mut self) {
         self.contacts = contacts::load(nodes::network_of(self.network_idx));
@@ -3200,7 +4407,16 @@ impl App {
     /// the old pair is dropped: it priced a different swap.
     pub fn take_asset_picker(&mut self) -> Option<(SwapSide, swap::Asset)> {
         let picker = self.asset_picker.as_ref()?;
-        let (side, asset) = (picker.side, self.asset_rows().get(picker.sel).cloned()?);
+        let (side, asset) = (
+            picker.side,
+            // Only the taken row is cloned; the old code cloned the
+            // whole filtered list to reach one element.
+            self.swap_assets
+                .iter()
+                .filter(|a| a.matches(&picker.query))
+                .nth(picker.sel)
+                .cloned()?,
+        );
         self.asset_picker = None;
         match side {
             SwapSide::Sell => {
@@ -3299,21 +4515,29 @@ impl App {
             Block::default().style(Style::default().bg(theme::palette().bg)),
             area,
         );
-        // Full repaint every frame. A Paragraph only paints its own lines,
-        // so a shrinking pane could otherwise leave the tail of a longer
-        // previous frame on screen. Clearing first makes every frame
-        // independent of the one before it.
-        f.render_widget(Clear, area);
 
+        // The tab row is drawn only when every tab fits whole: a row cut at
+        // the last tab hides the newest screen from the one place that names
+        // it, and the names change width with the language.
+        let show_tabs =
+            self.unlocked && area.height >= 26 && area.width >= tabs_width(crate::i18n::current());
+        // Let the `/` palette expand with the terminal height while leaving
+        // room for the header, tabs, hero/body, borders and footer; when more
+        // commands match than fit, `draw_palette` scrolls through all of them.
+        let chrome = 1 + u16::from(show_tabs) + 1 + 2;
+        let max_palette = area
+            .height
+            .saturating_sub(chrome + 8)
+            .max((MENU_MAX as u16).min(area.height.saturating_sub(chrome)))
+            as usize;
         let palette_rows = if self.menu_open() {
-            self.menu_matches().len().min(MENU_MAX) as u16
+            self.menu_matches().len().min(max_palette) as u16
         } else {
             0
         };
-        // Title, body, palette card, footer. No tab row: a feature the
-        // user has not asked for does not get a permanent place on screen.
         let rows = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(if show_tabs { 1 } else { 0 }),
             Constraint::Min(0),
             Constraint::Length(if palette_rows > 0 {
                 palette_rows + 2
@@ -3325,17 +4549,42 @@ impl App {
         .split(area);
 
         self.draw_title(f, rows[0]);
-        let body = rows[1];
+        if show_tabs {
+            self.draw_tabs(f, rows[1]);
+        }
+        let body = rows[2];
+        let (pane_body, drawer_area) = if self.unlocked
+            && self.debug_drawer
+            && self.pane != Pane::Debug
+            && body.height >= 12
+        {
+            let split = Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)])
+                .split(body);
+            (split[0], Some(split[1]))
+        } else {
+            (body, None)
+        };
+        let body = pane_body;
 
         let mut cursor = None;
         if self.pending_backup.is_some() {
             self.draw_backup(f, body);
         } else if self.theme_picker.is_some() {
             self.draw_theme_picker(f, body);
+        } else if self.lang_picker.is_some() {
+            self.draw_lang_picker(f, body);
+        } else if self.fee_picker.is_some() {
+            self.draw_fee_picker(f, body);
+        } else if self.network_picker.is_some() {
+            self.draw_network_picker(f, body);
+        } else if self.account_picker.is_some() {
+            self.draw_account_picker(f, body);
+        } else if self.keys_card.is_some() {
+            self.draw_keys_card(f, body);
         } else if self.fiat_picker.is_some() {
             self.draw_fiat_picker(f, body);
         } else if self.contact_picker.is_some() {
-            self.draw_contact_picker(f, body);
+            cursor = self.draw_contact_picker(f, body);
         } else if self.asset_picker.is_some() {
             self.draw_asset_picker(f, body);
         } else if self.payout_picker.is_some() {
@@ -3344,12 +4593,18 @@ impl App {
             self.draw_node_opts(f, body);
         } else if self.donate_card.is_some() {
             cursor = self.draw_donate(f, body);
+        } else if self.delete_account_card.is_some() {
+            cursor = self.draw_delete_account(f, body);
+        } else if self.wallet_file_card.is_some() {
+            cursor = self.draw_wallet_file(f, body);
         } else if self.seed_card.is_some() {
             cursor = self.draw_seed(f, body);
         } else if self.pw_change.is_some() {
             cursor = self.draw_password(f, body);
         } else if self.request_card.is_some() {
             cursor = self.draw_request(f, body);
+        } else if self.add_node.is_some() {
+            cursor = self.draw_add_node(f, body);
         } else if self.show_help {
             self.draw_help(f, body);
         } else if !self.unlocked {
@@ -3372,15 +4627,19 @@ impl App {
                 Pane::Swap => self.draw_swap(f, body),
                 Pane::Node => self.draw_node(f, body),
                 Pane::Local => self.draw_local(f, body),
+                Pane::Miner => self.draw_miner(f, body),
                 Pane::Outputs => self.draw_outputs(f, body),
                 Pane::Debug => self.draw_debug(f, body),
             };
         }
 
-        if palette_rows > 0 {
-            self.draw_palette(f, rows[2]);
+        if let Some(drawer) = drawer_area {
+            let _ = self.draw_debug(f, drawer);
         }
-        let footer_cursor = self.draw_footer(f, rows[3]);
+        if palette_rows > 0 {
+            self.draw_palette(f, rows[3]);
+        }
+        let footer_cursor = self.draw_footer(f, rows[4]);
         // One cursor, and it belongs to whatever owns the keyboard: the
         // focused field, else the `/` prompt.
         let cursor = if self.focus.is_some() {
@@ -3390,6 +4649,63 @@ impl App {
         };
         if let Some(pos) = cursor {
             f.set_cursor_position(pos);
+        }
+    }
+
+    fn draw_tabs(&self, f: &mut Frame, area: Rect) {
+        let lang = crate::i18n::current();
+        self.draw_tabs_for(f, area, lang);
+    }
+
+    /// `draw_tabs` with the language as an argument, so a test can draw the
+    /// row in every language without moving the process-global setting the
+    /// other render tests draw with.
+    pub(crate) fn draw_tabs_for(&self, f: &mut Frame, area: Rect, lang: crate::i18n::Lang) {
+        let tabs_spec = tab_spec(lang);
+        let selected = tabs_spec
+            .iter()
+            .position(|(_, _, p)| *p == self.pane)
+            .unwrap_or(0);
+        let titles: Vec<Line> = tabs_spec
+            .iter()
+            .enumerate()
+            .map(|(i, (num, name, _))| {
+                if i == selected {
+                    Line::from(vec![
+                        Span::styled(format!(" {num} "), theme::accent_bold()),
+                        Span::styled(
+                            format!("{name} "),
+                            theme::text().add_modifier(Modifier::BOLD),
+                        ),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled(format!(" {num} "), theme::accent_soft()),
+                        Span::styled(format!("{name} "), theme::muted()),
+                    ])
+                }
+            })
+            .collect();
+        let tabs = Tabs::new(titles)
+            .select(selected)
+            .style(Style::default().bg(theme::palette().bg))
+            .highlight_style(Style::default().bg(theme::palette().surface))
+            .divider(Span::styled("·", theme::rule()))
+            .padding("", "");
+        f.render_widget(tabs, area);
+
+        // Register click targets matching each tab's rendered width.
+        let mut x = area.x;
+        for (i, (num, name, pane)) in tabs_spec.iter().enumerate() {
+            let w = (Line::from(format!(" {num} {name} ")).width() as u16)
+                .min(area.right().saturating_sub(x));
+            if w > 0 {
+                self.hit(Rect::new(x, area.y, w, 1), Hit::Tab(*pane));
+            }
+            x = x.saturating_add(w);
+            if i + 1 < tabs_spec.len() {
+                x = x.saturating_add(1); // divider
+            }
         }
     }
 
@@ -3410,9 +4726,19 @@ impl App {
         }
         // The status is tracked, not inferred: a set URL with no tip is
         // either still dialling or already failed, never "0% progress".
+        //
+        // The node is named beside the state, but only once unlocked: the
+        // lock screen has a dedicated node row with its height and probe,
+        // and repeating it above the tagline would crowd both.
+        let node = self.node_short_label();
+        let show_node = self.unlocked && area.width >= 56 && !node.is_empty();
+        let mut named_in_status = false;
         match (&self.daemon.status, self.daemon.url.is_empty(), v.tip) {
             (_, true, _) => {
-                left.push(Span::styled("○ no daemon", theme::muted()));
+                left.push(Span::styled(
+                    format!("○ {}", crate::i18n::tr("no daemon")),
+                    theme::muted(),
+                ));
             }
             (ConnStatus::Failed, _, _) => {
                 let why = if self.daemon.error.is_empty() {
@@ -3426,40 +4752,82 @@ impl App {
                 // A tip with no wallet open: the chain is reachable, but
                 // nothing is syncing — sync means wallet scanning, and
                 // `scanned` is 0 until a wallet exists.
-                left.push(Span::styled("● connected", theme::ok()));
+                left.push(Span::styled(
+                    format!("● {}", crate::i18n::tr("connected")),
+                    theme::ok(),
+                ));
             }
             // `scanned` is one past the last scanned block, so a wallet
             // that has the tip block is only done at `tip + 1` — and only
             // against a tip that was read recently.
             (_, _, tip) if tip > 0 && !v.partial && v.scanned > tip && self.tip_fresh() => {
-                left.push(Span::styled("● synced", theme::ok()));
+                left.push(Span::styled(
+                    format!("● {}", crate::i18n::tr("synced")),
+                    theme::ok(),
+                ));
             }
             (_, _, tip) if tip > 0 && !v.partial && v.scanned > tip => {
                 // Caught up with a height nobody has re-read: the chain
                 // has probably mined since, so this is not the head.
-                let age = self.tip_age_text().unwrap_or_else(|| "a while".to_string());
-                left.push(Span::styled(format!("● tip {age} old"), theme::muted()));
-            }
-            (_, _, 0) => {
-                let host = self
-                    .daemon
-                    .url
-                    .trim_start_matches("http://")
-                    .trim_start_matches("https://");
+                let age = self
+                    .tip_age_text()
+                    .unwrap_or_else(|| crate::i18n::tr("a while").to_string());
                 left.push(Span::styled(
-                    format!("… connecting {}", theme::clip(host, 32)),
+                    format!(
+                        "● {} {age} {}",
+                        crate::i18n::tr("tip"),
+                        crate::i18n::tr("old")
+                    ),
                     theme::muted(),
                 ));
+            }
+            (_, _, 0) => {
+                if show_node {
+                    // The label is friendlier than the clipped host and is
+                    // what the node list and hero use.
+                    left.push(Span::styled(
+                        format!("… {} {node}", crate::i18n::tr("connecting")),
+                        theme::muted(),
+                    ));
+                    named_in_status = true;
+                } else {
+                    let host = self
+                        .daemon
+                        .url
+                        .trim_start_matches("http://")
+                        .trim_start_matches("https://");
+                    left.push(Span::styled(
+                        format!(
+                            "… {} {}",
+                            crate::i18n::tr("connecting"),
+                            theme::clip(host, 32)
+                        ),
+                        theme::muted(),
+                    ));
+                }
             }
             _ => {
                 // The draw loop already ticks every 100ms, so the spinner
                 // advances without any extra wakeup.
                 let i = (self.born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
                 left.push(Span::styled(
-                    format!("{} {} {}%", theme::SPIN[i], v.phase.word(), v.scan_pct),
+                    format!(
+                        "{} {} {}%",
+                        theme::SPIN[i],
+                        crate::i18n::tr(v.phase.word()),
+                        v.scan_pct
+                    ),
                     theme::accent(),
                 ));
             }
+        }
+        // A failed dial already has a sentence; the node name would make it
+        // longer without answering which host failed (the error names it).
+        let mut node_appended = false;
+        if show_node && !named_in_status && self.daemon.status != ConnStatus::Failed {
+            left.push(Span::styled(" · ", theme::rule()));
+            left.push(Span::styled(node, theme::muted()));
+            node_appended = true;
         }
         // `scanned` only exists once a wallet is open; before that it
         // is a permanent 0 that reads as stuck progress. Speed is pushed
@@ -3474,42 +4842,77 @@ impl App {
                 if v.rate > 0.0 {
                     right.push(rate_text(v.rate));
                 } else if v.rate_known {
-                    right.push("stalled".to_string());
+                    right.push(crate::i18n::tr("stalled").to_string());
                 }
                 if let Some(eta) = v.eta {
                     right.push(format!("eta {}", eta_text(eta)));
                 }
             }
-            right.push(format!("tip {}", theme::num(v.tip)));
+            right.push(crate::trf!(
+                "{} {}",
+                crate::i18n::tr("tip"),
+                theme::num(v.tip)
+            ));
             if !self.tip_fresh() {
                 if let Some(age) = self.tip_age_text() {
-                    right.push(format!("{age} old"));
+                    right.push(format!("{age} {}", crate::i18n::tr("old")));
                 }
             }
-            right.push(format!("scanned {}", theme::num(v.scanned)));
+            right.push(crate::trf!(
+                "{} {}",
+                crate::i18n::tr("scanned"),
+                theme::num(v.scanned)
+            ));
         } else if v.tip > 0 {
-            right.push(format!("tip {}", theme::num(v.tip)));
+            right.push(crate::trf!(
+                "{} {}",
+                crate::i18n::tr("tip"),
+                theme::num(v.tip)
+            ));
         } else {
-            right.push("waiting for a daemon".to_string());
+            right.push(crate::i18n::tr("waiting for a daemon").to_string());
         }
-        // Truly last, so a narrow terminal sacrifices the price before the
-        // chain: rows are trimmed from the end of this list.
-        if let Some(fiat) = &v.fiat {
-            right.push(fiat.clone());
-        }
-        let left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
+        // The fiat quote is kept ahead of the chain's counters when the
+        // row is narrow: losing the rate is the user-visible failure, while
+        // tip/scanned can be read in the balance card. Chain segments are
+        // trimmed from the end first; only if the quote alone still does
+        // not fit does it yield.
+        let fiat = v.fiat.as_deref();
+        let mut left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
         let mut right_text = right.join(" · ");
-        // Trim from the end until the two halves leave a space between.
-        while left_w + right_text.chars().count() + 3 > area.width as usize {
-            match right.pop() {
-                Some(_) => right_text = right.join(" · "),
-                None => break,
+        let with_fiat = |chain: &str, fiat: Option<&str>| -> String {
+            match (chain.is_empty(), fiat) {
+                (true, Some(f)) => f.to_string(),
+                (false, Some(f)) => format!("{chain} · {f}"),
+                (_, None) => chain.to_string(),
+            }
+        };
+        while left_w + with_fiat(&right_text, fiat).chars().count() + 3 > area.width as usize {
+            if right.pop().is_some() {
+                right_text = right.join(" · ");
+            } else {
+                break;
             }
         }
+        // If a long node name on the left still crowds out the fiat quote,
+        // drop the node suffix from the title bar first: the hero card right
+        // below already names the node, whereas losing the quote leaves no
+        // rate on screen.
+        if fiat.is_some()
+            && node_appended
+            && left_w + with_fiat(&right_text, fiat).chars().count() + 3 > area.width as usize
+        {
+            left.truncate(left.len().saturating_sub(2));
+            left_w = left.iter().map(|s| s.content.chars().count()).sum();
+        }
+        let mut final_right = with_fiat(&right_text, fiat);
+        if fiat.is_some() && left_w + final_right.chars().count() + 3 > area.width as usize {
+            final_right = right_text.clone();
+        }
         f.render_widget(Paragraph::new(Line::from(left)).style(theme::bar()), area);
-        if !right_text.is_empty() {
+        if !final_right.is_empty() {
             f.render_widget(
-                Paragraph::new(Line::styled(format!(" {right_text} "), theme::muted()))
+                Paragraph::new(Line::styled(format!(" {final_right} "), theme::muted()))
                     .style(theme::bar())
                     .alignment(Alignment::Right),
                 area,
@@ -3518,18 +4921,46 @@ impl App {
     }
 
     fn draw_palette(&self, f: &mut Frame, area: Rect) {
-        let inner = card(f, area, "commands");
         let matches = self.menu_matches();
         let sel = self.menu_sel.min(matches.len().saturating_sub(1));
-        for (i, m) in matches.iter().take(MENU_MAX).enumerate() {
-            if i as u16 >= inner.height {
-                break;
-            }
+        let visible = area.height.saturating_sub(2) as usize;
+        let scrollable = matches.len() > visible && visible > 0;
+        let title = if scrollable {
+            format!(
+                "{} · {}/{} · ↑↓",
+                crate::i18n::tr("commands"),
+                sel + 1,
+                matches.len()
+            )
+        } else {
+            crate::i18n::tr("commands").to_string()
+        };
+        let inner = card(f, area, &title);
+        let visible = inner.height as usize;
+        if visible == 0 || matches.is_empty() {
+            return;
+        }
+        let top = sel
+            .saturating_sub(visible.saturating_sub(1))
+            .min(matches.len().saturating_sub(visible.min(matches.len())));
+        let scrollable = matches.len() > visible;
+        let row_w = inner.width.saturating_sub(u16::from(scrollable));
+        for (i, m) in matches.iter().enumerate().skip(top).take(visible) {
             let active = i == sel;
             let name = format!("/{}", m.name);
+            let mut desc_text = crate::i18n::tr(m.desc).to_string();
+            let extra: Vec<String> = m
+                .aliases()
+                .iter()
+                .filter(|a| !desc_text.contains(&format!("/{a}")))
+                .map(|a| format!("/{a}"))
+                .collect();
+            if !extra.is_empty() {
+                desc_text.push_str(&format!(" (aliases: {})", extra.join(", ")));
+            }
             let desc = theme::clip(
-                m.desc,
-                (inner.width as usize).saturating_sub(name.chars().count() + 8),
+                &desc_text,
+                (row_w as usize).saturating_sub(name.chars().count().max(11) + 3),
             );
             let (name_st, desc_st) = if active {
                 (theme::chip(), theme::chip())
@@ -3546,32 +4977,67 @@ impl App {
                 // chip reads as a solid bar.
                 let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
                 spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
+                    " ".repeat((row_w as usize).saturating_sub(used)),
                     theme::chip(),
                 ));
             }
-            let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+            let row = Rect::new(inner.x, inner.y + (i - top) as u16, row_w, 1);
             self.hit(row, Hit::Menu(i));
             f.render_widget(Paragraph::new(Line::from(spans)), row);
         }
+        if scrollable {
+            render_scrollbar(f, inner, matches.len(), sel);
+        }
+    }
+
+    /// Style a footer hint string (`"tab field  enter quote  ·  esc back"`) so
+    /// key tokens stand out in accent bold while labels stay muted and `·`
+    /// dividers stay subtle — preserving exact character positions.
+    fn styled_hints(hints: &str) -> Line<'static> {
+        let mut spans = vec![Span::styled(" ".to_string(), theme::muted())];
+        for (gi, group) in hints.split("  ·  ").enumerate() {
+            if gi > 0 {
+                spans.push(Span::styled("  ·  ".to_string(), theme::rule()));
+            }
+            for (pi, part) in group.split("  ").enumerate() {
+                if pi > 0 {
+                    spans.push(Span::styled("  ".to_string(), theme::muted()));
+                }
+                if let Some((key, rest)) = part.split_once(' ') {
+                    spans.push(Span::styled(key.to_string(), theme::accent_bold()));
+                    spans.push(Span::styled(format!(" {rest}"), theme::muted()));
+                } else {
+                    spans.push(Span::styled(part.to_string(), theme::accent_bold()));
+                }
+            }
+        }
+        Line::from(spans)
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let typing = !self.prompt.is_empty() || self.naming.is_some() || self.out_naming.is_some();
         let prefix = if self.naming.is_some() {
-            format!(" name sub {}: ", self.naming.unwrap_or(0))
+            crate::trf!(" name sub {}: ", self.naming.unwrap_or(0))
         } else if self.out_naming.is_some() {
-            " name coin: ".to_string()
+            crate::i18n::tr(" name coin: ").to_string()
         } else {
             " ".to_string()
         };
         let left = if typing {
             Line::from(vec![
-                Span::styled(prefix.clone(), theme::muted()),
+                Span::styled(prefix.clone(), theme::accent_bold()),
                 Span::styled(self.prompt.clone(), theme::text()),
             ])
         } else {
-            Line::styled(format!(" {}", self.hints()), theme::muted())
+            let base = crate::i18n::tr(self.hints());
+            let hint = if self.footer_has_debug_hint() {
+                // Lead with the drawer toggle so the right-aligned status
+                // cannot cover it on panes with a long hint row.
+                format!("` debug  ·  {base}")
+            } else {
+                base.to_string()
+            };
+            Self::styled_hints(&hint)
         };
         f.render_widget(Paragraph::new(left).style(theme::bar()), area);
         // Right-aligned so a long scan status does not paint over the
@@ -3591,11 +5057,42 @@ impl App {
         }
     }
 
+    /// Whether the `` ` `` debug-drawer toggle may act while the current
+    /// hint row is showing: unlocked, on a pane (not the debug console
+    /// itself) and with no overlay, form or focused field owning the keys.
+    fn footer_has_debug_hint(&self) -> bool {
+        self.unlocked
+            && self.pane != Pane::Debug
+            && self.prompt.is_empty()
+            && self.naming.is_none()
+            && self.out_naming.is_none()
+            && self.pending_backup.is_none()
+            && !self.show_help
+            && self.lock_pane.is_none()
+            && !self.form_open
+            && self.fiat_picker.is_none()
+            && self.keys_card.is_none()
+            && self.account_picker.is_none()
+            && self.theme_picker.is_none()
+            && self.lang_picker.is_none()
+            && self.fee_picker.is_none()
+            && self.network_picker.is_none()
+            && self.asset_picker.is_none()
+            && self.payout_picker.is_none()
+            && self.contact_picker.is_none()
+            && self.node_opts.is_none()
+            && self.donate_card.is_none()
+            && self.seed_card.is_none()
+            && self.pw_change.is_none()
+            && self.request_card.is_none()
+            && self.add_node.is_none()
+    }
+
     /// Context-aware key hints. Kept short so the status on the right of
     /// the same row stays readable.
     fn hints(&self) -> &'static str {
         if self.pending_backup.is_some() {
-            return "enter  acknowledge — these words are not saved anywhere else";
+            return "c copies  enter acknowledge — these words are not saved anywhere else";
         }
         if self.show_help {
             return "esc back";
@@ -3610,7 +5107,17 @@ impl App {
                 "type filter  ↑↓ pick  enter quote  ·  esc"
             };
         }
-        if self.theme_picker.is_some() {
+        if self.keys_card.is_some() {
+            return "b backup  ·  v copy view key  ·  s copy spend key  ·  esc close";
+        }
+        if self.account_picker.is_some() {
+            return "↑↓ pick  enter switch/create  esc close";
+        }
+        if self.theme_picker.is_some()
+            || self.lang_picker.is_some()
+            || self.fee_picker.is_some()
+            || self.network_picker.is_some()
+        {
             return "↑↓ preview  enter apply  esc cancel";
         }
         if self.asset_picker.is_some() {
@@ -3619,11 +5126,25 @@ impl App {
         if self.payout_picker.is_some() {
             return "↑↓ pick  enter take  ·  esc";
         }
+        if self.add_node.is_some() {
+            return "tab field  enter connect  esc cancel";
+        }
         if self.lock_pane == Some(Pane::Node) {
-            return "↑↓ pick  enter  n net  r re-test  tab custom  esc back";
+            return "↑↓ pick  enter  a add  n net  r re-test  tab custom  esc back";
         }
         if self.pw_change.is_some() {
             return "tab field  enter change  esc cancel";
+        }
+        if self.delete_account_card.is_some() {
+            return "type the file password  enter deletes  esc cancels";
+        }
+        if let Some(card) = &self.wallet_file_card {
+            return match card.action {
+                WalletFileAction::Delete => "type the file password  enter deletes  esc cancels",
+                WalletFileAction::Rename { .. } => {
+                    "type the file password  enter renames  esc cancels"
+                }
+            };
         }
         if self.seed_card.is_some() {
             return if self.seed_words.is_some() {
@@ -3638,10 +5159,10 @@ impl App {
         // The shelf is the whole screen here, so its one-key actions are
         // named where they are used rather than only in the help card.
         if !self.unlocked && !self.wallet_files.is_empty() {
-            return "↑↓ pick  enter unlock  ·  c create  r rename  d delete";
+            return "↑↓ pick  enter unlock  ·  c create  r rename  d delete  ·  q quit";
         }
         if !self.unlocked {
-            return "c create  ·  / commands";
+            return "c create  ·  / commands  ·  q quit";
         }
         if self.focus.is_some() {
             // The swap's three address actions are chords, so they work
@@ -3651,22 +5172,54 @@ impl App {
                 // Enter does two things on this form, so the hint names
                 // both: a list on the pair and on receive-to, the quote
                 // everywhere else. The address actions stay chords: this
-                // form's fields take letters, and `n` is one of them.
+                // form's fields take letters, and `n` is one of them. On
+                // the amount field `r` re-quotes, because a digit-only
+                // field has no use for the letter.
+                if self.focus == Some(Focus::SwAmount) {
+                    return "tab field  enter quote/create  r re-quote  g rail  ·  ^n new address";
+                }
                 return "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address";
+            }
+            if self.pane == Pane::Send && self.focus == Some(Focus::SFrom) {
+                return "↑↓ pick address  tab field  enter review  esc back";
+            }
+            if self.pane == Pane::Node {
+                return "↑↓ pick  enter  a add  n net  r re-test  tab custom  esc back";
             }
             return "tab next field  enter  esc back";
         }
         // Stealth and the fiat quote are one key each, named here because
         // a toggle nobody can find is a toggle nobody turns off.
         match self.pane {
-            Pane::Balance if self.stealth => "type /  ·  s stealth off",
-            Pane::Balance if self.view.fiat.is_none() => "type /  ·  f fiat on  ·  s stealth",
-            Pane::Balance => "type /  ·  f fiat off  ·  s stealth",
+            // The detail is its own screen: the dashboard toggles would
+            // read as if they acted on it, and the way out is the one
+            // key the card already names.
+            Pane::Balance if self.show_tx => {
+                "c copy  ·  o explorer  ·  w close  ·  enter / esc back"
+            }
+            Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  w/esc close  ·  q quit",
+            Pane::Balance if !self.view.fiat_on && self.view.fiat.is_none() => {
+                "type /  ·  f fiat on  ·  s stealth  ·  w/esc close  ·  q quit"
+            }
+            Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  w/esc close  ·  q quit",
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
+            Pane::Swap if self.swap.trade.as_ref().is_some_and(|t| t.status.done()) => {
+                "c copy address  ·  enter re-quote  ·  tab edit  ·  esc back"
+            }
+            Pane::Swap if self.swap.trade.is_some() => {
+                "c copy address  ·  enter refresh status  ·  tab edit  ·  esc back"
+            }
             Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
-            Pane::Node => "↑↓ pick  enter  n net  r re-test  tab custom  esc back",
-            Pane::Local => "enter start/connect  ·  x stop  ·  o settings  ·  esc back",
+            Pane::Node => "↑↓ pick  enter  a add  n net  r re-test  tab custom  esc back",
+            Pane::Local if self.local_service_active => {
+                "enter connect  ·  s service  ·  o settings  ·  esc back"
+            }
+            Pane::Local => {
+                "enter start/connect  ·  x stop  ·  s service  ·  o settings  ·  esc back"
+            }
+            Pane::Miner if self.miner_running => "enter stop  p pool  ·  esc back (keeps mining)",
+            Pane::Miner => "enter start  p pool  ·  esc back",
             Pane::Outputs => "↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
             Pane::Debug => "clear  ·  status  ·  esc back",
         }
@@ -3695,8 +5248,10 @@ impl App {
             return;
         }
         // Wide terminals read the address and the activity side by side;
-        // narrow ones stack them so the balance is never pushed off.
-        if area.width >= 78 {
+        // narrower ones (including 80-column windows, where side-by-side
+        // would squeeze the activity card below the 56-col threshold and drop
+        // its fiat column) stack them so every column survives.
+        if area.width >= 90 {
             let side = (area.width / 3).clamp(30, 44);
             let cols = Layout::horizontal([
                 Constraint::Length(side),
@@ -3756,7 +5311,12 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, card_area, "xmrtui");
+        let inner = card_with_version(
+            f,
+            card_area,
+            "xmrtui",
+            concat!("v", env!("CARGO_PKG_VERSION")),
+        );
         let pad = inner.height.saturating_sub(content) / 2;
         let mut y = inner.y + pad;
         if show_logo {
@@ -3775,12 +5335,15 @@ impl App {
         }
         if y < inner.bottom() {
             let lines = vec![
-                Line::from(Span::styled("your keys, your coins", theme::accent_bold())),
+                Line::from(Span::styled(
+                    crate::i18n::tr("your keys, your coins"),
+                    theme::accent_bold(),
+                )),
                 Line::from(Span::styled(
                     if self.wallet_files.is_empty() {
-                        "type / to create, restore or open a wallet"
+                        crate::i18n::tr("type / to create, restore or open a wallet")
                     } else {
-                        "pick a wallet, or type / for everything else"
+                        crate::i18n::tr("pick a wallet, or type / for everything else")
                     },
                     theme::muted(),
                 )),
@@ -3811,7 +5374,7 @@ impl App {
         if d.url.is_empty() {
             spans.push(Span::styled("○ ", theme::muted()));
             spans.push(Span::styled(
-                format!("no node · {}", self.network_name()),
+                format!("{} · {}", crate::i18n::tr("no node"), self.network_name()),
                 theme::muted(),
             ));
         } else {
@@ -3883,13 +5446,13 @@ impl App {
             .map(|name| name.chars().count().min(room_for_name))
             .max()
             .unwrap_or(0);
-        let head = format!("wallets  {n}");
+        let head = format!("{}  {n}", crate::i18n::tr("wallets"));
         let block_w = (2 + name_w).max(head.chars().count()) as u16;
         let block_w = block_w.min(inner.width);
         let mut lines = Vec::new();
         if n > 1 {
             lines.push(Line::from(vec![
-                Span::styled("wallets", theme::muted()),
+                Span::styled(crate::i18n::tr("wallets"), theme::muted()),
                 Span::styled(format!("  {n}"), theme::muted()),
             ]));
         }
@@ -3938,9 +5501,24 @@ impl App {
             Some((_, true)) => theme::ok(),
             _ => theme::border(),
         };
-        let inner = card_border(f, area, "wallet", border);
+        let card_title = if v.active_account > 0 {
+            match v.account_label.as_deref() {
+                Some(l) => format!(
+                    "{} · #{} {l}",
+                    crate::i18n::t("card.wallet"),
+                    v.active_account
+                ),
+                None => format!("{} · #{}", crate::i18n::t("card.wallet"), v.active_account),
+            }
+        } else {
+            crate::i18n::t("card.wallet").to_string()
+        };
+        let inner = card_border(f, area, &card_title, border);
         let mut lines = vec![
-            Line::from(Span::styled("Available balance", theme::muted())),
+            Line::from(Span::styled(
+                crate::i18n::t("hero.available"),
+                theme::muted(),
+            )),
             Line::from(balance_spans(&self.xmr(v.balance))),
         ];
         // The worth line goes entirely under stealth rather than turning
@@ -3949,46 +5527,69 @@ impl App {
         if let Some(worth) = v.fiat_balance.as_ref().filter(|_| !self.stealth) {
             lines.push(Line::from(Span::styled(worth.clone(), theme::muted())));
         }
-        let mut sub = vec![
-            Span::styled("unlocked ", theme::muted()),
-            Span::styled(format!("{} XMR", self.xmr(v.unlocked)), theme::text()),
-            Span::styled("  ·  ", theme::rule()),
-            Span::styled(self.network_name(), theme::accent_soft()),
-        ];
+        let xmr_text = format!("{} XMR", self.xmr(v.unlocked));
         // "Up to date" is a claim about the chain, not about a wallet
         // being open: without a daemon or a tip there is nothing to be
         // current with, and while blocks remain the wallet is behind.
         let (status, style) = if self.daemon.url.is_empty() {
-            ("no daemon", theme::muted())
+            (crate::i18n::t("status.no_daemon"), theme::muted())
         } else if self.daemon.status == ConnStatus::Failed {
-            ("daemon offline", theme::err())
+            (crate::i18n::t("status.offline"), theme::err())
         } else if v.tip == 0 {
-            ("connecting", theme::muted())
+            (crate::i18n::t("status.connecting"), theme::muted())
         } else if v.partial {
-            ("partial scan", theme::accent_soft())
+            (crate::i18n::tr("partial scan"), theme::accent_soft())
         } else if v.loaded && v.scanned > v.tip && self.tip_fresh() {
-            ("up to date", theme::ok())
+            (crate::i18n::t("status.up_to_date"), theme::ok())
         } else if v.loaded && v.scanned > v.tip {
             // Scanned past a tip that is no longer recent: the head may
             // have moved, so "up to date" would be a guess and "syncing"
             // a lie — nothing is scanning.
-            ("checking tip", theme::accent_soft())
+            (crate::i18n::tr("checking tip"), theme::accent_soft())
         } else {
-            ("syncing", theme::accent_soft())
+            (crate::i18n::t("status.syncing"), theme::accent_soft())
         };
-        sub.push(Span::styled("  ·  ", theme::rule()));
-        sub.push(Span::styled(status, style));
         // Where the daemon traffic goes. An onion URL is the one case the
         // route is not obvious from the URL alone.
-        if self.tor != tor::Mode::Off {
-            sub.push(Span::styled("  ·  ", theme::rule()));
-            let (text, style) = if tor::is_onion(&self.daemon.url) {
-                ("via tor", theme::ok())
+        let tor_seg = (self.tor != tor::Mode::Off).then(|| {
+            if tor::is_onion(&self.daemon.url) {
+                (crate::i18n::tr("via tor"), theme::ok())
             } else if self.tor == tor::Mode::Only {
-                ("tor only", theme::accent_soft())
+                (crate::i18n::tr("tor only"), theme::accent_soft())
             } else {
-                ("tor on", theme::muted())
-            };
+                (crate::i18n::tr("tor on"), theme::muted())
+            }
+        });
+        // The node sits between the network and the state, but only when
+        // the whole line still fits: `up to date` is the part that must
+        // never be the one clipped off. Each separator is `  ·  `.
+        let sep = "  ·  ";
+        let mut used = "unlocked ".chars().count()
+            + xmr_text.chars().count()
+            + sep.chars().count()
+            + self.network_name().chars().count()
+            + sep.chars().count()
+            + status.chars().count();
+        if let Some((text, _)) = tor_seg {
+            used += sep.chars().count() + text.chars().count();
+        }
+        let node = self.node_short_label();
+        let show_node = !node.is_empty()
+            && used + sep.chars().count() + node.chars().count() <= inner.width as usize;
+        let mut sub = vec![
+            Span::styled(crate::i18n::t("hero.unlocked"), theme::muted()),
+            Span::styled(xmr_text, theme::text()),
+            Span::styled(sep, theme::rule()),
+            Span::styled(self.network_name(), theme::accent_soft()),
+        ];
+        if show_node {
+            sub.push(Span::styled(sep, theme::rule()));
+            sub.push(Span::styled(node, theme::muted()));
+        }
+        sub.push(Span::styled(sep, theme::rule()));
+        sub.push(Span::styled(status, style));
+        if let Some((text, style)) = tor_seg {
+            sub.push(Span::styled(sep, theme::rule()));
             sub.push(Span::styled(text, style));
         }
         lines.push(Line::from(sub));
@@ -3997,29 +5598,85 @@ impl App {
             // colour changes: a line that came and went at 6Hz would be
             // unreadable, and it would re-flow the block around it.
             lines.push(Line::from(Span::styled(
-                format!("+{} XMR received", self.xmr(amount)),
+                crate::trf!("+{} XMR received", self.xmr(amount)),
                 if bright { theme::ok() } else { theme::muted() },
             )));
         }
         if v.partial {
             lines.push(Line::from(Span::styled(
-                "balance provisional — backfilling older history",
+                crate::i18n::tr("balance provisional — backfilling older history"),
                 theme::muted(),
             )));
         }
-        let h = (lines.len() as u16).min(inner.height);
-        let y = inner.y + inner.height.saturating_sub(h) / 2;
+        let syncing_bar =
+            v.tip > 0 && v.scanned <= v.tip && inner.height >= (lines.len() as u16 + 2);
+        let spark_data = if !syncing_bar
+            && !self.stealth
+            && v.history.len() >= 2
+            && inner.height >= (lines.len() as u16 + 2)
+        {
+            let mut running: i128 = 0;
+            let mut pts: Vec<u64> = v
+                .history
+                .iter()
+                .rev()
+                .map(|h| {
+                    if h.kind == '+' {
+                        running = running.saturating_add(h.amount as i128);
+                    } else {
+                        running = running.saturating_sub(h.amount as i128);
+                    }
+                    running.max(0) as u64
+                })
+                .collect();
+            if pts.len() > 32 {
+                pts = pts.split_off(pts.len() - 32);
+            }
+            Some(pts)
+        } else {
+            None
+        };
+        let extra_row = u16::from(syncing_bar || spark_data.is_some());
+        let total_h = (lines.len() as u16 + extra_row).min(inner.height);
+        let y = inner.y + inner.height.saturating_sub(total_h) / 2;
+        let text_h = (lines.len() as u16).min(total_h);
         f.render_widget(
             Paragraph::new(lines).alignment(Alignment::Center),
-            Rect::new(inner.x, y, inner.width, h),
+            Rect::new(inner.x, y, inner.width, text_h),
         );
+        if syncing_bar && y + text_h < inner.y + inner.height {
+            let ratio = (v.scanned as f64 / v.tip as f64).clamp(0.0, 1.0);
+            let gauge_w = inner.width.min(44);
+            let gauge_x = inner.x + inner.width.saturating_sub(gauge_w) / 2;
+            let label = format!("{:>3.0}%", ratio * 100.0);
+            let gauge = LineGauge::default()
+                .filled_style(Style::default().fg(theme::palette().accent))
+                .unfilled_style(Style::default().fg(theme::palette().surface))
+                .filled_symbol(symbols::line::THICK.horizontal)
+                .unfilled_symbol(symbols::line::THICK.horizontal)
+                .label(Span::styled(label, theme::accent_soft()))
+                .ratio(ratio);
+            f.render_widget(gauge, Rect::new(gauge_x, y + text_h, gauge_w, 1));
+        } else if let Some(pts) = spark_data {
+            if y + text_h < inner.y + inner.height {
+                let spark_w = (pts.len() as u16).min(inner.width.min(36));
+                let spark_x = inner.x + inner.width.saturating_sub(spark_w) / 2;
+                let spark = Sparkline::default()
+                    .data(&pts)
+                    .style(Style::default().fg(theme::palette().accent_soft));
+                f.render_widget(spark, Rect::new(spark_x, y + text_h, spark_w, 1));
+            }
+        }
     }
 
     fn draw_address_card(&self, f: &mut Frame, area: Rect) {
-        let inner = card(f, area, "address");
+        let inner = card(f, area, crate::i18n::t("card.address"));
         if self.view.address.is_empty() {
             f.render_widget(
-                Paragraph::new(Line::styled("no address yet", theme::muted())),
+                Paragraph::new(Line::styled(
+                    crate::i18n::tr("no address yet"),
+                    theme::muted(),
+                )),
                 inner,
             );
             return;
@@ -4033,8 +5690,11 @@ impl App {
             .map(|c| Line::styled(c.iter().collect::<String>(), theme::text()))
             .collect();
         lines.push(Line::from(vec![
-            Span::styled("c copy", theme::accent_bold()),
-            Span::styled(" · /receive QR", theme::muted()),
+            Span::styled(crate::i18n::tr("c copy"), theme::accent_bold()),
+            Span::styled(
+                format!(" · /receive {}", crate::i18n::tr("QR")),
+                theme::muted(),
+            ),
         ]));
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -4045,12 +5705,17 @@ impl App {
             // A filter hides rows, so the card says how many: a list that
             // silently shrank is how a payment looks lost.
             Some(q) => format!(
-                "Recent activity · {} of {} · {}",
+                "{} · {} of {} · {}",
+                crate::i18n::tr("Recent activity"),
                 v.history.len(),
                 v.history_total,
                 theme::clip(q, 18)
             ),
-            None => format!("Recent activity · {}", v.history.len()),
+            None => format!(
+                "{} · {}",
+                crate::i18n::tr("Recent activity"),
+                v.history.len()
+            ),
         };
         let inner = card(f, area, &title);
         if inner.height == 0 {
@@ -4060,11 +5725,11 @@ impl App {
             f.render_widget(
                 Paragraph::new(Line::styled(
                     if self.hist_filter.is_some() {
-                        "nothing matches — esc clears the filter"
+                        crate::i18n::tr("nothing matches — esc clears the filter")
                     } else if v.loaded {
-                        "no transactions yet"
+                        crate::i18n::tr("no transactions yet")
                     } else {
-                        "waiting for the wallet to open"
+                        crate::i18n::tr("waiting for the wallet to open")
                     },
                     theme::muted(),
                 )),
@@ -4119,12 +5784,12 @@ impl App {
                     head("±", HistSort::Direction),
                     Cell::from(format!(
                         "{:>amount_w$}",
-                        format!("amount{}", mark(HistSort::Amount).0),
+                        format!("{}{}", crate::i18n::tr("amount"), mark(HistSort::Amount).0),
                         amount_w = amount_w
                     ))
                     .style(mark(HistSort::Amount).1),
-                    head("date", HistSort::Date),
-                    head("address", HistSort::Address),
+                    head(crate::i18n::tr("date"), HistSort::Date),
+                    head(crate::i18n::tr("address"), HistSort::Address),
                 ]),
             )
         } else {
@@ -4140,20 +5805,24 @@ impl App {
                     head("±", HistSort::Direction),
                     Cell::from(format!(
                         "{:>amount_w$}",
-                        format!("amount XMR{}", mark(HistSort::Amount).0),
+                        format!(
+                            "{}{}",
+                            crate::i18n::tr("amount XMR"),
+                            mark(HistSort::Amount).0
+                        ),
                         amount_w = amount_w
                     ))
                     .style(mark(HistSort::Amount).1),
-                    head("date", HistSort::Date),
-                    head("address", HistSort::Address),
+                    head(crate::i18n::tr("date"), HistSort::Date),
+                    head(crate::i18n::tr("address"), HistSort::Address),
                     // The hash gives way to the fiat figure: a clipped hash
                     // confirms a row already picked, while the worth of a
                     // payment is what a list is scanned for. The full hash
                     // is in the detail view and behind `c`.
                     if fiat {
-                        head("fiat", HistSort::Fiat)
+                        head(crate::i18n::tr("fiat"), HistSort::Fiat)
                     } else {
-                        Cell::from("hash")
+                        Cell::from(crate::i18n::tr("hash"))
                     },
                 ]),
             )
@@ -4200,7 +5869,7 @@ impl App {
                         mark_style,
                     )),
                     Cell::from(if h.pending() {
-                        Span::styled("pending", theme::accent_soft())
+                        Span::styled(crate::i18n::tr("pending"), theme::accent_soft())
                     } else if blink.is_some() {
                         Span::styled(history_date(h.time), mark_style)
                     } else {
@@ -4209,11 +5878,14 @@ impl App {
                     Cell::from(Span::styled(addr, addr_style)),
                 ];
                 if !compact {
-                    match &h.fiat {
-                        Some(v) if fiat => {
-                            cells.push(Cell::from(Span::styled(v.clone(), mark_style)))
+                    if fiat {
+                        match &h.fiat {
+                            Some(v) => cells.push(Cell::from(Span::styled(v.as_str(), mark_style))),
+                            // No price for that block: blank, never zero.
+                            None => cells.push(Cell::from("")),
                         }
-                        _ => cells.push(Cell::from(theme::clip(&h.tx_hash, 18))),
+                    } else {
+                        cells.push(Cell::from(theme::clip(&h.tx_hash, 18)));
                     }
                 }
                 Row::new(cells).style(theme::text())
@@ -4238,6 +5910,7 @@ impl App {
         let mut state = TableState::default();
         state.select(Some(self.hist_sel));
         f.render_stateful_widget(table, inner, &mut state);
+        render_scrollbar(f, inner, self.view.history.len(), self.hist_sel);
 
         // Targets come from what was actually drawn: the header sits on
         // the first row when there is room for it, and a click on a body
@@ -4290,10 +5963,10 @@ impl App {
 
     fn draw_debug(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let d = &self.daemon;
-        let area = card(f, area, "debug");
+        let area = card(f, area, crate::i18n::tr("debug"));
         let mut head = Form::new(area);
         head.kv(
-            "daemon",
+            crate::i18n::tr("daemon"),
             if d.url.is_empty() {
                 "not connected"
             } else {
@@ -4302,27 +5975,29 @@ impl App {
             theme::text(),
         );
         head.kv(
-            "chain",
+            crate::i18n::tr("chain"),
             &format!(
-                "tip {}  scanned {}  {}",
+                "{} {}  {} {}  {}",
+                crate::i18n::tr("tip"),
                 theme::num(d.height),
+                crate::i18n::tr("scanned"),
                 theme::num(d.scanned),
                 if d.status == ConnStatus::Failed {
-                    "offline"
+                    crate::i18n::tr("offline")
                 } else if d.tip_stale {
-                    "tip stale — head not confirmed"
+                    crate::i18n::tr("tip stale — head not confirmed")
                 } else if d.synced {
-                    "synced"
+                    crate::i18n::tr("synced")
                 } else if d.partial {
-                    "backfilling (balance provisional)"
+                    crate::i18n::tr("backfilling (balance provisional)")
                 } else {
-                    "syncing"
+                    crate::i18n::tr("syncing")
                 }
             ),
             theme::muted(),
         );
         head.kv(
-            "batch",
+            crate::i18n::tr("batch"),
             if d.stats.is_empty() {
                 "—"
             } else {
@@ -4331,15 +6006,23 @@ impl App {
             theme::muted(),
         );
         head.kv(
-            "wallet",
-            if self.unlocked { "open" } else { "locked" },
+            crate::i18n::tr("wallet"),
+            if self.unlocked {
+                crate::i18n::tr("open")
+            } else {
+                crate::i18n::tr("locked")
+            },
             if self.unlocked {
                 theme::ok()
             } else {
                 theme::muted()
             },
         );
-        head.kv("network", self.network_name(), theme::accent_bold());
+        head.kv(
+            crate::i18n::tr("network"),
+            self.network_name(),
+            theme::accent_bold(),
+        );
         let (lines, _) = head.finish();
         let head_h = (lines.len() as u16).min(area.height);
         f.render_widget(
@@ -4384,7 +6067,7 @@ impl App {
         match proto {
             // halfblocks, picked at startup
             Some(proto) => {
-                f.render_widget(RatImage::new(proto), la);
+                f.render_widget(proto, la);
             }
             None => {
                 let lines: Vec<Line> = ASCII_LOGO
@@ -4542,9 +6225,13 @@ impl App {
             .saturating_sub(CMD.chars().count() + 3)
             .max(4);
         let mut spans = form.lead();
-        spans.push(form.label("node"));
+        spans.push(form.label(crate::i18n::tr("node")));
         if d.url.is_empty() {
-            let text = format!("not connected · {}", self.network_name());
+            let text = format!(
+                "{} · {}",
+                crate::i18n::tr("not connected"),
+                self.network_name()
+            );
             spans.push(Span::styled(theme::clip(&text, field_w), theme::muted()));
         } else {
             let (state, st) = self.node_state();
@@ -4591,6 +6278,35 @@ impl App {
             .unwrap_or_else(|| d.url.clone())
     }
 
+    /// The node in one short word for the chrome.
+    ///
+    /// The local child shares its default RPC URL with the catalogue's
+    /// `localhost` row, so a running child is what makes this `local`;
+    /// without one, a hand-entered loopback URL stays `localhost`.
+    /// Anything not in the catalogue keeps its host, clipped so a long
+    /// onion cannot crowd out `tip` and `scanned`.
+    fn node_short_label(&self) -> String {
+        let d = &self.daemon;
+        if d.url.is_empty() {
+            return String::new();
+        }
+        if self.local_running && d.url == local::rpc_url(self.network_name()) {
+            return "local".to_string();
+        }
+        if let Some(row) = nodes::for_network_idx(self.network_idx)
+            .iter()
+            .find(|r| r.url() == d.url)
+        {
+            return row.label.to_string();
+        }
+        let host = d
+            .url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .trim_end_matches('/');
+        theme::clip(host, 24)
+    }
+
     /// The measured round trip for the node in use, from the last `r`
     /// test in the node list. A failed probe has no number to offer, and
     /// a probe for another node is that node's speed, not this one's. A
@@ -4619,17 +6335,17 @@ impl App {
     fn node_state(&self) -> (&'static str, Style) {
         let d = &self.daemon;
         if d.status == ConnStatus::Failed {
-            ("offline", theme::err())
+            (crate::i18n::tr("offline"), theme::err())
         } else if d.status != ConnStatus::Ready {
-            ("connecting", theme::accent_soft())
+            (crate::i18n::tr("connecting"), theme::accent_soft())
         } else if d.tip_stale {
-            ("tip stale", theme::accent_soft())
+            (crate::i18n::tr("tip stale"), theme::accent_soft())
         } else if !self.unlocked {
-            ("connected", theme::ok())
+            (crate::i18n::tr("connected"), theme::ok())
         } else if d.synced {
-            ("synced", theme::ok())
+            (crate::i18n::tr("synced"), theme::ok())
         } else {
-            ("syncing", theme::accent_soft())
+            (crate::i18n::tr("syncing"), theme::accent_soft())
         }
     }
 
@@ -4641,7 +6357,8 @@ impl App {
         let Some(card_state) = &self.request_card else {
             return None;
         };
-        let amount = wallet::parse_xmr(&card_state.amount)
+        let quote = self.send_quote_for(&card_state.amount);
+        let amount = Self::parse_send_amount(&card_state.amount, quote)
             .ok()
             .filter(|p| *p > 0);
         // The code the Enter key would hand out, so the preview cannot
@@ -4675,7 +6392,7 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, card_area, "request");
+        let inner = card(f, card_area, crate::i18n::tr("request"));
         let (text_rect, qr_rect) = if qr_cols > 0 && inner.width >= qr_cols + 24 {
             let c = Layout::horizontal([
                 Constraint::Min(0),
@@ -4693,27 +6410,43 @@ impl App {
         // the pane gives a request, and only once it parses — a half-typed
         // `0.2` is not an amount yet.
         form.set_focus(self.focus);
-        form.field("amount", Focus::ReqAmount, &card_state.amount, false);
+        form.field(
+            crate::i18n::tr("amount"),
+            Focus::ReqAmount,
+            &card_state.amount,
+            false,
+        );
         match amount {
             Some(p) => form.kv(
-                "asks for",
+                crate::i18n::tr("asks for"),
                 &format!("{} XMR", wallet::format_xmr_short(p)),
                 theme::ok(),
             ),
-            None if card_state.amount.trim().is_empty() => form.dim("empty clears the request"),
-            None => form.dim("not an amount yet"),
+            None if card_state.amount.trim().is_empty() => {
+                form.dim(crate::i18n::tr("empty clears the request"))
+            }
+            None if price::detect_currency(&card_state.amount)
+                .is_some_and(|ccy| quote.is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))) =>
+            {
+                let ccy = price::detect_currency(&card_state.amount)
+                    .unwrap_or("usd")
+                    .to_uppercase();
+                form.dim(&format!("fetching XMR/{ccy} price…"));
+            }
+            None => form.dim(crate::i18n::tr("not an amount yet")),
         }
         if qr_rect.is_none() && amount.is_some() {
-            form.dim("no room for the QR in this window");
+            form.dim(crate::i18n::tr("no room for the QR in this window"));
         }
         form.hairline();
         // The address itself, not just its name: this is the string the
         // payer compares against and the code encodes. Chunked rather
         // than wrapped, like the receive pane, so the pieces line up.
         form.heading(&self.receive_label());
-        let addr = self.addr(&self.shown_address());
+        let shown = self.shown_address();
+        let addr = self.addr(&shown);
         if addr.is_empty() {
-            form.dim("no address yet");
+            form.dim(crate::i18n::tr("no address yet"));
         } else {
             let w = ((text_rect.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
             for chunk in addr.as_bytes().chunks(w) {
@@ -4729,11 +6462,17 @@ impl App {
         // beside the code is about 40 wide, and narrower still once the
         // card has to share a small terminal with the code.
         if text_rect.width >= 36 {
-            form.keys(&[("enter", "sets it"), ("esc", "cancels")]);
-            form.keys(&[("↑↓", "picks the address")]);
+            form.keys(&[
+                ("enter", crate::i18n::tr("sets it")),
+                ("esc", crate::i18n::tr("cancels")),
+            ]);
+            form.keys(&[("↑↓", crate::i18n::tr("picks the address"))]);
         } else {
-            form.keys(&[("enter", "set"), ("esc", "cancel")]);
-            form.keys(&[("↑↓", "address")]);
+            form.keys(&[
+                ("enter", crate::i18n::tr("set")),
+                ("esc", crate::i18n::tr("cancel")),
+            ]);
+            form.keys(&[("↑↓", crate::i18n::tr("address"))]);
         }
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), text_rect);
@@ -4747,7 +6486,10 @@ impl App {
                     let parts =
                         Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(qa);
                     f.render_widget(
-                        Paragraph::new(Line::styled("scan to pay", theme::accent_soft())),
+                        Paragraph::new(Line::styled(
+                            crate::i18n::tr("scan to pay"),
+                            theme::accent_soft(),
+                        )),
                         parts[0],
                     );
                     parts[1]
@@ -4756,8 +6498,8 @@ impl App {
                 };
                 if rows.len() > code.height as usize {
                     let mut short = Form::new(code);
-                    short.dim("no room for the QR");
-                    short.dim(&format!("{} rows, {} needed", code.height, rows.len()));
+                    short.dim(crate::i18n::tr("no room for the QR"));
+                    short.dim(&crate::trf!("{} rows, {} needed", code.height, rows.len()));
                     let (lines, _) = short.finish();
                     f.render_widget(Paragraph::new(lines), code);
                 } else {
@@ -4768,14 +6510,66 @@ impl App {
         cursor
     }
 
+    /// `a` in the Nodes card: a custom host plus an optional login. The
+    /// URL field is the entry; username and password may stay blank for an
+    /// open node, and a password needs a username.
+    fn draw_add_node(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(card_state) = &self.add_node else {
+            return None;
+        };
+        let w = area.width.min(72);
+        let h = area
+            .height
+            .min(if self.note_get().is_some() { 11 } else { 9 });
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        let inner = card(f, card_area, crate::i18n::tr("add node"));
+        let mut form = Form::new(inner);
+        form.set_focus(self.focus);
+        form.field(
+            crate::i18n::tr("host / url"),
+            Focus::AddNodeUrl,
+            &card_state.url,
+            false,
+        );
+        form.field(
+            crate::i18n::tr("username"),
+            Focus::AddNodeUser,
+            &card_state.user,
+            false,
+        );
+        form.field(
+            crate::i18n::tr("password"),
+            Focus::AddNodePass,
+            &card_state.password,
+            true,
+        );
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        form.blank();
+        form.hint(crate::i18n::tr(
+            "login is optional — enter connects · esc cancels",
+        ));
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cursor
+    }
+
     /// `/donate`: the project's address and the QR a phone can scan.
-    /// Not a pane and not a form — there is nothing to edit, so esc
-    /// leaves it and `c` copies the address.
+    /// The amount is editable (XMR or fiat), `esc` leaves it and `^c`
+    /// copies the address.
     fn draw_donate(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let Some(card_state) = &self.donate_card else {
             return None;
         };
-        let amount = wallet::parse_xmr(&card_state.amount)
+        let quote = self.send_quote_for(&card_state.amount);
+        let amount = Self::parse_send_amount(&card_state.amount, quote)
             .ok()
             .filter(|p| *p > 0);
         // The same link Enter would pay, so a phone scanning the card and
@@ -4801,7 +6595,7 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, card_area, "donate");
+        let inner = card(f, card_area, crate::i18n::tr("donate"));
         let (text_rect, qr_rect) = if qr_cols > 0 && inner.width >= qr_cols + 24 {
             let c = Layout::horizontal([
                 Constraint::Min(0),
@@ -4817,29 +6611,56 @@ impl App {
         // The amount first: it is what the keyboard edits and what Enter
         // reviews. The address under it is fixed, not a field.
         form.set_focus(self.focus);
-        form.field("amount", Focus::DonateAmount, &card_state.amount, false);
+        form.field(
+            crate::i18n::tr("amount"),
+            Focus::DonateAmount,
+            &card_state.amount,
+            false,
+        );
         match amount {
             Some(p) => form.kv(
-                "tips",
+                crate::i18n::tr("tips"),
                 &format!("{} XMR", wallet::format_xmr_short(p)),
                 theme::ok(),
             ),
-            None if card_state.amount.trim().is_empty() => form.dim("type an amount in XMR"),
-            None => form.dim("not an amount yet"),
+            None if card_state.amount.trim().is_empty() => {
+                form.dim(crate::i18n::tr("type an amount in XMR or fiat"))
+            }
+            None if price::detect_currency(&card_state.amount)
+                .is_some_and(|ccy| quote.is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))) =>
+            {
+                let ccy = price::detect_currency(&card_state.amount)
+                    .unwrap_or("usd")
+                    .to_uppercase();
+                form.dim(&format!("fetching XMR/{ccy} price…"));
+            }
+            None => form.dim(crate::i18n::tr("not an amount yet")),
         }
-        form.kv("network", "mainnet", theme::muted());
-        form.dim("a tip keeps the app free");
+        form.kv(crate::i18n::tr("network"), "mainnet", theme::muted());
+        form.dim(crate::i18n::tr("a tip keeps the app free"));
         form.hairline();
-        form.heading("xmrtui");
+        form.heading(DONATE_ALIAS);
         // Chunked like the receive pane: an address is copied and
         // compared in pieces, not read as one 95-character line.
         let cw = ((text_rect.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 40);
         for chunk in DONATE_ADDRESS.as_bytes().chunks(cw) {
             form.value(&String::from_utf8_lossy(chunk), theme::text());
         }
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
         form.blank();
-        form.keys(&[("enter", "review the tip"), ("esc", "cancel")]);
-        form.keys(&[("c", "copy address")]);
+        form.keys(&[
+            ("enter", crate::i18n::tr("review the tip")),
+            ("esc", crate::i18n::tr("cancel")),
+        ]);
+        let copy_key = if card_state.amount.is_empty() {
+            "c"
+        } else {
+            "^c"
+        };
+        form.keys(&[(copy_key, crate::i18n::tr("copy address"))]);
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), text_rect);
         if let Some((qa, rows)) = qr_rect.zip(rows.as_ref()) {
@@ -4849,7 +6670,10 @@ impl App {
             let code = if rows.len() < qa.height as usize {
                 let parts = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(qa);
                 f.render_widget(
-                    Paragraph::new(Line::styled("scan to tip", theme::accent_soft())),
+                    Paragraph::new(Line::styled(
+                        crate::i18n::tr("scan to tip"),
+                        theme::accent_soft(),
+                    )),
                     parts[0],
                 );
                 parts[1]
@@ -4858,8 +6682,8 @@ impl App {
             };
             if rows.len() > code.height as usize {
                 let mut short = Form::new(code);
-                short.dim("no room for the QR here");
-                short.dim("c copies the address");
+                short.dim(crate::i18n::tr("no room for the QR here"));
+                short.dim(crate::i18n::tr("^c copies the address"));
                 let (lines, _) = short.finish();
                 f.render_widget(Paragraph::new(lines), code);
             } else {
@@ -4883,10 +6707,14 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, card_area, "change password");
+        let inner = card(f, card_area, crate::i18n::tr("change password"));
         let mut form = Form::new(inner);
         form.set_focus(self.focus);
-        form.kv("network", self.network_name(), theme::muted());
+        form.kv(
+            crate::i18n::tr("network"),
+            self.network_name(),
+            theme::muted(),
+        );
         form.blank();
         form.field("current", Focus::PwCurrent, &pw.current, true);
         form.field("new", Focus::PwNew, &pw.new, true);
@@ -4896,36 +6724,206 @@ impl App {
             form.note(sev, msg);
         }
         form.blank();
-        form.hint("enter re-encrypts the file · esc cancels");
+        form.hint(crate::i18n::tr("enter re-encrypts the file · esc cancels"));
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor
     }
 
+    /// Render the 25-word mnemonic as a coloured, numbered pill grid tuned to
+    /// the active theme palette: each word sits in a raised surface tile with
+    /// a group-coloured index badge, crisp bold word text, and a distinct
+    /// checksum accent on word 25.
+    fn push_seed_grid(form: &mut Form, words: &str, inner_width: u16, roomy: bool) {
+        let ws: Vec<&str> = words.split_whitespace().collect();
+        if ws.is_empty() {
+            return;
+        }
+        let p = theme::palette();
+        let avail = (inner_width as usize).saturating_sub(theme::GUTTER as usize);
+        let per_row: usize = if avail >= 79 {
+            5
+        } else if avail >= 59 {
+            4
+        } else if avail >= 41 {
+            3
+        } else if avail >= 24 {
+            2
+        } else {
+            1
+        };
+        let gaps = per_row.saturating_sub(1);
+        let pill_w = ((avail.saturating_sub(gaps)) / per_row).max(8);
+        let word_w = pill_w.saturating_sub(5).max(3);
+        let row_accents = [p.accent, p.accent_soft, p.ok, p.warn, p.accent];
+
+        for (r, chunk) in ws.chunks(per_row).enumerate() {
+            if roomy && r > 0 {
+                form.blank();
+            }
+            let badge_fg = row_accents[r % row_accents.len()];
+            let mut spans = vec![Span::raw(" ".repeat(theme::GUTTER as usize))];
+            for (i, word) in chunk.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::styled(" ", Style::default().bg(p.card)));
+                }
+                let num = r * per_row + i + 1;
+                let is_checksum = ws.len() == 25 && num == 25;
+                let num_fg = if is_checksum { p.ok } else { badge_fg };
+                let word_fg = if is_checksum { p.ok } else { p.text };
+                let num_st = Style::default()
+                    .fg(num_fg)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD);
+                let word_st = Style::default()
+                    .fg(word_fg)
+                    .bg(p.surface)
+                    .add_modifier(Modifier::BOLD);
+                spans.push(Span::styled(format!(" {num:02} "), num_st));
+                let clipped = theme::clip(word, word_w);
+                spans.push(Span::styled(format!("{clipped:<word_w$} "), word_st));
+            }
+            form.rows(spans);
+        }
+    }
+
     /// The `/seed` card: the password that stands between the terminal
     /// and the master secret, then the 25 words themselves. The words are
     /// the wallet, so this is the one card that is drawn as a warning.
+    fn draw_delete_account(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(dc) = &self.delete_account_card else {
+            return None;
+        };
+        let w = area.width.min(64);
+        let want = if self.note_get().is_some() { 11 } else { 9 };
+        let h = area.height.min(want);
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, card_area);
+        let inner = card_border(f, card_area, "delete account", theme::err());
+        let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
+        let mut form = Form::new(inner);
+        form.set_focus(self.focus);
+        let name = dc
+            .label
+            .as_deref()
+            .map(|l| format!(" ({l})"))
+            .unwrap_or_default();
+        form.raw(
+            &theme::clip(&format!("DELETE ACCOUNT #{}{name}", dc.account), text_w),
+            theme::err().add_modifier(Modifier::BOLD),
+        );
+        form.raw(
+            &theme::clip("enter the file password to confirm deletion", text_w),
+            theme::muted(),
+        );
+        form.blank();
+        form.field("password", Focus::DeleteAccountPassword, &dc.password, true);
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        form.blank();
+        form.hint("enter deletes · esc cancels");
+        let (lines, cur) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cur
+    }
+
+    /// The `/rm` and `/rename` card: the file password stands between the
+    /// shelf and deleting or renaming the only copy of those keys on the
+    /// machine.
+    fn draw_wallet_file(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let Some(card) = &self.wallet_file_card else {
+            return None;
+        };
+        let (border, title, lead, verb, style) = match &card.action {
+            WalletFileAction::Delete => (
+                "delete wallet",
+                format!("DELETE WALLET {}", card.name),
+                "enter the file password to confirm deletion".to_string(),
+                "deletes",
+                theme::err(),
+            ),
+            WalletFileAction::Rename { to } => (
+                "rename wallet",
+                format!("RENAME WALLET {} → {}", card.name, to),
+                "enter the file password to confirm rename".to_string(),
+                "renames",
+                theme::warn(),
+            ),
+        };
+        let w = area.width.min(64);
+        let want = if self.note_get().is_some() { 11 } else { 9 };
+        let h = area.height.min(want);
+        let card_area = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, card_area);
+        let inner = card_border(f, card_area, border, style);
+        let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
+        let mut form = Form::new(inner);
+        form.set_focus(self.focus);
+        form.raw(
+            &theme::clip(&title, text_w),
+            style.add_modifier(Modifier::BOLD),
+        );
+        form.raw(&theme::clip(&lead, text_w), theme::muted());
+        form.blank();
+        form.field("password", Focus::WalletFilePassword, &card.password, true);
+        if let Some((sev, msg)) = self.note_get() {
+            form.blank();
+            form.note(sev, msg);
+        }
+        form.blank();
+        form.hint(&format!("enter {verb} · esc cancels"));
+        let (lines, cur) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cur
+    }
+
     fn draw_seed(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let Some(sc) = &self.seed_card else {
             return None;
         };
-        let w = area.width.min(78);
-        // Five to a row is the card's natural width; a narrower terminal
-        // drops to four rather than clipping the last word off the row.
-        let per_row = if w.saturating_sub(6) >= 70 { 5 } else { 4 };
+        let w = area.width.min(88);
+        let inner_w = w.saturating_sub(2);
+        let avail = (inner_w as usize).saturating_sub(theme::GUTTER as usize);
+        let per_row: usize = if avail >= 79 {
+            5
+        } else if avail >= 59 {
+            4
+        } else if avail >= 41 {
+            3
+        } else if avail >= 24 {
+            2
+        } else {
+            1
+        };
         let words = self.seed_words.as_deref();
-        let rows = words.map_or(0, |w| w.split_whitespace().count().div_ceil(per_row));
-        // The card is only as tall as what it holds: the ask is three
-        // rows of prose plus the field, the reveal is the words.
+        let word_count = words.map_or(0, |s| s.split_whitespace().count());
+        let rows = word_count.div_ceil(per_row);
+        // Add airy spacing between pill rows whenever the terminal is tall
+        // enough; drop it cleanly on short windows so nothing clips.
+        let roomy = words.is_some() && area.height >= (rows as u16 * 2 + 8);
+        let grid_rows = if roomy {
+            rows.saturating_mul(2).saturating_sub(1)
+        } else {
+            rows
+        };
         let want = match words {
-            Some(_) => rows as u16 + 7,
+            Some(_) => grid_rows as u16 + 9,
             None if self.note_get().is_some() => 11,
             None => 9,
         };
         let h = area.height.min(want);
-        // A short window cannot hold the words and both warnings, and a
-        // clipped card is worse than a terser one: the second warning is
-        // the row that goes.
         let tight = h < want;
         let card_area = Rect::new(
             area.x + area.width.saturating_sub(w) / 2,
@@ -4933,9 +6931,12 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, card_area, "seed backup");
-        // Prose rows start past the gutter, so the clip has to leave it
-        // out or the right edge of every warning is cut.
+        let border = if words.is_some() {
+            theme::accent()
+        } else {
+            theme::border()
+        };
+        let inner = card_border(f, card_area, crate::i18n::tr("seed backup"), border);
         let text_w = inner.width.saturating_sub(theme::GUTTER + 2) as usize;
         let mut form = Form::new(inner);
         form.set_focus(self.focus);
@@ -4959,43 +6960,32 @@ impl App {
                     form.note(sev, msg);
                 }
                 form.blank();
-                form.hint("enter reveals them · esc cancels");
+                form.hint(crate::i18n::tr("enter reveals them · esc cancels"));
             }
             Some(words) => {
                 form.raw(
-                    &theme::clip("BACK UP THESE 25 WORDS", text_w),
+                    &theme::clip("◆ BACK UP THESE 25 WORDS", text_w),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
                 if !tight {
                     form.raw(
                         &theme::clip(
-                            "anyone holding them owns the funds · esc hides them",
+                            "anyone holding them owns the funds · word 25 is the checksum",
                             text_w,
                         ),
-                        theme::err(),
+                        theme::muted(),
                     );
-                }
-                form.blank();
-                for (r, chunk) in words
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .chunks(per_row)
-                    .enumerate()
-                {
-                    let mut spans = vec![Span::raw(" ".repeat(theme::GUTTER as usize))];
-                    for (i, word) in chunk.iter().enumerate() {
-                        spans.push(Span::styled(
-                            format!("{:02} ", r * per_row + i + 1),
-                            theme::muted(),
-                        ));
-                        spans.push(Span::styled(format!("{word:<11}"), theme::text()));
-                    }
-                    form.rows(spans);
-                }
-                if !tight {
+                    form.hairline();
+                } else {
                     form.blank();
                 }
-                form.hint("c copies  ·  enter or esc puts the words away");
+                Self::push_seed_grid(&mut form, words, inner.width, roomy && !tight);
+                if !tight {
+                    form.hairline();
+                }
+                form.hint(crate::i18n::tr(
+                    "c copies  ·  enter or esc puts the words away",
+                ));
             }
         }
         let (lines, cursor) = form.finish();
@@ -5008,7 +6998,7 @@ impl App {
     fn draw_wallet_picker(&self, form: &mut Form) {
         const SHOWN: usize = 6;
         if self.wallet_files.is_empty() {
-            form.dim("no wallet files yet — /create one");
+            form.dim(crate::i18n::tr("no wallet files yet — /create one"));
             return;
         }
         let sel = self.wallet_sel.min(self.wallet_files.len() - 1);
@@ -5016,7 +7006,7 @@ impl App {
             .saturating_sub(SHOWN - 1)
             .min(self.wallet_files.len().saturating_sub(SHOWN));
         form.blank();
-        form.heading_count("wallets", self.wallet_files.len());
+        form.heading_count(crate::i18n::tr("wallets"), self.wallet_files.len());
         for (i, name) in self.wallet_files.iter().skip(start).take(SHOWN).enumerate() {
             let active = start + i == sel;
             let mut spans = form.lead();
@@ -5045,39 +7035,6 @@ impl App {
 
     fn draw_backup(&self, f: &mut Frame, area: Rect) {
         let words = self.pending_backup.as_deref().unwrap_or("");
-        let ws: Vec<&str> = words.split_whitespace().collect();
-        let mut form = Form::new(area);
-        form.raw(
-            "BACK UP THESE 25 WORDS",
-            theme::err().add_modifier(Modifier::BOLD),
-        );
-        form.raw(
-            if self.backup_passphrase {
-                "shown once, never again — restoring also needs your passphrase"
-            } else {
-                "shown once, never again — no file holds them"
-            },
-            if self.backup_passphrase {
-                theme::err()
-            } else {
-                theme::muted()
-            },
-        );
-        form.blank();
-        for (r, chunk) in ws.chunks(5).enumerate() {
-            let mut spans = vec![Span::raw(" ".repeat(theme::GUTTER as usize))];
-            for (i, w) in chunk.iter().enumerate() {
-                spans.push(Span::styled(
-                    format!("{:02} ", r * 5 + i + 1),
-                    theme::muted(),
-                ));
-                spans.push(Span::styled(format!("{w:<11}"), theme::text()));
-            }
-            form.rows(spans);
-        }
-        form.blank();
-        form.hint("enter — i wrote them down (the wallet file is encrypted, but paper wins)");
-        let (lines, _) = form.finish();
         // The one bordered box in the app: this gate is deliberately
         // modal, and a frame is the clearest way to say "stop here".
         let block = Block::default()
@@ -5086,11 +7043,44 @@ impl App {
             .border_style(theme::accent())
             .style(theme::card())
             .title(Span::styled(
-                " seed backup ",
+                format!(" {} ", crate::i18n::tr("seed backup")),
                 theme::err().add_modifier(Modifier::BOLD),
             ))
             .padding(Padding::horizontal(2));
         let inner = block.inner(area);
+        let mut form = Form::new(inner);
+        form.raw(
+            "◆ BACK UP THESE 25 WORDS",
+            theme::err().add_modifier(Modifier::BOLD),
+        );
+        form.raw(
+            if self.backup_passphrase {
+                "shown once, never again — restoring also needs your passphrase"
+            } else {
+                "shown once, never again — word 25 is the checksum · no file holds them"
+            },
+            if self.backup_passphrase {
+                theme::err()
+            } else {
+                theme::muted()
+            },
+        );
+        let roomy = inner.height >= 17;
+        if roomy {
+            form.hairline();
+        } else {
+            form.blank();
+        }
+        Self::push_seed_grid(&mut form, words, inner.width, roomy);
+        if roomy {
+            form.hairline();
+        } else {
+            form.blank();
+        }
+        form.hint(
+            "c copies  ·  enter — i wrote them down (the wallet file is encrypted, but paper wins)",
+        );
+        let (lines, _) = form.finish();
         f.render_widget(block, area);
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -5108,17 +7098,25 @@ impl App {
     fn draw_tx(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let h = self.selected_tx()?;
         let incoming = h.kind == '+';
-        let title = format!("Transaction · {}", theme::clip(&h.tx_hash, 24));
+        let title = format!(
+            "{} · {}",
+            crate::i18n::tr("Transaction"),
+            theme::clip(&h.tx_hash, 24)
+        );
         let inner = card(f, area, &title);
         let mut form = Form::new(inner);
         form.blank();
         form.kv(
-            "direction",
-            if incoming { "incoming" } else { "outgoing" },
+            crate::i18n::tr("direction"),
+            if incoming {
+                crate::i18n::tr("incoming")
+            } else {
+                crate::i18n::tr("outgoing")
+            },
             if incoming { theme::ok() } else { theme::text() },
         );
         form.kv(
-            "amount",
+            crate::i18n::tr("amount"),
             &format!(
                 "{}{} XMR",
                 if incoming { "+" } else { "-" },
@@ -5126,36 +7124,53 @@ impl App {
             ),
             theme::text(),
         );
+        if !self.stealth {
+            if let Some(fiat) = &h.fiat {
+                form.kv(crate::i18n::tr("fiat"), fiat, theme::muted());
+            }
+        }
         if h.pending() {
             // Broadcast, not mined. A height and a confirmation count
             // would both be invented: there is no block to count from.
             form.kv(
-                "status",
-                "pending — broadcast, waiting for a block",
+                crate::i18n::tr("status"),
+                crate::i18n::tr("pending — broadcast, waiting for a block"),
                 theme::accent_soft(),
             );
         } else {
             form.kv(
-                "date",
+                crate::i18n::tr("date"),
                 &if h.time == 0 {
-                    "unknown".to_string()
+                    crate::i18n::tr("unknown").to_string()
                 } else {
                     local_long(h.time)
                 },
                 theme::text(),
             );
-            form.kv("height", &theme::num(h.height), theme::text());
+            form.kv(
+                crate::i18n::tr("height"),
+                &theme::num(h.height),
+                theme::text(),
+            );
             // Confirmations count the block itself: a payment in the tip
             // block has one. No tip means no honest count — an unread
             // height is not zero confirmations, it is an unknown.
             let confirmations = if self.view.tip == 0 {
-                "unknown".to_string()
+                crate::i18n::tr("unknown").to_string()
             } else {
                 theme::num(self.view.tip.saturating_sub(h.height).saturating_add(1))
             };
-            form.kv("confirmations", &confirmations, theme::text());
+            form.kv(
+                crate::i18n::tr("confirmations"),
+                &confirmations,
+                theme::text(),
+            );
         }
-        form.kv("label", &theme::clip(&h.label, 60), theme::muted());
+        form.kv(
+            crate::i18n::tr("label"),
+            &theme::clip(&h.label, 60),
+            theme::muted(),
+        );
         if let Some(note) = &h.note {
             // The note is the row's own prose, so it gets the normal text
             // colour: `label` is the wallet's word for what happened, the
@@ -5166,14 +7181,18 @@ impl App {
             for (i, part) in chars.chunks(w).enumerate() {
                 let text: String = part.iter().collect();
                 if i == 0 {
-                    form.kv("note", &text, theme::text());
+                    form.kv(crate::i18n::tr("note"), &text, theme::text());
                 } else {
                     form.value(&text, theme::text());
                 }
             }
         }
         if let Some(fee) = h.fee {
-            form.kv("fee", &format!("{} XMR", self.xmr(fee)), theme::text());
+            form.kv(
+                crate::i18n::tr("fee"),
+                &format!("{} XMR", self.xmr(fee)),
+                theme::text(),
+            );
         }
         // From and to, as far as the chain goes. A received output is a
         // one-time key: Monero records no sender address, and it does not
@@ -5182,14 +7201,14 @@ impl App {
         // wallet's own side is the one row that can be filled honestly,
         // and the other says so rather than guessing at a counterparty.
         let (own, other) = if incoming {
-            ("to", "from")
+            (crate::i18n::tr("to"), crate::i18n::tr("from"))
         } else {
-            ("from", "to")
+            (crate::i18n::tr("from"), crate::i18n::tr("to"))
         };
         let own_label = if h.subaddress.is_some() {
             h.sub_label()
         } else {
-            "main".to_string()
+            crate::i18n::tr("main").to_string()
         };
         form.kv(own, &own_label, theme::muted());
         if let Some(addr) = self.view.selected_address.as_deref().map(|a| self.addr(a)) {
@@ -5201,9 +7220,9 @@ impl App {
                 form.value(&String::from_utf8_lossy(chunk), theme::text());
             }
         }
-        form.kv(other, "not on chain", theme::muted());
+        form.kv(other, crate::i18n::tr("not on chain"), theme::muted());
         form.blank();
-        form.heading("hash");
+        form.heading(crate::i18n::tr("hash"));
         for chunk in h.tx_hash.as_bytes().chunks(40) {
             form.raw(&String::from_utf8_lossy(chunk), theme::text());
         }
@@ -5212,7 +7231,7 @@ impl App {
         // recipient's check succeed.
         if let Some(key) = &h.tx_key {
             form.blank();
-            form.heading("tx key");
+            form.heading(crate::i18n::tr("tx key"));
             for chunk in key.as_bytes().chunks(64) {
                 form.value(&String::from_utf8_lossy(chunk), theme::text());
             }
@@ -5221,9 +7240,9 @@ impl App {
         let copy = if h.raw.is_some() { "raw tx" } else { "hash" };
         if let Some(raw) = &h.raw {
             form.blank();
-            form.heading("raw");
+            form.heading(crate::i18n::tr("raw"));
             form.kv(
-                "size",
+                crate::i18n::tr("size"),
                 &format!("{} bytes · c copies the hex", raw.len() / 2),
                 theme::muted(),
             );
@@ -5253,9 +7272,14 @@ impl App {
     fn draw_send(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let v = &self.view;
         let net = nodes::network_of(self.network_idx);
-        let inner = card(f, area, "send");
+        let inner = card(f, area, crate::i18n::t("card.send"));
         let mut form = Form::new(inner);
         form.set_focus(self.focus);
+        let source = self.send_source();
+        let available = match &source {
+            Ok(s) => self.source_available(v, *s),
+            Err(_) => v.unlocked,
+        };
 
         // Live checks reuse the broadcast path's parsers, so the pane
         // can never disagree with what actually gets signed.
@@ -5263,13 +7287,21 @@ impl App {
         let addr_end = if addr.is_empty() {
             None
         } else if wallet::addr_valid(net, addr) {
-            Some((format!("{} valid", theme::TICK), theme::ok()))
+            Some((
+                format!("{} {}", theme::TICK, crate::i18n::tr("valid")),
+                theme::ok(),
+            ))
+        } else if xmrtui_core::openalias::looks_like_openalias(&self.s_addr) {
+            Some((
+                "OpenAlias — enter to resolve".to_string(),
+                theme::accent_soft(),
+            ))
         } else {
             Some((
                 format!(
-                    "{} not a {} address",
+                    "{} {}",
                     theme::CROSS,
-                    self.network_name().to_lowercase()
+                    crate::trf!("not a {} address", self.network_name().to_lowercase())
                 ),
                 theme::err(),
             ))
@@ -5278,7 +7310,7 @@ impl App {
             // One row per payee, edited in place: a batch is a list of
             // destinations, and a hidden one would be a payment nobody
             // reviewed.
-            form.heading_count("recipients", self.s_rows.len());
+            form.heading_count(crate::i18n::tr("recipients"), self.s_rows.len());
             let mut total: u64 = 0;
             for (i, row) in self.s_rows.iter().enumerate() {
                 form.set_focus(if i == self.s_row { self.focus } else { None });
@@ -5286,19 +7318,22 @@ impl App {
                 let a_end = if ra.is_empty() {
                     None
                 } else if wallet::addr_valid(net, ra) {
-                    Some((format!("{} valid", theme::TICK), theme::ok()))
+                    Some((
+                        format!("{} {}", theme::TICK, crate::i18n::tr("valid")),
+                        theme::ok(),
+                    ))
                 } else {
                     Some((
                         format!(
-                            "{} not a {} address",
+                            "{} {}",
                             theme::CROSS,
-                            self.network_name().to_lowercase()
+                            crate::trf!("not a {} address", self.network_name().to_lowercase())
                         ),
                         theme::err(),
                     ))
                 };
                 form.field_end(
-                    &format!("{}. to", i + 1),
+                    &format!("{}. {}", i + 1, crate::i18n::tr("to")),
                     Focus::SAddr,
                     &row.addr,
                     false,
@@ -5306,28 +7341,44 @@ impl App {
                 );
                 form.set_focus(if i == self.s_row { self.focus } else { None });
                 let amt = row.amount.trim();
-                let paid = wallet::parse_xmr(amt).ok().filter(|p| *p > 0);
+                let quote = self.send_quote_for(amt);
+                let paid = Self::parse_send_amount(amt, quote).ok().filter(|p| *p > 0);
                 if let Some(p) = paid {
                     total = total.saturating_add(p);
                 }
+                let fetch_ccy = price::detect_currency(amt).filter(|ccy| {
+                    quote.is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))
+                        && price::Price::looks_fiat(amt)
+                });
                 let amt_end = match (amt.is_empty(), paid) {
                     (true, _) => None,
-                    (_, Some(p)) if p > v.unlocked => Some((
+                    (_, Some(p)) if p > available => Some((
                         format!(
-                            "{} exceeds unlocked {}",
+                            "{} {}",
                             theme::CROSS,
-                            format_xmr_short(v.unlocked)
+                            crate::trf!("exceeds unlocked {}", format_xmr_short(available))
                         ),
                         theme::err(),
                     )),
                     (_, Some(p)) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
-                    (_, None) if wallet::parse_xmr(amt).is_ok() => {
-                        Some((format!("{} zero", theme::CROSS), theme::err()))
-                    }
-                    (_, None) => Some((format!("{} not a number", theme::CROSS), theme::err())),
+                    (_, None) if fetch_ccy.is_some() => Some((
+                        format!(
+                            "fetching XMR/{} price…",
+                            fetch_ccy.unwrap_or("usd").to_uppercase()
+                        ),
+                        theme::accent_soft(),
+                    )),
+                    (_, None) if Self::parse_send_amount(amt, quote).is_ok() => Some((
+                        format!("{} {}", theme::CROSS, crate::i18n::tr("zero")),
+                        theme::err(),
+                    )),
+                    (_, None) => Some((
+                        format!("{} {}", theme::CROSS, crate::i18n::tr("not a number")),
+                        theme::err(),
+                    )),
                 };
                 form.field_end(
-                    &format!("{}. amount", i + 1),
+                    &format!("{}. {}", i + 1, crate::i18n::tr("amount")),
                     Focus::SAmount,
                     &row.amount,
                     false,
@@ -5336,29 +7387,35 @@ impl App {
             }
             form.set_focus(None);
             form.kv(
-                "total",
+                crate::i18n::tr("total"),
                 &format!(
                     "{} XMR{}{}",
                     format_xmr_short(total),
-                    if total > v.unlocked {
-                        " — exceeds unlocked"
+                    if total > available {
+                        crate::i18n::tr(" — exceeds unlocked")
                     } else {
                         ""
                     },
                     if self.s_rows.len() > 1 {
-                        format!(" · {} recipients", self.s_rows.len())
+                        format!(" · {} {}", self.s_rows.len(), crate::i18n::tr("recipients"))
                     } else {
                         String::new()
                     }
                 ),
-                if total > v.unlocked {
+                if total > available {
                     theme::err()
                 } else {
                     theme::text()
                 },
             );
         } else {
-            form.field_end("to", Focus::SAddr, &self.s_addr, false, addr_end);
+            form.field_end(
+                crate::i18n::tr("to"),
+                Focus::SAddr,
+                &self.s_addr,
+                false,
+                addr_end,
+            );
             // The one comparison a person can make on 95 base58 characters.
             // Shown only once the address parses: a fingerprint of a typo
             // would give the typo an air of verification.
@@ -5373,83 +7430,298 @@ impl App {
         let amt_end = if amt.is_empty() {
             None
         } else {
-            match wallet::parse_xmr(amt) {
-                Ok(0) => Some((format!("{} zero", theme::CROSS), theme::err())),
-                Ok(p) if p > v.unlocked => Some((
-                    format!(
-                        "{} exceeds unlocked {} XMR",
-                        theme::CROSS,
-                        format_xmr_short(v.unlocked)
-                    ),
-                    theme::err(),
-                )),
-                Ok(p) => Some((format!("= {} XMR", format_xmr_short(p)), theme::ok())),
-                Err(_) => Some((format!("{} not a number", theme::CROSS), theme::err())),
+            let quote = self.send_quote_for(amt);
+            let typed_ccy = price::detect_currency(amt);
+            let quote_matches =
+                quote.is_some_and(|q| typed_ccy.is_none_or(|c| q.currency.eq_ignore_ascii_case(c)));
+            if let Some(ccy) = typed_ccy.filter(|_| price::Price::looks_fiat(amt) && !quote_matches)
+            {
+                Some((
+                    format!("fetching XMR/{} price…", ccy.to_uppercase()),
+                    theme::accent_soft(),
+                ))
+            } else {
+                match Self::parse_send_amount(amt, quote) {
+                    Ok(0) => Some((
+                        format!("{} {}", theme::CROSS, crate::i18n::tr("zero")),
+                        theme::err(),
+                    )),
+                    Ok(p) if p > available => Some((
+                        format!(
+                            "{} {} {} XMR",
+                            theme::CROSS,
+                            crate::i18n::tr("exceeds unlocked"),
+                            format_xmr_short(available)
+                        ),
+                        theme::err(),
+                    )),
+                    Ok(p) => {
+                        if !price::Price::looks_fiat(amt) {
+                            if let Some(q) = v.xmr_price.as_ref() {
+                                Some((
+                                    format!("= {} XMR · ≈ {}", format_xmr_short(p), q.value(p)),
+                                    theme::ok(),
+                                ))
+                            } else {
+                                Some((format!("= {} XMR", format_xmr_short(p)), theme::ok()))
+                            }
+                        } else {
+                            Some((format!("= {} XMR", format_xmr_short(p)), theme::ok()))
+                        }
+                    }
+                    Err(_) => Some((
+                        format!("{} {}", theme::CROSS, crate::i18n::tr("not a number")),
+                        theme::err(),
+                    )),
+                }
             }
+        };
+        let sweep_target = match &source {
+            Ok(s) if s.address().is_some() => s.label(),
+            _ => "the wallet".to_string(),
         };
         if self.sweeping {
             // No amount field: a sweep pays whatever the inputs leave
             // after the fee, and a number typed here would be a lie.
-            form.kv(
-                "sweep",
-                &match self.sweep_below {
-                    Some(b) => format!(
-                        "outputs up to {} XMR — this empties the wallet",
-                        format_xmr_short(b)
+            let sweep_msg = match (self.sweep_tx, self.sweep_below) {
+                (Some(tx), _) => match &source {
+                    Ok(wallet::SendSource::Address(..)) => crate::trf!(
+                        "outputs from tx {} on {}",
+                        theme::clip(&hex::encode(tx), 16),
+                        sweep_target
                     ),
-                    None => "everything unlocked — this empties the wallet".to_string(),
+                    _ => crate::trf!("outputs from tx {}", theme::clip(&hex::encode(tx), 16)),
                 },
-                theme::err(),
-            );
+                (None, Some(b)) if sweep_target == "the wallet" => crate::trf!(
+                    "outputs up to {} XMR — this empties the wallet",
+                    format_xmr_short(b)
+                ),
+                (None, Some(b)) => crate::trf!(
+                    "outputs up to {} XMR on {} — this empties {}",
+                    format_xmr_short(b),
+                    sweep_target,
+                    sweep_target
+                ),
+                (None, None) if sweep_target == "the wallet" => {
+                    crate::i18n::tr("everything unlocked — this empties the wallet").to_string()
+                }
+                (None, None) => crate::trf!(
+                    "everything unlocked on {} — this empties {}",
+                    sweep_target,
+                    sweep_target
+                ),
+            };
+            form.kv(crate::i18n::tr("sweep"), &sweep_msg, theme::err());
         } else if !self.s_multi {
-            form.field_end("amount", Focus::SAmount, &self.s_amount, false, amt_end);
+            form.field_end(
+                crate::i18n::tr("amount"),
+                Focus::SAmount,
+                &self.s_amount,
+                false,
+                amt_end,
+            );
+        }
+        let from_end = match &source {
+            Ok(wallet::SendSource::Aggregate) => {
+                Some((crate::i18n::tr("all addresses").to_string(), theme::muted()))
+            }
+            Ok(s) => {
+                let name = s
+                    .address()
+                    .and_then(|(a, m)| v.labels.get(&(a, m)))
+                    .map(|l| format!(" · {l}"))
+                    .unwrap_or_default();
+                Some((
+                    format!("{} {}{}", theme::TICK, s.label(), name),
+                    theme::ok(),
+                ))
+            }
+            Err(_) => Some((format!("{} {}", theme::CROSS, "bad source"), theme::err())),
+        };
+        form.field_end(
+            crate::i18n::tr("from"),
+            Focus::SFrom,
+            &self.s_from,
+            false,
+            from_end,
+        );
+        if self.focus == Some(Focus::SFrom) && self.send_confirm.is_none() {
+            let choices = self.send_source_choices();
+            let sel = source
+                .as_ref()
+                .ok()
+                .and_then(|s| choices.iter().position(|(c, _, _, _, _)| c == s))
+                .unwrap_or(0);
+            let max_show = 5usize.min(choices.len());
+            let top = sel
+                .saturating_sub(max_show.saturating_sub(1))
+                .min(choices.len().saturating_sub(max_show));
+            let row_w = inner.width.saturating_sub(VALUE_X + theme::GUTTER) as usize;
+            let p = theme::palette();
+            for (idx, (src, _, name, spendable, holding)) in
+                choices.iter().enumerate().skip(top).take(max_show)
+            {
+                let active = idx == sel;
+                let tag = if *src == wallet::SendSource::Aggregate {
+                    crate::i18n::tr("all addresses").to_string()
+                } else {
+                    src.label()
+                };
+                let bal = if self.stealth {
+                    HIDDEN.to_string()
+                } else if *spendable > 0 {
+                    format!("{} XMR", format_xmr_short(*spendable))
+                } else if *holding > 0 {
+                    format!("{} XMR (locked)", format_xmr_short(*holding))
+                } else {
+                    "0 XMR".to_string()
+                };
+                let row_bg = if active { p.surface } else { p.card };
+                let mark_st = if active {
+                    Style::default()
+                        .fg(p.accent)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.muted).bg(row_bg)
+                };
+                let tag_st = if active {
+                    Style::default()
+                        .fg(p.text)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.text).bg(row_bg)
+                };
+                let name_st = Style::default().fg(p.accent_soft).bg(row_bg);
+                let bal_st = if self.stealth {
+                    Style::default().fg(p.muted).bg(row_bg)
+                } else if *spendable > 0 {
+                    Style::default().fg(p.ok).bg(row_bg)
+                } else if *holding > 0 {
+                    Style::default().fg(p.warn).bg(row_bg)
+                } else {
+                    Style::default().fg(p.muted).bg(row_bg)
+                };
+                let mut spans = vec![
+                    Span::raw(" ".repeat(VALUE_X as usize)),
+                    Span::styled(
+                        if active {
+                            format!("{} ", theme::SEL)
+                        } else {
+                            "  ".to_string()
+                        },
+                        mark_st,
+                    ),
+                    Span::styled(format!("{tag:<14}"), tag_st),
+                ];
+                let mut used = 2 + 14;
+                if let Some(lbl) = name {
+                    let room = row_w.saturating_sub(used + bal.chars().count() + 4);
+                    if room >= 3 {
+                        let clipped = theme::clip(lbl, room);
+                        used += clipped.chars().count() + 1;
+                        spans.push(Span::styled(format!("{clipped} "), name_st));
+                    }
+                }
+                let pad = row_w.saturating_sub(used + bal.chars().count() + 1).max(1);
+                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                spans.push(Span::styled(bal, bal_st));
+                if active {
+                    spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+                }
+                if form.y < inner.bottom() {
+                    self.hit(
+                        Rect::new(inner.x + VALUE_X, form.y, row_w as u16, 1),
+                        Hit::SendSource(idx),
+                    );
+                }
+                form.rows(spans);
+            }
+            let counter = if choices.len() > max_show {
+                format!(" ({}/{})", sel + 1, choices.len())
+            } else {
+                String::new()
+            };
+            form.dim(&format!(
+                "↑↓ pick address{counter}  ·  or type main, N, account/minor"
+            ));
         }
         form.hairline();
 
         if let Some(c) = &self.send_confirm {
             if c.recipients.len() > 1 {
-                form.heading(&format!(
+                form.heading(&crate::trf!(
                     "Review — {} recipients · [enter] broadcasts",
                     c.recipients.len()
                 ));
+                if c.source.address().is_some() {
+                    form.kv(crate::i18n::tr("from"), &c.source.label(), theme::text());
+                }
                 for (i, (addr, amount)) in c.recipients.iter().enumerate() {
                     form.kv_end(
-                        &format!("{}. to", i + 1),
+                        &format!("{}. {}", i + 1, crate::i18n::tr("to")),
                         &theme::clip(addr, 46),
                         theme::text(),
                         Some((format!("{} XMR", format_xmr_short(*amount)), theme::text())),
                     );
                 }
                 form.kv(
-                    "total",
+                    crate::i18n::tr("total"),
                     &format!("{} XMR", format_xmr_short(c.total)),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
             } else {
-                form.heading(if c.sweep {
-                    "Sweep — this empties the wallet · [enter] broadcasts"
+                let heading: String = if c.sweep {
+                    if c.sweep_tx.is_some() {
+                        crate::i18n::tr(
+                            "Sweep — this spends one transaction's outputs · [enter] broadcasts",
+                        )
+                        .to_string()
+                    } else if c.source.address().is_some() {
+                        crate::trf!(
+                            "Sweep — this empties {} · [enter] broadcasts",
+                            c.source.label()
+                        )
+                    } else {
+                        crate::i18n::tr("Sweep — this empties the wallet · [enter] broadcasts")
+                            .to_string()
+                    }
                 } else {
-                    "Review — [enter] broadcasts"
-                });
+                    crate::i18n::tr("Review — [enter] broadcasts").to_string()
+                };
+                form.heading(&heading);
+                if c.source.address().is_some() {
+                    form.kv(crate::i18n::tr("from"), &c.source.label(), theme::text());
+                }
                 let dest = c.recipients.first().map(|r| r.0.as_str()).unwrap_or("");
-                form.kv("to", &theme::clip(dest, 62), theme::text());
+                form.kv(crate::i18n::tr("to"), &theme::clip(dest, 62), theme::text());
                 if let Some(fp) = address_fingerprint(dest) {
-                    form.kv("verify", &fp, theme::muted());
+                    form.kv(crate::i18n::tr("verify"), &fp, theme::muted());
                 }
                 form.kv(
-                    "amount",
+                    crate::i18n::tr("amount"),
                     &format!("{} XMR", format_xmr_short(c.total)),
                     theme::err().add_modifier(Modifier::BOLD),
                 );
             }
+            // Show the fiat equivalent of the total on review whenever a quote
+            // is active, for both single and batch sends/sweeps.
+            if let Some(p) = &v.xmr_price {
+                form.kv(
+                    crate::i18n::tr("fiat"),
+                    &format!("≈ {}", p.value(c.total)),
+                    theme::muted(),
+                );
+            }
             form.kv(
-                "inputs",
+                crate::i18n::tr("inputs"),
                 &format!(
                     "{} · {} XMR{}",
                     c.n_inputs,
                     format_xmr_short(c.inputs_sum),
                     if c.picked_inputs > 0 {
-                        format!(" · {} picked", c.picked_inputs)
+                        format!(" · {} {}", c.picked_inputs, crate::i18n::tr("picked"))
                     } else {
                         String::new()
                     }
@@ -5457,27 +7729,46 @@ impl App {
                 theme::text(),
             );
             form.kv(
-                "fee",
+                crate::i18n::tr("fee"),
                 &format!("{} XMR · {}", format_xmr_short(c.fee), c.priority.name()),
                 theme::text(),
             );
             if c.sweep {
-                form.kv(
-                    "change",
-                    "nothing left — the wallet is emptied",
-                    theme::muted(),
-                );
+                let change_msg: String = if c.sweep_tx.is_some() {
+                    crate::i18n::tr("nothing left — only that transaction's outputs are spent")
+                        .to_string()
+                } else if c.source.address().is_some() {
+                    crate::trf!("nothing left — {} is emptied", c.source.label())
+                } else {
+                    crate::i18n::tr("nothing left — the wallet is emptied").to_string()
+                };
+                form.kv(crate::i18n::tr("change"), &change_msg, theme::muted());
             } else {
+                let back = match c.source {
+                    wallet::SendSource::Aggregate => "main".to_string(),
+                    s => s.label(),
+                };
                 form.kv(
-                    "change",
-                    &format!("{} XMR back to main", format_xmr_short(c.change)),
+                    crate::i18n::tr("change"),
+                    &crate::trf!("{} XMR back to {}", format_xmr_short(c.change), back),
                     theme::muted(),
                 );
             }
+            form.blank();
+            form.field(
+                crate::i18n::tr("password"),
+                Focus::SPassword,
+                &self.s_password,
+                true,
+            );
         } else {
+            let available_on = match &source {
+                Ok(s) if s.address().is_some() => format!(" on {}", s.label()),
+                _ => String::new(),
+            };
             form.kv(
-                "unlocked",
-                &format!("{} XMR", format_xmr_short(v.unlocked)),
+                crate::i18n::tr("unlocked"),
+                &format!("{} XMR{}", format_xmr_short(available), available_on),
                 theme::muted(),
             );
             if !self.out_picked.is_empty() {
@@ -5488,14 +7779,14 @@ impl App {
                     .map(|o| o.amount)
                     .sum();
                 form.kv(
-                    "picked",
-                    &format!(
+                    crate::i18n::tr("picked"),
+                    &crate::trf!(
                         "{} {} · {} XMR — s on /outputs changes this",
                         self.out_picked.len(),
                         if self.out_picked.len() == 1 {
-                            "output"
+                            crate::i18n::tr("output")
                         } else {
-                            "outputs"
+                            crate::i18n::tr("outputs")
                         },
                         format_xmr_short(total)
                     ),
@@ -5503,7 +7794,7 @@ impl App {
                 );
             }
             form.kv(
-                "fee",
+                crate::i18n::tr("fee"),
                 &format!("{} (/fee to change)", self.fee_level.name()),
                 theme::muted(),
             );
@@ -5511,36 +7802,52 @@ impl App {
                 let mut total: u64 = 0;
                 let mut ok = !self.s_rows.is_empty();
                 for row in &self.s_rows[..self.send_rows_filled()] {
-                    let paid = wallet::parse_xmr(row.amount.trim()).ok().unwrap_or(0);
+                    let amt = row.amount.trim();
+                    let paid = Self::parse_send_amount(amt, self.send_quote_for(amt))
+                        .ok()
+                        .unwrap_or(0);
                     ok &= wallet::addr_valid(net, row.addr.trim()) && paid > 0;
                     total = total.saturating_add(paid);
                 }
-                ok && total <= v.unlocked
+                ok && total <= available
             } else {
                 if self.sweeping {
                     !addr.is_empty() && wallet::addr_valid(net, addr)
                 } else {
                     !addr.is_empty()
                         && wallet::addr_valid(net, addr)
-                        && wallet::parse_xmr(amt).is_ok_and(|p| p > 0 && p <= v.unlocked)
+                        && Self::parse_send_amount(amt, self.send_quote_for(amt))
+                            .is_ok_and(|p| p > 0 && p <= available)
                 }
-            } && !v.partial;
+            } && source.is_ok()
+                && !v.partial;
+            let source_err = source.as_ref().err().cloned();
             if v.partial {
                 // The inputs this would pick are chosen from a balance
                 // that may be missing an old output.
-                form.hint("still backfilling — sends unlock when history is complete");
+                form.hint(crate::i18n::tr(
+                    "still backfilling — sends unlock when history is complete",
+                ));
+            } else if let Some(e) = source_err {
+                form.hint(&e);
             } else if !ready {
                 form.hint(if self.s_multi {
-                    "fill every row, then [enter] to review"
+                    crate::i18n::tr("fill every row, then [enter] to review")
                 } else if self.sweeping {
-                    "fill the address, then [enter] to review the sweep"
+                    crate::i18n::tr("fill the address, then [enter] to review the sweep")
                 } else {
-                    "fill both fields, then [enter] to review"
+                    crate::i18n::tr("fill both fields, then [enter] to review")
                 });
             } else if self.sweeping {
-                form.hint("sweeps every unlocked output · enter review");
+                form.hint(if self.sweep_tx.is_some() {
+                    crate::i18n::tr("sweeps one transaction's outputs · enter review")
+                } else {
+                    crate::i18n::tr("sweeps every unlocked output · enter review")
+                });
             } else if self.s_multi {
-                form.hint("^A add row · ^D remove row · ↑↓ select · enter review");
+                form.hint(crate::i18n::tr(
+                    "^A add row · ^D remove row · ↑↓ select · enter review",
+                ));
             }
         }
         if let Some((sev, msg)) = self.note_get() {
@@ -5560,7 +7867,7 @@ impl App {
     /// rescan that renumbers the wallet does not move a freeze onto a
     /// different coin.
     fn draw_outputs(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        let inner = card(f, area, "outputs");
+        let inner = card(f, area, crate::i18n::t("card.outputs"));
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(5)]).split(inner);
         let widths = [
             Constraint::Length(19),
@@ -5570,8 +7877,15 @@ impl App {
             Constraint::Length(8),
             Constraint::Length(6),
         ];
-        let header = Row::new(vec!["amount", "height", "name", "address", "state", "pick"])
-            .style(theme::muted());
+        let header = Row::new(vec![
+            crate::i18n::tr("amount"),
+            crate::i18n::tr("height"),
+            crate::i18n::tr("name"),
+            crate::i18n::tr("address"),
+            crate::i18n::tr("state"),
+            crate::i18n::tr("pick"),
+        ])
+        .style(theme::muted());
         let items: Vec<Row> = self
             .view
             .outputs
@@ -5604,7 +7918,11 @@ impl App {
                         theme::muted(),
                     )),
                     Cell::from(Span::styled(
-                        if o.frozen { "frozen" } else { "" },
+                        if o.frozen {
+                            crate::i18n::tr("frozen")
+                        } else {
+                            ""
+                        },
                         theme::accent_soft(),
                     )),
                     Cell::from(Span::styled(
@@ -5632,11 +7950,12 @@ impl App {
             (!self.view.outputs.is_empty()).then(|| self.out_sel.min(self.view.outputs.len() - 1)),
         );
         f.render_stateful_widget(table, rows[0], &mut state);
+        render_scrollbar(f, rows[0], self.view.outputs.len(), self.out_sel);
 
         let mut form = Form::new(rows[1]);
         form.hairline();
         if self.view.outputs.is_empty() {
-            form.dim("no unspent outputs yet");
+            form.dim(crate::i18n::tr("no unspent outputs yet"));
         } else {
             let picked_total: u64 = self
                 .view
@@ -5646,17 +7965,17 @@ impl App {
                 .map(|o| o.amount)
                 .sum();
             form.kv(
-                "picked",
+                crate::i18n::tr("picked"),
                 &if self.out_picked.is_empty() {
-                    "none — sends pick automatically".to_string()
+                    crate::i18n::tr("none — sends pick automatically").to_string()
                 } else {
                     format!(
                         "{} {} · {} XMR",
                         self.out_picked.len(),
                         if self.out_picked.len() == 1 {
-                            "output"
+                            crate::i18n::tr("output")
                         } else {
-                            "outputs"
+                            crate::i18n::tr("outputs")
                         },
                         self.xmr(picked_total)
                     )
@@ -5664,15 +7983,17 @@ impl App {
                 theme::text(),
             );
             form.kv(
-                "frozen",
-                &format!(
+                crate::i18n::tr("frozen"),
+                &crate::trf!(
                     "{} XMR — kept out of automatic sends and sweeps",
                     self.xmr(self.view.frozen_balance)
                 ),
                 theme::muted(),
             );
         }
-        form.hint("↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back");
+        form.hint(crate::i18n::tr(
+            "↑↓ row  ·  r name  ·  f freeze/thaw  ·  s pick for send  ·  esc back",
+        ));
         let (lines, _) = form.finish();
         f.render_widget(Paragraph::new(lines), rows[1]);
         None
@@ -5736,16 +8057,19 @@ impl App {
         } else {
             (area, None)
         };
-        let text_area = card(f, text_rect, "receive");
+        let text_area = card(f, text_rect, crate::i18n::tr("receive"));
         let mut form = Form::new(text_area);
-        form.kv("address", &self.receive_label(), theme::muted());
+        form.kv(
+            crate::i18n::tr("address"),
+            &self.receive_label(),
+            theme::muted(),
+        );
         // The QR is off under stealth: it is the address, just harder to
         // read, and a camera pointed at the screen defeats the mask.
         let addr = self.addr(addr);
-        let addr = addr.as_str();
         if addr.is_empty() {
             form.blank();
-            form.dim("no address yet");
+            form.dim(crate::i18n::tr("no address yet"));
         } else {
             // Fixed chunks rather than word wrap: a Monero address is
             // read aloud and copied in pieces, so the pieces line up
@@ -5761,18 +8085,22 @@ impl App {
         // and not a holding, so it is never saved and the amount is
         // masked under stealth with everything else.
         if let Some(amount) = self.recv_amount.filter(|p| *p > 0) {
-            form.kv("request", &format!("{} XMR", self.xmr(amount)), theme::ok());
+            form.kv(
+                crate::i18n::tr("request"),
+                &format!("{} XMR", self.xmr(amount)),
+                theme::ok(),
+            );
         }
         // Which address actually holds the money. A subaddress that a CLI
         // handed out is invisible otherwise: the balance above is one
         // number, and sending spends from all of them. Only funded
         // addresses are listed, so this stays a few rows.
         form.hairline();
-        form.heading("holdings");
+        form.heading(crate::i18n::tr("holdings"));
         let funded: Vec<&AddressBalance> =
             self.view.holdings.iter().filter(|h| h.amount > 0).collect();
         if funded.is_empty() {
-            form.dim("nothing on any address yet");
+            form.dim(crate::i18n::tr("nothing on any address yet"));
         } else {
             for h in funded.iter().take(HOLDINGS_MAX) {
                 form.kv(
@@ -5787,7 +8115,7 @@ impl App {
                 );
             }
             if funded.len() > HOLDINGS_MAX {
-                form.dim(&format!("+{} more", funded.len() - HOLDINGS_MAX));
+                form.dim(&crate::trf!("+{} more", funded.len() - HOLDINGS_MAX));
             }
         }
         // One line on how to get another one: an address handed to a
@@ -5799,29 +8127,35 @@ impl App {
         // one next to them.
         form.hairline();
         let (known, issued, shown) = (self.view.known, self.view.issued, self.receive_shown());
+        let fill = |text: &'static str| -> String {
+            crate::i18n::tr(text)
+                .replace("{known}", &known.to_string())
+                .replace("{shown}", &shown.to_string())
+                .replace("{issued}", &issued.to_string())
+        };
         let which = if known == 0 {
-            "n hands out a subaddress — one per payer".to_string()
+            crate::i18n::tr("n hands out a subaddress — one per payer").to_string()
         } else if shown == 0 {
             if known == issued {
-                format!("{known} handed out — ↓ for the newest")
+                fill("{known} handed out — ↓ for the newest")
             } else {
-                format!("{known} addresses — ↓ for the newest")
+                fill("{known} addresses — ↓ for the newest")
             }
         } else if known == issued {
-            format!("{shown} of {known} handed out")
+            fill("{shown} of {known} handed out")
         } else if issued == 0 {
             // Every one of them came from the chain, not from here.
-            format!("{shown} of {known} addresses")
+            fill("{shown} of {known} addresses")
         } else {
             // Some predate this app, so the counts differ.
-            format!("{shown} of {known} addresses · {issued} handed out")
+            fill("{shown} of {known} addresses · {issued} handed out")
         };
         form.dim(&which);
         form.hint(
             if request.as_ref().is_some_and(|u| u.contains("tx_amount=")) {
-                "n new  ·  a amount  ·  c copy link  ·  esc back"
+                crate::i18n::tr("n new  ·  a amount  ·  c copy link  ·  esc back")
             } else {
-                "n new  ·  a amount  ·  c copy address  ·  esc back"
+                crate::i18n::tr("n new  ·  a amount  ·  c copy address  ·  esc back")
             },
         );
         let (lines, _) = form.finish();
@@ -5829,9 +8163,12 @@ impl App {
         if let Some((qa, rows)) = qr_rect.zip(rows.as_ref()).filter(|_| panel) {
             self.draw_qr(f, rows, qa);
         } else if let Some(qa) = qr_rect {
-            let qa = card_pad(f, qa, "scan", 0);
+            let qa = card_pad(f, qa, crate::i18n::tr("scan"), 0);
             if self.stealth {
-                f.render_widget(Paragraph::new(Line::styled("hidden", theme::muted())), qa);
+                f.render_widget(
+                    Paragraph::new(Line::styled(crate::i18n::tr("hidden"), theme::muted())),
+                    qa,
+                );
             } else {
                 match &rows {
                     // Half a code is worse than none: a clipped QR still
@@ -5840,12 +8177,16 @@ impl App {
                     // not mistaken for a broken one.
                     Some(rows) if rows.len() > qa.height as usize => {
                         let mut short = Form::new(qa);
-                        short.dim("no room for the QR here");
-                        short.dim(&format!("{} rows tall, {} needed", qa.height, rows.len()));
+                        short.dim(crate::i18n::tr("no room for the QR here"));
+                        short.dim(&crate::trf!(
+                            "{} rows tall, {} needed",
+                            qa.height,
+                            rows.len()
+                        ));
                         short.dim(if request.is_some() {
-                            "c copies the payment link"
+                            crate::i18n::tr("c copies the payment link")
                         } else {
-                            "c copies the address"
+                            crate::i18n::tr("c copies the address")
                         });
                         let (lines, _) = short.finish();
                         f.render_widget(Paragraph::new(lines), qa);
@@ -5873,8 +8214,11 @@ impl App {
         let x = area.x + area.width.saturating_sub(w) / 2;
         let y = area.y + area.height.saturating_sub(rows.len() as u16) / 2;
         for (i, l) in rows.iter().enumerate() {
+            // Borrowed: `Span::styled` takes `Into<Cow<str>>`, so the
+            // per-line `String` clone the old code paid every frame is
+            // gone.
             f.render_widget(
-                Paragraph::new(Line::styled(l.clone(), ink)),
+                Paragraph::new(Line::styled(l.as_str(), ink)),
                 Rect::new(x, y + i as u16, w, 1),
             );
         }
@@ -5892,18 +8236,32 @@ impl App {
 
     fn draw_swap(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let s = &self.swap;
-        let n_quotes = s.rate.as_ref().map(|r| r.quotes.len().min(6)).unwrap_or(0);
+        // A created swap makes the deposit card the subject: the form and
+        // the quote table priced a trade that already exists, so the card
+        // gets their rows instead. Tab brings the form back.
+        let deposit_mode = s.trade.is_some() && self.focus.is_none();
+        // Once created, the quote is stale: it was the estimate the trade
+        // was made from, not a current offer.
+        let n_quotes = if s.trade.is_some() {
+            0
+        } else {
+            s.rate.as_ref().map(|r| r.quotes.len().min(6)).unwrap_or(0)
+        };
         // form (pair + chain + address + amount) · quotes · trade
         let table_rows = if n_quotes > 0 { 1 + n_quotes } else { 0 };
-        let mid = 1 + 1 + table_rows + 1;
-        let inner = card(f, area, "swap");
+        let mid = if s.trade.is_some() {
+            0
+        } else {
+            1 + 1 + table_rows + 1
+        };
+        let inner = card(f, area, crate::i18n::t("card.swap"));
         if inner.height == 0 || inner.width == 0 {
             return None;
         }
         // Three bands, each clipped to what the card actually holds: a
         // window smaller than the form must not push the quotes, or the
         // hairline that closes them, past the bottom of the buffer.
-        let form_h = 4.min(inner.height);
+        let form_h = if deposit_mode { 0 } else { 4.min(inner.height) };
         let mid_h = (mid as u16).min(inner.height - form_h);
         let tail_h = inner.height - form_h - mid_h;
         let rows = [
@@ -5913,110 +8271,174 @@ impl App {
             Rect::new(inner.x, inner.y + form_h + mid_h, inner.width, tail_h),
         ];
 
-        let mut form = Form::new(rows[0]);
-        form.set_focus(self.focus);
-        // The quote is XMR-only, so a leg is priced only when it is the
-        // XMR one: `xmr → btc` prices what leaves, `btc → xmr` prices
-        // each quote's payout.
-        let sell_xmr = if s.from.eq_ignore_ascii_case("xmr") {
-            s.amount.trim().parse::<f64>().ok()
+        let buy_xmr = s.to.eq_ignore_ascii_case("xmr");
+        // Work in progress is not an error: only a failed quote gets red.
+        let msg_sev = if matches!(s.message.as_str(), "quoting…" | "creating swap…") {
+            Severity::Info
+        } else {
+            Severity::Err
+        };
+        let cursor = if form_h > 0 {
+            let mut form = Form::new(rows[0]);
+            form.set_focus(self.focus);
+            // The quote is XMR-only, so a leg is priced only when it is the
+            // XMR one: `xmr → btc` prices what leaves, `btc → xmr` prices
+            // each quote's payout. A fiat entry converts to XMR first
+            // (`$50` at a $100 quote shows as 0.5 XMR sold), so the
+            // priced leg and the quoted leg are the same number.
+            let sell_is_xmr = s.from.eq_ignore_ascii_case("xmr");
+            let parsed_swap = Self::parse_swap_amount_for(
+                &s.amount,
+                &s.from,
+                self.swap_sell_price.as_ref(),
+                self.view.xmr_price.as_ref(),
+            );
+            let sell_fiat = if sell_is_xmr {
+                self.xmr_fiat(parsed_swap.as_ref().ok().copied())
+            } else {
+                None
+            };
+            form.field_pair(
+                (crate::i18n::t("field.sell"), Focus::SwFrom, &s.from),
+                "→  ",
+                (crate::i18n::t("field.buy"), Focus::SwTo, &s.to),
+            );
+            // The chain each side moves on. A ticker is not an asset on its
+            // own — `usdt` is on seven of them — so the pair line names the
+            // ticker and this line names the network the swap will use.
+            let (from_net, to_net) = (
+                s.net_of(true, &self.swap_assets),
+                s.net_of(false, &self.swap_assets),
+            );
+            let pair_hint = if self.focus == Some(Focus::SwFrom) || self.focus == Some(Focus::SwTo)
+            {
+                "  enter picks the asset · ↑↓ chain"
+            } else {
+                ""
+            };
+            // `btc on Bitcoin  →  xmr on Monero`: the ticker in its coin's
+            // colour, the chain spelled the way a person says it, and the
+            // two ends told apart at a glance — the coins leaving and the
+            // chain they land on. The chain is the part that can burn a
+            // transfer, so it is the word that carries the weight.
+            let mut chain_row = form.lead();
+            chain_row.push(form.label(crate::i18n::tr("chain")));
+            for (i, (ticker, net, style)) in [
+                (&s.from, &from_net, theme::accent_bold()),
+                (&s.to, &to_net, theme::ok().add_modifier(Modifier::BOLD)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i == 1 {
+                    chain_row.push(Span::styled("  →  ", theme::muted()));
+                }
+                let t = ticker.trim();
+                if t.is_empty() {
+                    chain_row.push(Span::styled("—", theme::muted()));
+                    continue;
+                }
+                let n = network_name(net);
+                // Tickers are upper case wherever they are shown: `BTC`,
+                // not `btc`. A coin is an acronym, and the chain beside it
+                // stays a spelled-out name (`on Bitcoin`).
+                chain_row.push(Span::styled(t.to_uppercase(), asset_style(t)));
+                chain_row.push(Span::styled(" on ", theme::muted()));
+                chain_row.push(Span::styled(n, style));
+            }
+            if !pair_hint.is_empty() {
+                chain_row.push(Span::styled(format!("    {pair_hint}"), theme::muted()));
+            }
+            // Which service a quote will be asked of, named on the line
+            // that says where the money moves. Always shown: the best
+            // line names a provider, but two rails can quote the same
+            // pair at different prices, and a stale quote from the other
+            // rail is exactly the confusion this line prevents.
+            chain_row.push(Span::styled(
+                format!("    via {}", s.rail.label()),
+                theme::muted(),
+            ));
+            form.rows(chain_row);
+            // An empty payout is the wallet's own address, so show which one
+            // the swap will pay instead of an empty line that reads as "no
+            // address". Picking a subaddress is ↑↓ on this field; ^A switches
+            // the field between the name kept here and the raw address.
+            let own = s.to.eq_ignore_ascii_case("xmr");
+            let fallback = own && s.payout_addr.trim().is_empty();
+            let focused = self.focus == Some(Focus::SwPayout);
+            let payout = if fallback {
+                self.shown_address()
+            } else {
+                s.payout_addr.clone()
+            };
+            let own_label = self.receive_label();
+            let (shown, style, end) = if fallback {
+                let (text, toggle) = if s.show_payout_addr {
+                    (payout.as_str(), "^a label")
+                } else {
+                    (own_label.as_str(), "^a address")
+                };
+                let annotation = if focused {
+                    format!("enter list · ↑↓ pick · {toggle}")
+                } else {
+                    toggle.to_string()
+                };
+                (text, theme::muted(), Some((annotation, theme::muted())))
+            } else {
+                (payout.as_str(), theme::text(), None)
+            };
+            form.field_end_tint(
+                crate::i18n::tr("receive to"),
+                Focus::SwPayout,
+                shown,
+                false,
+                style,
+                end,
+            );
+            // The amount is the last line of the form by design: Enter is how
+            // a quote is fetched, so the field a Tab walk ends on is the one
+            // that submits rather than the one that opens a list.
+            // Below the pair's minimum the fiat reading gives way to the
+            // number that would pass: creating below it is a refusal the
+            // service explains with an empty error object, so the field
+            // says it before Enter is spent on one.
+            let typed: f64 = parsed_swap.as_ref().copied().unwrap_or(0.0);
+            let under_min = s
+                .rate
+                .as_ref()
+                .is_some_and(|r| r.min_from > 0.0 && typed > 0.0 && typed < r.min_from);
+            let note: Option<(String, Style)> = if under_min {
+                let min = s.rate.as_ref().map(|r| r.min_from).unwrap_or(0.0);
+                Some((
+                    format!("min {} {}", crate::trim_num(min), s.from.to_uppercase()),
+                    theme::err(),
+                ))
+            } else if price::Price::looks_fiat(s.amount.trim()) {
+                // The typed fiat and the sell-coin units it becomes:
+                // what was asked for, then what will actually be sold.
+                match &parsed_swap {
+                    Ok(units) => Some((
+                        format!("= {} {}", crate::trim_num(*units), s.from.to_uppercase()),
+                        theme::ok(),
+                    )),
+                    Err(e) => Some((format!("{}{}", theme::CROSS, e), theme::err())),
+                }
+            } else {
+                sell_fiat.map(|f| (f, theme::muted()))
+            };
+            form.field_end(
+                crate::i18n::t("field.sell_amount"),
+                Focus::SwAmount,
+                &s.amount,
+                false,
+                note,
+            );
+            let (lines, cursor) = form.finish();
+            f.render_widget(Paragraph::new(lines), rows[0]);
+            cursor
         } else {
             None
         };
-        let sell_fiat = self.xmr_fiat(sell_xmr);
-        let buy_xmr = s.to.eq_ignore_ascii_case("xmr");
-        form.field_pair(
-            ("sell", Focus::SwFrom, &s.from),
-            "→  ",
-            ("buy", Focus::SwTo, &s.to),
-        );
-        // The chain each side moves on. A ticker is not an asset on its
-        // own — `usdt` is on seven of them — so the pair line names the
-        // ticker and this line names the network the swap will use.
-        let (from_net, to_net) = (
-            s.net_of(true, &self.swap_assets),
-            s.net_of(false, &self.swap_assets),
-        );
-        let pair_hint = if self.focus == Some(Focus::SwFrom) || self.focus == Some(Focus::SwTo) {
-            "  enter picks the asset · ↑↓ chain"
-        } else {
-            ""
-        };
-        // `btc on Bitcoin  →  xmr on Monero`: the ticker in its coin's
-        // colour, the chain spelled the way a person says it, and the
-        // two ends told apart at a glance — the coins leaving and the
-        // chain they land on. The chain is the part that can burn a
-        // transfer, so it is the word that carries the weight.
-        let mut chain_row = form.lead();
-        chain_row.push(form.label("chain"));
-        for (i, (ticker, net, style)) in [
-            (&s.from, &from_net, theme::accent_bold()),
-            (&s.to, &to_net, theme::ok().add_modifier(Modifier::BOLD)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if i == 1 {
-                chain_row.push(Span::styled("  →  ", theme::muted()));
-            }
-            let t = ticker.trim();
-            if t.is_empty() {
-                chain_row.push(Span::styled("—", theme::muted()));
-                continue;
-            }
-            let n = network_name(net);
-            // Tickers are upper case wherever they are shown: `BTC`,
-            // not `btc`. A coin is an acronym, and the chain beside it
-            // stays a spelled-out name (`on Bitcoin`).
-            chain_row.push(Span::styled(t.to_uppercase(), asset_style(t)));
-            chain_row.push(Span::styled(" on ", theme::muted()));
-            chain_row.push(Span::styled(n, style));
-        }
-        if !pair_hint.is_empty() {
-            chain_row.push(Span::styled(format!("    {pair_hint}"), theme::muted()));
-        }
-        form.rows(chain_row);
-        // An empty payout is the wallet's own address, so show which one
-        // the swap will pay instead of an empty line that reads as "no
-        // address". Picking a subaddress is ↑↓ on this field; ^A switches
-        // the field between the name kept here and the raw address.
-        let own = s.to.eq_ignore_ascii_case("xmr");
-        let fallback = own && s.payout_addr.trim().is_empty();
-        let focused = self.focus == Some(Focus::SwPayout);
-        let payout = if fallback {
-            self.shown_address()
-        } else {
-            s.payout_addr.clone()
-        };
-        let own_label = self.receive_label();
-        let (shown, style, end) = if fallback {
-            let (text, toggle) = if s.show_payout_addr {
-                (payout.as_str(), "^a label")
-            } else {
-                (own_label.as_str(), "^a address")
-            };
-            let annotation = if focused {
-                format!("enter list · ↑↓ pick · {toggle}")
-            } else {
-                toggle.to_string()
-            };
-            (text, theme::muted(), Some((annotation, theme::muted())))
-        } else {
-            (payout.as_str(), theme::text(), None)
-        };
-        form.field_end_tint("receive to", Focus::SwPayout, shown, false, style, end);
-        // The amount is the last line of the form by design: Enter is how
-        // a quote is fetched, so the field a Tab walk ends on is the one
-        // that submits rather than the one that opens a list.
-        form.field_end(
-            "sell amount",
-            Focus::SwAmount,
-            &s.amount,
-            false,
-            sell_fiat.map(|f| (f, theme::muted())),
-        );
-        let (lines, cursor) = form.finish();
-        f.render_widget(Paragraph::new(lines), rows[0]);
 
         // Mid section, row by row: hairline · best-or-prompt · table ·
         // hairline. Built from explicit rows so the empty state and the
@@ -6032,18 +8454,18 @@ impl App {
             let mut best = Form::new(row(mid_area.y + 1, 1));
             match &s.rate {
                 Some(r) => {
-                    let mut text = format!(
-                        "best · you get {:.4} {} via {}",
-                        r.amount_to,
+                    let mut text = crate::trf!(
+                        "best · you get {} {} via {}",
+                        format!("{:.4}", r.amount_to),
                         s.to.to_uppercase(),
                         r.provider
                     );
                     if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(r.amount_to)) {
-                        text.push_str(&format!("  {fiat}"));
+                        let _ = write!(text, "  {fiat}");
                     }
                     best.raw(&text, theme::ok().add_modifier(Modifier::BOLD));
                 }
-                None => best.dim("no quotes yet — [enter] to fetch"),
+                None => best.dim(crate::i18n::tr("no quotes yet — [enter] to fetch")),
             }
             let (best_lines, _) = best.finish();
             f.render_widget(Paragraph::new(best_lines), row(mid_area.y + 1, 1));
@@ -6069,9 +8491,9 @@ impl App {
                 Constraint::Min(6),
             ];
             let header = Row::new(vec![
-                Cell::from("provider"),
-                Cell::from(format!("{:>12}", "you get")),
-                Cell::from("kyc level"),
+                Cell::from(crate::i18n::tr("provider")),
+                Cell::from(format!("{:>12}", crate::i18n::tr("you get"))),
+                Cell::from(crate::i18n::tr("kyc level")),
             ])
             .style(theme::muted());
             let items: Vec<Row> = s
@@ -6083,19 +8505,23 @@ impl App {
                         .take(6)
                         .map(|q| {
                             let kyc_st = match q.kyc_level {
-                                0 => theme::muted(),
-                                1 => theme::text(),
+                                0 => theme::ok(),
+                                1 => theme::warn(),
                                 _ => theme::err(),
                             };
                             let mut got = format!("{:.4} {}", q.amount_to, s.to.to_uppercase());
                             if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(q.amount_to)) {
-                                got.push_str(&format!("  {fiat}"));
+                                let _ = write!(got, "  {fiat}");
                             }
                             Row::new(vec![
                                 Cell::from(theme::clip(&q.provider, 15)),
                                 Cell::from(format!("{got:>12}")),
                                 Cell::from(Span::styled(
-                                    format!("{} · {}", q.kyc_level, q.kyc_label()),
+                                    format!(
+                                        "{} · {}",
+                                        q.kyc_level,
+                                        crate::i18n::tr_str(q.kyc_label())
+                                    ),
                                     kyc_st,
                                 )),
                             ])
@@ -6119,6 +8545,7 @@ impl App {
             let mut state = TableState::default();
             state.select(Some(self.quote_sel.min(n_quotes - 1)));
             f.render_stateful_widget(table, table_area, &mut state);
+            render_scrollbar(f, table_area, n_quotes, self.quote_sel);
         }
         // The closing rule goes on the band's last row, but only when that
         // row is not the best line already drawn.
@@ -6129,25 +8556,39 @@ impl App {
 
         // The deposit QR sits beside the trade, never under it: a code
         // that pushes the address off the card is worse than no code.
-        // `qr_rows_fitted` trims the quiet zone before it trims the code.
+        // A created swap gets the whole card, so the code usually has the
+        // rows it needs; when the amount-carrying URI is still too tall,
+        // the bare address is the fallback — a code without the amount is
+        // still a deposit a scanner can fill in.
         let tail_area = rows[2];
+        // Only a live trade has a deposit to make. A closed one keeps its
+        // id and address for the record, but a scannable code would point
+        // a wallet at an address the trade no longer wants money at.
         let payload = s
             .trade
             .as_ref()
+            .filter(|t| !t.status.done())
             .map(|t| swap::deposit_uri(&t.ticker_from, &t.deposit_addr, t.amount_from));
-        let qr = payload
-            .as_deref()
-            .and_then(|p| qr_rows_fitted(p, tail_area.height));
-        let qr_cols = qr.as_ref().map(|r| qr_width(r)).unwrap_or(0);
         // Both dimensions, not just the width: `qr_rows_fitted` hands back
         // the trimmed code even when it is still too tall, and drawing it
         // past the bottom of the buffer panics inside ratatui.
-        let qr_fits = qr_cols > 0
-            && tail_area.width >= qr_cols + 24
-            && qr
-                .as_ref()
-                .is_some_and(|r| r.len() <= tail_area.height as usize);
-        let (text_area, qr_area) = if qr_fits {
+        let qr_fits = |rows: Vec<String>| {
+            let cols = qr_width(&rows);
+            (cols > 0 && tail_area.width >= cols + 24 && rows.len() <= tail_area.height as usize)
+                .then_some(rows)
+        };
+        let qr = payload
+            .as_deref()
+            .and_then(|p| qr_rows_fitted(p, tail_area.height))
+            .and_then(&qr_fits)
+            .or_else(|| {
+                s.trade
+                    .as_ref()
+                    .filter(|t| !t.status.done())
+                    .and_then(|t| qr_rows_quiet(t.deposit_addr.trim(), false).and_then(&qr_fits))
+            });
+        let qr_cols = qr.as_ref().map(|r| qr_width(r)).unwrap_or(0);
+        let (text_area, qr_area) = if qr.is_some() {
             let c = Layout::horizontal([
                 Constraint::Min(0),
                 Constraint::Length(2),
@@ -6164,79 +8605,132 @@ impl App {
         // and the keys that act on it are what has to stay on screen.
         let compact = qr_area.is_none() && tail_area.height < 10;
         if let Some(t) = &s.trade {
+            let done = t.status.done();
             if !compact {
                 tail.blank();
             }
             if !compact || tail_area.height >= 8 {
+                // The exchange is named here because it is the party that
+                // holds the swap: support asks for it, and it is the one
+                // thing the quote table showed that the card dropped.
+                let (mark, style) = status_face(&t.status, self.born);
+                let via = if t.provider.is_empty() {
+                    String::new()
+                } else {
+                    format!(" via {}", theme::clip(&t.provider, 16))
+                };
                 tail.raw(
                     &format!(
-                        "trade {} [{}]",
+                        "{} {}{} · {} {}",
+                        crate::i18n::tr("trade"),
                         theme::clip(&t.trade_id, 18),
-                        t.status.label()
+                        via,
+                        mark,
+                        crate::i18n::tr(t.status.label())
                     ),
-                    theme::accent_bold(),
+                    style,
                 );
             }
-            let send_fiat = self.xmr_fiat(
-                t.ticker_from
-                    .eq_ignore_ascii_case("xmr")
-                    .then_some(t.amount_from),
-            );
-            tail.kv(
-                "send exactly",
-                &format!(
-                    "{} {}{}",
-                    t.amount_from,
-                    t.ticker_from.to_uppercase(),
-                    send_fiat.map(|f| format!("  {f}")).unwrap_or_default()
-                ),
-                theme::text(),
-            );
-            // The trade parsed from CypherGoat's reply carries the
-            // payout estimate too; showing it is what makes the fiat
-            // suffix on this side mean something.
-            let got_fiat = self.xmr_fiat(
-                t.ticker_to
-                    .eq_ignore_ascii_case("xmr")
-                    .then_some(t.amount_to),
-            );
-            if t.amount_to > 0.0 && !t.ticker_to.is_empty() {
+            // A failed refresh used to vanish: its message was only drawn
+            // when no trade was on screen, which is exactly when a trade
+            // is not. It sits under the status line now.
+            if !s.message.is_empty() {
+                tail.note(msg_sev, crate::i18n::tr_str(&s.message));
+            }
+            if done {
+                // A closed trade is a record, not an instruction. The
+                // amounts that describe a payment still to be made and
+                // the memo that tells a depositor where to send it both
+                // go; the address stays, dimmed, because it is what a
+                // support thread asks to see.
+                if matches!(t.status, swap::TradeStatus::Finished)
+                    && t.amount_to > 0.0
+                    && !t.ticker_to.is_empty()
+                {
+                    let to = if t.payout_addr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" to {}", theme::clip(&t.payout_addr, 24))
+                    };
+                    tail.kv(
+                        crate::i18n::tr("received"),
+                        &format!("{} {}{}", t.amount_to, t.ticker_to.to_uppercase(), to),
+                        theme::text(),
+                    );
+                }
+            } else {
+                let send_fiat = self.xmr_fiat(
+                    t.ticker_from
+                        .eq_ignore_ascii_case("xmr")
+                        .then_some(t.amount_from),
+                );
                 tail.kv(
-                    "you get",
+                    crate::i18n::tr("send exactly"),
                     &format!(
                         "{} {}{}",
-                        t.amount_to,
-                        t.ticker_to.to_uppercase(),
-                        got_fiat.map(|f| format!("  {f}")).unwrap_or_default()
+                        t.amount_from,
+                        t.ticker_from.to_uppercase(),
+                        send_fiat.map(|f| format!("  {f}")).unwrap_or_default()
                     ),
                     theme::text(),
                 );
+                // The trade parsed from CypherGoat's reply carries the
+                // payout estimate too; showing it is what makes the fiat
+                // suffix on this side mean something.
+                let got_fiat = self.xmr_fiat(
+                    t.ticker_to
+                        .eq_ignore_ascii_case("xmr")
+                        .then_some(t.amount_to),
+                );
+                if t.amount_to > 0.0 && !t.ticker_to.is_empty() {
+                    tail.kv(
+                        crate::i18n::tr("you get"),
+                        &format!(
+                            "{} {}{}",
+                            t.amount_to,
+                            t.ticker_to.to_uppercase(),
+                            got_fiat.map(|f| format!("  {f}")).unwrap_or_default()
+                        ),
+                        theme::text(),
+                    );
+                }
             }
             let deposit = self.addr(&t.deposit_addr);
+            let addr_style = if done { theme::muted() } else { theme::text() };
             // The address is chunked to the card's width, not a fixed 40:
             // a wide window spends one row on it rather than three.
             let chunk_w =
                 ((text_area.width as usize).saturating_sub(VALUE_X as usize)).clamp(8, 60);
             for chunk in deposit.as_bytes().chunks(chunk_w) {
-                tail.raw(&String::from_utf8_lossy(chunk), theme::text());
+                tail.raw(&String::from_utf8_lossy(chunk), addr_style);
             }
-            if !t.deposit_memo.is_empty() && !compact {
-                tail.kv("memo", &theme::clip(&t.deposit_memo, 50), theme::text());
+            if !t.deposit_memo.is_empty() && !compact && !done {
+                tail.kv(
+                    crate::i18n::tr("memo"),
+                    &theme::clip(&t.deposit_memo, 50),
+                    theme::text(),
+                );
             }
             if !compact {
                 tail.blank();
             }
-            tail.hint(if t.ticker_from == "xmr" {
-                "c copy address  ·  2 send — the deposit is already filled in"
+            tail.hint(if deposit_mode {
+                if done {
+                    crate::i18n::tr("c copy address  ·  enter re-quote  ·  tab edit")
+                } else {
+                    crate::i18n::tr("c copy address  ·  enter refresh status  ·  tab edit")
+                }
+            } else if t.ticker_from == "xmr" {
+                crate::i18n::tr("c copy address  ·  2 send — the deposit is already filled in")
             } else {
-                "c copy address  ·  enter refresh status"
+                crate::i18n::tr("c copy address  ·  enter refresh status")
             });
-            if qr_area.is_none() {
-                tail.dim("no room for the QR here");
+            if qr_area.is_none() && !done {
+                tail.dim(crate::i18n::tr("no room for the QR here"));
             }
         } else if !s.message.is_empty() {
             tail.blank();
-            tail.note(Severity::Err, &s.message);
+            tail.note(msg_sev, crate::i18n::tr_str(&s.message));
         } else {
             tail.blank();
             // What the selected row's level actually means, said in full
@@ -6248,17 +8742,20 @@ impl App {
                     .get(self.quote_sel.min(r.quotes.len().saturating_sub(1)))
                 {
                     let st = match q.kyc_level {
-                        0 => theme::muted(),
-                        1 => theme::text(),
+                        0 => theme::ok(),
+                        1 => theme::warn(),
                         _ => theme::err(),
                     };
                     tail.wrap(
                         &format!(
-                            "{} · kyc {} {} — {}",
+                            "{} · {}",
                             q.provider,
-                            q.kyc_level,
-                            q.kyc_label(),
-                            q.kyc_note()
+                            crate::trf!(
+                                "kyc {} {} — {}",
+                                q.kyc_level,
+                                crate::i18n::tr_str(q.kyc_label()),
+                                crate::i18n::tr_str(q.kyc_note())
+                            )
                         ),
                         st,
                     );
@@ -6267,11 +8764,20 @@ impl App {
             // The level is a risk rating, not a KYC yes/no: say what it
             // means next to the table that uses it.
             if n_quotes > 0 {
-                tail.dim("kyc level · 0 none  1 rare  2 may ask");
+                tail.dim(crate::i18n::tr("kyc level · 0 none  1 rare  2 may ask"));
             }
-            // CypherGoat takes no cut and holds no funds: the partner
-            // named in the quote is the one that gets the deposit.
-            tail.dim("rates by CypherGoat — no fee of its own, no custody");
+            // The counterparty story differs by rail, so the line under
+            // the table says which one the visible quote belongs to.
+            // CypherGoat is an aggregator: it takes no cut and holds no
+            // funds. GhostSwap is the counterparty itself.
+            match s.rail {
+                swap::Rail::CypherGoat => tail.dim(crate::i18n::tr(
+                    "rates by CypherGoat — no fee of its own, no custody",
+                )),
+                swap::Rail::GhostSwap => tail.dim(crate::i18n::tr(
+                    "rates by GhostSwap — direct counterparty, holds the deposit during the swap",
+                )),
+            }
         }
         let (tail_lines, _) = tail.finish();
         f.render_widget(Paragraph::new(tail_lines), text_area);
@@ -6291,8 +8797,8 @@ impl App {
         // The title carries the filter: a one-network list that does not
         // say it is one reads as a catalogue that lost its rows.
         let title = match self.node_net {
-            Some(idx) => format!("nodes · {} only", nodes::name(idx)),
-            None => "nodes · every network".to_string(),
+            Some(idx) => crate::trf!("nodes · {} only", nodes::name(idx)),
+            None => crate::i18n::tr("nodes · every network").to_string(),
         };
         let inner = card(f, area, &title);
         // Six rows is what the card fits at 24 lines: the field, the
@@ -6307,17 +8813,17 @@ impl App {
             Constraint::Length(18),
         ];
         let header = Row::new(vec![
-            Cell::from("node"),
+            Cell::from(crate::i18n::tr("node")),
             // Like `probe · r`, the column names the key that narrows the
             // list to one network: the filter is invisible otherwise until
             // someone happens to press `n`.
-            Cell::from("net · n"),
-            Cell::from("host"),
-            Cell::from("state"),
+            Cell::from(crate::i18n::tr("net · n")),
+            Cell::from(crate::i18n::tr("host")),
+            Cell::from(crate::i18n::tr("state")),
             // The column names its own key: the values are empty until
             // one is pressed, and an empty column with no hint reads as
             // a broken feature.
-            Cell::from("probe · r"),
+            Cell::from(crate::i18n::tr("probe · r")),
         ])
         .style(theme::muted());
         let mut items: Vec<Row> = remotes
@@ -6326,13 +8832,13 @@ impl App {
                 let connected =
                     !d.url.is_empty() && d.url == r.url() && d.status != ConnStatus::Failed;
                 let (state, st) = if connected {
-                    ("● connected", theme::ok())
+                    (format!("● {}", crate::i18n::tr("connected")), theme::ok())
                 } else if r.onion() {
                     // The host ending in .onion already says it; this says
                     // that the app knows what that means.
-                    ("tor", theme::accent_soft())
+                    ("tor".to_string(), theme::accent_soft())
                 } else {
-                    ("", theme::muted())
+                    (String::new(), theme::muted())
                 };
                 // A probe is per URL, so a stored answer is only shown
                 // against the row it was measured for.
@@ -6381,11 +8887,7 @@ impl App {
             .map(|i| i.target)
             .filter(|t| *t > 0)
             .unwrap_or(d.height);
-        let peers = self
-            .local_info
-            .as_ref()
-            .map(|i| i.peers_out + i.peers_in)
-            .unwrap_or(0);
+        let peers = self.local_info.as_ref().and_then(|i| i.peers());
         let (local_state, local_st, local_detail, local_detail_st) = match self.local_tip {
             Some(tip) if self.local_running => {
                 // While the wallet is still on a remote, that remote's
@@ -6393,7 +8895,7 @@ impl App {
                 // Once dialled, both numbers are the same reading.
                 if !local_connected && target > tip {
                     (
-                        "syncing",
+                        crate::i18n::tr("syncing").to_string(),
                         theme::accent_soft(),
                         format!(
                             "{}% · {}",
@@ -6405,12 +8907,17 @@ impl App {
                 } else {
                     (
                         if local_connected {
-                            "● connected"
+                            format!("● {}", crate::i18n::tr("connected"))
                         } else {
-                            "ready"
+                            crate::i18n::tr("ready").to_string()
                         },
                         theme::ok(),
-                        format!("{} · {peers}p", theme::num(tip)),
+                        match peers {
+                            Some(peers) => format!("{} · {peers}p", theme::num(tip)),
+                            // cuprated does not report connections yet; a
+                            // height alone beats inventing a peer count.
+                            None => theme::num(tip),
+                        },
                         theme::text(),
                     )
                 }
@@ -6425,14 +8932,17 @@ impl App {
                     None => ("cuprate".to_string(), theme::muted()),
                 };
                 let (state, st) = if local_connected {
-                    ("● connected", theme::ok())
+                    (format!("● {}", crate::i18n::tr("connected")), theme::ok())
                 } else {
-                    ("starting", theme::accent_soft())
+                    (
+                        crate::i18n::tr("starting").to_string(),
+                        theme::accent_soft(),
+                    )
                 };
                 (state, st, detail, detail_st)
             }
             _ => (
-                "on demand",
+                crate::i18n::tr("on demand").to_string(),
                 theme::accent_soft(),
                 "cuprate".to_string(),
                 theme::muted(),
@@ -6478,6 +8988,7 @@ impl App {
             rows[0].height,
         );
         f.render_stateful_widget(table, table_area, &mut state);
+        render_scrollbar(f, table_area, self.node_rows().len(), self.node_sel);
         // The header takes the first line, then one line per node from
         // whichever row the table scrolled to.
         let offset = state.offset();
@@ -6500,10 +9011,19 @@ impl App {
 
         let mut form = Form::new(rows[1]);
         form.set_focus(self.focus);
-        form.field("custom host", Focus::NodeUrl, &self.node_url, false);
+        form.field(
+            crate::i18n::tr("custom host"),
+            Focus::NodeUrl,
+            &self.node_url,
+            false,
+        );
         form.hairline();
         if d.url.is_empty() {
-            form.dim(&format!("not connected · {}", self.network_name()));
+            form.dim(&format!(
+                "{} · {}",
+                crate::i18n::tr("not connected"),
+                self.network_name()
+            ));
         } else {
             form.dim(&format!(
                 "{}{} · {} · height {} · scanned {} · {}",
@@ -6517,17 +9037,19 @@ impl App {
                 theme::num(d.height),
                 theme::num(d.scanned),
                 if d.status == ConnStatus::Failed {
-                    "offline"
+                    crate::i18n::tr("offline")
                 } else if d.tip_stale {
-                    "tip stale"
+                    crate::i18n::tr("tip stale")
                 } else if d.synced {
-                    "synced"
+                    crate::i18n::tr("synced")
                 } else {
-                    "syncing"
+                    crate::i18n::tr("syncing")
                 }
             ));
             if d.partial {
-                form.dim("balance provisional — older history still scanning");
+                form.dim(crate::i18n::tr(
+                    "balance provisional — older history still scanning",
+                ));
             }
         }
         // A proxy that is not listening is local, so the daemon error is
@@ -6550,11 +9072,13 @@ impl App {
             form.dim(&self.tor_state.line(self.tor, &tor::socks_addr()));
         }
         form.dim(if self.node_testing {
-            "testing every listed node…"
+            crate::i18n::tr("testing every listed node…")
         } else {
-            "n nets · r re-tests · enter connects · other nets switch when locked"
+            crate::i18n::tr("n nets · r re-tests · enter connects · other nets switch when locked")
         });
-        form.dim("or pick local — run cuprate here (stagenet first, mainnet is ~200GB)");
+        form.dim(crate::i18n::tr(
+            "or pick local — run cuprate here (stagenet first, mainnet is ~200GB)",
+        ));
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), rows[1]);
         cursor
@@ -6679,7 +9203,7 @@ impl App {
     /// when nothing answers — the reason all have somewhere to go here
     /// instead of an 18-column probe cell.
     fn draw_local(&self, f: &mut Frame, area: Rect) -> Option<Position> {
-        let inner = card(f, area, "local node");
+        let inner = card(f, area, crate::i18n::tr("local node"));
         let mut form = Form::new(inner);
         let url = local::rpc_url(self.network_name());
         let connected = self.daemon.url == url && self.daemon.status != ConnStatus::Failed;
@@ -6691,77 +9215,115 @@ impl App {
             .map(|i| i.target)
             .filter(|t| *t > 0)
             .unwrap_or(self.daemon.height);
-        form.kv("rpc", &url, theme::text());
-        form.kv("network", self.network_name(), theme::accent_bold());
+        form.kv(crate::i18n::tr("rpc"), &url, theme::text());
+        form.kv(
+            crate::i18n::tr("network"),
+            self.network_name(),
+            theme::accent_bold(),
+        );
+        // The polled state, not a stat: whether the unit is installed, and
+        // whether systemd has it running right now.
+        let service = self.local_service;
+        form.kv(
+            crate::i18n::tr("service"),
+            match (service.installed, service.active, service.enabled) {
+                (false, _, _) => crate::i18n::tr("not installed — s installs it"),
+                (true, true, _) => crate::i18n::tr("running — s reports it"),
+                (true, false, true) => crate::i18n::tr("enabled, stopped — s reports it"),
+                (true, false, false) => crate::i18n::tr("installed, disabled — s reports it"),
+            },
+            if service.active {
+                theme::ok()
+            } else if service.installed {
+                theme::accent_soft()
+            } else {
+                theme::muted()
+            },
+        );
         if self.local_running {
             let (state, st) = match (info, self.local_tip) {
-                (Some(i), _) if i.busy || i.height < target => ("syncing", theme::accent_soft()),
-                (Some(i), _) if i.synced => ("synced", theme::ok()),
-                (Some(_), _) => ("up", theme::ok()),
-                (None, Some(_)) if connected => ("connected", theme::ok()),
-                (None, Some(_)) => ("ready", theme::ok()),
-                (None, None) if connected => ("connected", theme::ok()),
-                (None, None) => ("starting", theme::accent_soft()),
+                (Some(i), _) if i.busy || i.height < target => {
+                    (crate::i18n::tr("syncing"), theme::accent_soft())
+                }
+                (Some(i), _) if i.synced => (crate::i18n::tr("synced"), theme::ok()),
+                (Some(_), _) => (crate::i18n::tr("up"), theme::ok()),
+                (None, Some(_)) if connected => (crate::i18n::tr("connected"), theme::ok()),
+                (None, Some(_)) => (crate::i18n::tr("ready"), theme::ok()),
+                (None, None) if connected => (crate::i18n::tr("connected"), theme::ok()),
+                (None, None) => (crate::i18n::tr("starting"), theme::accent_soft()),
             };
             // Peers are the difference between "working" and "waiting for a
             // peer": a node with a height but nothing connected is stuck.
-            let peers = info.map(|i| i.peers_out + i.peers_in).unwrap_or(0);
+            // cuprated reports them as placeholders for now, and a number it
+            // did not measure is worse than saying so.
+            let peers = info.and_then(|i| i.peers());
+            let peer_text = match peers {
+                Some(1) => crate::i18n::tr("1 peer").to_string(),
+                Some(peers) => crate::trf!("{} peers", peers),
+                None => crate::i18n::tr("peers unknown").to_string(),
+            };
             form.kv(
-                "state",
-                &format!(
-                    "{state} · {peers} peer{}",
-                    if peers == 1 { "" } else { "s" }
-                ),
+                crate::i18n::tr("state"),
+                &format!("{state} · {peer_text}"),
                 st,
             );
+            if info.is_some_and(|i| i.peers().is_none()) {
+                form.dim(crate::i18n::tr(
+                    "cuprated does not count peers yet — see the log below",
+                ));
+            }
             if let Some(tip) = self.local_tip {
                 match tip.checked_mul(100).and_then(|p| p.checked_div(target)) {
                     Some(pct) => {
                         self.local_bar(&mut form, pct.min(100), inner);
                         form.kv(
-                            "height",
-                            &format!("{} of {}", theme::num(tip), theme::num(target)),
+                            crate::i18n::tr("height"),
+                            &crate::trf!("{} of {}", theme::num(tip), theme::num(target)),
                             theme::text(),
                         );
                     }
                     // No target known: a height on its own is still worth
                     // saying, but a percentage of nothing is not.
-                    None => form.kv("height", &theme::num(tip), theme::text()),
+                    None => form.kv(crate::i18n::tr("height"), &theme::num(tip), theme::text()),
                 }
             } else if let Some(err) = &self.local_error {
                 // A node whose RPC answers nothing is not still starting: say
                 // what came back, because that is what is being fixed.
                 form.note(Severity::Err, &format!("rpc: {err}"));
             } else {
-                form.dim("its rpc has not given a height yet");
+                form.dim(crate::i18n::tr("its rpc has not given a height yet"));
             }
             if self.local_rate > 0.0 {
                 form.kv(
-                    "rate",
+                    crate::i18n::tr("rate"),
                     &format!("{:.1} blocks/s", self.local_rate),
                     theme::text(),
                 );
             }
             if let Some(i) = info {
                 if i.db_bytes > 0 {
-                    form.kv("disk", &size_text(i.db_bytes), theme::muted());
+                    form.kv(
+                        crate::i18n::tr("disk"),
+                        &size_text(i.db_bytes),
+                        theme::muted(),
+                    );
                 }
                 if i.tx_pool > 0 {
                     form.kv("tx pool", &theme::num(i.tx_pool), theme::muted());
                 }
                 if !i.version.is_empty() {
-                    form.kv("version", &i.version, theme::muted());
+                    form.kv(crate::i18n::tr("version"), &i.version, theme::muted());
                 }
             }
             if let Some(up) = self.local_up {
                 form.kv("up", &eta_text(up), theme::muted());
             }
             form.kv(
-                "wallet",
+                crate::i18n::tr("wallet"),
                 if connected {
-                    "on this node"
+                    crate::i18n::tr("on this node")
                 } else {
-                    "elsewhere — this one syncs anyway"
+                    crate::i18n::tr("elsewhere — this one syncs anyway")
                 },
                 if connected {
                     theme::ok()
@@ -6778,7 +9340,7 @@ impl App {
             let room = inner.height.saturating_sub(used + 5) as usize;
             if room > 0 {
                 form.hairline();
-                form.heading("steps");
+                form.heading(crate::i18n::tr("steps"));
                 let show = room.min(self.local_log.len());
                 for line in &self.local_log[self.local_log.len() - show..] {
                     let style = if line.starts_with("ERROR") || line.contains("ERROR") {
@@ -6794,27 +9356,281 @@ impl App {
                     );
                 }
                 if show == 0 {
-                    form.dim("nothing logged yet");
+                    form.dim(crate::i18n::tr("nothing logged yet"));
                 }
             }
         } else {
-            form.kv("state", "stopped", theme::muted());
-            form.dim("enter starts cuprate here, as a child of this process");
-            form.dim("the wallet keeps its node until this one catches up (stagenet first)");
+            form.kv(
+                crate::i18n::tr("state"),
+                crate::i18n::tr("stopped"),
+                theme::muted(),
+            );
+            form.dim(crate::i18n::tr(
+                "enter starts cuprate here, as a child of this process",
+            ));
+            form.dim(crate::i18n::tr(
+                "the wallet keeps its node until this one catches up (stagenet first)",
+            ));
         }
         form.hairline();
         form.kv(
-            "data",
+            crate::i18n::tr("data"),
             &local::data_dir().display().to_string(),
             theme::muted(),
         );
+        // A node under systemd writes its tracing next to the chain data and
+        // leaves the redirected stdout log to whoever ran it as a child.
+        let log_path = if self.local_service_active && !self.local_child {
+            local::node_log_dir(&self.network_name().to_lowercase())
+        } else {
+            local::log_path(&self.network_name().to_lowercase())
+        };
         form.kv(
-            "log",
-            &local::log_path(&self.network_name().to_lowercase())
-                .display()
-                .to_string(),
+            crate::i18n::tr("log"),
+            &log_path.display().to_string(),
             theme::muted(),
         );
+        let ban_rules = local::ban_list_count();
+        form.kv(
+            crate::i18n::tr("ban list"),
+            &format!("{ban_rules} rules · {}", local::ban_list_path().display()),
+            theme::muted(),
+        );
+        let (lines, cursor) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+        cursor
+    }
+
+    /// Solo mining: the template under search, the hashrate, and what
+    /// this run has found, on one screen instead of a footnote.
+    ///
+    /// Everything here is a measurement the miner loop published, never
+    /// a guess: the height and difficulty come from the daemon's own
+    /// template, the hashrate from the workers' counters, and a stopped
+    /// run says why instead of pretending to still be searching.
+    fn draw_miner(&self, f: &mut Frame, area: Rect) -> Option<Position> {
+        let inner = card(f, area, crate::i18n::t("card.miner"));
+        let mut form = Form::new(inner);
+        form.kv(
+            crate::i18n::tr("state"),
+            if self.miner_running {
+                crate::i18n::tr("mining")
+            } else {
+                crate::i18n::tr("stopped")
+            },
+            if self.miner_running {
+                theme::ok()
+            } else {
+                theme::muted()
+            },
+        );
+        if !self.miner_phase.is_empty() {
+            form.kv(
+                crate::i18n::tr("phase"),
+                &self.miner_phase,
+                theme::accent_soft(),
+            );
+        }
+        // The address the coinbase pays: the shown one, because that is
+        // the address the user is looking at and would expect to be paid.
+        let addr = self.shown_address();
+        form.kv(
+            crate::i18n::tr("payout"),
+            if addr.is_empty() { "—" } else { &addr },
+            theme::muted(),
+        );
+        if let Some(pool) = self.miner_pool.as_deref() {
+            let label = POPULAR_POOLS
+                .iter()
+                .find(|(_, addr)| *addr == pool)
+                .map(|(name, _)| format!("{name} ({pool})"))
+                .unwrap_or_else(|| pool.to_string());
+            form.kv(
+                crate::i18n::t("field.mode"),
+                &format!("pool · {label}"),
+                theme::accent_soft(),
+            );
+        } else {
+            form.kv(
+                crate::i18n::t("field.mode"),
+                &format!(
+                    "solo · {}",
+                    if self.daemon.url.is_empty() {
+                        "not connected"
+                    } else {
+                        &self.daemon.url
+                    }
+                ),
+                theme::text(),
+            );
+        }
+        if self.miner_threads > 0 {
+            form.kv(
+                crate::i18n::t("field.threads"),
+                &theme::num(self.miner_threads as u64),
+                theme::text(),
+            );
+        }
+        form.kv(crate::i18n::t("field.dev_fee"), "1%", theme::accent_soft());
+        if self.miner_running && self.miner_threads > 0 {
+            form.kv(
+                crate::i18n::t("field.workers"),
+                &format!("{} of {}", self.miner_workers_alive, self.miner_threads),
+                theme::text(),
+            );
+        }
+        if let Some(height) = self.miner_height {
+            form.kv(
+                crate::i18n::t("field.height"),
+                &theme::num(height),
+                theme::text(),
+            );
+        }
+        if self.miner_difficulty > 0 {
+            // Full wide difficulty, not a u64 truncation: a difficulty
+            // past 2^64 still prints whole.
+            let d = if self.miner_difficulty <= u64::MAX as u128 {
+                theme::num(self.miner_difficulty as u64)
+            } else {
+                self.miner_difficulty.to_string()
+            };
+            form.kv(crate::i18n::t("field.difficulty"), &d, theme::text());
+        }
+        if self.miner_reward > 0 {
+            form.kv(
+                crate::i18n::t("field.reward"),
+                &format!("{} XMR", format_xmr_short(self.miner_reward)),
+                theme::muted(),
+            );
+        }
+        if self.miner_seed_height > 0 {
+            let short: String = self.miner_seed_hash[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            form.kv(
+                crate::i18n::tr("seed"),
+                &format!("{} · {}", theme::num(self.miner_seed_height), short),
+                theme::muted(),
+            );
+        }
+        if self.miner_prev_hash != [0; 32] {
+            let short: String = self.miner_prev_hash[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            form.kv(crate::i18n::tr("prev"), &short, theme::muted());
+        }
+        if self.miner_reserved_offset > 0 {
+            form.kv(
+                crate::i18n::tr("reserved"),
+                &theme::num(self.miner_reserved_offset),
+                theme::muted(),
+            );
+        }
+        if self.miner_running {
+            form.kv(
+                crate::i18n::tr("hashrate"),
+                &format!("{} H/s", theme::num(self.miner_hashrate.round() as u64)),
+                theme::accent_bold(),
+            );
+            if self.miner_threads > 0 && self.miner_hashrate > 0.0 {
+                let per = (self.miner_hashrate / self.miner_threads as f64).round();
+                form.kv(
+                    crate::i18n::tr("per thread"),
+                    &format!("{} H/s", theme::num(per as u64)),
+                    theme::muted(),
+                );
+            }
+            if self.miner_hashrate > 0.0 && self.miner_difficulty > 0 {
+                // Expected hashes to a block is the difficulty itself,
+                // so at this rate the wait is difficulty / hashrate.
+                // Clamped: a duration past ~1000 years is a lie either way.
+                let secs =
+                    (self.miner_difficulty as f64 / self.miner_hashrate).min(31_536_000_000.0);
+                if secs.is_finite() && secs > 0.0 {
+                    form.kv(
+                        crate::i18n::tr("expected"),
+                        &format!("~ {}", eta_text(Duration::from_secs(secs as u64))),
+                        theme::muted(),
+                    );
+                }
+            }
+            form.kv(
+                crate::i18n::tr("hashes"),
+                &theme::num(self.miner_hashes),
+                theme::muted(),
+            );
+            form.kv(
+                crate::i18n::tr("total hashes"),
+                &theme::num(self.miner_total_hashes),
+                theme::muted(),
+            );
+        }
+        if !self.miner_elapsed.is_zero() {
+            form.kv(
+                crate::i18n::tr("elapsed"),
+                &eta_text(self.miner_elapsed),
+                theme::muted(),
+            );
+        }
+        if !self.miner_template_elapsed.is_zero() {
+            form.kv(
+                crate::i18n::tr("template"),
+                &eta_text(self.miner_template_elapsed),
+                theme::muted(),
+            );
+        }
+        if self.miner_templates > 0 {
+            form.kv(
+                crate::i18n::tr("templates"),
+                &theme::num(self.miner_templates),
+                theme::muted(),
+            );
+        }
+        if self.miner_found > 0 {
+            form.kv(
+                crate::i18n::tr("found"),
+                &format!(
+                    "{} block{}",
+                    self.miner_found,
+                    if self.miner_found == 1 { "" } else { "s" }
+                ),
+                theme::ok(),
+            );
+        }
+        if self.miner_rejected > 0 {
+            form.kv(
+                crate::i18n::tr("rejected"),
+                &theme::num(self.miner_rejected),
+                theme::err(),
+            );
+        }
+        if let Some(id) = &self.miner_last_block {
+            if !id.is_empty() {
+                let short: String = id.chars().take(16).collect();
+                let dots = if id.chars().count() > 16 { "…" } else { "" };
+                form.kv(
+                    crate::i18n::tr("last block"),
+                    &format!("{short}{dots}"),
+                    theme::ok(),
+                );
+            }
+        }
+        if let Some(err) = &self.miner_error {
+            form.note(Severity::Err, err);
+        }
+        if !self.miner_running {
+            form.dim(crate::i18n::tr(
+                "enter starts the search against the connected daemon",
+            ));
+            form.dim(crate::i18n::tr(
+                "a public node may refuse mining rpcs — use your own with /local",
+            ));
+            if self.miner_threads == 0 {
+                form.dim("thread count defaults to every core but two — /miner N overrides");
+            }
+        }
         let (lines, cursor) = form.finish();
         f.render_widget(Paragraph::new(lines), inner);
         cursor
@@ -6840,7 +9656,7 @@ impl App {
             w,
             h,
         );
-        let inner = card(f, rect, "node settings");
+        let inner = card(f, rect, crate::i18n::tr("node settings"));
         let mut form = Form::new(inner);
         // Below the list: a blank, the hint (or the edit line and its
         // error), a hairline, the file path and the apply note. The list
@@ -6891,12 +9707,18 @@ impl App {
         }
         match &opts.error {
             Some(err) => form.note(Severity::Err, err),
-            None if opts.edit.is_some() => form.dim("enter saves the value · esc cancels"),
-            None => form.keys(&[("↑↓", "pick"), ("enter", "edit"), ("esc", "close")]),
+            None if opts.edit.is_some() => {
+                form.dim(crate::i18n::tr("enter saves the value · esc cancels"))
+            }
+            None => form.keys(&[
+                ("↑↓", crate::i18n::tr("pick")),
+                ("enter", crate::i18n::tr("edit")),
+                ("esc", crate::i18n::tr("close")),
+            ]),
         }
         form.hairline();
         form.kv(
-            "file",
+            crate::i18n::tr("file"),
             &local::config_path().display().to_string(),
             theme::muted(),
         );
@@ -6924,479 +9746,6 @@ impl App {
         spans.push(Span::styled(format!(" {pct}%"), theme::text()));
         form.rows(spans);
     }
-
-    /// The `/themes` list. It sits centred over the pane rather than in
-    /// the log, because the point is the background: the rows are short,
-    /// the app behind them is the preview.
-    fn draw_theme_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.theme_picker else {
-            return;
-        };
-        let names: Vec<&str> = theme::names().collect();
-        // Never wider than the body it is drawn over: a card that starts
-        // past the last column panics inside ratatui when it writes a row.
-        let w = area.width.saturating_sub(4).clamp(24, 48).min(area.width);
-        // Two rows of chrome (title + hint) plus the names, capped so the
-        // card always fits the body it is drawn over.
-        let h = (names.len() as u16 + 4).min(area.height);
-        if names.is_empty() || area.height < 5 {
-            return;
-        }
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, "themes");
-        let mut form = Form::new(inner);
-        // Bottom row is the hint, so the list gets what is left.
-        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
-        let top = (picker.sel + 1)
-            .saturating_sub(list_rows)
-            .min(names.len().saturating_sub(list_rows.min(names.len())));
-        for (i, name) in names.iter().enumerate().skip(top).take(list_rows) {
-            let active = i == picker.sel;
-            let (row_st, swatch_gap) = if active {
-                (theme::chip(), theme::chip())
-            } else {
-                (theme::text(), theme::muted())
-            };
-            let mut spans = vec![Span::styled(
-                format!(" {} {name:<17}", if active { theme::SEL } else { " " }),
-                row_st,
-            )];
-            // Each row previews its own accent/ok/err, so the list is
-            // readable as colour before anything is applied.
-            if let Some(p) = theme::at(i) {
-                for (n, c) in [p.accent, p.ok, p.err].iter().enumerate() {
-                    if n > 0 {
-                        spans.push(Span::styled(" ", swatch_gap));
-                    }
-                    spans.push(Span::styled("██", Style::default().fg(*c)));
-                }
-            }
-            if active {
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
-                    theme::chip(),
-                ));
-            }
-            // One row per name: clicking it is the same as arrowing to
-            // it, and the next frame shows that palette as the preview.
-            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Theme(i));
-            form.rows(spans);
-        }
-        form.blank();
-        let hint = if names.len() > list_rows {
-            format!(
-                "{}/{}  ·  ↑↓ preview · enter apply · esc cancel",
-                picker.sel + 1,
-                names.len()
-            )
-        } else {
-            "↑↓ preview · enter apply · esc cancel".to_string()
-        };
-        form.dim(&hint);
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    /// The `/fiat` list: every currency the quote can be in, each shown
-    /// with the symbol it will actually print. A code alone says nothing
-    /// to most people about which dollar sign they will get, and `CA$`
-    /// beside `A$` is the only place that difference is free to see.
-    /// The swap form's asset list. Every row names the chain as well as
-    /// the ticker, because that is the choice a swap actually makes.
-    fn draw_asset_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.asset_picker.clone() else {
-            return;
-        };
-        let rows = self.asset_rows();
-        if area.height < 5 || area.width < 30 {
-            return;
-        }
-        let side = match picker.side {
-            SwapSide::Sell => "sell",
-            SwapSide::Buy => "buy",
-        };
-        let w = area.width.saturating_sub(4).clamp(30, 60);
-        // A window shorter than the card's minimum gets the window: a
-        // clamp whose floor is above the area panics outright.
-        let h = (rows.len() as u16 + 5).clamp(8.min(area.height), area.height);
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, &format!("{side} · asset and chain"));
-        let mut form = Form::new(inner);
-        let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
-        let mut filter = vec![
-            Span::styled(" filter  ", theme::muted()),
-            Span::styled("› ", theme::muted()),
-        ];
-        if picker.query.is_empty() {
-            filter.push(Span::styled("ticker, name or chain", theme::muted()));
-        } else {
-            filter.push(Span::styled(picker.query.clone(), theme::text()));
-        }
-        form.rows(filter);
-        if rows.is_empty() {
-            form.rows(vec![Span::styled(
-                "          nothing matches — cyphergoat does not trade it",
-                theme::muted(),
-            )]);
-        }
-        let top = picker
-            .sel
-            .saturating_sub(list_rows.saturating_sub(1))
-            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
-        for (i, asset) in rows.iter().enumerate().skip(top).take(list_rows) {
-            let active = i == picker.sel;
-            let row_st = if active { theme::chip() } else { theme::text() };
-            // The chain column is the one that changes between two rows
-            // of the same ticker, so it carries the accent that keeps it
-            // from reading as more of the name.
-            let net_st = if active {
-                theme::chip()
-            } else {
-                theme::accent()
-            };
-            let name_st = if active {
-                theme::chip()
-            } else {
-                theme::muted()
-            };
-            let ticker = asset.ticker.to_uppercase();
-            let tick_st = if active {
-                theme::chip()
-            } else {
-                asset_style(&asset.ticker)
-            };
-            let net = network_name(&asset.network);
-            let mut spans = vec![
-                Span::styled(
-                    format!(" {} ", if active { theme::SEL } else { " " }),
-                    row_st,
-                ),
-                Span::styled(format!("{:<6}", theme::clip(&ticker, 6)), tick_st),
-                Span::styled(format!("{:<20}", theme::clip(&asset.name, 20)), name_st),
-                // A single-chain asset says its chain anyway: the
-                // column is a column, and a gap there reads as
-                // "unknown network" rather than "not applicable".
-                Span::styled(theme::clip(&net, 14), net_st),
-            ];
-            if active {
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
-                    theme::chip(),
-                ));
-            }
-            // One row per asset: a click is Enter on the row under the
-            // pointer, the same as the arrow keys plus Enter.
-            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Asset(i));
-            form.rows(spans);
-        }
-        form.blank();
-        let esc = if picker.query.is_empty() {
-            "esc close"
-        } else {
-            "esc clear"
-        };
-        form.dim(&format!(
-            " {}/{} · enter take · ↑↓ move · {esc}",
-            if rows.is_empty() { 0 } else { picker.sel + 1 },
-            rows.len()
-        ));
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    /// The receive-to list: the wallet's own addresses and the row that
-    /// hands out a new one, so a subaddress is one Enter away from the
-    /// form that pays it.
-    fn draw_payout_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.payout_picker else {
-            return;
-        };
-        let rows = self.payout_rows();
-        if area.height < 5 || area.width < 30 {
-            return;
-        }
-        let w = area.width.saturating_sub(4).clamp(30, 60);
-        let h = (rows.len() as u16 + 4).clamp(6.min(area.height), area.height);
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, "receive to · own address");
-        let mut form = Form::new(inner);
-        let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
-        let top = picker
-            .sel
-            .saturating_sub(list_rows.saturating_sub(1))
-            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
-        for (i, (label, choice)) in rows.iter().enumerate().skip(top).take(list_rows) {
-            let active = i == picker.sel;
-            let row_st = if active { theme::chip() } else { theme::text() };
-            let mark = if active { theme::SEL } else { " " };
-            let mut spans = vec![Span::styled(
-                match choice {
-                    PayoutChoice::Address(_) => format!(" {mark} {label}"),
-                    // The action row is set apart: it is the one row that
-                    // changes the wallet rather than picking from it.
-                    PayoutChoice::New => {
-                        format!(" {mark} {label}  ·  hands out 0/{}", self.view.known + 1)
-                    }
-                },
-                row_st,
-            )];
-            if active {
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
-                    theme::chip(),
-                ));
-            }
-            // A click takes the row, including `+ new subaddress`.
-            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Payout(i));
-            form.rows(spans);
-        }
-        form.dim(&format!(
-            " {}/{} · enter take · ↑↓ move · esc close",
-            picker.sel + 1,
-            rows.len()
-        ));
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    fn draw_fiat_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.fiat_picker.clone() else {
-            return;
-        };
-        let rows = self.fiat_rows();
-        if area.height < 5 || area.width < 30 {
-            return;
-        }
-        let w = area.width.saturating_sub(4).clamp(28, 54);
-        let h = (rows.len() as u16 + 6).min(area.height);
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, "fiat");
-        let mut form = Form::new(inner);
-        // A row to type into, then the list, then the hint. Fifty
-        // currencies do not fit a terminal, so the rows scroll with the
-        // highlight rather than shrinking to an unreadable height.
-        let list_rows = (inner.height.saturating_sub(3) as usize).max(1);
-        let query = self.fiat_query();
-        let mut filter = vec![
-            Span::styled(" filter  ", theme::muted()),
-            Span::styled("› ", theme::muted()),
-        ];
-        if query.is_empty() {
-            filter.push(Span::styled("type a code or name", theme::muted()));
-        } else {
-            filter.push(Span::styled(query.to_string(), theme::text()));
-        }
-        form.rows(filter);
-        if rows.is_empty() {
-            form.rows(vec![Span::styled(
-                "          no currency matches",
-                theme::muted(),
-            )]);
-        }
-        let top = picker
-            .sel
-            .saturating_sub(list_rows.saturating_sub(1))
-            .min(rows.len().saturating_sub(list_rows.min(rows.len())));
-        for (i, (code, prefix, name)) in rows.iter().enumerate().skip(top).take(list_rows) {
-            let active = i == picker.sel;
-            // A pinned row is the only thing about the order a reader
-            // cannot see for themselves, so it says so in the margin.
-            let pinned = self.fiat_favorites.contains(code);
-            let row_st = if active { theme::chip() } else { theme::text() };
-            // The prefix against a sample amount: what the label prints,
-            // rather than a symbol that has to be imagined.
-            // Right-aligned, because a prefix is one to four characters
-            // wide: flush left, `$` and `CHF ` would put the digits and
-            // every name after them in a different column per row.
-            let sample = format!("{prefix}1,234.56");
-            let mut spans = vec![Span::styled(
-                format!(
-                    " {} {}{} {code:<3}  {sample:>12}  {name}",
-                    if active { theme::SEL } else { " " },
-                    if pinned { "★" } else { "☆" },
-                    // The arrow already says which row Enter would take;
-                    // the dot keeps saying which one is in use once the
-                    // highlight has moved on.
-                    if !active && picker.current == Some(*code) {
-                        "•"
-                    } else {
-                        " "
-                    },
-                ),
-                row_st,
-            )];
-            if active {
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                spans.push(Span::styled(
-                    " ".repeat((inner.width as usize).saturating_sub(used)),
-                    theme::chip(),
-                ));
-            }
-            // One row per currency: clicking it is Enter on that row.
-            self.hit(Rect::new(inner.x, form.y, inner.width, 1), Hit::Fiat(i));
-            // The star is a second target on the same row, registered
-            // after the row so it wins where they overlap: clicking it
-            // pins without quoting, which is what a searched-for row is
-            // usually wanted for.
-            self.hit(Rect::new(inner.x + 2, form.y, 3, 1), Hit::FiatStar(i));
-            form.rows(spans);
-        }
-        form.blank();
-        // The sort and pin actions are also words on the hint row, so a
-        // mouse can do everything the keyboard can.
-        let esc = if query.is_empty() {
-            "esc close"
-        } else {
-            "esc clear"
-        };
-        let head = format!("{}/{} · enter · ", picker.sel + 1, rows.len());
-        // Name the key that works right now: the chord while typing, the
-        // plain letter once the search can no longer take it. A hint that
-        // says `p` while `p` is a search letter would be a lie.
-        let pin = if self.fiat_command_letter('p') {
-            "p pin"
-        } else {
-            "^p pin"
-        };
-        let sort = format!(
-            "{} sort {}",
-            if self.fiat_command_letter('s') {
-                "s"
-            } else {
-                "^s"
-            },
-            if self.fiat_alpha() { "a–z" } else { "pins" }
-        );
-        let pin_x = inner.x + head.chars().count() as u16;
-        let sort_x = pin_x + pin.chars().count() as u16 + 3;
-        let hint_y = form.y;
-        self.hit(
-            Rect::new(pin_x, hint_y, pin.chars().count() as u16, 1),
-            Hit::FiatPin,
-        );
-        self.hit(
-            Rect::new(sort_x, hint_y, sort.chars().count() as u16, 1),
-            Hit::FiatSort,
-        );
-        form.rows(vec![
-            Span::styled(head, theme::muted()),
-            Span::styled(pin, theme::muted()),
-            Span::styled(" · ", theme::muted()),
-            Span::styled(sort, theme::muted()),
-            Span::styled(format!(" · {esc}"), theme::muted()),
-        ]);
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    fn draw_contact_picker(&self, f: &mut Frame, area: Rect) {
-        let Some(picker) = self.contact_picker else {
-            return;
-        };
-        if area.height < 5 || area.width < 30 {
-            return;
-        }
-        let w = area.width.saturating_sub(4).clamp(30, 62);
-        let h = (self.contacts.len() as u16 + 5).min(area.height);
-        let rect = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 2,
-            w,
-            h,
-        );
-        let inner = card(f, rect, "contacts");
-        let mut form = Form::new(inner);
-        if self.contacts.is_empty() {
-            form.dim("no contacts on this network yet");
-            form.blank();
-            form.hint("add one with /contact add <name> <address>");
-        } else {
-            let list_rows = (inner.height.saturating_sub(2) as usize).max(1);
-            let top = picker.sel.saturating_sub(list_rows.saturating_sub(1)).min(
-                self.contacts
-                    .len()
-                    .saturating_sub(list_rows.min(self.contacts.len())),
-            );
-            // The address column starts after the longest name on screen,
-            // capped so one pasted paragraph cannot push every address
-            // off the card.
-            let name_w = self
-                .contacts
-                .iter()
-                .map(|c| c.name.chars().count())
-                .max()
-                .unwrap_or(0)
-                .min(24);
-            let addr_w = (inner.width as usize).saturating_sub(name_w + 7).max(8);
-            for (i, c) in self.contacts.iter().enumerate().skip(top).take(list_rows) {
-                let active = i == picker.sel;
-                form.rows(vec![Span::styled(
-                    format!(
-                        " {} {:<name_w$}  {}",
-                        if active { theme::SEL } else { " " },
-                        c.name,
-                        theme::clip(&c.address, addr_w),
-                    ),
-                    if active { theme::chip() } else { theme::text() },
-                )]);
-            }
-            form.blank();
-            form.hint(if self.pane == Pane::Send {
-                "↑↓ pick · enter fills the destination · esc close"
-            } else {
-                "↑↓ pick · enter copies the address · esc close"
-            });
-        }
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    fn draw_help(&self, f: &mut Frame, area: Rect) {
-        let inner = card(f, area, "keys");
-        let mut form = Form::new(inner);
-        for (k1, d1, k2, d2) in HELP {
-            form.help_row(k1, d1, k2, d2);
-        }
-        form.blank();
-        form.heading("Before a wallet is open");
-        for (k1, d1, k2, d2) in HELP_LOCK {
-            form.help_row(k1, d1, k2, d2);
-        }
-        form.blank();
-        form.dim("? or esc closes this");
-        let (lines, _) = form.finish();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-
-    fn hairline(&self, area: Rect) -> Paragraph<'static> {
-        Paragraph::new(Line::from(Span::styled(
-            theme::HAIRLINE.to_string().repeat(area.width as usize),
-            theme::rule(),
-        )))
-    }
 }
 
 /// Two key/description pairs per row — a help table reads faster than a
@@ -7406,7 +9755,7 @@ const HELP: &[(&str, &str, &str, &str)] = &[
     ("tab", "next field", "shift-tab", "previous field"),
     ("↑↓", "move selection", "pgup/pgdn", "page"),
     ("enter", "act on selection", "c", "copy address / hash"),
-    ("esc", "back to balance", "⌃c", "quit"),
+    ("esc", "back to balance", "q / ⌃c", "quit"),
     ("click", "select · again opens", "wheel", "scroll the list"),
     (
         "header",
@@ -7422,8 +9771,14 @@ const HELP: &[(&str, &str, &str, &str)] = &[
         "name the receive address",
     ),
     ("⌃O", "address book", "/contact", "add · rm · list"),
-    ("r", "re-test nodes", "enter", "connect to the highlight"),
+    ("r", "re-test nodes", "a", "add a node"),
     ("⌃L", "lock now", "/set lock", "idle limit, 0 = off"),
+    (
+        "w / ⌃W",
+        "close to wallet list",
+        "/close",
+        "same, from the prompt",
+    ),
     ("/sweep", "empty the wallet", "below", "only small outputs"),
     (
         "type",
@@ -7434,11 +9789,12 @@ const HELP: &[(&str, &str, &str, &str)] = &[
 ];
 
 const HELP_LOCK: &[(&str, &str, &str, &str)] = &[
-    ("c", "create a wallet", "r", "rename the highlight"),
-    ("d", "delete — asks twice", "/open", "a name not listed"),
+    ("c", "create a wallet", "r", "rename — needs password"),
+    ("d", "delete — needs password", "/open", "a name not listed"),
     ("/restore", "recover from seed", "/node", "pick a daemon"),
     ("↑↓", "pick a wallet", "enter", "unlock it"),
     ("tab", "next field", "esc", "back"),
+    ("q / ⌃c", "quit", "/", "commands and panes"),
 ];
 
 fn clock() -> String {
@@ -7462,6 +9818,25 @@ fn clamp(v: i32, n: usize) -> usize {
 /// next to it in full and scanners only have to read it once. It buys the
 /// rows and columns a 24-row terminal doesn't have. The quiet zone the
 /// renderer adds is kept whenever the window can afford it: it is what a
+/// The mark and colour for a trade's state. A live trade is the thing to
+/// act on, a closed one says how it ended, and the middle steps spin on
+/// the draw loop's own clock (the same one the sync line uses).
+fn status_face(status: &swap::TradeStatus, born: Instant) -> (String, Style) {
+    use swap::TradeStatus::*;
+    match status {
+        New | Waiting => ("●".to_string(), theme::accent_bold()),
+        // `hold` is a review, not an ending: it spins like the other
+        // live states, and its label sends the reader to support.
+        Confirming | Sending | Held => {
+            let i = (born.elapsed().as_millis() / SPIN_MS) as usize % theme::SPIN.len();
+            (theme::SPIN[i].to_string(), theme::accent())
+        }
+        Finished => (theme::TICK.to_string(), theme::ok()),
+        Failed | Halted | Expired | Overdue => (theme::CROSS.to_string(), theme::err()),
+        Refunded | Unknown => ("●".to_string(), theme::muted()),
+    }
+}
+
 /// camera uses to find the code. `qr_rows_fitted` is what trims it on a
 /// short window rather than showing nothing.
 fn qr_rows(payload: &str) -> Option<Vec<String>> {
@@ -7509,6 +9884,12 @@ fn card(f: &mut Frame, area: Rect, title: &str) -> Rect {
     card_pad(f, area, title, 2)
 }
 
+/// The same card with the version tucked into the top-right corner of the
+/// border, opposite the title on the launch screen.
+fn card_with_version(f: &mut Frame, area: Rect, title: &str, version: &str) -> Rect {
+    card_pad_with_right(f, area, title, Some(version), 2, theme::border())
+}
+
 /// The same card with a border that is not the resting colour — the hero
 /// uses it while a payment is flashing.
 fn card_border(f: &mut Frame, area: Rect, title: &str, border: Style) -> Rect {
@@ -7522,7 +9903,18 @@ fn card_pad(f: &mut Frame, area: Rect, title: &str, pad: u16) -> Rect {
 }
 
 fn card_pad_border(f: &mut Frame, area: Rect, title: &str, pad: u16, border: Style) -> Rect {
-    let block = Block::default()
+    card_pad_with_right(f, area, title, None, pad, border)
+}
+
+fn card_pad_with_right(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    right_title: Option<&str>,
+    pad: u16,
+    border: Style,
+) -> Rect {
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(border)
@@ -7533,6 +9925,16 @@ fn card_pad_border(f: &mut Frame, area: Rect, title: &str, pad: u16, border: Sty
             Span::raw(" "),
         ]))
         .padding(Padding::horizontal(pad));
+    if let Some(right) = right_title {
+        block = block.title_top(
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(right.to_string(), theme::muted()),
+                Span::raw(" "),
+            ])
+            .right_aligned(),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     inner
@@ -7992,6 +10394,20 @@ mod tests {
         }
     }
 
+    /// The send tick obeys the same switch as the arrival cue: `/set sound
+    /// off` means neither plays.
+    #[test]
+    fn the_send_tick_follows_the_sound_setting() {
+        let mut app = App::new();
+        app.sound = true;
+        app.on_sent();
+        assert!(app.send_chime);
+        let mut app = App::new();
+        app.sound = false;
+        app.on_sent();
+        assert!(!app.send_chime);
+    }
+
     #[test]
     fn eta_text_switches_units() {
         assert_eq!(eta_text(Duration::from_secs(0)), "0s");
@@ -8092,6 +10508,7 @@ mod tests {
             tx_key: None,
             note: note.map(str::to_string),
             fiat: None,
+            fiat_value: None,
         }
     }
 

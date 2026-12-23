@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 use xmrtui_core::wallet::AddressBalance;
 
 use crate::tui::{
-    App, Click, ContactPicker, Focus, HistSort, HistoryRow, Hit, OutputRow, Pane, WalletView,
+    App, Click, ContactForm, ContactPicker, Focus, HistSort, HistoryRow, Hit, OutputRow, Pane,
+    WalletView,
 };
 
 /// Draw `app` at `w`x`h` and return the frame as text.
@@ -72,6 +73,8 @@ fn unlocked() -> App {
     app.view = WalletView {
         loaded: true,
         address: "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY".to_string(),
+        active_account: 0,
+        account_label: None,
         balance: 14_483_100_000_000,
         unlocked: 2_000_000_000_000,
         scanned: 2_845_100,
@@ -91,6 +94,7 @@ fn unlocked() -> App {
                 height: 2_845_098,
                 amount: 2_000_000_000_000,
                 fiat: None,
+                fiat_value: None,
                 tx_hash: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
                     .to_string(),
                 label: "received".to_string(),
@@ -107,6 +111,7 @@ fn unlocked() -> App {
                 height: 2_840_010,
                 amount: 500_000_000_000,
                 fiat: None,
+                fiat_value: None,
                 tx_hash: "0f9e8d7c6b5a493827160f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0"
                     .to_string(),
                 label: "spent".to_string(),
@@ -134,12 +139,14 @@ fn unlocked() -> App {
         selected_address: None,
         // Nothing handed out yet: the pane starts on the main address.
         receive_address: String::new(),
+        receive_addresses: Vec::new(),
         issued: 0,
         known: 0,
         history_total: 2,
         labels: Default::default(),
         outputs: Vec::new(),
         frozen_balance: 0,
+        fiat_on: false,
         fiat: None,
         fiat_balance: None,
         xmr_price: None,
@@ -161,6 +168,96 @@ fn chrome_shows_identity_network_and_every_pane() {
     assert!(out.contains("type /"), "dashboard prompt:\n{out}");
     assert!(!out.contains("1 Balance"), "no tab bar:\n{out}");
     assert!(!out.contains("2 Send"), "send stays behind /:\n{out}");
+}
+
+/// The lock card names the running version in the top-right corner of its
+/// border, opposite the `xmrtui` title on the same line. The unlocked
+/// dashboard has no launch card.
+#[test]
+fn launch_page_shows_the_version_in_the_top_right_corner() {
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let app = App::new();
+    for (w, h) in [(100, 24), (48, 24)] {
+        let out = draw(&app, w, h);
+        let border = out
+            .lines()
+            .find(|l| l.contains('╭') && l.contains("xmrtui"))
+            .expect("launch card border");
+        assert!(
+            border.contains(&version),
+            "version on the card border ({w} cols): {border:?}"
+        );
+        let title_at = border.find("xmrtui").expect("title");
+        let version_at = border.find(&version).expect("version");
+        assert!(
+            version_at > title_at,
+            "version sits opposite the title: {border:?}"
+        );
+    }
+
+    let unlocked = unlocked();
+    let out = draw(&unlocked, 100, 24);
+    assert!(!out.contains(&version), "unlocked dashboard: {out}");
+}
+
+/// The unlocked chrome names the node next to the sync state, and the
+/// hero line names it too. The lock screen already has its own node row.
+#[test]
+fn the_unlocked_chrome_names_the_connected_node() {
+    let app = unlocked();
+    let out = draw(&app, 100, 24);
+    let title = out.lines().next().expect("title row");
+    assert!(title.contains("seth"), "title names the node: {title:?}");
+    let hero = out
+        .lines()
+        .find(|l| l.contains("unlocked"))
+        .expect("hero line");
+    assert!(hero.contains("seth"), "hero names the node: {hero:?}");
+
+    // The local child shares its default URL with the catalogue's
+    // `localhost` row; only a running child makes it `local`.
+    let mut local = unlocked();
+    local.local_running = true;
+    local.daemon.url = xmrtui_core::local::rpc_url(local.network_name()).to_string();
+    let out = draw(&local, 100, 24);
+    let title = out.lines().next().unwrap();
+    assert!(title.contains("· local"), "local child: {title:?}");
+    assert!(
+        !title.contains("localhost"),
+        "not the catalogue row: {title:?}"
+    );
+
+    // A hand-typed host has no label: it keeps its host, clipped, and
+    // does not push the tip out of the row.
+    let mut custom = unlocked();
+    custom.daemon.url = "http://some.very.long.host.example.invalid:18081".to_string();
+    let title = draw(&custom, 100, 24).lines().next().unwrap().to_string();
+    assert!(
+        title.contains("some.very.long.host"),
+        "custom host: {title:?}"
+    );
+    assert!(title.contains("tip 2,845,102"), "tip kept: {title:?}");
+
+    // Below 56 columns the label gives way so the numbers stay.
+    let narrow = draw(&app, 48, 24);
+    let title = narrow.lines().next().unwrap();
+    assert!(!title.contains("seth"), "narrow drops the label: {title:?}");
+}
+
+/// A synced wallet still names its node, so `up to date` says which
+/// node says so.
+#[test]
+fn the_hero_names_the_node_beside_up_to_date() {
+    let mut app = unlocked();
+    app.daemon.status = crate::daemon::ConnStatus::Ready;
+    app.view.scanned = app.view.tip + 1;
+    let hero = draw(&app, 100, 40)
+        .lines()
+        .find(|l| l.contains("unlocked"))
+        .expect("hero line")
+        .to_string();
+    assert!(hero.contains("up to date"), "status: {hero:?}");
+    assert!(hero.contains("seth"), "node: {hero:?}");
 }
 
 #[test]
@@ -356,11 +453,102 @@ fn local_node_row_shows_its_sync_progress() {
     app.local_tip = Some(5_000_000);
     app.daemon.url = xmrtui_core::local::rpc_url(app.network_name());
     app.daemon.status = crate::daemon::ConnStatus::Ready;
-    let out = draw(&app, 100, 40);
     // Height and peer count, so a caught-up node with no peers is told
     // apart from one that is simply waiting.
-    assert!(out.contains("5,000,000 · 0p"), "tip:\n{out}");
+    app.local_info = Some(xmrtui_core::local::LocalInfo {
+        height: 5_000_000,
+        target: 0,
+        synced: true,
+        busy: false,
+        peers_out: 0,
+        peers_in: 0,
+        peers_reported: true,
+        db_bytes: 0,
+        tx_pool: 0,
+        version: "0.18.4.3-release".to_string(),
+        uptime: 0,
+    });
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("5,000,000 · 0p"),
+        "a real zero is shown:\n{out}"
+    );
     assert!(out.contains("● connected"), "connected:\n{out}");
+
+    // A daemon that does not count its peers has not measured zero, so the
+    // row says nothing about peers rather than inventing one.
+    app.local_info.as_mut().unwrap().peers_reported = false;
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("5,000,000"), "tip still shown:\n{out}");
+    assert!(!out.contains("0p"), "no made-up zero:\n{out}");
+}
+
+/// `/miner`: stopped shows the door and the caveat; a live run shows the
+/// template it is working and the rate it is measuring, not a guess.
+#[test]
+fn miner_pane_shows_state_template_and_rate() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Miner);
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("miner"), "title:\n{out}");
+    assert!(out.contains("stopped"), "no run yet:\n{out}");
+    assert!(
+        out.contains("enter starts the search"),
+        "the door is named:\n{out}"
+    );
+    assert!(
+        out.contains("public node may refuse"),
+        "the caveat is named:\n{out}"
+    );
+
+    app.miner_running = true;
+    app.miner_threads = 4;
+    app.miner_height = Some(3_195_018);
+    app.miner_difficulty = 283_305_047_039;
+    app.miner_reward = 600_000_000_000;
+    app.miner_hashrate = 12_345.0;
+    app.miner_hashes = 9_876_543;
+    app.miner_total_hashes = 19_876_543;
+    app.miner_phase = "searching".to_string();
+    app.miner_workers_alive = 3;
+    app.miner_seed_height = 3_194_880;
+    app.miner_seed_hash = [0xAB; 32];
+    app.miner_prev_hash = [0xCD; 32];
+    app.miner_reserved_offset = 131;
+    app.miner_templates = 7;
+    app.miner_rejected = 1;
+    app.miner_last_block = Some("deadbeef".repeat(8));
+    app.miner_elapsed = std::time::Duration::from_secs(3661);
+    app.miner_template_elapsed = std::time::Duration::from_secs(125);
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("mining"), "live state:\n{out}");
+    assert!(out.contains("3,195,018"), "height:\n{out}");
+    assert!(out.contains("283,305,047,039"), "difficulty:\n{out}");
+    assert!(out.contains("0.6 XMR"), "reward:\n{out}");
+    assert!(out.contains("12,345 H/s"), "hashrate:\n{out}");
+    assert!(out.contains("9,876,543"), "hashes tried:\n{out}");
+    assert!(out.contains("searching"), "phase:\n{out}");
+    assert!(out.contains("3 of 4"), "workers alive:\n{out}");
+    assert!(out.contains("3,086 H/s"), "per-thread rate:\n{out}");
+    assert!(out.contains("expected"), "expected wait:\n{out}");
+    assert!(out.contains("19,876,543"), "run-total hashes:\n{out}");
+    assert!(out.contains("1h 1m"), "run elapsed:\n{out}");
+    assert!(out.contains("2m 5s"), "template elapsed:\n{out}");
+    assert!(out.contains("3,194,880"), "seed height:\n{out}");
+    assert!(out.contains("abababababababab"), "seed hash:\n{out}");
+    assert!(out.contains("cdcdcdcdcdcdcdcd"), "prev hash:\n{out}");
+    assert!(out.contains("reserved"), "reserved offset label:\n{out}");
+    assert!(out.contains("rejected"), "rejected label:\n{out}");
+    assert!(out.contains("deadbeefdeadbeef"), "last block:\n{out}");
+
+    app.miner_found = 2;
+    app.miner_error = Some("connection refused".to_string());
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("2 blocks"), "found count:\n{out}");
+    assert!(
+        out.contains("connection refused"),
+        "the error is shown:\n{out}"
+    );
 }
 
 /// `/local`: the one row's worth of status, with room for the numbers and
@@ -379,6 +567,12 @@ fn local_pane_shows_state_height_and_where_the_chain_lives() {
     assert!(
         out.contains(&xmrtui_core::local::data_dir().display().to_string()),
         "chain path:\n{out}"
+    );
+    // No unit in the App's default state: the row names the key that
+    // installs one instead of guessing at the machine's systemd.
+    assert!(
+        out.contains("not installed — s installs it"),
+        "service row:\n{out}"
     );
 
     // Syncing on a remote's target: the distance is the point.
@@ -401,6 +595,62 @@ fn local_pane_shows_state_height_and_where_the_chain_lives() {
     app.local_error = Some("timed out".to_string());
     let out = draw(&app, 100, 40);
     assert!(out.contains("rpc: timed out"), "why no height:\n{out}");
+}
+
+/// A node under systemd has no handle in this process, but it is the same
+/// node: the pane must report its height, peers and steps rather than call
+/// it stopped, and point at the log systemd leaves it.
+#[test]
+fn local_pane_reports_a_systemd_node_as_running() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Local);
+    app.local_service = xmrtui_core::local::ServiceState {
+        installed: true,
+        enabled: true,
+        active: true,
+    };
+    app.local_service_active = true;
+    app.local_child = false;
+    app.local_running = true;
+    app.local_tip = Some(2_000_000);
+    app.daemon.height = 4_000_000;
+    app.local_info = Some(xmrtui_core::local::LocalInfo {
+        height: 2_000_000,
+        target: 0,
+        synced: false,
+        busy: true,
+        // cuprated does not count connections yet: the pane says so.
+        peers_out: 0,
+        peers_in: 0,
+        peers_reported: false,
+        db_bytes: 0,
+        tx_pool: 0,
+        version: "0.1.0-preview".to_string(),
+        uptime: 0,
+    });
+    app.local_log = vec!["INFO p2p: peer connected".to_string()];
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("running — s reports it"),
+        "service row:\n{out}"
+    );
+    assert!(!out.contains("stopped"), "a unit is a running node:\n{out}");
+    assert!(out.contains("syncing"), "state:\n{out}");
+    assert!(
+        out.contains("2,000,000 of 4,000,000"),
+        "height and target:\n{out}"
+    );
+    assert!(out.contains("peers unknown"), "peers:\n{out}");
+    assert!(out.contains("INFO p2p: peer connected"), "steps:\n{out}");
+    // The unit's output is in the journal, so the pane names the tracing
+    // files the poll actually reads instead of the child's stdout log.
+    let net = app.network_name().to_lowercase();
+    assert!(
+        out.contains(&xmrtui_core::local::node_log_dir(&net).display().to_string()),
+        "service log dir:\n{out}"
+    );
+    // `x` kills this app's child only; a unit would come back at login.
+    assert!(!out.contains("x stop"), "stop is not offered:\n{out}");
 }
 
 /// A caught-up wallet has nothing left to measure, and the first moment of
@@ -446,6 +696,7 @@ fn the_local_pane_reports_peers_chain_size_and_steps() {
         busy: false,
         peers_out: 8,
         peers_in: 4,
+        peers_reported: true,
         db_bytes: 3 * 1024 * 1024 * 1024,
         tx_pool: 7,
         version: "0.1.0-preview".to_string(),
@@ -457,6 +708,19 @@ fn the_local_pane_reports_peers_chain_size_and_steps() {
     ];
     let out = draw(&app, 110, 40);
     assert!(out.contains("synced · 12 peers"), "state:\n{out}");
+
+    // cuprated reports the counters as placeholders, not as zero peers.
+    app.local_info.as_mut().unwrap().peers_reported = false;
+    let out = draw(&app, 110, 40);
+    assert!(
+        out.contains("synced · peers unknown"),
+        "placeholder:\n{out}"
+    );
+    assert!(
+        out.contains("does not count peers yet"),
+        "the unknown is explained:\n{out}"
+    );
+    app.local_info.as_mut().unwrap().peers_reported = true;
     assert!(out.contains("3.0 GiB"), "chain size:\n{out}");
     assert!(out.contains("0.1.0-preview"), "version:\n{out}");
     assert!(out.contains("steps"), "steps heading:\n{out}");
@@ -605,8 +869,9 @@ fn title_names_the_connection_state() {
     assert!(title.contains("syncing 99%"), "real progress:\n{title}");
 }
 
-/// The fiat rate is public data on the right of the title, and the first
-/// thing a narrow row gives up: the chain's own numbers matter more.
+/// The fiat rate is public data on the right of the title and survives a
+/// narrow row: chain counters can yield, but the rate should not vanish
+/// just because `tip`/`scanned` are long.
 #[test]
 fn the_title_quotes_a_fiat_rate_when_one_is_known() {
     let mut app = unlocked();
@@ -623,12 +888,36 @@ fn the_title_quotes_a_fiat_rate_when_one_is_known() {
 
     let narrow = draw(&app, 80, 24);
     assert!(
-        !narrow.contains("1 XMR ≈"),
-        "the price yields first:\n{narrow}"
+        narrow.contains("1 XMR ≈ $123.40"),
+        "the price stays on a narrow title:\n{narrow}"
+    );
+
+    // Even with a long unlisted node host and an aged quote at 80 cols,
+    // the title drops the node suffix before sacrificing the fiat quote.
+    app.daemon.url = "http://very-long-monero-daemon-host.example.com:18081".to_string();
+    app.view.fiat = Some("1 XMR ≈ $123.40 (22m)".to_string());
+    let long_node = draw(&app, 80, 24);
+    assert!(
+        long_node.contains("1 XMR ≈ $123.40 (22m)"),
+        "the price survives a long node name:\n{long_node}"
+    );
+}
+
+/// Enabling fiat flips the footer hint to `f fiat off` immediately, even
+/// before the first quote arrives, so pressing `f` never contradicts the hint.
+#[test]
+fn footer_shows_fiat_off_while_enabled_and_waiting_for_quote() {
+    let mut app = unlocked();
+    app.view.fiat_on = true;
+    app.view.fiat = None;
+    let out = draw(&app, 100, 24);
+    assert!(
+        out.contains("f fiat off"),
+        "enabled fiat shows off toggle even before first quote:\n{out}"
     );
     assert!(
-        narrow.lines().next().unwrap().contains("tip 2,845,102"),
-        "the tip does not:\n{narrow}"
+        !out.contains("f fiat on"),
+        "must not tell user to turn fiat on when already on:\n{out}"
     );
 }
 
@@ -666,6 +955,14 @@ fn activity_rows_quote_what_each_payment_was_worth() {
     assert!(out.contains("CA$500.00"), "spent worth:\n{out}");
     assert!(out.contains("fiat"), "fiat column head:\n{out}");
     assert!(!out.contains("hash"), "the hash column gave way:\n{out}");
+
+    // Standard 80-column terminals stack the cards so the activity table keeps
+    // enough width to display the fiat column too.
+    let cols80 = draw(&app, 80, 40);
+    assert!(
+        cols80.contains("CA$2,000.00"),
+        "80-col terminal keeps activity fiat column:\n{cols80}"
+    );
 
     // A narrow card has no room for a fifth column, so it shows the four
     // that always fit rather than a half-cut number.
@@ -860,6 +1157,27 @@ fn the_request_card_has_a_field_and_previews_the_code() {
     app.type_char('.');
     let out = draw(&app, 120, 40);
     assert!(out.contains("not an amount yet"), "half typed:\n{out}");
+
+    // Fiat amounts convert live at the loaded quote (`10 us`, `10 cad`).
+    app.view.xmr_price = Some(usd_price(100.0));
+    app.request_card.as_mut().unwrap().amount = "10 us".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("0.1 XMR"), "10 us:\n{out}");
+    assert!(out.contains('█'), "10 us QR:\n{out}");
+
+    // Another currency shows fetching until its quote arrives, then converts.
+    app.request_card.as_mut().unwrap().amount = "10 cad".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("fetching XMR/CAD"), "fetching cad:\n{out}");
+
+    app.send_fiat_price = Some(xmrtui_core::price::Price {
+        currency: "cad".to_string(),
+        per_xmr: 200.0,
+        at: 1_000,
+    });
+    let out = draw(&app, 120, 40);
+    assert!(out.contains("0.05 XMR"), "10 cad:\n{out}");
+    assert!(out.contains('█'), "10 cad QR:\n{out}");
 }
 
 /// A short window cannot hold a request QR: a real 95-character address
@@ -953,6 +1271,7 @@ fn usd_price(per_xmr: f64) -> xmrtui_core::price::Price {
 fn a_trade() -> xmrtui_core::swap::Trade {
     xmrtui_core::swap::Trade {
         trade_id: "CG-ABC123".to_string(),
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         status: xmrtui_core::swap::TradeStatus::Waiting,
         deposit_addr: "bc1qexampledepositaddress00000000000000".to_string(),
         deposit_memo: String::new(),
@@ -1027,7 +1346,9 @@ fn the_swap_prices_its_xmr_leg() {
     app.swap.to = "btc".to_string();
     app.swap.amount = "0.5".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         trade_id: "est".to_string(),
+        min_from: 0.0,
         amount_from: 0.5,
         amount_to: 0.0035,
         provider: "Bitania".to_string(),
@@ -1045,7 +1366,9 @@ fn the_swap_prices_its_xmr_leg() {
     app.swap.to = "xmr".to_string();
     app.swap.amount = "0.01".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         trade_id: "est".to_string(),
+        min_from: 0.0,
         amount_from: 0.01,
         amount_to: 0.2,
         provider: "Bitania".to_string(),
@@ -1070,6 +1393,145 @@ fn the_swap_prices_its_xmr_leg() {
     assert!(!out.contains("≈ $"), "no guessed cross-rate:\n{out}");
 }
 
+/// A fiat amount in the sell field converts at the on-screen quote
+/// when the coin being sold is XMR, previews as the XMR it becomes,
+/// and is refused — with the reason named — when selling anything
+/// else, or with no quote loaded.
+#[test]
+fn the_swap_takes_a_fiat_amount_when_selling_xmr() {
+    let quote = usd_price(100.0);
+    assert!(
+        (crate::tui::App::parse_swap_amount("$50", true, Some(&quote)).unwrap() - 0.5).abs()
+            < 1e-12
+    );
+    assert!(
+        (crate::tui::App::parse_swap_amount("50 USD", true, Some(&quote)).unwrap() - 0.5).abs()
+            < 1e-12
+    );
+    assert!(
+        (crate::tui::App::parse_swap_amount("0.01", false, Some(&quote)).unwrap() - 0.01).abs()
+            < 1e-12
+    );
+    let refused = crate::tui::App::parse_swap_amount("$50", false, Some(&quote)).unwrap_err();
+    assert!(
+        refused.contains("flip the pair"),
+        "non-XMR sell names the fix: {refused}"
+    );
+    let no_quote = crate::tui::App::parse_swap_amount("$50", true, None).unwrap_err();
+    assert!(
+        no_quote.contains("no quote loaded"),
+        "no quote names the fix: {no_quote}"
+    );
+    assert!(
+        crate::tui::App::parse_swap_amount("€50", true, Some(&quote)).is_err(),
+        "a foreign symbol is refused, never guessed"
+    );
+    assert_eq!(
+        crate::tui::App::parse_swap_amount("", true, Some(&quote)).unwrap(),
+        0.0
+    );
+
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.view.xmr_price = Some(usd_price(100.0));
+    app.swap.from = "xmr".to_string();
+    app.swap.to = "btc".to_string();
+    app.swap.amount = "$50".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(
+        out.contains("= 0.5 XMR"),
+        "$50 previews as 0.5 XMR sold:\n{out}"
+    );
+
+    // Selling BTC for XMR without a cached BTC quote shows fetching status;
+    // once cached, $50 converts cleanly to BTC units.
+    app.swap.from = "btc".to_string();
+    app.swap.to = "xmr".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(
+        out.contains("fetching BTC/USD price"),
+        "shows fetching status before BTC quote arrives:\n{out}"
+    );
+    app.swap_sell_price = Some(("btc".to_string(), usd_price(50_000.0)));
+    assert!(
+        (crate::tui::App::parse_swap_amount_for(
+            "10 usd",
+            "btc",
+            app.swap_sell_price.as_ref(),
+            app.view.xmr_price.as_ref(),
+        )
+        .unwrap()
+            - 0.0002)
+            .abs()
+            < 1e-9
+    );
+    // Any other supported fiat currency (e.g. `20 cad`) resolves using its own quote.
+    let cad_quote = xmrtui_core::price::Price {
+        currency: "cad".to_string(),
+        per_xmr: 200.0,
+        at: 1_700_000_000,
+    };
+    assert!(
+        (crate::tui::App::parse_swap_amount_for(
+            "20 cad",
+            "xmr",
+            Some(&("xmr".to_string(), cad_quote)),
+            app.view.xmr_price.as_ref(),
+        )
+        .unwrap()
+            - 0.1)
+            .abs()
+            < 1e-9
+    );
+    // USD stablecoins convert 1:1 immediately without a network quote.
+    assert!(
+        (crate::tui::App::parse_swap_amount_for("10 usd", "usdt", None, None).unwrap() - 10.0)
+            .abs()
+            < 1e-9
+    );
+}
+
+/// An amount under the pair's minimum draws the number that would
+/// pass, in the place the fiat reading would have gone: creating below
+/// it is a refusal the service does not explain.
+#[test]
+fn a_below_minimum_amount_names_the_minimum() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.view.xmr_price = Some(usd_price(100.0));
+    app.swap.from = "xmr".to_string();
+    app.swap.to = "btc".to_string();
+    app.swap.amount = "0.01".to_string();
+    app.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
+        trade_id: "est".to_string(),
+        min_from: 0.01886,
+        amount_from: 0.01,
+        amount_to: 0.00006,
+        provider: "Bitania".to_string(),
+        quotes: vec![xmrtui_core::swap::Quote {
+            provider: "Bitania".to_string(),
+            amount_to: 0.00006,
+            kyc_level: 0,
+        }],
+    });
+    let out = draw(&app, 120, 40);
+    assert!(
+        out.contains("min 0.0189 XMR"),
+        "the field says what would pass, not the fiat price:\n{out}"
+    );
+    assert!(
+        !out.contains("≈ $1.00"),
+        "the price yields to the minimum:\n{out}"
+    );
+
+    // At the minimum the warning is gone and the price is back.
+    app.swap.amount = "0.02".to_string();
+    let out = draw(&app, 120, 40);
+    assert!(!out.contains("min 0.0189"), "no warning above it:\n{out}");
+    assert!(out.contains("≈ $2.00"), "the price returns:\n{out}");
+}
+
 /// The deposit QR carries the chain's own URI and the trade shows both
 /// sides, so a scanner fills in the amount and the person can check it.
 #[test]
@@ -1091,21 +1553,25 @@ fn a_trade_deposit_draws_a_chain_aware_qr() {
         "a clipped code is refused:\n{narrow}"
     );
 
-    // A 25-row terminal is the common full screen: the trade leaves only
-    // a handful of rows under the form, far fewer than the code is tall.
-    // The code has to be dropped, not drawn past the bottom of the
-    // buffer (that panics inside ratatui).
+    // A 25-row terminal is the common full screen. A created swap makes
+    // the deposit card the subject, so the form and the quote table give
+    // their rows to it and the code still draws.
     let short = draw(&app, 144, 25);
     assert!(
-        short.contains("no room for the QR"),
-        "a code taller than the tail is refused:\n{short}"
+        short.contains('█'),
+        "the deposit QR draws at 25 rows:\n{short}"
+    );
+    assert!(
+        !short.contains("no room for the QR"),
+        "the code fits the whole card:\n{short}"
     );
 
-    // With a quote table above it the tail is shorter still: the card
-    // compacts instead of spending its rows on blanks and a trade id, so
-    // the amount to send, the deposit address and the keys stay visible.
+    // A quote left over from before the trade is stale: it must not take
+    // rows from the deposit card, and it must not bring the form back.
     app.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         trade_id: "est".to_string(),
+        min_from: 0.0,
         amount_from: 0.01,
         amount_to: 0.5,
         provider: "Bitania".to_string(),
@@ -1120,15 +1586,154 @@ fn a_trade_deposit_draws_a_chain_aware_qr() {
     let cramped = draw(&app, 144, 25);
     assert!(
         cramped.contains("send exactly") && cramped.contains("bc1qexampledepositaddress"),
-        "the compact card keeps the payment rows:\n{cramped}"
+        "the deposit card keeps the payment rows:\n{cramped}"
     );
     assert!(
-        cramped.contains("c copy address"),
-        "and the key that copies it:\n{cramped}"
+        cramped.contains("c copy address") && cramped.contains("tab edit"),
+        "and the keys that act on it:\n{cramped}"
     );
     assert!(
-        cramped.contains("no room for the QR here"),
-        "while still saying why there is no code:\n{cramped}"
+        cramped.contains('█'),
+        "the stale quote does not push the QR off the card:\n{cramped}"
+    );
+    assert!(
+        !cramped.contains("kyc level") && !cramped.contains("best ·"),
+        "the stale quote table is not drawn:\n{cramped}"
+    );
+    assert!(
+        !cramped.contains("sell amount"),
+        "the form waits for Tab:\n{cramped}"
+    );
+    // Tab is the way back to the form, and Esc puts the card back.
+    let mut editing = unlocked();
+    editing.set_pane(Pane::Swap);
+    editing.swap.trade = Some(a_trade());
+    editing.focus = Some(Focus::SwAmount);
+    let with_form = draw(&editing, 144, 25);
+    assert!(
+        with_form.contains("sell amount"),
+        "the form returns with focus:\n{with_form}"
+    );
+}
+
+/// A just-created swap arrives as `NEW`, which used to be labelled
+/// "quoted (not created)" right above the deposit address. It is an
+/// instruction to pay now, and the exchange that holds the swap is named
+/// beside it.
+#[test]
+fn a_new_trade_says_to_send_the_deposit() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    let mut trade = a_trade();
+    trade.status = xmrtui_core::swap::TradeStatus::New;
+    app.swap.trade = Some(trade);
+    let out = draw(&app, 120, 50);
+    assert!(
+        out.contains("send the deposit"),
+        "the label is an instruction, not a claim that nothing exists:\n{out}"
+    );
+    assert!(
+        !out.contains("not created") && !out.contains("quoted"),
+        "the old label is gone:\n{out}"
+    );
+    assert!(
+        out.contains("via Bitania"),
+        "the counterparty is on the card:\n{out}"
+    );
+    assert!(
+        out.contains("send exactly"),
+        "the payment rows stay:\n{out}"
+    );
+    assert!(out.contains('█'), "a live trade keeps its code:\n{out}");
+}
+
+/// A finished trade is a record, not a payment request: no deposit code
+/// to scan, no "send exactly" for an address already paid, and the
+/// amount that arrived is what remains.
+#[test]
+fn a_finished_trade_stops_asking_for_a_deposit() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    let mut trade = a_trade();
+    trade.status = xmrtui_core::swap::TradeStatus::Finished;
+    trade.payout_addr = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".to_string();
+    app.swap.trade = Some(trade);
+    let out = draw(&app, 120, 50);
+    assert!(out.contains("✓ finished"), "the outcome is marked:\n{out}");
+    assert!(
+        !out.contains('█'),
+        "a closed trade has no scannable deposit code:\n{out}"
+    );
+    assert!(
+        !out.contains("send exactly"),
+        "no instruction to pay a finished trade:\n{out}"
+    );
+    assert!(
+        out.contains("received") && out.contains("0.5 XMR"),
+        "what arrived is shown:\n{out}"
+    );
+    assert!(
+        out.contains("bc1qexampledepositaddress"),
+        "the deposit address stays for the record:\n{out}"
+    );
+    assert!(
+        !out.contains("no room for the QR"),
+        "a code is not missing, it is not wanted:\n{out}"
+    );
+    assert!(
+        out.contains("enter re-quote"),
+        "the next move is a quote:\n{out}"
+    );
+}
+
+/// Failed, expired and refunded trades also lose the payment rows: their
+/// deposit address must not be dressed up as somewhere to send money.
+#[test]
+fn a_failed_trade_drops_the_deposit_instruction() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    let mut trade = a_trade();
+    trade.status = xmrtui_core::swap::TradeStatus::Failed;
+    app.swap.trade = Some(trade);
+    let out = draw(&app, 120, 50);
+    assert!(out.contains("✗ failed"), "the outcome is marked:\n{out}");
+    assert!(!out.contains('█'), "no code for a dead deposit:\n{out}");
+    assert!(!out.contains("send exactly"), "nothing to send:\n{out}");
+    assert!(!out.contains("received"), "nothing arrived:\n{out}");
+}
+
+/// A status refresh that failed used to be written to a message the
+/// trade card never drew. It is visible now.
+#[test]
+fn a_failed_refresh_is_visible_over_the_trade() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.swap.trade = Some(a_trade());
+    app.swap.message = "cyphergoat: HTTP 400".to_string();
+    let out = draw(&app, 120, 50);
+    assert!(
+        out.contains("HTTP 400"),
+        "the refresh error is on the card:\n{out}"
+    );
+    assert!(
+        out.contains("● waiting for deposit"),
+        "the status line stays above it:\n{out}"
+    );
+}
+
+/// When the amount-carrying URI is too tall for the card, the deposit
+/// address still gets a code: a scanner filling in the address is the
+/// part that cannot be typed wrong.
+#[test]
+fn a_short_deposit_card_falls_back_to_the_address_qr() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Swap);
+    app.swap.trade = Some(a_trade());
+    let out = draw(&app, 144, 20);
+    assert!(out.contains('█'), "the fallback code draws:\n{out}");
+    assert!(
+        !out.contains("no room for the QR"),
+        "a code that fits is not refused:\n{out}"
     );
 }
 
@@ -1448,6 +2053,33 @@ fn the_footer_names_the_fiat_keys_while_the_list_is_open() {
     );
 }
 
+/// The keys card names the backup key next to the copy keys, and a
+/// backup's outcome is shown inside the card (the card sits over the
+/// footer, so a toast there would be half hidden).
+#[test]
+fn the_keys_card_names_the_backup_key_and_shows_its_note() {
+    let mut app = unlocked();
+    app.keys_card = Some(crate::tui::KeysCard {
+        address: "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY".to_string(),
+        view_hex: Zeroizing::new("ab".repeat(32)),
+        spend_hex: Some(Zeroizing::new("cd".repeat(32))),
+    });
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("b backup") && out.contains("v copy view key"),
+        "both keys fit the hint:\n{out}"
+    );
+    app.note(
+        crate::theme::Severity::Info,
+        "backed up the encrypted wallet · /tmp/w.xmrw",
+    );
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains("backed up the encrypted wallet"),
+        "the outcome shows in the card:\n{out}"
+    );
+}
+
 /// A currency found by typing is pinned from its own row: the star in
 /// front of it is a pin button, so the click does not quote the currency
 /// or close the list the way clicking the row itself does.
@@ -1558,6 +2190,57 @@ fn receive_pane_offers_the_subaddress_being_handed_out() {
     app.view.known = 0;
     let out = draw(&app, 100, 40);
     assert!(out.contains("n hands out a subaddress"), "invite:\n{out}");
+}
+
+/// Switching the receive pane must not wait on the wallet lock: a scan
+/// batch holds it while applying blocks, and `refresh_view` can only
+/// `try_lock`. The label moved from the app state, but the address was
+/// left on the previous one until the lock happened to be free.
+#[test]
+fn receive_pane_switches_addresses_while_the_wallet_is_busy() {
+    use crate::{refresh_view, Shared};
+    use std::sync::{Arc, Mutex};
+    use xmrtui_core::wallet::{Keys, OpenWallet};
+
+    let keys = Keys::generate_mnemonic().0;
+    let mut wallet = OpenWallet::new(keys, monero_address::Network::Stagenet, 10);
+    let (_, m1) = wallet.new_subaddress();
+    let (_, m2) = wallet.new_subaddress();
+    let main = wallet.address();
+    let addr1 = wallet.address_for(Some((0, m1))).unwrap();
+    let addr2 = wallet.address_for(Some((0, m2))).unwrap();
+    let handle = Arc::new(tokio::sync::Mutex::new(wallet));
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    shared.lock().unwrap().wallet = Some(handle.clone());
+
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    refresh_view(&shared, &mut app);
+    let initial = draw(&app, 100, 40);
+    assert!(
+        initial.contains(&addr2[..12]),
+        "starts on newest:\n{initial}"
+    );
+
+    // A scan batch is applying: the render pass cannot take the lock.
+    let _busy = handle.try_lock().expect("wallet free before scan");
+    app.nav(-1);
+    refresh_view(&shared, &mut app);
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains(&addr1[..12]),
+        "moved to sub 1 while busy:\n{out}"
+    );
+    assert!(!out.contains(&addr2[..12]), "newest must not stay:\n{out}");
+
+    app.nav(-1);
+    refresh_view(&shared, &mut app);
+    let out = draw(&app, 100, 40);
+    assert!(
+        out.contains(&main[..12]),
+        "moved to main while busy:\n{out}"
+    );
+    assert!(!out.contains(&addr1[..12]), "sub 1 must not stay:\n{out}");
 }
 
 /// Addresses that predate this app — a CLI wallet's, or ones paid before
@@ -1927,6 +2610,34 @@ fn tx_detail_shows_a_sends_fee_and_raw_bytes() {
     assert!(out.contains("c copy hash"), "hash affordance:\n{out}");
 }
 
+/// A transaction's fiat worth comes from its block-time rate: the detail
+/// shows it beside the amount, and a row with no price stays blank.
+#[test]
+fn tx_detail_shows_the_fiat_worth_at_the_block_time() {
+    let mut app = unlocked();
+    app.hist_sel = 0;
+    app.show_tx = true;
+    app.view.history[0].fiat = Some("CA$270.00".to_string());
+    app.view.history[0].fiat_value = Some(270.0);
+    let out = draw(&app, 110, 30);
+    assert!(out.contains("CA$270.00"), "fiat row:\n{out}");
+    assert!(out.contains("fiat"), "fiat label:\n{out}");
+
+    app.view.history[0].fiat = None;
+    app.view.history[0].fiat_value = None;
+    let out = draw(&app, 110, 30);
+    assert!(!out.contains("CA$270.00"), "no guessed worth:\n{out}");
+
+    // The fiat column sorts by that worth, not by the XMR amount.
+    app.hist_sort = HistSort::Fiat;
+    app.hist_desc = true;
+    let mut rows = app.view.history.clone();
+    rows[0].fiat_value = Some(10.0);
+    rows[1].fiat_value = Some(50.0);
+    app.order_history(&mut rows);
+    assert_eq!(rows[0].fiat_value, Some(50.0), "largest worth first");
+}
+
 /// The tx key belongs to a send this wallet built: the detail shows it,
 /// offers `p`, and says nothing about a proof for a payment that
 /// arrived here.
@@ -2061,6 +2772,30 @@ fn the_outputs_pane_marks_frozen_and_picked_coins() {
     );
 }
 
+/// A failed quote has to stay visible on the send form: the footer
+/// flash is only six seconds and a scan notice can overwrite it, which
+/// is how pressing Enter on a send could look like it did nothing.
+#[test]
+fn a_failed_send_quote_stays_on_the_send_form() {
+    use std::sync::{Arc, Mutex};
+
+    let shared = Arc::new(Mutex::new(crate::Shared::default()));
+    crate::send_failed(&shared, "cannot quote a fee: boom");
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    crate::refresh_view(&shared, &mut app);
+    let (sev, note) = app.note_get().expect("error note");
+    assert!(matches!(sev, crate::theme::Severity::Err));
+    assert!(note.contains("cannot quote a fee: boom"), "{note}");
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("cannot quote a fee: boom"), "{out}");
+
+    // The shared slot was consumed, so a later refresh does not duplicate
+    // or drop the note; it stays until the form changes or is retried.
+    crate::refresh_view(&shared, &mut app);
+    assert!(app.note_get().is_some());
+}
+
 #[test]
 fn send_review_shows_the_quoted_fee_and_the_change_separately() {
     let mut app = unlocked();
@@ -2077,7 +2812,10 @@ fn send_review_shows_the_quoted_fee_and_the_change_separately() {
         change: 1_499_970_000_000,
         priority: xmrtui_core::wallet::FeeLevel::Elevated,
         sweep: false,
+        sweep_tx: None,
+        sweep_below: None,
         picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Aggregate,
     });
     let out = draw(&app, 100, 24);
     assert!(out.contains("0.00003 XMR · elevated"), "quoted fee:\n{out}");
@@ -2128,7 +2866,10 @@ fn a_batch_review_lists_every_recipient_and_the_total() {
         change: 199_970_000_000,
         priority: xmrtui_core::wallet::FeeLevel::Normal,
         sweep: false,
+        sweep_tx: None,
+        sweep_below: None,
         picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Aggregate,
     });
     let out = draw(&app, 110, 32);
     assert!(out.contains("3 recipients"), "count:\n{out}");
@@ -2186,7 +2927,10 @@ fn a_sweep_review_says_it_empties_the_wallet() {
         change: 0,
         priority: xmrtui_core::wallet::FeeLevel::Normal,
         sweep: true,
+        sweep_tx: None,
+        sweep_below: None,
         picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Aggregate,
     });
     let out = draw(&app, 100, 26);
     assert!(
@@ -2199,6 +2943,114 @@ fn a_sweep_review_says_it_empties_the_wallet() {
     );
     assert!(out.contains("nothing left"), "no change:\n{out}");
     assert!(out.contains("3 · 2 XMR"), "inputs:\n{out}");
+}
+
+/// A single-transaction sweep says which transaction is being spent and
+/// does not claim the whole wallet is emptied.
+#[test]
+fn a_tx_sweep_review_names_the_transaction() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    let dest = "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY".to_string();
+    app.sweeping = true;
+    app.s_addr = dest.clone();
+    app.s_from = "3".to_string();
+    app.sweep_tx = Some([0xab; 32]);
+    let out = draw(&app, 100, 28);
+    assert!(out.contains("outputs from tx"), "tx on form:\n{out}");
+    assert!(out.contains("on sub 3"), "source on form:\n{out}");
+    assert!(
+        out.contains("sweeps one transaction's outputs"),
+        "hint says what it spends:\n{out}"
+    );
+
+    app.send_confirm = Some(crate::tui::SendConfirm {
+        request: app.send_request(),
+        recipients: vec![(dest, 2_000_000_000_000)],
+        total: 2_000_000_000_000,
+        inputs_sum: 2_000_030_000_000,
+        n_inputs: 2,
+        fee: 30_000_000,
+        change: 0,
+        priority: xmrtui_core::wallet::FeeLevel::Normal,
+        sweep: true,
+        sweep_tx: Some(hex::encode([0xab; 32])),
+        sweep_below: None,
+        picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Address(0, 3),
+    });
+    let out = draw(&app, 100, 28);
+    assert!(
+        out.contains("Sweep — this spends one transaction's outputs"),
+        "heading:\n{out}"
+    );
+    assert!(
+        out.contains("from") && out.contains("sub 3"),
+        "source named:\n{out}"
+    );
+    assert!(
+        out.contains("only that transaction's outputs are spent"),
+        "no claim about the whole wallet:\n{out}"
+    );
+    assert!(
+        !out.contains("the wallet is emptied"),
+        "not a wallet-wide sweep:\n{out}"
+    );
+}
+
+/// Sending from a subaddress names the source on the form and review,
+/// validates a bad spec live, and keeps change on that same address.
+#[test]
+fn a_send_from_a_subaddress_shows_the_source_and_returns_change_there() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    let dest = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9xY".to_string();
+    app.s_addr = dest.clone();
+    app.s_amount = "0.5".to_string();
+    app.s_from = "3".to_string();
+    let out = draw(&app, 100, 28);
+    assert!(out.contains("from"), "source field:\n{out}");
+    assert!(out.contains("✓ sub 3"), "parsed source:\n{out}");
+
+    app.s_from = "nope".to_string();
+    let out = draw(&app, 100, 28);
+    assert!(out.contains("bad source"), "bad source marked:\n{out}");
+    assert!(
+        out.contains("expected main, N or account/minor"),
+        "the parse error is explained:\n{out}"
+    );
+
+    app.s_from = "3".to_string();
+    app.send_confirm = Some(crate::tui::SendConfirm {
+        request: app.send_request(),
+        recipients: vec![(dest, 500_000_000_000)],
+        total: 500_000_000_000,
+        inputs_sum: 2_000_000_000_000,
+        n_inputs: 1,
+        fee: 30_000_000,
+        change: 1_499_970_000_000,
+        priority: xmrtui_core::wallet::FeeLevel::Normal,
+        sweep: false,
+        sweep_tx: None,
+        sweep_below: None,
+        picked_inputs: 0,
+        source: xmrtui_core::wallet::SendSource::Address(0, 3),
+    });
+    let out = draw(&app, 100, 28);
+    assert!(
+        out.contains("sub 3") && out.contains("back to sub 3"),
+        "review names source and change destination:\n{out}"
+    );
+
+    // A sweep from one address says which address it empties.
+    app.send_confirm = None;
+    app.sweeping = true;
+    app.s_from = "main".to_string();
+    let out = draw(&app, 100, 26);
+    assert!(out.contains("empties main"), "sweep source:\n{out}");
+    app.s_from = "3".to_string();
+    let out = draw(&app, 100, 26);
+    assert!(out.contains("empties sub 3"), "sweep subaddress:\n{out}");
 }
 
 /// The idle clock fires at the limit and nowhere before it; zero is off
@@ -2267,6 +3119,35 @@ fn lock_clears_secrets_and_asks_for_the_password() {
     assert!(out.contains("password"), "password asked for:\n{out}");
     assert!(!out.contains("4AdUndXh"), "no address:\n{out}");
     assert!(!out.contains("14.4831 XMR"), "no balance:\n{out}");
+}
+
+/// Closing returns to the wallet list, not the same wallet's password
+/// form: the secrets are scrubbed like a lock, but the shelf is what is
+/// left on screen.
+#[test]
+fn close_returns_to_the_wallet_list() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    app.focus = Some(Focus::SAddr);
+    app.s_addr = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY".into();
+    app.prompt = "/cl".into();
+
+    app.close_wallet(Some("zed".to_string()));
+
+    assert!(!app.unlocked);
+    assert!(!app.form_open, "the shelf, not the unlock form");
+    assert!(app.focus.is_none());
+    assert!(app.lock_pane.is_none());
+    assert!(app.u_name.is_empty(), "no wallet prefilled");
+    assert!(app.prompt.is_empty());
+    assert!(app.view.history.is_empty());
+    assert!(app.view.address.is_empty());
+    assert!(app.s_addr.is_empty());
+    let out = draw(&app, 100, 30);
+    assert!(out.contains("your keys, your coins"), "welcome:\n{out}");
+    assert!(!out.contains("open wallet"), "no unlock form:\n{out}");
+    assert!(!out.contains("password"), "no password field:\n{out}");
+    assert!(!out.contains("4AdUndXh"), "no address:\n{out}");
 }
 
 /// The `/password` card is the one place a file password is typed after
@@ -2590,6 +3471,54 @@ fn a_muted_sound_leaves_the_flash_alone() {
     app.on_paid(1, Instant::now());
     assert!(!app.chime, "/set sound off means no sound");
     assert!(app.paid_flash().is_some(), "the flash is not the sound");
+    assert!(
+        app.notify_paid.is_none(),
+        "muted means no notification either"
+    );
+}
+
+/// A payment queues exactly one desktop notification, carrying the
+/// amount, and the event loop takes it once.
+#[test]
+fn a_payment_queues_one_notification() {
+    let mut app = unlocked();
+    app.on_paid(250_000_000_000, Instant::now());
+    assert_eq!(app.notify_paid, Some(250_000_000_000));
+    app.on_paid(1, Instant::now());
+    assert_eq!(app.notify_paid, Some(1), "the newest payment wins the slot");
+}
+
+/// `$50` in the amount field previews as the XMR it converts to, and
+/// with no quote loaded it is refused with the reason named.
+#[test]
+fn a_fiat_amount_previews_its_conversion() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    app.view.xmr_price = Some(usd_price(100.0));
+    app.focus = Some(Focus::SAmount);
+    app.s_amount = "$50".to_string();
+    let out = draw(&app, 110, 30);
+    assert!(
+        out.contains("= 0.5 XMR"),
+        "$50 at $100 previews:
+{out}"
+    );
+
+    app.view.xmr_price = None;
+    let out = draw(&app, 110, 30);
+    assert!(
+        out.contains("fetching XMR/USD") || out.contains("no quote"),
+        "no quote says why:
+{out}"
+    );
+    assert_eq!(
+        crate::tui::App::parse_send_amount("$50", None).unwrap_err(),
+        "fiat amount with no quote loaded — /fiat usd first, or type XMR"
+    );
+    assert_eq!(
+        crate::tui::App::parse_send_amount("0.5", None).unwrap(),
+        500_000_000_000
+    );
 }
 
 #[test]
@@ -2869,6 +3798,7 @@ fn shot() {
         busy: true,
         peers_out: 32,
         peers_in: 2,
+        peers_reported: true,
         db_bytes: 64 * 1024 * 1024 * 1024,
         tx_pool: 12,
         version: "0.1.0-preview-release".to_string(),
@@ -2999,7 +3929,9 @@ mod keys {
             rt: tokio::runtime::Runtime::new().expect("rt"),
             shared: Arc::new(Mutex::new(Shared::default())),
             stop: crate::Stop::new(),
+            price_wake: Arc::new(tokio::sync::Notify::new()),
             local_on_open: std::sync::atomic::AtomicBool::new(false),
+            local_off: false,
         }
     }
 
@@ -3054,6 +3986,38 @@ mod keys {
         assert_eq!(app.u_name, "ghost");
     }
 
+    #[test]
+    fn open_switches_from_an_open_wallet() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.view.address =
+            "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9xY".to_string();
+        app.pane = Pane::Send;
+        app.focus = Some(Focus::SAddr);
+        app.prompt = "/op".to_string();
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!app.unlocked, "the open wallet is released first");
+        assert!(app.form_open, "the picker replaces it");
+        assert_eq!(app.unlock_mode, UnlockMode::Open);
+        assert!(matches!(
+            app.focus,
+            Some(Focus::UName) | Some(Focus::UPassword)
+        ));
+        assert!(app.view.address.is_empty(), "secrets scrubbed");
+
+        let mut app = unlocked();
+        type_str(&ctx, &mut app, "/open savings");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!app.unlocked);
+        assert!(app.form_open);
+        assert_eq!(app.unlock_mode, UnlockMode::Open);
+        assert_eq!(app.u_name, "savings", "explicit name wins");
+        assert!(matches!(
+            app.focus,
+            Some(Focus::UName) | Some(Focus::UPassword)
+        ));
+    }
+
     /// `esc` closes the unlock form, so `/` on an empty field is the
     /// only way to reach `/nodes` from the card. A field that already
     /// holds text keeps the character: a password may contain a slash.
@@ -3100,6 +4064,10 @@ mod keys {
         app.open_donate_card(Some("0.05"));
         let out = draw(&app, 120, 30);
         assert!(out.contains("donate"), "card title:\n{out}");
+        assert!(
+            out.contains(crate::tui::DONATE_ALIAS),
+            "the OpenAlias is shown:\n{out}"
+        );
         assert!(out.contains("869qCzHT"), "the address is shown:\n{out}");
         assert!(out.contains("0.05"), "the amount is on the card:\n{out}");
         assert!(out.contains('█'), "a scannable code is drawn:\n{out}");
@@ -3137,6 +4105,34 @@ mod keys {
         // esc leaves without sending anything.
         press(&ctx, &mut app, KeyCode::Esc);
         assert!(app.donate_card.is_none(), "esc drops the card");
+
+        // Fiat amounts convert live at the loaded quote and hand the typed
+        // text to the normal send form, which quotes it before the review.
+        app.view.xmr_price = Some(usd_price(100.0));
+        app.open_donate_card(Some("10 us"));
+        let out = draw(&app, 120, 30);
+        assert!(out.contains("0.1 XMR"), "10 us:\n{out}");
+        assert!(out.contains('█'), "10 us QR:\n{out}");
+        assert!(out.contains("^c copy address"), "copy hint:\n{out}");
+
+        app.open_donate_card(Some("10 cad"));
+        let out = draw(&app, 120, 30);
+        assert!(out.contains("fetching XMR/CAD"), "fetching cad:\n{out}");
+
+        app.send_fiat_price = Some(xmrtui_core::price::Price {
+            currency: "cad".to_string(),
+            per_xmr: 200.0,
+            at: 1_000,
+        });
+        let out = draw(&app, 120, 30);
+        assert!(out.contains("0.05 XMR"), "10 cad:\n{out}");
+        assert!(out.contains('█'), "10 cad QR:\n{out}");
+
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.donate_card.is_none(), "the fiat tip hands over");
+        assert_eq!(app.pane, Pane::Send);
+        assert_eq!(app.s_addr, crate::tui::DONATE_ADDRESS);
+        assert_eq!(app.s_amount, "10 cad");
     }
 
     /// `/seed` prints the wallet itself, so it asks for the file password
@@ -3209,19 +4205,169 @@ mod keys {
         assert!(!app.form_open, "help owns the keys");
         app.show_help = false;
 
-        // The highlight is the argument, so only the new name is typed.
+        // The highlight is the argument, so only the new name is typed,
+        // then the password card confirms the rename.
         press(&ctx, &mut app, KeyCode::Char('r'));
         assert_eq!(app.prompt, "/rename old ");
         type_str(&ctx, &mut app, "savings");
         press(&ctx, &mut app, KeyCode::Enter);
         assert!(app.prompt.is_empty(), "the command ran");
+        let card = app
+            .wallet_file_card
+            .as_ref()
+            .expect("the rename card opens");
+        assert_eq!(card.name, "old");
+        assert!(
+            matches!(&card.action, crate::tui::WalletFileAction::Rename { to } if to == "savings")
+        );
+        assert_eq!(app.focus, Some(Focus::WalletFilePassword));
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.wallet_file_card.is_none(), "esc cancels the rename");
 
-        // Delete points at the file and asks once; nothing is removed
-        // until the key (or `/rm`) is used a second time.
+        // Delete points at the file and opens the password card; nothing
+        // is removed without that wallet's file password.
         press(&ctx, &mut app, KeyCode::Char('d'));
-        assert_eq!(app.rm_pending.as_deref(), Some("old"));
-        let (_, note) = app.note_get().expect("a note asks for the second press");
-        assert!(note.contains("again"), "{note}");
+        let card = app
+            .wallet_file_card
+            .as_ref()
+            .expect("the delete card opens");
+        assert_eq!(card.name, "old");
+        assert!(matches!(card.action, crate::tui::WalletFileAction::Delete));
+        assert_eq!(app.focus, Some(Focus::WalletFilePassword));
+    }
+
+    #[test]
+    fn rm_asks_for_the_file_password_before_deleting() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let ctx = ctx();
+        let mut app = App::new();
+        let name = format!(
+            "xmrtui-rm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
+        let mut ow =
+            xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0);
+        let file = xmrtui_core::wallet::default_file(&name);
+        ow.file = file.clone();
+        ow.password = zeroize::Zeroizing::new("secret-pw".to_string());
+        xmrtui_core::wallet::save(&ow).expect("save temp wallet");
+        let _cleanup = Cleanup(file.clone());
+        app.wallet_files = vec![name.clone()];
+
+        type_str(&ctx, &mut app, &format!("/rm {name}"));
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.wallet_file_card.is_some(),
+            "the card asks for the password"
+        );
+        assert!(file.exists(), "/rm alone does not delete the file");
+
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(file.exists(), "an empty password does not delete");
+        assert!(app.wallet_file_card.is_some(), "the card stays open");
+
+        type_str(&ctx, &mut app, "wrong-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(file.exists(), "a wrong password does not delete");
+        assert!(app.wallet_file_card.is_some(), "the card stays open");
+        let (_, note) = app.note_get().expect("a note says why");
+        assert!(note.contains("password"), "{note}");
+
+        for _ in 0.."wrong-pw".len() {
+            press(&ctx, &mut app, KeyCode::Backspace);
+        }
+        type_str(&ctx, &mut app, "secret-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!file.exists(), "the file password deletes the file");
+        assert!(
+            app.wallet_file_card.is_none(),
+            "the card closes after deletion"
+        );
+    }
+
+    #[test]
+    fn rename_asks_for_the_file_password_before_moving() {
+        struct Cleanup(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(&self.1);
+            }
+        }
+
+        let ctx = ctx();
+        let mut app = App::new();
+        let stamp = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let from = format!("xmrtui-rename-from-{stamp}");
+        let to = format!("xmrtui-rename-to-{stamp}");
+        let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
+        let mut ow =
+            xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0);
+        let from_file = xmrtui_core::wallet::default_file(&from);
+        let to_file = xmrtui_core::wallet::default_file(&to);
+        ow.file = from_file.clone();
+        ow.password = zeroize::Zeroizing::new("secret-pw".to_string());
+        xmrtui_core::wallet::save(&ow).expect("save temp wallet");
+        let _cleanup = Cleanup(from_file.clone(), to_file.clone());
+        app.wallet_files = vec![from.clone()];
+
+        type_str(&ctx, &mut app, &format!("/rename {from} {to}"));
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.wallet_file_card.is_some(),
+            "the card asks for the password"
+        );
+        assert_eq!(app.focus, Some(Focus::WalletFilePassword));
+        assert!(
+            from_file.exists() && !to_file.exists(),
+            "/rename alone does not move the file"
+        );
+
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            from_file.exists() && !to_file.exists(),
+            "an empty password does not rename"
+        );
+
+        type_str(&ctx, &mut app, "wrong-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            from_file.exists() && !to_file.exists(),
+            "a wrong password does not rename"
+        );
+        assert!(app.wallet_file_card.is_some(), "the card stays open");
+
+        for _ in 0.."wrong-pw".len() {
+            press(&ctx, &mut app, KeyCode::Backspace);
+        }
+        type_str(&ctx, &mut app, "secret-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!from_file.exists(), "the old name is gone");
+        assert!(to_file.exists(), "the new name holds the file");
+        assert!(
+            app.wallet_file_card.is_none(),
+            "the card closes after the rename"
+        );
+        assert!(app.wallet_files.contains(&to));
+        assert!(!app.wallet_files.contains(&from));
     }
 
     #[test]
@@ -3310,6 +4456,41 @@ mod keys {
     }
 
     #[test]
+    fn quit_is_listed_in_the_palette() {
+        let ctx = ctx();
+        let mut app = App::new();
+        type_str(&ctx, &mut app, "/quit");
+        assert!(
+            app.menu_matches().iter().any(|m| m.name == "exit"),
+            "typed /quit finds /exit"
+        );
+        let out = super::draw(&app, 120, 30);
+        assert!(out.contains("/quit"), "alias shown in palette:\n{out}");
+    }
+
+    #[test]
+    fn esc_backs_out_of_the_wallet_to_the_wallet_list() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        // From a pane the first esc returns to the balance and the wallet
+        // stays open.
+        app.set_pane(Pane::Send);
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::Balance);
+        assert!(app.unlocked, "the first esc only leaves the pane");
+        // With nothing left to unwind, esc closes the wallet to the shelf
+        // instead of doing nothing.
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(!app.unlocked, "esc closes the wallet");
+        assert!(
+            !app.form_open,
+            "back on the wallet list, not the unlock form"
+        );
+        assert_eq!(app.unlock_mode, UnlockMode::Create);
+    }
+
+    #[test]
     fn help_toggles_and_escape_falls_back_to_balance() {
         let ctx = ctx();
         let mut app = unlocked();
@@ -3332,6 +4513,27 @@ mod keys {
         assert_eq!(app.prompt, "", "keystrokes are swallowed");
         press(&ctx, &mut app, KeyCode::Enter);
         assert!(app.pending_backup.is_none(), "enter acknowledges");
+    }
+
+    #[test]
+    fn backup_gate_copies_the_words_with_c() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.pending_backup = Some("one two three".to_string());
+        let out = draw(&app, 120, 30);
+        assert!(out.contains("c copies"), "says how to copy them:\n{out}");
+        press(&ctx, &mut app, KeyCode::Char('c'));
+        {
+            let sh = ctx.shared.lock().unwrap();
+            assert!(
+                sh.notice.contains("copied") && sh.notice.contains("clear the clipboard"),
+                "copy confirmed: {:?}",
+                sh.notice
+            );
+        }
+        assert!(app.pending_backup.is_some(), "a copy keeps the gate up");
+        assert_eq!(app.prompt, "", "and does not type into the prompt");
     }
 
     #[test]
@@ -3403,6 +4605,113 @@ mod keys {
         app.node_url.clear();
         let want = xmrtui_core::nodes::for_network_idx(app.network_idx)[1].url();
         assert_eq!(crate::pick_node(&app), Some((app.network_idx, want)));
+    }
+
+    #[test]
+    fn add_node_opens_from_both_node_panes_and_cycles_fields() {
+        let ctx = ctx();
+
+        let mut app = App::new();
+        app.lock_pane = Some(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Char('a'));
+        assert!(app.add_node.is_some(), "a opens the card while locked");
+        assert_eq!(app.focus, Some(Focus::AddNodeUrl));
+        // The card owns the keyboard: q types into the host instead of quitting.
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.add_node.as_ref().unwrap().url, "q");
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(Focus::AddNodeUser));
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(Focus::AddNodePass));
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(Focus::AddNodeUrl));
+        press(&ctx, &mut app, KeyCode::BackTab);
+        assert_eq!(app.focus, Some(Focus::AddNodePass));
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.add_node.is_none(), "esc closes the card");
+        assert_eq!(app.lock_pane, Some(Pane::Node), "the node list stays");
+        assert_eq!(app.focus, None);
+        let out = draw(&app, 100, 30);
+        assert!(
+            out.contains("a add"),
+            "locked footer advertises add:
+{out}"
+        );
+
+        let mut app = unlocked();
+        app.set_pane(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Char('a'));
+        assert!(app.add_node.is_some(), "a opens the card on the open pane");
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.add_node.is_none());
+        assert_eq!(app.pane, Pane::Node);
+    }
+
+    #[test]
+    fn add_node_card_shows_the_optional_login_and_masks_the_password() {
+        let mut app = unlocked();
+        app.set_pane(Pane::Node);
+        app.open_add_node();
+        {
+            let card = app.add_node.as_mut().expect("card open");
+            card.url = "https://node.example:18089".to_string();
+            card.user = "alice".to_string();
+            card.password = Zeroizing::new("s3cret".to_string());
+        }
+        let out = draw(&app, 100, 30);
+        assert!(out.contains("add node"), "title:\n{out}");
+        assert!(out.contains("host / url"), "host label:\n{out}");
+        assert!(out.contains("username"), "username label:\n{out}");
+        assert!(out.contains("password"), "password label:\n{out}");
+        assert!(out.contains("https://node.example:18089"), "host:\n{out}");
+        assert!(out.contains("alice"), "username:\n{out}");
+        assert!(!out.contains("s3cret"), "password masked:\n{out}");
+        assert!(out.contains("******"), "six mask chars:\n{out}");
+        assert!(
+            out.contains("login is optional — enter connects · esc cancels"),
+            "optional login hint:\n{out}"
+        );
+    }
+
+    #[test]
+    fn add_node_requires_a_host_and_a_username_for_a_password() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.set_pane(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Char('a'));
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.add_node.is_some(), "empty host keeps the card open");
+        assert_eq!(app.focus, Some(Focus::AddNodeUrl));
+        let (_, msg) = app.note_get().expect("host note");
+        assert!(msg.contains("host or URL"), "{msg}");
+
+        type_str(&ctx, &mut app, "node.example");
+        press(&ctx, &mut app, KeyCode::Tab);
+        press(&ctx, &mut app, KeyCode::Tab);
+        type_str(&ctx, &mut app, "s3cret");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.add_node.is_some(),
+            "password without username stays open"
+        );
+        assert_eq!(app.focus, Some(Focus::AddNodeUser));
+        let (_, msg) = app.note_get().expect("username note");
+        assert!(msg.contains("username"), "{msg}");
+    }
+
+    #[test]
+    fn tab_on_the_unlocked_node_pane_focuses_the_custom_host() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.set_pane(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Some(Focus::NodeUrl));
+        // `a` is a URL character once the custom field has the keys.
+        press(&ctx, &mut app, KeyCode::Char('a'));
+        assert!(app.add_node.is_none());
+        assert_eq!(app.node_url, "a");
+        let out = draw(&app, 100, 30);
+        assert!(out.contains("a add"), "footer advertises add:\n{out}");
     }
 
     /// The local node is one extra row after the curated remotes, and it is
@@ -3583,6 +4892,187 @@ mod keys {
             app.swap.trade.as_ref().map(|t| t.trade_id.as_str()),
             Some("CG-ABC123")
         );
+    }
+
+    /// With a trade up, esc puts the card's form down before it leaves
+    /// the pane: the deposit card is the subject, and a second esc backs
+    /// out to the balance.
+    #[test]
+    fn esc_on_a_live_swap_returns_to_the_deposit_card() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.trade = Some(a_trade());
+        app.focus = Some(Focus::SwAmount);
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::Swap, "the pane stays");
+        assert_eq!(app.focus, None, "the form lets go");
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::Balance, "the second esc backs out");
+    }
+
+    /// `r` re-quotes on the amount field instead of typing a letter into
+    /// a number, and an edited amount makes the old quote stale.
+    #[test]
+    fn r_on_the_amount_re_quotes_and_an_edit_makes_it_stale() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.from = "btc".to_string();
+        app.swap.to = "xmr".to_string();
+        app.swap.amount = "0.5".to_string();
+        app.swap.rate = Some(xmrtui_core::swap::Rate {
+            rail: xmrtui_core::swap::Rail::CypherGoat,
+            trade_id: "est".to_string(),
+            min_from: 0.0,
+            amount_from: 0.5,
+            amount_to: 0.5,
+            provider: "Bitania".to_string(),
+            quotes: vec![],
+        });
+        app.focus = Some(Focus::SwAmount);
+        assert!(crate::swap_quote_matches(&app), "the quote is current");
+        press(&ctx, &mut app, KeyCode::Char('r'));
+        assert_eq!(app.swap.amount, "0.5", "the letter did not land in it");
+        let started = app.swap.message == xmrtui_core::swap::NO_KEY
+            || ctx.shared.lock().unwrap().swap_msg == "quoting…";
+        assert!(started, "the key asked for a fresh quote");
+        app.swap.amount = "0.6".to_string();
+        assert!(
+            !crate::swap_quote_matches(&app),
+            "the quote priced the old amount"
+        );
+    }
+
+    /// A finished trade asks for a fresh quote instead of creating a
+    /// second order from the estimate it was made from.
+    #[test]
+    fn enter_on_a_done_trade_quotes_instead_of_creating() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        let mut trade = a_trade();
+        trade.status = xmrtui_core::swap::TradeStatus::Finished;
+        app.swap.trade = Some(trade);
+        app.swap.rate = Some(xmrtui_core::swap::Rate {
+            rail: xmrtui_core::swap::Rail::CypherGoat,
+            trade_id: "est".to_string(),
+            min_from: 0.0,
+            amount_from: 0.01,
+            amount_to: 0.5,
+            provider: "Bitania".to_string(),
+            quotes: vec![],
+        });
+        app.swap.amount.clear();
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(
+            app.swap.message, "enter an amount first",
+            "the quote path ran, not create"
+        );
+    }
+
+    /// A live trade keeps its deposit address when `r` is pressed: the
+    /// key is for re-quoting, not for throwing the card away.
+    #[test]
+    fn r_on_a_live_trade_keeps_the_deposit() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.trade = Some(a_trade());
+        app.focus = Some(Focus::SwAmount);
+        app.swap.amount = "0.5".to_string();
+        press(&ctx, &mut app, KeyCode::Char('r'));
+        assert_eq!(
+            app.swap.trade.as_ref().map(|t| t.trade_id.as_str()),
+            Some("CG-ABC123")
+        );
+        assert_eq!(app.swap.amount, "0.5r", "the field still takes letters");
+    }
+
+    /// The minimum the quote named is enforced before a request is made:
+    /// the service answers below it with a 400 whose body says nothing.
+    #[test]
+    fn enter_below_the_minimum_asks_for_a_bigger_amount() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.from = "xmr".to_string();
+        app.swap.to = "btc".to_string();
+        app.swap.payout_addr = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT".to_string();
+        app.swap.amount = "0.01".to_string();
+        app.swap.rate = Some(xmrtui_core::swap::Rate {
+            rail: xmrtui_core::swap::Rail::CypherGoat,
+            trade_id: "est".to_string(),
+            min_from: 0.01886,
+            amount_from: 0.01,
+            amount_to: 0.00006,
+            provider: "Bitania".to_string(),
+            quotes: vec![xmrtui_core::swap::Quote {
+                provider: "Bitania".to_string(),
+                amount_to: 0.00006,
+                kyc_level: 0,
+            }],
+        });
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(
+            app.swap.message, "0.01 is below the 0.0189 XMR minimum",
+            "the form says how to pass, not a bare 400"
+        );
+        assert!(
+            ctx.shared.lock().unwrap().swap_msg.is_empty(),
+            "nothing was sent"
+        );
+    }
+
+    /// A re-quote re-ranks the partners, so the row the user picked has
+    /// to be found by name again: an index would quietly re-point the
+    /// order at a different exchange.
+    #[test]
+    fn a_requote_keeps_the_picked_exchange_picked() {
+        use std::sync::{Arc, Mutex};
+
+        fn rate(id: &str, shows: &[&str]) -> xmrtui_core::swap::Rate {
+            xmrtui_core::swap::Rate {
+                rail: xmrtui_core::swap::Rail::CypherGoat,
+                trade_id: id.to_string(),
+                min_from: 0.0,
+                amount_from: 0.5,
+                amount_to: 0.5,
+                provider: shows[0].to_string(),
+                quotes: shows
+                    .iter()
+                    .map(|s| xmrtui_core::swap::Quote {
+                        provider: s.to_string(),
+                        amount_to: 0.5,
+                        kyc_level: 0,
+                    })
+                    .collect(),
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut app = App::new();
+        app.unlocked = true;
+        app.set_pane(Pane::Swap);
+        app.swap.rate = Some(rate("est1", &["Alpha", "Beta"]));
+        app.quote_sel = 1; // Beta picked, at the old second row
+        shared.lock().unwrap().swap_rate = Some(rate("est2", &["Beta", "Alpha"]));
+        crate::refresh_view(&shared, &mut app);
+        assert_eq!(app.quote_sel, 0, "Beta is still the pick, now first");
+
+        // The same edit when the picked exchange dropped out of the new
+        // quote: the choice goes back to the best row rather than
+        // silently landing on whoever took the old index.
+        app.swap.rate = Some(rate("est2", &["Beta", "Alpha"]));
+        app.quote_sel = 1; // Alpha
+        shared.lock().unwrap().swap_rate = Some(rate("est3", &["Gamma", "Delta"]));
+        crate::refresh_view(&shared, &mut app);
+        assert_eq!(app.quote_sel, 0, "a vanished pick falls back to best");
     }
 
     /// `/swap` opens on the pair, not on the amount: the pair is the
@@ -3812,6 +5302,57 @@ mod keys {
     }
 
     #[test]
+    fn close_command_and_ctrl_w_return_to_the_wallet_list() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.view.address =
+            "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY".to_string();
+        app.pane = Pane::Send;
+        app.focus = Some(Focus::SAddr);
+        assert!(!crate::handle_key(
+            &ctx,
+            &mut app,
+            KeyCode::Char('w'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(!app.unlocked && !app.form_open && app.focus.is_none());
+        assert!(app.view.address.is_empty(), "secrets scrubbed");
+        let note = ctx.shared.lock().unwrap().notice.clone();
+        assert!(note.contains("wallet closed"), "{note}");
+
+        // Plain `w` is the everyday key on an idle pane, and the footer
+        // names it on the dashboard.
+        let mut app = unlocked();
+        let out = super::draw(&app, 120, 30);
+        let footer = out.lines().last().unwrap_or_default();
+        assert!(
+            footer.contains("w/esc close"),
+            "footer names w and esc:\n{footer}"
+        );
+        assert!(!press(&ctx, &mut app, KeyCode::Char('w')));
+        assert!(!app.unlocked && !app.form_open && app.focus.is_none());
+        assert!(app.view.address.is_empty(), "secrets scrubbed");
+
+        // `/close` is the command spelling of the same action.
+        let mut app = unlocked();
+        type_str(&ctx, &mut app, "/close");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!app.unlocked);
+        assert!(!app.form_open);
+        assert!(app.focus.is_none());
+        let out = super::draw(&app, 100, 30);
+        assert!(out.contains("your keys, your coins"), "shelf:\n{out}");
+        assert!(!out.contains("password"), "not the unlock form:\n{out}");
+
+        // Typed while already locked it says there is nothing to close.
+        let mut app = App::new();
+        type_str(&ctx, &mut app, "/close");
+        press(&ctx, &mut app, KeyCode::Enter);
+        let (_, note) = app.note_get().expect("nothing-to-close note");
+        assert!(note.contains("nothing to close"), "{note}");
+    }
+
+    #[test]
     fn ctrl_c_quits() {
         let ctx = ctx();
         let mut app = App::new();
@@ -3821,6 +5362,601 @@ mod keys {
             KeyCode::Char('c'),
             KeyModifiers::CONTROL
         ));
+    }
+
+    #[test]
+    fn fiat_code_can_be_typed_in_every_amount_field() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SAmount);
+        type_str(&ctx, &mut app, "50 eur");
+        assert_eq!(app.s_amount, "50 eur", "send amount");
+
+        app.open_request_card(None);
+        type_str(&ctx, &mut app, "50 eur");
+        assert_eq!(
+            app.request_card.as_ref().map(|c| c.amount.as_str()),
+            Some("50 eur"),
+            "request card"
+        );
+
+        app.open_donate_card(None);
+        type_str(&ctx, &mut app, "50 eur");
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("50 eur"),
+            "donate card"
+        );
+
+        let mut app = unlocked();
+        app.set_pane(Pane::Swap);
+        app.focus = Some(Focus::SwAmount);
+        type_str(&ctx, &mut app, "50 eur");
+        assert_eq!(app.swap.amount, "50 eur", "swap amount");
+    }
+
+    #[test]
+    fn send_command_keeps_a_non_default_fiat_amount_for_the_quote() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.view.xmr_price = Some(usd_price(100.0));
+        type_str(&ctx, &mut app, "/send 50 eur 4AGJ");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert_eq!(app.pane, Pane::Send);
+        assert_eq!(app.s_amount, "50 eur");
+        assert_eq!(app.s_addr, "4AGJ");
+        assert!(app.send_confirm.is_none(), "no review before the quote");
+        let (_, msg) = app.note_get().expect("fetching note");
+        assert!(msg.contains("fetching XMR/EUR"), "{msg}");
+    }
+
+    #[test]
+    fn donate_card_takes_fiat_text_and_ctrl_c_copies() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.open_donate_card(None);
+        // With an empty amount field, bare `c` copies the address instead
+        // of typing into the field.
+        assert!(!press(&ctx, &mut app, KeyCode::Char('c')));
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("")
+        );
+        let note = ctx.shared.lock().unwrap().notice.clone();
+        assert!(note.contains("copied donation address"), "{note}");
+
+        // Once an amount is being typed, `c` is part of a currency code.
+        type_str(&ctx, &mut app, "10 cad");
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("10 cad")
+        );
+        // The chord copies the fixed address instead of quitting.
+        ctx.shared.lock().unwrap().notice.clear();
+        assert!(!crate::handle_key(
+            &ctx,
+            &mut app,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        ));
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("10 cad")
+        );
+        let note = ctx.shared.lock().unwrap().notice.clone();
+        assert!(note.contains("copied donation address"), "{note}");
+
+        // Symbols and spaces reach the buffer too.
+        app.open_donate_card(None);
+        type_str(&ctx, &mut app, "$25");
+        assert_eq!(
+            app.donate_card.as_ref().map(|c| c.amount.as_str()),
+            Some("$25")
+        );
+    }
+
+    #[test]
+    fn q_quits_when_idle_and_never_eats_typing() {
+        let ctx = ctx();
+        // Locked welcome screen: idle `q` quits.
+        let mut app = App::new();
+        assert!(press(&ctx, &mut app, KeyCode::Char('q')));
+
+        // Unlocked dashboard and idle panes: `q` quits.
+        let mut app = unlocked();
+        app.unlocked = true;
+        assert!(press(&ctx, &mut app, KeyCode::Char('q')));
+
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Receive);
+        assert!(press(&ctx, &mut app, KeyCode::Char('q')));
+
+        // Focused field: `q` types into the buffer rather than quitting.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SAddr);
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.s_addr, "q");
+
+        // Slash prompt open: `/q` types into the prompt rather than quitting early.
+        let mut app = unlocked();
+        app.unlocked = true;
+        press(&ctx, &mut app, KeyCode::Char('/'));
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.prompt, "/q");
+
+        // Naming a subaddress: `q` types into the name.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.begin_name(1, None);
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.prompt, "q");
+
+        // Modal picker (fiat): `q` filters currencies rather than quitting.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.open_fiat_picker(None);
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert!(app.fiat_picker.is_some());
+
+        // Debug console: plain text input stays on screen.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Debug);
+        assert!(!press(&ctx, &mut app, KeyCode::Char('q')));
+        assert_eq!(app.prompt, "q");
+    }
+
+    #[test]
+    fn slash_palette_scrolls_through_all_commands() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        press(&ctx, &mut app, KeyCode::Char('/'));
+        assert!(app.menu_open());
+        let total = app.menu_matches().len();
+        assert!(total > 20, "expected full command list, got {total}");
+
+        // On a 24-row terminal, the palette indicates total count and scrolls.
+        let out = super::draw(&app, 100, 24);
+        assert!(
+            out.contains(&format!("1/{total}")),
+            "palette shows position and total count:\n{out}"
+        );
+
+        // Up from 0 wraps straight to the final command (`/exit`).
+        press(&ctx, &mut app, KeyCode::Up);
+        assert_eq!(app.menu_sel, total - 1);
+        let scrolled = super::draw(&app, 100, 24);
+        assert!(
+            scrolled.contains("/exit"),
+            "scrolling reaches the last command:\n{scrolled}"
+        );
+        assert!(
+            scrolled.contains(&format!("{total}/{total}")),
+            "palette header updates to last item:\n{scrolled}"
+        );
+
+        // Clicking a scrolled row targets that command's real index, not row 0.
+        let (x, y) =
+            super::find_hit(&app, 100, 24, |h| h == Hit::Menu(total - 1)).expect("last row hit");
+        assert_eq!(app.click(x, y), Some(crate::tui::Click::Menu));
+        assert_eq!(app.menu_sel, total - 1);
+
+        // Home/End jump cleanly to the ends; wheel scrolls the palette.
+        press(&ctx, &mut app, KeyCode::Home);
+        assert_eq!(app.menu_sel, 0);
+        app.wheel(false);
+        assert_eq!(app.menu_sel, 1);
+        press(&ctx, &mut app, KeyCode::End);
+        assert_eq!(app.menu_sel, total - 1);
+
+        // Tall terminal fits all commands at once without truncation.
+        let tall = super::draw(&app, 100, 60);
+        assert!(tall.contains("/send"), "first command shown:\n{tall}");
+        assert!(tall.contains("/exit"), "last command shown:\n{tall}");
+    }
+
+    #[test]
+    fn slash_opens_palette_from_empty_unlocked_field_and_locked_node_pane() {
+        let ctx = ctx();
+        // Empty field on unlocked Send pane gives up `/` to the palette.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SFrom);
+        press(&ctx, &mut app, KeyCode::Char('/'));
+        assert!(app.menu_open());
+        assert_eq!(app.prompt, "/");
+        assert!(app.s_from.is_empty());
+
+        // Non-empty `from` field keeps `/` for `account/minor` syntax.
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SFrom);
+        type_str(&ctx, &mut app, "0/1");
+        assert!(!app.menu_open());
+        assert_eq!(app.s_from, "0/1");
+
+        // Locked node picker still displays the `/` palette when opened.
+        let mut app = App::new();
+        app.lock_pane = Some(Pane::Node);
+        press(&ctx, &mut app, KeyCode::Char('/'));
+        assert!(app.menu_open());
+        let out = super::draw(&app, 100, 30);
+        assert!(out.contains("/exit"), "locked palette renders:\n{out}");
+    }
+
+    #[test]
+    fn send_review_shows_fiat_conversion_for_single_recipient() {
+        let mut app = unlocked();
+        app.set_pane(Pane::Send);
+        app.view.xmr_price = Some(super::usd_price(200.0));
+        app.send_confirm = Some(crate::tui::SendConfirm {
+            request: vec![(app.view.address.clone(), "0.5".to_string())],
+            recipients: vec![(app.view.address.clone(), 500_000_000_000)],
+            total: 500_000_000_000,
+            inputs_sum: 2_000_000_000_000,
+            n_inputs: 1,
+            fee: 30_000_000,
+            change: 1_499_970_000_000,
+            priority: xmrtui_core::wallet::FeeLevel::Normal,
+            sweep: false,
+            sweep_tx: None,
+            sweep_below: None,
+            picked_inputs: 0,
+            source: xmrtui_core::wallet::SendSource::Aggregate,
+        });
+        let out = super::draw(&app, 100, 30);
+        assert!(
+            out.contains("≈ $100.00"),
+            "single-recipient send review shows fiat conversion:\n{out}"
+        );
+    }
+
+    #[test]
+    fn refresh_view_updates_fiat_while_wallet_lock_is_held() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
+        let w = std::sync::Arc::new(tokio::sync::Mutex::new(
+            xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0),
+        ));
+        {
+            let mut sh = ctx.shared.lock().unwrap();
+            sh.wallet = Some(w.clone());
+            sh.fiat = Some("usd".to_string());
+            sh.price = Some(super::usd_price(100.0));
+            sh.hist_prices.insert(
+                "usd".to_string(),
+                std::sync::Arc::new(xmrtui_core::price::HistSeries {
+                    currency: "usd".to_string(),
+                    from: 1_699_000_000,
+                    to: 1_701_000_000,
+                    points: vec![(1_700_000_000, 150.0)],
+                }),
+            );
+        }
+        // Hold the wallet lock to simulate an active background scan.
+        let _guard = w.try_lock().expect("lock wallet");
+        crate::refresh_view(&ctx.shared, &mut app);
+        assert!(app.view.fiat_on, "fiat_on tracks sh.fiat");
+        assert!(
+            app.view
+                .fiat_balance
+                .as_deref()
+                .is_some_and(|s| s.contains("$1,448.31")),
+            "hero fiat_balance updates even while scan holds wallet lock: {:?}",
+            app.view.fiat_balance
+        );
+        assert_eq!(
+            app.view.history[0].fiat.as_deref(),
+            Some("$300.00"),
+            "history row fiat updates even while scan holds wallet lock"
+        );
+    }
+
+    #[test]
+    fn seed_reveals_even_when_scan_holds_wallet_lock() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        let (keys, expected_words) = xmrtui_core::wallet::Keys::generate_mnemonic();
+        let mut ow =
+            xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0);
+        let tmp = std::env::temp_dir().join(format!(
+            "xmrtui-seed-busy-{}-{}.xmr",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        ow.file = tmp.clone();
+        ow.password = zeroize::Zeroizing::new("secret-pw".to_string());
+        xmrtui_core::wallet::save(&ow).expect("save temp wallet");
+        let identity = crate::WalletIdentity {
+            file: ow.file.clone(),
+            keys: ow.keys.clone(),
+            network: ow.network,
+        };
+        let w = std::sync::Arc::new(tokio::sync::Mutex::new(ow));
+        {
+            let mut sh = ctx.shared.lock().unwrap();
+            sh.wallet = Some(w.clone());
+            sh.wallet_identity = Some(identity);
+        }
+
+        // Hold the wallet lock to simulate an active scan batch.
+        let _guard = w.try_lock().expect("lock wallet");
+        app.open_seed_card();
+        type_str(&ctx, &mut app, "secret-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        let (_, note) = app.note_get().expect("checking note");
+        assert!(
+            !note.contains("busy") && !note.contains("waiting for scan batch"),
+            "must not block on scan batch: {note}"
+        );
+
+        // Completes without waiting for the scan batch to release the lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.seed_words.is_none() && std::time::Instant::now() < deadline {
+            crate::refresh_view(&ctx.shared, &mut app);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            app.seed_words.as_deref().map(String::as_str),
+            Some(expected_words.as_str()),
+            "seed revealed while scan still holds wallet lock"
+        );
+    }
+
+    #[test]
+    fn send_from_field_walks_subaddresses_with_arrows_and_clicks() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.view.known = 2;
+        app.view.labels.insert((0, 1), "savings".to_string());
+        app.view.labels.insert((0, 2), "rent".to_string());
+        app.set_pane(Pane::Send);
+        app.focus = Some(Focus::SFrom);
+
+        let out = super::draw(&app, 100, 30);
+        assert!(
+            out.contains("all addresses"),
+            "inline picker lists all:\n{out}"
+        );
+        assert!(out.contains("main"), "inline picker lists main:\n{out}");
+        assert!(out.contains("sub 1"), "inline picker lists sub 1:\n{out}");
+        assert!(
+            out.contains("savings"),
+            "inline picker shows subaddress label:\n{out}"
+        );
+        assert!(
+            out.contains("↑↓ pick address"),
+            "hint advertises arrow selection:\n{out}"
+        );
+
+        // Arrow down steps: all -> main -> sub 1 -> sub 2.
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(app.s_from, "main");
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(app.s_from, "1");
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(app.s_from, "2");
+        // Arrow up steps back to sub 1.
+        press(&ctx, &mut app, KeyCode::Up);
+        assert_eq!(app.s_from, "1");
+
+        // Clicking a row in the inline selector picks that source.
+        let (x, y) = super::find_hit(&app, 100, 30, |h| h == Hit::SendSource(1))
+            .expect("main row hit target");
+        app.click(x, y);
+        assert_eq!(app.s_from, "main");
+    }
+
+    #[test]
+    fn seed_card_renders_colored_numbered_pills_and_checksum() {
+        let mut app = unlocked();
+        app.unlocked = true;
+        let words = (1..=25)
+            .map(|i| format!("word{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        app.open_seed_card();
+        app.show_seed(zeroize::Zeroizing::new(words));
+
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 32)).expect("term");
+        term.draw(|f| app.draw(f)).expect("draw");
+        let buf = term.backend().buffer();
+        let out = super::draw(&app, 100, 32);
+        assert!(out.contains("01"), "first number shown:\n{out}");
+        assert!(out.contains("word01"), "first word shown:\n{out}");
+        assert!(out.contains("25"), "checksum number shown:\n{out}");
+        assert!(out.contains("word25"), "checksum word shown:\n{out}");
+        assert!(
+            out.contains("word 25 is the checksum"),
+            "checksum hint shown:\n{out}"
+        );
+        // Verify non-empty seed glyphs carry explicit palette colors (never Reset)
+        // and that word tiles use the raised surface background.
+        let p = crate::theme::palette();
+        let mut surface_cells = 0usize;
+        let mut checksum_ok_cells = 0usize;
+        for y in 0..buf.area().height {
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                if !cell.symbol().trim().is_empty() {
+                    assert_ne!(cell.fg, ratatui::style::Color::Reset);
+                }
+                if cell.bg == p.surface {
+                    surface_cells += 1;
+                    if cell.fg == p.ok {
+                        checksum_ok_cells += 1;
+                    }
+                }
+            }
+        }
+        assert!(surface_cells > 100, "seed words rendered as raised tiles");
+        assert!(checksum_ok_cells > 0, "checksum/accent cells colored");
+    }
+
+    /// The local node starts at unlock when this machine chose it, when
+    /// its chain is already on disk, or when the last node was local. The
+    /// flag forces it for one run, `--no-local-node` and `x` on `/local`
+    /// decline it, and an explicit `off` keeps it off.
+    #[test]
+    fn local_autostart_follows_the_chain_and_respects_a_stop() {
+        // forced, disabled, pref, declined, saved_local, has_chain
+        assert!(
+            crate::local_auto_plan(true, true, Some(false), false, false, false),
+            "--local-node forces it"
+        );
+        assert!(
+            crate::local_auto_plan(false, false, Some(true), false, false, false),
+            "the saved choice is followed"
+        );
+        assert!(
+            crate::local_auto_plan(false, false, None, false, false, true),
+            "a chain on disk is the choice that made it"
+        );
+        assert!(
+            crate::local_auto_plan(false, false, None, false, true, false),
+            "the previous node was local, so it is restored"
+        );
+        assert!(
+            !crate::local_auto_plan(false, false, None, false, false, false),
+            "never chosen and no chain: never started"
+        );
+        assert!(
+            !crate::local_auto_plan(false, false, None, true, true, true),
+            "x on /local means stopped for this session"
+        );
+        assert!(
+            !crate::local_auto_plan(false, true, Some(true), false, true, true),
+            "--no-local-node overrides everything for this run"
+        );
+        assert!(
+            !crate::local_auto_plan(false, false, Some(false), false, true, true),
+            "/set local off stays off"
+        );
+    }
+
+    /// `on` and `off` are the two choices; an absent file is `None`, so
+    /// the chain on disk decides rather than a default.
+    #[test]
+    fn local_preference_is_a_tri_state() {
+        assert_eq!(crate::local_pref("on\n"), Some(true));
+        assert_eq!(crate::local_pref(" ON "), Some(true));
+        assert_eq!(crate::local_pref("off\n"), Some(false));
+        assert_eq!(crate::local_pref(""), None);
+        assert_eq!(crate::local_pref("maybe"), None);
+    }
+
+    #[test]
+    fn fee_command_opens_a_picker_with_all_four_levels() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.fee_level = xmrtui_core::wallet::FeeLevel::Elevated;
+        type_str(&ctx, &mut app, "/fee");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.fee_picker.is_some(),
+            "bare /fee opens the picker instead of cycling"
+        );
+        assert!(app.prompt.is_empty(), "the command leaves the prompt");
+        let text = draw(&app, 100, 30);
+        for level in ["low", "normal", "elevated", "priority"] {
+            assert!(
+                text.contains(level),
+                "{level} missing from the picker:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("● elevated"),
+            "the cursor starts on the priority in force:\n{text}"
+        );
+        assert!(
+            text.contains("preview · enter apply · esc cancel"),
+            "the card names its keys:\n{text}"
+        );
+
+        // Arrows preview without saving; Esc restores the original priority.
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(
+            app.fee_level,
+            xmrtui_core::wallet::FeeLevel::Priority,
+            "walking previews the highlighted level"
+        );
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.fee_picker.is_none());
+        assert_eq!(app.fee_level, xmrtui_core::wallet::FeeLevel::Elevated);
+
+        // Choosing closes the picker and returns the level to keep.
+        app.open_fee_picker();
+        app.fee_picker_move(-1);
+        assert_eq!(
+            app.take_fee_picker(),
+            Some(xmrtui_core::wallet::FeeLevel::Normal)
+        );
+        assert!(app.fee_picker.is_none());
+    }
+
+    #[test]
+    fn network_command_opens_a_picker_with_all_three_networks() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.network_idx = 1;
+        type_str(&ctx, &mut app, "/network");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.network_picker.is_some(),
+            "bare /network opens the picker"
+        );
+        assert!(app.prompt.is_empty(), "the command leaves the prompt");
+        let text = draw(&app, 100, 30);
+        for net in ["mainnet", "stagenet", "testnet"] {
+            assert!(text.contains(net), "{net} missing from the picker:\n{text}");
+        }
+        assert!(
+            text.contains("● stagenet"),
+            "the cursor starts on the network in force:\n{text}"
+        );
+        assert!(
+            text.contains("preview · enter apply · esc cancel"),
+            "the card names its keys:\n{text}"
+        );
+
+        // Walking previews the choice; Esc restores the original network.
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(
+            app.network_idx, 2,
+            "walking previews the highlighted network"
+        );
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.network_picker.is_none());
+        assert_eq!(app.network_idx, 1);
+
+        // Choosing closes the picker and returns the level to keep.
+        app.open_network_picker();
+        app.network_picker_move(-1);
+        assert_eq!(app.take_network_picker(), Some((0, 1)));
+        assert!(app.network_picker.is_none());
+        assert_eq!(app.network_idx, 0);
+
+        // A named network still switches directly.
+        type_str(&ctx, &mut app, "/network testnet");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.network_picker.is_none());
+        assert_eq!(app.network_idx, 2);
     }
 }
 
@@ -3995,8 +6131,29 @@ fn an_empty_contact_picker_says_how_to_add_one() {
     app.contact_picker = Some(ContactPicker { sel: 0 });
     let text = draw(&app, 100, 30);
     assert!(text.contains("no contacts"), "{text}");
-    assert!(text.contains("/contact add"), "{text}");
+    assert!(text.contains("press a to add a contact"), "{text}");
     assert!(app.take_contact_picker().is_none(), "nothing to pick");
+}
+
+#[test]
+fn the_contact_form_takes_a_name_and_an_address() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    app.contact_picker = Some(ContactPicker { sel: 0 });
+    app.contact_add = Some(ContactForm {
+        name: "alice".to_string(),
+        addr: "42zWsfoYWfh2Fsd5td3WM6g7xJL8xrdiAhhHK6YMxv373gh4z3w936r3cABACqN5ctVyMHWGwv6sagoBjqie3KB386epyCY".to_string(),
+    });
+    app.focus = Some(Focus::ContactName);
+    let (text, cursor) = draw_with_cursor(&app, 100, 30);
+    assert!(text.contains("contacts"), "the card is named:\n{text}");
+    assert!(text.contains("name"), "the name field is labelled:\n{text}");
+    assert!(
+        text.contains("address"),
+        "the address field is labelled:\n{text}"
+    );
+    assert!(text.contains("alice"), "the typed name is shown:\n{text}");
+    assert!(cursor.is_some(), "the focused field has a caret");
 }
 
 #[test]
@@ -4036,6 +6193,63 @@ fn every_palette_paints_every_glyph() {
         }
     }
     crate::theme::set(was);
+}
+
+fn halfblocks_fixture(w: u16, h: u16) -> crate::tui::Halfblocks {
+    crate::tui::Halfblocks {
+        width: w,
+        height: h,
+        cells: vec![([0xF2, 0x68, 0x22], [0x1A, 0x1B, 0x1E]); usize::from(w) * usize::from(h)],
+    }
+}
+
+#[test]
+fn halfblocks_paint_top_and_bottom_pixels_clipped_to_the_area() {
+    let mark = crate::tui::Halfblocks {
+        width: 3,
+        height: 2,
+        cells: (0u8..6).map(|i| ([i, 0, 0], [0, i, 0])).collect(),
+    };
+    let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 4, 4));
+    ratatui::widgets::Widget::render(&mark, ratatui::layout::Rect::new(1, 1, 2, 3), &mut buf);
+    assert_eq!(buf[(1, 1)].symbol(), "▀");
+    assert_eq!(buf[(1, 1)].fg, Color::Rgb(0, 0, 0));
+    assert_eq!(buf[(2, 2)].fg, Color::Rgb(4, 0, 0));
+    assert_eq!(buf[(2, 2)].bg, Color::Rgb(0, 4, 0));
+    assert_eq!(buf[(3, 1)].symbol(), " ", "the third column is clipped");
+    assert_eq!(buf[(1, 3)].symbol(), " ", "nothing below the mark");
+}
+
+/// Termux on a phone in portrait opens around 42-48 columns by 24 rows.
+/// The lock screen, the form with its mark, and every pane must draw there.
+#[test]
+fn termux_phone_sizes_draw_the_unlock_screen_and_every_pane() {
+    let with_marks = |mut app: App| {
+        app.logo = Some(halfblocks_fixture(crate::tui::LOGO_W, crate::tui::LOGO_H));
+        app.logo_sm = Some(halfblocks_fixture(
+            crate::tui::LOGO_SM_W,
+            crate::tui::LOGO_SM_H,
+        ));
+        app
+    };
+    let mut states: Vec<(String, App)> = vec![("welcome".into(), with_marks(App::new()))];
+    let mut form = with_marks(App::new());
+    form.form_open = true;
+    states.push(("unlock form".into(), form));
+    for (_, _, pane) in crate::tui::tab_spec(crate::i18n::Lang::En) {
+        let mut app = with_marks(unlocked());
+        app.set_pane(pane);
+        states.push((format!("{pane:?}"), app));
+    }
+    let mut debug = with_marks(unlocked());
+    debug.set_pane(Pane::Debug);
+    states.push(("Debug".into(), debug));
+    for (w, h) in [(42, 24), (48, 24)] {
+        for (name, app) in &states {
+            let out = draw(app, w, h);
+            assert!(!out.trim().is_empty(), "{name} at {w}x{h} drew nothing");
+        }
+    }
 }
 
 /// Every pane, list and card at every terminal size, including windows far
@@ -4134,7 +6348,9 @@ fn every_pane_and_card_draws_at_every_size() {
     quotes.swap.to = "btc".to_string();
     quotes.swap.amount = "0.5".to_string();
     quotes.swap.rate = Some(xmrtui_core::swap::Rate {
+        rail: xmrtui_core::swap::Rail::CypherGoat,
         trade_id: "est".to_string(),
+        min_from: 0.0,
         amount_from: 0.5,
         amount_to: 0.0035,
         provider: "Bitania".to_string(),
@@ -4182,6 +6398,12 @@ fn every_pane_and_card_draws_at_every_size() {
     let mut themes = unlocked();
     themes.open_theme_picker();
     states.push(("theme picker".into(), themes));
+    let mut fee = unlocked();
+    fee.open_fee_picker();
+    states.push(("fee picker".into(), fee));
+    let mut network_picker = App::new();
+    network_picker.open_network_picker();
+    states.push(("network picker".into(), network_picker));
     let mut fiat = unlocked();
     fiat.open_fiat_picker(Some("usd"));
     states.push(("fiat picker".into(), fiat));
@@ -4210,6 +6432,21 @@ fn every_pane_and_card_draws_at_every_size() {
     let mut donate = unlocked();
     donate.open_donate_card(Some("0.1"));
     states.push(("donate card".into(), donate));
+    let mut add_node = unlocked();
+    add_node.set_pane(Pane::Node);
+    add_node.open_add_node();
+    {
+        let card = add_node.add_node.as_mut().expect("add node");
+        card.url = "https://node.example:18089".to_string();
+        card.user = "alice".to_string();
+        card.password = Zeroizing::new("s3cret".to_string());
+    }
+    states.push(("add node card".into(), add_node));
+    let mut add_node_note = unlocked();
+    add_node_note.set_pane(Pane::Node);
+    add_node_note.open_add_node();
+    add_node_note.note(crate::theme::Severity::Err, "enter a node host or URL");
+    states.push(("add node error".into(), add_node_note));
     let mut password = unlocked();
     password.open_password_change();
     states.push(("password card".into(), password));
@@ -4254,4 +6491,40 @@ fn every_pane_and_card_draws_at_every_size() {
             }
         }
     }
+}
+
+#[test]
+fn the_tab_row_puts_local_at_7_and_miner_at_8_in_every_language() {
+    let app = unlocked();
+    for &lang in crate::i18n::ALL {
+        let mut term = Terminal::new(TestBackend::new(120, 1)).expect("terminal");
+        term.draw(|f| app.draw_tabs_for(f, f.area(), lang))
+            .expect("draw");
+        // A CJK glyph fills two cells and the frame pads the second one
+        // with a space, so compare with the padding removed.
+        let row: String = buffer_text(term.backend().buffer())
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let local = format!("7{}", crate::i18n::t_for(lang, "tab.local"));
+        let miner = format!("8{}", crate::i18n::t_for(lang, "tab.miner"));
+        let at_local = row.find(&local);
+        let at_miner = row.find(&miner);
+        assert!(at_local.is_some(), "{lang:?}: {row}");
+        assert!(at_miner.is_some(), "{lang:?}: {row}");
+        assert!(at_local < at_miner, "{lang:?}: {row}");
+    }
+}
+
+#[test]
+fn the_tab_row_is_hidden_when_a_tab_would_not_fit() {
+    let app = unlocked();
+    let need = crate::tui::tabs_width(crate::i18n::current());
+    let flat = |s: String| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    let full = flat(draw(&app, need, 30));
+    assert!(full.contains("1Wallet"), "{full}");
+    assert!(full.contains("8Miner"), "{full}");
+    let short = flat(draw(&app, need - 1, 30));
+    assert!(!short.contains("1Wallet"), "{short}");
+    assert!(!short.contains("8Miner"), "{short}");
 }

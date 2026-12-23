@@ -10,6 +10,11 @@
 //!
 //! The wallet talks to the node over its own localhost RPC, so the exact same
 //! `Daemon` client is used for remote and local nodes.
+//!
+//! The same child can also run under the user's systemd (see
+//! [`install_service`]): that node outlives the TUI and starts at login, and
+//! the child code is unchanged because the unit is this binary with
+//! [`CHILD_FLAG`].
 
 use std::{
     path::{Path, PathBuf},
@@ -51,6 +56,98 @@ pub fn config_path() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config")
         .join("xmrtui")
         .join("cuprate.toml")
+}
+
+/// Official MRL spy-node ban list (Boog900/monero-ban-list, includes Spruce Creek AS).
+pub const BAN_LIST_URL: &str =
+    "https://raw.githubusercontent.com/Boog900/monero-ban-list/refs/heads/main/ban_list.txt";
+
+/// Bundled snapshot of the MRL spy-node ban list so the first launch is
+/// protected even offline.
+const BUNDLED_BAN_LIST: &str = include_str!("ban_list.txt");
+
+/// Where the local Cuprate node's static IP/CIDR ban list lives.
+pub fn ban_list_path() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config")
+        .join("xmrtui")
+        .join("ban_list.txt")
+}
+
+/// Ensure `~/.config/xmrtui/ban_list.txt` exists, seeding it with the bundled
+/// MRL spy-node ban list (including Spruce Creek subnets) on first run.
+pub fn write_ban_list_if_missing() -> Result<PathBuf, String> {
+    let path = ban_list_path();
+    if path.exists() {
+        return Ok(path);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, BUNDLED_BAN_LIST)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Count valid IP/CIDR rules in a `monerod`-format `ban_list.txt`.
+pub fn count_ban_entries(text: &str) -> usize {
+    text.lines()
+        .filter_map(|raw| {
+            let line = raw.split('#').next()?.trim();
+            if line.is_empty() {
+                return None;
+            }
+            if let Some((ip, prefix)) = line.split_once('/') {
+                let p = prefix.trim().parse::<u32>().ok()?;
+                match ip.trim().parse::<std::net::IpAddr>().ok()? {
+                    std::net::IpAddr::V4(_) if p <= 32 => Some(()),
+                    std::net::IpAddr::V6(_) if p <= 128 => Some(()),
+                    _ => None,
+                }
+            } else {
+                line.parse::<std::net::IpAddr>().ok().map(|_| ())
+            }
+        })
+        .count()
+}
+
+/// Number of active rules in the local ban list file (falling back to the
+/// bundled list count before first write).
+pub fn ban_list_count() -> usize {
+    match std::fs::read_to_string(ban_list_path()) {
+        Ok(text) => count_ban_entries(&text),
+        Err(_) => count_ban_entries(BUNDLED_BAN_LIST),
+    }
+}
+
+/// Download the latest MRL ban list from [`BAN_LIST_URL`] and write it to
+/// [`ban_list_path`]. Restart the local node to apply the updated list.
+pub async fn refresh_ban_list() -> Result<usize, String> {
+    let client = crate::tor::proxy_builder_result(crate::tor::client_builder())?
+        .build()
+        .map_err(|e| format!("ban list client: {e}"))?;
+    let resp = client
+        .get(BAN_LIST_URL)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("fetch ban list: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("fetch ban list: HTTP {}", resp.status()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("read ban list: {e}"))?;
+    let count = count_ban_entries(&body);
+    if count == 0 {
+        return Err("downloaded ban list contained no valid IP/CIDR entries".to_string());
+    }
+    let path = ban_list_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(count)
 }
 
 /// The node's own log for this network. Cuprated also keeps daily logs next
@@ -242,15 +339,53 @@ pub fn set_setting(key: &str, raw: &str) -> Result<(), String> {
     set_setting_at(&config_path(), key, raw)
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn set_setting_at(path: &Path, key: &str, raw: &str) -> Result<(), String> {
     if is_overridden(key) {
         return Err(format!("{key} is set by xmrtui from the open wallet"));
     }
     let value = value_item(raw)?;
+    if key == "rpc.unrestricted.address" {
+        if let Some(host) = value.as_value().and_then(|v| v.as_str()) {
+            if !is_loopback_host(host) {
+                return Err(format!(
+                    "refusing to bind unrestricted RPC to non-loopback address {host:?}; use 127.0.0.1 or ::1"
+                ));
+            }
+        }
+    }
     let mut doc = read_doc_at(path)?;
     put(&mut doc, key, value)?;
     std::fs::write(path, doc.to_string()).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(())
+}
+
+/// Whether a chain for `network` has already been started on this machine.
+///
+/// Cuprate keeps mainnet at the data root and the other networks in a
+/// subdirectory of it, with its database in `fjall`. A config or a cache
+/// left by a launch that never synced has no `fjall`, so this separates
+/// "local has been used here" from "local was almost started" — which is
+/// what makes a later unlock prefer it without a preference file.
+pub fn has_chain(network: &str) -> bool {
+    has_chain_at(&data_root(), network)
+}
+
+fn has_chain_at(root: &Path, network: &str) -> bool {
+    let dir = match network.to_ascii_lowercase().as_str() {
+        "mainnet" | "" => root.to_path_buf(),
+        other => root.join(other),
+    };
+    dir.join("fjall").is_dir()
 }
 
 /// The unrestricted RPC URL the config file describes, per network.
@@ -262,13 +397,20 @@ pub fn rpc_url(network: &str) -> String {
 }
 
 fn url_from_doc(doc: Option<&toml_edit::DocumentMut>, network: &str) -> String {
-    let host = doc
+    let raw_host = doc
         .as_ref()
         .and_then(|doc| lookup(doc, &["rpc", "unrestricted", "address"]))
         .and_then(|item| item.as_value())
         .and_then(|v| v.as_str())
-        .unwrap_or("127.0.0.1")
-        .to_string();
+        .unwrap_or("127.0.0.1");
+    // Normalize wildcard bind addresses to loopback for the local client URL
+    // and bracket IPv6 literals.
+    let host = match raw_host.trim() {
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" | "[::]" | "::1" | "[::1]" => "[::1]".to_string(),
+        other if other.contains(':') && !other.starts_with('[') => format!("[{other}]"),
+        other => other.to_string(),
+    };
     let custom = doc
         .as_ref()
         .and_then(|doc| lookup(doc, &["rpc", "unrestricted", "port"]))
@@ -296,7 +438,7 @@ fn lookup<'a>(doc: &'a toml_edit::DocumentMut, parts: &[&str]) -> Option<&'a tom
 }
 
 /// What the child's own RPC says about itself, read from `get_info`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalInfo {
     pub height: u64,
     /// The height the node is syncing towards, or 0 when it is at the head.
@@ -305,17 +447,32 @@ pub struct LocalInfo {
     pub busy: bool,
     pub peers_out: u64,
     pub peers_in: u64,
+    /// Whether the daemon actually counts its connections. cuprated fills the
+    /// counters with 0 for now, so a 0 from it means "not reported" rather
+    /// than "no peers".
+    pub peers_reported: bool,
     pub db_bytes: u64,
     pub tx_pool: u64,
     pub version: String,
     pub uptime: u64,
 }
 
+impl LocalInfo {
+    /// Peers connected, or `None` when the daemon does not measure them.
+    pub fn peers(&self) -> Option<u64> {
+        self.peers_reported
+            .then_some(self.peers_out + self.peers_in)
+    }
+}
+
 /// Ask the child's unrestricted RPC how far it has got and who it is talking
 /// to. `get_info` is what makes the pane able to say *what* it is doing
 /// (`synced`, `busy`) rather than only a height.
 pub async fn info(url: &str) -> Result<LocalInfo, String> {
-    let body = reqwest::Client::new()
+    let client = crate::tor::proxy_builder_result(crate::tor::client_builder())?
+        .build()
+        .map_err(|e| format!("get_info: {e}"))?;
+    let body = client
         .get(format!("{url}/get_info"))
         .timeout(Duration::from_secs(5))
         .send()
@@ -335,6 +492,12 @@ fn parse_info(body: &str) -> Result<LocalInfo, String> {
         return Err(format!("get_info: {}", v["status"].as_str().unwrap_or("?")));
     }
     let num = |key: &str| v[key].as_u64().unwrap_or(0);
+    // cuprated 0.1.0-preview leaves every connection counter at 0 — its own
+    // source says `TODO: implement a connection counter in axum/RPC`. A
+    // daemon that is not counting RPC connections is not counting peers
+    // either, so its 0s are placeholders, not a measurement. monerod always
+    // counts the request it is answering, so it reports at least 1.
+    let peers_reported = v["rpc_connections_count"].as_u64().is_some_and(|n| n > 0);
     Ok(LocalInfo {
         height: num("height"),
         target: num("target_height"),
@@ -342,6 +505,7 @@ fn parse_info(body: &str) -> Result<LocalInfo, String> {
         busy: v["busy_syncing"].as_bool().unwrap_or(false),
         peers_out: num("outgoing_connections_count"),
         peers_in: num("incoming_connections_count"),
+        peers_reported,
         db_bytes: num("database_size"),
         tx_pool: num("tx_pool_size"),
         version: v["version"].as_str().unwrap_or("").to_string(),
@@ -349,12 +513,44 @@ fn parse_info(body: &str) -> Result<LocalInfo, String> {
     })
 }
 
-/// The last `want` lines of the child's log, with the tracing timestamp cut
+/// The last `want` lines of the node's log, with the tracing timestamp cut
 /// off. This is the only place the node's own steps are visible: peer
 /// handshakes, block downloads, cache initialisation and the reason a start
 /// failed all appear here before any RPC answers.
+///
+/// Two files can hold them. A node this app spawns has its stdout and stderr
+/// redirected to [`log_path`], while cuprated always writes its own tracing
+/// files next to the chain data. Under systemd there is no redirected stdout
+/// — the unit's output is in the journal — so the newest tracing file is read
+/// instead. Whichever was written last wins: in child mode that is the
+/// redirected log, and in service mode it is the only one.
 pub fn log_lines(network: &str, want: usize) -> Vec<String> {
-    log_lines_at(&state_log_path(network), want)
+    let stdout_log = state_log_path(network);
+    let pick = match newest_file(&node_log_dir(network)) {
+        Some(tracing) if modified(&tracing) > modified(&stdout_log) => tracing,
+        _ => stdout_log,
+    };
+    log_lines_at(&pick, want)
+}
+
+fn modified(path: &Path) -> std::time::SystemTime {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
+
+fn newest_file(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.metadata().is_ok_and(|meta| meta.is_file()))
+        .max_by_key(|entry| {
+            entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH)
+        })
+        .map(|entry| entry.path())
 }
 
 fn log_lines_at(path: &Path, want: usize) -> Vec<String> {
@@ -412,6 +608,341 @@ fn rpc_port(network: &str) -> u16 {
     }
 }
 
+// -- systemd user service --------------------------------------------------
+
+/// Where the unit for `network` lives, installed or not. A *user* unit: no
+/// root, and the same `$HOME`, config file and data directory the pane shows.
+fn unit_dir() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config")
+        .join("systemd")
+        .join("user")
+}
+
+pub fn service_name(network: &str) -> String {
+    format!("xmrtui-cuprate-{}.service", network.to_lowercase())
+}
+
+pub fn service_unit_path(network: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        launchd_plist_path(network)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_cmd_path(network)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        unit_dir().join(service_name(network))
+    }
+}
+
+/// Whether the unit file exists. This is a `stat`, cheap enough for the pane
+/// to ask on every draw; [`service_state`] is the one that asks systemd.
+pub fn service_installed(network: &str) -> bool {
+    service_unit_path(network).is_file()
+}
+
+/// What systemd says about the unit. `installed` is the file being there;
+/// the other two are the user manager's answers and need it running.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceState {
+    pub installed: bool,
+    pub enabled: bool,
+    pub active: bool,
+}
+
+pub fn service_state(network: &str) -> ServiceState {
+    if !service_installed(network) {
+        return ServiceState::default();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let unit = service_name(network);
+        ServiceState {
+            installed: true,
+            enabled: systemctl(&["is-enabled", "--quiet", &unit]).is_ok(),
+            active: systemctl(&["is-active", "--quiet", &unit]).is_ok(),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let active = launchctl(&["list", &launchd_label(network)]).is_ok();
+        ServiceState {
+            installed: true,
+            enabled: true,
+            active,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let enabled = schtasks(&["/Query", "/TN", &windows_task_name(network)]).is_ok();
+        let active = enabled && rpc_answers(&rpc_url(network));
+        ServiceState {
+            installed: true,
+            enabled,
+            active,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        ServiceState::default()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+use crate::os_unit::exec_arg;
+#[cfg(target_os = "macos")]
+use crate::os_unit::launchctl;
+#[cfg(target_os = "windows")]
+use crate::os_unit::schtasks;
+#[cfg(target_os = "linux")]
+use crate::os_unit::systemctl;
+use crate::os_unit::xml_escape;
+
+/// Write, enable and start the user service for `network`
+/// (systemd user unit on Linux, launchd agent on macOS, logon task on Windows).
+///
+/// The service runs this same binary in its child mode, so it keeps the
+/// config file, data directory and log path the pane already shows. It
+/// refuses to install over a node that is already answering: two processes
+/// cannot bind one RPC port, and a service that starts only to fail is worse
+/// than a refusal that says why.
+pub fn install_service(network: &str) -> Result<PathBuf, String> {
+    let config = write_config_if_missing()?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let url = rpc_url(network);
+    if port_answers(&url) {
+        return Err(format!(
+            "a node already answers on {url} — stop it first (`x` on /local, or stop the existing service)"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let path = service_unit_path(network);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        std::fs::write(&path, service_unit(network, &exe, &config))
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        systemctl(&["daemon-reload"])?;
+        if let Err(e) = systemctl(&["enable", "--now", &service_name(network)]) {
+            return Err(format!(
+                "{} installed at {} but did not start: {e}",
+                service_name(network),
+                path.display()
+            ));
+        }
+        Ok(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let path = launchd_plist_path(network);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        let plist_str = path.display().to_string();
+        let _ = launchctl(&["unload", &plist_str]);
+        std::fs::write(&path, launchd_plist(network, &exe, &config))
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        launchctl(&["load", "-w", &plist_str])?;
+        Ok(path)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let path = windows_cmd_path(network);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
+        std::fs::write(&path, windows_cmd_script(network, &exe, &config))
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        let task = windows_task_name(network);
+        let tr = format!("\"{}\"", path.display());
+        schtasks(&["/Create", "/F", "/SC", "ONLOGON", "/TN", &task, "/TR", &tr])?;
+        let _ = schtasks(&["/Run", "/TN", &task]);
+        Ok(path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (network, exe, config);
+        Err("a background node service is not supported on this OS".to_string())
+    }
+}
+
+/// Stop, disable and delete the user service. The chain on disk is untouched,
+/// so a later child start or reinstall resumes from the same block.
+pub fn remove_service(network: &str) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = service_unit_path(network);
+        if !path.is_file() {
+            return Err(format!("{} is not installed", service_name(network)));
+        }
+        let _ = systemctl(&["stop", &service_name(network)]);
+        let _ = systemctl(&["disable", &service_name(network)]);
+        std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        systemctl(&["daemon-reload"])?;
+        Ok(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let path = launchd_plist_path(network);
+        if !path.is_file() {
+            return Err(format!("{} is not installed", launchd_label(network)));
+        }
+        let plist_str = path.display().to_string();
+        let _ = launchctl(&["unload", "-w", &plist_str]);
+        std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let path = windows_cmd_path(network);
+        let task = windows_task_name(network);
+        let _ = schtasks(&["/End", "/TN", &task]);
+        let deleted = schtasks(&["/Delete", "/F", "/TN", &task]);
+        if deleted.is_err() && !path.is_file() {
+            return Err(format!("{task} is not installed"));
+        }
+        if path.is_file() {
+            std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        }
+        Ok(path)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = network;
+        Err("a background node service is not supported on this OS".to_string())
+    }
+}
+
+#[allow(dead_code)]
+fn home_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return PathBuf::from(profile);
+        }
+    }
+    PathBuf::from(".")
+}
+
+#[allow(dead_code)]
+pub fn launchd_label(network: &str) -> String {
+    format!("io.xmrtui.cuprate.{}", network.to_lowercase())
+}
+
+#[allow(dead_code)]
+pub fn launchd_plist_path(network: &str) -> PathBuf {
+    home_dir()
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{}.plist", launchd_label(network)))
+}
+
+#[allow(dead_code)]
+fn launchd_plist(network: &str, exe: &Path, config: &Path) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>{}</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+    <string>{}</string>\n\
+    <string>{CHILD_FLAG}</string>\n\
+    <string>{}</string>\n\
+    <string>{}</string>\n\
+  </array>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+  <key>KeepAlive</key>\n\
+  <dict>\n\
+    <key>SuccessfulExit</key>\n\
+    <false/>\n\
+  </dict>\n\
+</dict>\n\
+</plist>\n",
+        xml_escape(&launchd_label(network)),
+        xml_escape(&exe.display().to_string()),
+        xml_escape(network),
+        xml_escape(&config.display().to_string()),
+    )
+}
+
+#[allow(dead_code)]
+pub fn windows_task_name(network: &str) -> String {
+    format!("xmrtui-cuprate-{}", network.to_lowercase())
+}
+
+#[allow(dead_code)]
+pub fn windows_cmd_path(network: &str) -> PathBuf {
+    home_dir()
+        .join(".xmrtui")
+        .join(format!("cuprate-{}.cmd", network.to_lowercase()))
+}
+
+#[allow(dead_code)]
+fn windows_cmd_script(network: &str, exe: &Path, config: &Path) -> String {
+    format!(
+        "@echo off\r\n\"{}\" {CHILD_FLAG} {network} \"{}\"\r\n",
+        exe.display(),
+        config.display(),
+    )
+}
+
+/// Whether something already answers on the node's RPC address — the cheap
+/// way to tell a running node from a missing one without asking systemd.
+pub fn rpc_answers(url: &str) -> bool {
+    port_answers(url)
+}
+
+fn port_answers(url: &str) -> bool {
+    let Ok(addr) = url
+        .trim_start_matches("http://")
+        .parse::<std::net::SocketAddr>()
+    else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+/// The unit text. `ExecStart` is this binary in child mode, on the same
+/// network and config a manual start would use.
+#[cfg(any(target_os = "linux", test))]
+fn service_unit(network: &str, exe: &Path, config: &Path) -> String {
+    format!(
+        "[Unit]\n\
+Description=xmrtui local Cuprate node ({network})\n\
+After=network-online.target\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={} {CHILD_FLAG} {network} {}\n\
+Restart=on-failure\n\
+RestartSec=5\n\
+\n\
+[Install]\n\
+WantedBy=default.target\n",
+        exec_arg(&exe.display().to_string()),
+        exec_arg(&config.display().to_string()),
+    )
+}
+
 /// If this process was started as the node child, run it and return the exit
 /// code. Returns `None` for a normal UI start. `main` calls this before any
 /// terminal setup.
@@ -433,6 +964,8 @@ fn run_child(network: &str, config_path: &Path) -> i32 {
     // Same private default as cuprated's own binary: node keys and the
     // address book are not for other local users to read.
     #[cfg(unix)]
+    // SAFETY: `umask` is process-global and `run_child` is the single-threaded
+    // child entry point before the Tokio runtime or any worker threads start.
     unsafe {
         libc::umask(0o027);
     }
@@ -454,6 +987,14 @@ fn run_child(network: &str, config_path: &Path) -> i32 {
     cfg.fs.fast_data_directory = data_root();
     cfg.fs.slow_data_directory = data_root();
     cfg.fs.cache_directory = data_root().join("cache");
+    // Seed and point cuprate-address-book at our static ban list (MRL v2 / Spruce Creek)
+    // unless the caller explicitly supplied CUPRATE_BAN_LIST.
+    if std::env::var_os("CUPRATE_BAN_LIST").is_none() {
+        match write_ban_list_if_missing() {
+            Ok(ban_path) => std::env::set_var("CUPRATE_BAN_LIST", &ban_path),
+            Err(e) => eprintln!("cuprate ban list: {e}"),
+        }
+    }
     cuprated::config::resolve_max_memory(&mut cfg);
     cuprated::logging::init_logging(&cfg);
 
@@ -545,11 +1086,14 @@ pub async fn launch(network: &str) -> Result<LocalNode, String> {
         .stderr(Stdio::from(log_err));
     // The node must not outlive the UI. Without this a `kill -9` on the TUI
     // leaves a full node syncing in the background with no way to reach it.
-    // `PR_SET_PDEATHSIG` is Linux-only; elsewhere the drop path handles the
-    // normal exit and a hard kill may leave the child running.
-    #[cfg(target_os = "linux")]
+    // `PR_SET_PDEATHSIG` is a Linux kernel feature (Android included);
+    // elsewhere the drop path handles the normal exit and a hard kill may
+    // leave the child running.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::process::CommandExt;
+        // SAFETY: `pre_exec` runs in the forked child before `exec`; `prctl`
+        // is async-signal-safe and the closure only reads `errno` on failure.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
@@ -633,8 +1177,9 @@ fn rotate_log(path: &Path, max: u64) {
 
 /// Cuprated's own tracing files, next to the chain data it was given. A
 /// fast sync logs every batch at debug and can write gigabytes in a day, so
-/// the count limit in its config is not enough on its own.
-fn node_log_dir(network: &str) -> PathBuf {
+/// the count limit in its config is not enough on its own. This is where the
+/// service's steps are read from: its stdout belongs to the journal.
+pub fn node_log_dir(network: &str) -> PathBuf {
     if network.eq_ignore_ascii_case("mainnet") {
         data_root().join("logs")
     } else {
@@ -736,6 +1281,31 @@ mod tests {
         assert_eq!(default_rpc_url("Mainnet"), "http://127.0.0.1:18081");
         assert_eq!(default_rpc_url("Stagenet"), "http://127.0.0.1:38081");
         assert_eq!(default_rpc_url("Testnet"), "http://127.0.0.1:28081");
+    }
+
+    /// Cuprate puts mainnet at the data root and other networks in a
+    /// subdirectory, so a stagenet chain must not read as a mainnet one.
+    /// A cache alone is not a chain: it is what an aborted launch leaves.
+    #[test]
+    fn a_chain_on_disk_is_detected_per_network() {
+        let root = std::env::temp_dir().join(format!("xmrtui-local-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("fjall")).unwrap();
+        std::fs::create_dir_all(root.join("stagenet")).unwrap();
+        assert!(has_chain_at(&root, "mainnet"));
+        assert!(has_chain_at(&root, "Mainnet"));
+        assert!(
+            !has_chain_at(&root, "stagenet"),
+            "a directory without fjall is not a synced chain"
+        );
+        std::fs::create_dir_all(root.join("stagenet").join("fjall")).unwrap();
+        assert!(has_chain_at(&root, "stagenet"));
+        assert!(!has_chain_at(&root, "testnet"));
+
+        let unsynced = root.join("unsynced");
+        std::fs::create_dir_all(unsynced.join("cache")).unwrap();
+        assert!(!has_chain_at(&unsynced, "mainnet"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn scratch(name: &str, text: &str) -> PathBuf {
@@ -865,21 +1435,76 @@ mod tests {
     fn a_get_info_answer_becomes_the_panes_numbers() {
         let body = r#"{"status":"OK","busy_syncing":false,"database_size":238719635663,
             "height":3821507,"incoming_connections_count":1,
-            "outgoing_connections_count":11,"synchronized":true,
-            "target_height":0,"tx_pool_size":20,
+            "outgoing_connections_count":11,"rpc_connections_count":1,
+            "synchronized":true,"target_height":0,"tx_pool_size":20,
             "version":"0.1.0-preview-release"}"#;
         let info = parse_info(body).unwrap();
         assert_eq!(info.height, 3_821_507);
         assert_eq!(info.target, 0);
         assert!(info.synced && !info.busy);
-        assert_eq!(info.peers_out + info.peers_in, 12);
+        assert_eq!(info.peers(), Some(12));
         assert_eq!(info.db_bytes, 238_719_635_663);
         assert_eq!(info.tx_pool, 20);
         assert_eq!(info.version, "0.1.0-preview-release");
 
+        // cuprated 0.1.0-preview reports the connection counters as
+        // placeholders, so its 0s must not read as "no peers".
+        let placeholder = r#"{"status":"OK","busy_syncing":false,
+            "height":3821507,"incoming_connections_count":0,
+            "outgoing_connections_count":0,"rpc_connections_count":0,
+            "synchronized":true,"target_height":0,
+            "version":"0.1.0-preview-release"}"#;
+        let info = parse_info(placeholder).unwrap();
+        assert!(info.synced, "still a real sync state");
+        assert_eq!(info.peers(), None, "a placeholder is not zero peers");
+
         // A node that refuses is an error with the status, not a zero.
         assert!(parse_info(r#"{"status":"BUSY"}"#).is_err());
         assert!(parse_info("not json").is_err());
+    }
+
+    /// The unit is the same child the pane drives: this binary, the child
+    /// flag, the network and the config file, with no shell involved.
+    #[test]
+    fn the_service_unit_runs_child_mode_on_the_same_config() {
+        let unit = service_unit(
+            "Stagenet",
+            Path::new("/opt/xmrtui"),
+            Path::new("/home/me/.config/xmrtui/cuprate.toml"),
+        );
+        assert!(
+            unit.contains(
+                "ExecStart=\"/opt/xmrtui\" --xmrtui-cuprate-node Stagenet \"/home/me/.config/xmrtui/cuprate.toml\""
+            ),
+            "{unit}"
+        );
+        assert!(unit.contains("Restart=on-failure"), "{unit}");
+        assert!(unit.contains("WantedBy=default.target"), "{unit}");
+        assert_eq!(service_name("Mainnet"), "xmrtui-cuprate-mainnet.service");
+    }
+
+    /// A path with a space stays one argument, and `%` (a systemd specifier)
+    /// and `$` (an environment variable) are not expanded.
+    #[test]
+    fn service_paths_are_quoted_for_systemd() {
+        let unit = service_unit(
+            "Mainnet",
+            Path::new("/home/a b/100%/xmrtui"),
+            Path::new("/cfg/$HOME.toml"),
+        );
+        assert!(unit.contains("\"/home/a b/100%%/xmrtui\""), "{unit}");
+        assert!(unit.contains("\"/cfg/$$HOME.toml\""), "{unit}");
+    }
+
+    /// The start/connect path asks the port, not systemd, whether a node is
+    /// already up: that call is on the event loop and must stay cheap.
+    #[test]
+    fn a_listening_rpc_port_is_recognised() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(rpc_answers(&format!("http://{addr}")));
+        drop(listener);
+        assert!(!rpc_answers(&format!("http://{addr}")));
     }
 
     #[test]
@@ -921,7 +1546,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xmrtui-node-logs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, len) in [("2026-12-05", 64u64), ("2026-12-06", 32), ("2026-12-07", 16)] {
+        for (name, len) in [
+            ("2026-12-05", 64u64),
+            ("2026-12-06", 32),
+            ("2026-12-07", 16),
+        ] {
             std::fs::write(dir.join(name), vec![b'x'; len as usize]).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -948,5 +1577,26 @@ mod tests {
             log_lines_at(&path, 3),
             vec!["INFO step 17", "INFO step 18", "INFO step 19"]
         );
+    }
+
+    #[test]
+    fn generates_valid_macos_and_windows_service_files() {
+        let plist = launchd_plist(
+            "mainnet",
+            Path::new("/usr/local/bin/xmrtui"),
+            Path::new("/Users/alice/.config/xmrtui/cuprated.toml"),
+        );
+        assert!(plist.contains("<string>io.xmrtui.cuprate.mainnet</string>"));
+        assert!(plist.contains(&format!("<string>{CHILD_FLAG}</string>")));
+        assert!(plist.contains("<key>SuccessfulExit</key>"));
+
+        let cmd = windows_cmd_script(
+            "mainnet",
+            Path::new(r"C:\xmrtui\xmrtui.exe"),
+            Path::new(r"C:\Users\alice\AppData\Roaming\xmrtui\cuprated.toml"),
+        );
+        assert!(cmd.contains("\"C:\\xmrtui\\xmrtui.exe\""));
+        assert!(cmd.contains(CHILD_FLAG));
+        assert!(cmd.contains("mainnet"));
     }
 }

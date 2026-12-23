@@ -3,11 +3,37 @@
 //! The prompt always starts a command with `/`. Typing filters the menu;
 //! Enter runs the highlighted match.
 
+use xmrtui_core::price;
+
 pub struct MenuItem {
     pub name: &'static str,
     pub desc: &'static str,
     /// Offered on the unlock screen too.
     pub locked_ok: bool,
+}
+
+impl MenuItem {
+    /// Other spellings `/` accepts for this command. Kept here so the
+    /// palette can find and name them as well as `parse` can run them.
+    pub fn aliases(&self) -> &'static [&'static str] {
+        match self.name {
+            "rm" => &["delete"],
+            "outputs" => &["coins"],
+            "account" => &["acct", "accounts"],
+            "local" => &["cuprate"],
+            "service" => &["svc"],
+            "miner" => &["mine"],
+            "donate" => &["tip"],
+            "connect" => &["node", "nodes"],
+            "theme" => &["themes"],
+            "lang" => &["language"],
+            "keys" => &["viewkey", "spendkey"],
+            "key-images" => &["keyimages", "key_images"],
+            "contact" => &["contacts"],
+            "exit" => &["quit", "q"],
+            _ => &[],
+        }
+    }
 }
 
 pub const COMMANDS: &[MenuItem] = &[
@@ -28,27 +54,32 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "rm",
-        desc: "delete a wallet file — /rm <name> (typed twice)",
+        desc: "delete a wallet file — /rm <name> (asks for the password)",
         locked_ok: true,
     },
     MenuItem {
         name: "rename",
-        desc: "rename a wallet file — /rename <old> <new>",
+        desc: "rename a wallet file — /rename <old> <new> (asks for the password)",
         locked_ok: true,
     },
     MenuItem {
         name: "send",
-        desc: "pay someone — /send [amount] [address], /send + for several",
+        desc: "pay someone — /send [amount] [address] [from <subaddress>], /send + for several",
         locked_ok: false,
     },
     MenuItem {
         name: "sweep",
-        desc: "empty the wallet to one address — /sweep <address> [below <xmr>]",
+        desc: "empty an address to one address — /sweep <address> [below <xmr>] [tx <txid>] [from <subaddress>]",
         locked_ok: false,
     },
     MenuItem {
         name: "outputs",
         desc: "coins: freeze one, pick the ones a send spends — /outputs",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "account",
+        desc: "accounts — /account [N | new <label> | name <label>]",
         locked_ok: false,
     },
     MenuItem {
@@ -58,17 +89,17 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "request",
-        desc: "ask for an amount — /request [xmr] opens the card (a)",
+        desc: "ask for an amount — /request [amount] opens the card (a)",
         locked_ok: false,
     },
     MenuItem {
         name: "swap",
-        desc: "instant exchange via cyphergoat",
+        desc: "instant exchange — cyphergoat or ghostswap (g on /swap)",
         locked_ok: false,
     },
     MenuItem {
         name: "donate",
-        desc: "tip the project — /donate [xmr] (a normal send)",
+        desc: "tip the project — /donate [amount] (a normal send)",
         locked_ok: true,
     },
     MenuItem {
@@ -82,6 +113,21 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "service",
+        desc: "run the local node under systemd — /service [install|remove|status]",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "watch",
+        desc: "watch-only background payment alerts — /watch [enable [mins]|disable|status]",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "miner",
+        desc: "solo-mine to this wallet — /miner [threads] (enter start/stop)",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "network",
         desc: "show / switch network — /network [mainnet|stagenet|testnet]",
         locked_ok: true,
@@ -92,8 +138,13 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: true,
     },
     MenuItem {
+        name: "lang",
+        desc: "UI language — /lang [en|es|fr|de|pt|ru|zh|ja]",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "set",
-        desc: "settings — /set theme|fiat|lock|sound|tor <value>",
+        desc: "settings — /set theme|fiat|lock|sound|tor|local|swap|failover <value>",
         locked_ok: false,
     },
     MenuItem {
@@ -108,7 +159,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "sound",
-        desc: "play the receive cue — /sound",
+        desc: "play a payment cue — /sound [receive|send]",
         locked_ok: true,
     },
     MenuItem {
@@ -122,6 +173,16 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "keys",
+        desc: "export private view & spend key hex — /keys",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "key-images",
+        desc: "export/import key images for watch-only accounting — /key-images export|import [path]",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "password",
         desc: "re-encrypt the wallet file — /password",
         locked_ok: false,
@@ -129,6 +190,11 @@ pub const COMMANDS: &[MenuItem] = &[
     MenuItem {
         name: "lock",
         desc: "drop the keys, keep the wallet file — ⌃L",
+        locked_ok: false,
+    },
+    MenuItem {
+        name: "close",
+        desc: "close the wallet to the wallet list — w / ⌃W",
         locked_ok: false,
     },
     MenuItem {
@@ -167,6 +233,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "backup",
+        desc: "encrypted wallet copy — /backup [path]",
+        locked_ok: false,
+    },
+    MenuItem {
         name: "copy",
         desc: "copy the address on screen (OSC52)",
         locked_ok: false,
@@ -193,7 +264,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "exit",
-        desc: "save + leave",
+        desc: "save + leave — q",
         locked_ok: true,
     },
 ];
@@ -202,31 +273,63 @@ pub enum Parsed {
     Send {
         amount: Option<String>,
         dest: Option<String>,
+        /// `/send … from <subaddress>`: spend only from that address and
+        /// return change there. Absent means the aggregate wallet.
+        from: Option<String>,
         /// `/send +` opens the multi-recipient form instead of taking
         /// arguments: a batch is not a command line.
         multi: bool,
     },
-    /// `/sweep <address>` or `/sweep <address> below <xmr>`. The amount
-    /// is the wallet's, not the typist's: a sweep has none to give.
+    /// `/sweep <address> [below <xmr>] [tx <txid>] [from <subaddress>]`.
+    /// The amount is the wallet's, not the typist's: a sweep has none to
+    /// give. `tx` narrows the sweep to the outputs one transaction
+    /// created; `from` narrows it to one address.
     Sweep {
         dest: String,
         below: Option<String>,
+        tx: Option<String>,
+        from: Option<String>,
     },
     /// A `/sweep` line of the wrong shape. Named rather than `None` so
     /// the handler can show the usage instead of "unknown command".
     SweepUsage,
     /// `/outputs`: the coin-control pane.
     Outputs,
+    Account {
+        action: Option<String>,
+        label: Option<String>,
+    },
     /// `/local`: the Cuprate node this binary can run, on its own screen.
     Local,
-    /// `/donate [xmr]`: a tip, sent through the normal review.
+    /// `/service [install|remove|status]`: the same child, under the user's
+    /// systemd instead of this process. Bare reports what is installed.
+    Service {
+        action: Option<String>,
+    },
+    /// `/watch [status|install <password-file> [mins]|remove]`: watch-only
+    /// background sync and desktop payment notifications via systemd user timer.
+    Watch {
+        action: Option<String>,
+        arg1: Option<String>,
+        arg2: Option<String>,
+    },
+    /// `/miner [threads]`: solo mining on its own screen. An optional
+    /// thread count: a bare `/miner` just opens the pane, where Enter
+    /// starts and stops the search.
+    MinerPool {
+        addr: Option<String>,
+    },
+    Miner {
+        threads: Option<String>,
+    },
+    /// `/donate [amount]`: a tip, sent through the normal review.
     Donate {
         amount: Option<String>,
     },
     Receive {
         arg: Option<String>,
     },
-    /// `/request [xmr]`: the receive pane's QR asks for this amount. Bare
+    /// `/request [amount]`: the receive pane's QR asks for this amount. Bare
     /// clears it, which is also how a wrong amount is undone.
     Request {
         amount: Option<String>,
@@ -238,10 +341,17 @@ pub enum Parsed {
     Network {
         arg: Option<String>,
     },
+    Lang {
+        name: Option<String>,
+    },
     Theme {
         name: Option<String>,
     },
-    Sound,
+    /// `/sound [receive|send]`: hear a cue without waiting for the event
+    /// that normally plays it.
+    Sound {
+        cue: Option<String>,
+    },
     /// `/fiat [code|name|off]`. Bare opens the list of currencies, which
     /// is the question behind typing it: what can I quote?
     Fiat {
@@ -271,8 +381,8 @@ pub enum Parsed {
         key: Option<String>,
         dir: Option<String>,
     },
-    /// `/fee [level]`. A level may be a word; a bare `/fee` steps to the
-    /// next one, which is the quickest way to see what the choices cost.
+    /// `/fee [level]`. A level may be a word; bare `/fee` opens the
+    /// picker.
     Fee {
         arg: Option<String>,
     },
@@ -310,14 +420,29 @@ pub enum Parsed {
     Export {
         path: Option<String>,
     },
+    /// `/backup [path]`: an explicit copy of the encrypted wallet file.
+    /// Like `/export`, the path is prose.
+    Backup {
+        path: Option<String>,
+    },
     Copy,
     /// `/password`: re-encrypt the wallet file under a new password.
     Password,
     /// `/seed`: show the 25 words the open wallet restores from.
     Seed,
+    Keys,
+    /// `/key-images export [path]` or `/key-images import <path>`.
+    /// The path is prose, like `/export` and `/backup`.
+    KeyImages {
+        action: Option<String>,
+        path: Option<String>,
+    },
     /// `/lock`. Same as `^L`: drop the wallet and ask for the password
     /// again.
     Lock,
+    /// `/close`. Same as `^W`: drop the wallet and return to the wallet
+    /// list.
+    Close,
     Save,
     Rescan {
         height: Option<String>,
@@ -352,16 +477,21 @@ pub fn filter_menu<'a>(query: &str, unlocked: bool) -> Vec<&'a MenuItem> {
     COMMANDS
         .iter()
         .filter(|m| {
-            // create/restore/open are how you get in. Once a wallet is
-            // open they are not a feature, so they leave the palette.
-            let door = matches!(m.name, "create" | "restore" | "open");
+            // create and restore are how you get in. Once a wallet is
+            // open they would replace it; /open stays to switch to
+            // another existing file.
+            let door = matches!(m.name, "create" | "restore");
             if unlocked {
                 !door
             } else {
                 m.locked_ok
             }
         })
-        .filter(|m| m.name.contains(&q) || m.desc.to_lowercase().contains(&q))
+        .filter(|m| {
+            m.name.contains(&q)
+                || m.aliases().iter().any(|a| a.contains(&q))
+                || m.desc.to_lowercase().contains(&q)
+        })
         .collect()
 }
 
@@ -375,29 +505,114 @@ pub fn parse(input: &str) -> Option<Parsed> {
     // only command whose argument is prose.
     let rest = body.get(cmd.len()..).unwrap_or("").trim_start().to_string();
     match cmd {
-        "send" if args.len() == 1 && args[0] == "+" => Some(Parsed::Send {
-            amount: None,
-            dest: None,
-            multi: true,
-        }),
-        "send" => Some(Parsed::Send {
-            amount: arg(0),
-            dest: arg(1),
-            multi: false,
-        }),
-        "sweep" => match args.as_slice() {
-            [dest] => Some(Parsed::Sweep {
+        "send" => {
+            // `from <spec>` may lead or trail (`/send 1 <addr> from 3` or
+            // `/send from 3 1 <addr>`), so a copy-pasted line works either
+            // way. A dangling keyword is not a source.
+            let mut from = None;
+            let mut rest = args.clone();
+            if let Some(pos) = rest.iter().position(|a| *a == "from") {
+                if pos + 1 >= rest.len() {
+                    return Some(Parsed::Send {
+                        amount: None,
+                        dest: None,
+                        from: None,
+                        multi: false,
+                    });
+                }
+                from = Some(rest[pos + 1].to_string());
+                rest.drain(pos..=pos + 1);
+            }
+            if rest.len() == 1 && rest[0] == "+" {
+                Some(Parsed::Send {
+                    amount: None,
+                    dest: None,
+                    from,
+                    multi: true,
+                })
+            } else {
+                // A fiat amount may be two words (`/send 50 eur <addr>`), so
+                // fold the pair into one amount when it names a currency.
+                let pair = (rest.len() >= 2)
+                    .then(|| format!("{} {}", rest[0], rest[1]))
+                    .filter(|s| price::detect_currency(s).is_some());
+                let (amount, dest) = match pair {
+                    Some(amount) => (Some(amount), rest.get(2).map(|s| s.to_string())),
+                    None => (
+                        rest.first().map(|s| s.to_string()),
+                        rest.get(1).map(|s| s.to_string()),
+                    ),
+                };
+                Some(Parsed::Send {
+                    amount,
+                    dest,
+                    from,
+                    multi: false,
+                })
+            }
+        }
+        "sweep" => {
+            let Some(dest) = args.first() else {
+                return Some(Parsed::SweepUsage);
+            };
+            let mut below = None;
+            let mut tx = None;
+            let mut from = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i] {
+                    "below" if below.is_none() && i + 1 < args.len() => {
+                        below = Some(args[i + 1].to_string());
+                        i += 2;
+                    }
+                    "tx" if tx.is_none() && i + 1 < args.len() => {
+                        tx = Some(args[i + 1].to_string());
+                        i += 2;
+                    }
+                    "from" if from.is_none() && i + 1 < args.len() => {
+                        from = Some(args[i + 1].to_string());
+                        i += 2;
+                    }
+                    _ => return Some(Parsed::SweepUsage),
+                }
+            }
+            if below.is_some() && tx.is_some() {
+                return Some(Parsed::SweepUsage);
+            }
+            Some(Parsed::Sweep {
                 dest: dest.to_string(),
-                below: None,
-            }),
-            [dest, "below", xmr] => Some(Parsed::Sweep {
-                dest: dest.to_string(),
-                below: Some(xmr.to_string()),
-            }),
-            _ => Some(Parsed::SweepUsage),
-        },
+                below,
+                tx,
+                from,
+            })
+        }
         "outputs" | "coins" => Some(Parsed::Outputs),
+        "account" | "acct" | "accounts" => {
+            let action = arg(0);
+            let label = if args.len() > 1 {
+                Some(args[1..].join(" "))
+            } else {
+                None
+            };
+            Some(Parsed::Account { action, label })
+        }
         "local" | "cuprate" => Some(Parsed::Local),
+        "service" | "svc" => Some(Parsed::Service { action: arg(0) }),
+        "watch" => Some(Parsed::Watch {
+            action: arg(0),
+            arg1: arg(1),
+            arg2: arg(2),
+        }),
+        "miner" | "mine" => match args.as_slice() {
+            ["pool", addr, ..] => Some(Parsed::MinerPool {
+                addr: Some(addr.to_string()),
+            }),
+            ["pool"] => Some(Parsed::MinerPool {
+                addr: Some("127.0.0.1:3333".to_string()),
+            }),
+            ["solo"] => Some(Parsed::MinerPool { addr: None }),
+            _ => Some(Parsed::Miner { threads: arg(0) }),
+        },
         "check" => match args.as_slice() {
             [txid, tx_key, address] => Some(Parsed::Check {
                 txid: txid.to_string(),
@@ -406,17 +621,36 @@ pub fn parse(input: &str) -> Option<Parsed> {
             }),
             _ => Some(Parsed::CheckUsage),
         },
-        "donate" | "tip" => Some(Parsed::Donate { amount: arg(0) }),
+        "donate" | "tip" => Some(Parsed::Donate {
+            amount: if rest.is_empty() { None } else { Some(rest) },
+        }),
         "receive" => Some(Parsed::Receive { arg: arg(0) }),
-        "request" => Some(Parsed::Request { amount: arg(0) }),
+        "request" => Some(Parsed::Request {
+            amount: if rest.is_empty() { None } else { Some(rest) },
+        }),
         "swap" => Some(Parsed::Swap),
         // `/nodes` is the name the unlock form's node row shows, so it
         // has to be a command: a hint nobody can type is a dead end.
         "connect" | "node" | "nodes" => Some(Parsed::Connect { arg: arg(0) }),
         "network" => Some(Parsed::Network { arg: arg(0) }),
         "theme" | "themes" => Some(Parsed::Theme { name: arg(0) }),
+        "lang" | "language" => Some(Parsed::Lang { name: arg(0) }),
         "seed" => Some(Parsed::Seed),
-        "sound" => Some(Parsed::Sound),
+        "keys" | "viewkey" | "spendkey" => Some(Parsed::Keys),
+        "key-images" | "keyimages" | "key_images" => {
+            let path = if rest.is_empty() {
+                None
+            } else {
+                rest.split_once(char::is_whitespace)
+                    .map(|(_, p)| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+            };
+            Some(Parsed::KeyImages {
+                action: arg(0),
+                path,
+            })
+        }
+        "sound" => Some(Parsed::Sound { cue: arg(0) }),
         // The whole rest of the line: a currency may be named in words
         // (`/fiat canadian dollar`), which is not an argument list.
         "fiat" => Some(Parsed::Fiat {
@@ -444,9 +678,13 @@ pub fn parse(input: &str) -> Option<Parsed> {
         "export" => Some(Parsed::Export {
             path: if rest.is_empty() { None } else { Some(rest) },
         }),
+        "backup" => Some(Parsed::Backup {
+            path: if rest.is_empty() { None } else { Some(rest) },
+        }),
         "copy" => Some(Parsed::Copy),
         "password" => Some(Parsed::Password),
         "lock" => Some(Parsed::Lock),
+        "close" => Some(Parsed::Close),
         "save" => Some(Parsed::Save),
         "rescan" => Some(Parsed::Rescan { height: arg(0) }),
         "create" => Some(Parsed::UnlockMode(UnlockModeCmd::Create, None)),
@@ -478,8 +716,45 @@ mod tests {
         assert!(filter_menu("", false).iter().any(|m| m.name == "exit"));
         assert!(filter_menu("", false).iter().any(|m| m.name == "debug"));
         assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
+        assert!(filter_menu("", true).iter().any(|m| m.name == "open"));
+        assert!(filter_menu("", false).iter().any(|m| m.name == "open"));
+        // Every alias `parse` accepts is discoverable by typing it.
+        for (alias, canonical) in [
+            ("delete", "rm"),
+            ("coins", "outputs"),
+            ("acct", "account"),
+            ("accounts", "account"),
+            ("cuprate", "local"),
+            ("svc", "service"),
+            ("mine", "miner"),
+            ("tip", "donate"),
+            ("node", "connect"),
+            ("nodes", "connect"),
+            ("themes", "theme"),
+            ("language", "lang"),
+            ("viewkey", "keys"),
+            ("spendkey", "keys"),
+            ("keyimages", "key-images"),
+            ("key_images", "key-images"),
+            ("contacts", "contact"),
+            ("quit", "exit"),
+            ("q", "exit"),
+        ] {
+            assert!(
+                filter_menu(alias, true).iter().any(|m| m.name == canonical),
+                "alias /{alias} should find /{canonical}"
+            );
+            assert!(parse(&format!("/{alias}")).is_some());
+        }
         assert!(matches!(parse("/exit"), Some(Parsed::Quit)));
+        assert!(matches!(parse("/quit"), Some(Parsed::Quit)));
         assert!(matches!(parse("/seed"), Some(Parsed::Seed)));
+        assert!(matches!(parse("/lock"), Some(Parsed::Lock)));
+        assert!(matches!(parse("/close"), Some(Parsed::Close)));
+        assert!(filter_menu("close", true).iter().any(|m| m.name == "close"));
+        assert!(!filter_menu("close", false)
+            .iter()
+            .any(|m| m.name == "close"));
         // Both spellings open the same coin-control pane.
         assert!(matches!(parse("/outputs"), Some(Parsed::Outputs)));
         assert!(matches!(parse("/coins"), Some(Parsed::Outputs)));
@@ -501,6 +776,49 @@ mod tests {
             parse("/check deadbeef 11"),
             Some(Parsed::CheckUsage)
         ));
+        // `/miner` opens the pane; an optional count is clamped by the
+        // handler, not the parser. `mine` is the same word shorter.
+        assert!(matches!(
+            parse("/miner"),
+            Some(Parsed::Miner { threads: None })
+        ));
+        assert!(matches!(
+            parse("/mine"),
+            Some(Parsed::Miner { threads: None })
+        ));
+        match parse("/miner 4").unwrap() {
+            Parsed::Miner { threads } => assert_eq!(threads.as_deref(), Some("4")),
+            _ => panic!("/miner 4"),
+        }
+        assert!(filter_menu("min", true).iter().any(|m| m.name == "miner"));
+        assert!(!filter_menu("min", false).iter().any(|m| m.name == "miner"));
+        // The local node can be installed as a user service instead of
+        // running as this app's child; a bare `/service` reports it.
+        assert!(matches!(
+            parse("/service"),
+            Some(Parsed::Service { action: None })
+        ));
+        match parse("/service install").unwrap() {
+            Parsed::Service { action } => assert_eq!(action.as_deref(), Some("install")),
+            _ => panic!("/service install"),
+        }
+        assert!(matches!(
+            parse("/watch"),
+            Some(Parsed::Watch {
+                action: None,
+                arg1: None,
+                arg2: None
+            })
+        ));
+        match parse("/watch install /tmp/pw 5").unwrap() {
+            Parsed::Watch { action, arg1, arg2 } => {
+                assert_eq!(action.as_deref(), Some("install"));
+                assert_eq!(arg1.as_deref(), Some("/tmp/pw"));
+                assert_eq!(arg2.as_deref(), Some("5"));
+            }
+            _ => panic!("/watch install"),
+        }
+        assert!(filter_menu("wat", true).iter().any(|m| m.name == "watch"));
         // A donation is reachable before a wallet exists, from the palette
         // and by name, and takes the amount it is asked for.
         assert!(filter_menu("don", false).iter().any(|m| m.name == "donate"));
@@ -511,6 +829,14 @@ mod tests {
         match parse("/tip 0.05").unwrap() {
             Parsed::Donate { amount } => assert_eq!(amount.as_deref(), Some("0.05")),
             _ => panic!("a tip with an amount"),
+        }
+        match parse("/donate 10 cad").unwrap() {
+            Parsed::Donate { amount } => assert_eq!(amount.as_deref(), Some("10 cad")),
+            _ => panic!("/donate 10 cad"),
+        }
+        match parse("/tip 10 us").unwrap() {
+            Parsed::Donate { amount } => assert_eq!(amount.as_deref(), Some("10 us")),
+            _ => panic!("/tip 10 us"),
         }
         // `/tor` is the short spelling of `/set tor`, offered on the
         // welcome screen too: choosing an onion node there is pointless
@@ -571,19 +897,84 @@ mod tests {
     #[test]
     fn a_sweep_is_an_address_and_an_optional_bound() {
         match parse("/sweep 4AdUnd").unwrap() {
-            Parsed::Sweep { dest, below } => {
+            Parsed::Sweep {
+                dest,
+                below,
+                tx,
+                from,
+            } => {
                 assert_eq!(dest, "4AdUnd");
                 assert_eq!(below, None);
+                assert_eq!(tx, None);
+                assert_eq!(from, None);
             }
             _ => panic!("/sweep"),
         }
         match parse("/sweep 4AdUnd below 0.01").unwrap() {
-            Parsed::Sweep { dest, below } => {
+            Parsed::Sweep {
+                dest,
+                below,
+                tx,
+                from,
+            } => {
                 assert_eq!(dest, "4AdUnd");
                 assert_eq!(below.as_deref(), Some("0.01"));
+                assert_eq!(tx, None);
+                assert_eq!(from, None);
             }
             _ => panic!("/sweep below"),
         }
+        match parse("/sweep 4AdUnd tx abcd").unwrap() {
+            Parsed::Sweep {
+                dest,
+                below,
+                tx,
+                from,
+            } => {
+                assert_eq!(dest, "4AdUnd");
+                assert_eq!(below, None);
+                assert_eq!(tx.as_deref(), Some("abcd"));
+                assert_eq!(from, None);
+            }
+            _ => panic!("/sweep tx"),
+        }
+        match parse("/sweep 4AdUnd from 3").unwrap() {
+            Parsed::Sweep { dest, from, .. } => {
+                assert_eq!(dest, "4AdUnd");
+                assert_eq!(from.as_deref(), Some("3"));
+            }
+            _ => panic!("/sweep from"),
+        }
+        match parse("/sweep 4AdUnd tx abcd from 1/2").unwrap() {
+            Parsed::Sweep { tx, from, .. } => {
+                assert_eq!(tx.as_deref(), Some("abcd"));
+                assert_eq!(from.as_deref(), Some("1/2"));
+            }
+            _ => panic!("/sweep tx from"),
+        }
+        // A txid already picks the outputs; a dust bound on top of it
+        // would silently be ignored.
+        assert!(matches!(
+            parse("/sweep 4AdUnd tx abcd below 0.01"),
+            Some(Parsed::SweepUsage)
+        ));
+        // A repeated or dangling keyword is a usage error, not a guess.
+        assert!(matches!(
+            parse("/sweep 4AdUnd tx"),
+            Some(Parsed::SweepUsage)
+        ));
+        assert!(matches!(
+            parse("/sweep 4AdUnd from"),
+            Some(Parsed::SweepUsage)
+        ));
+        assert!(matches!(
+            parse("/sweep 4AdUnd tx a tx b"),
+            Some(Parsed::SweepUsage)
+        ));
+        assert!(matches!(
+            parse("/sweep 4AdUnd from 1 from 2"),
+            Some(Parsed::SweepUsage)
+        ));
         // Anything else is the usage line, not a sweep with a word
         // silently dropped.
         assert!(matches!(parse("/sweep"), Some(Parsed::SweepUsage)));
@@ -667,6 +1058,67 @@ mod tests {
         }
     }
 
+    /// `/backup` is the same shape as `/export`: a bare one asks for the
+    /// default name, and the path may contain spaces.
+    #[test]
+    fn backup_takes_a_path_with_spaces() {
+        match parse("/backup").unwrap() {
+            Parsed::Backup { path } => assert_eq!(path, None),
+            _ => panic!("bare /backup"),
+        }
+        match parse("/backup ~/usb stick/wallet copy.xmrw").unwrap() {
+            Parsed::Backup { path } => {
+                assert_eq!(path.as_deref(), Some("~/usb stick/wallet copy.xmrw"))
+            }
+            _ => panic!("/backup path"),
+        }
+    }
+
+    #[test]
+    fn key_images_takes_an_action_and_optional_path() {
+        match parse("/key-images").unwrap() {
+            Parsed::KeyImages { action, path } => {
+                assert!(action.is_none());
+                assert!(path.is_none());
+            }
+            _ => panic!("bare /key-images"),
+        }
+        match parse("/key-images export").unwrap() {
+            Parsed::KeyImages { action, path } => {
+                assert_eq!(action.as_deref(), Some("export"));
+                assert_eq!(path, None);
+            }
+            _ => panic!("/key-images export"),
+        }
+        match parse("/key-images import ~/usb stick/images.keyimages").unwrap() {
+            Parsed::KeyImages { action, path } => {
+                assert_eq!(action.as_deref(), Some("import"));
+                assert_eq!(path.as_deref(), Some("~/usb stick/images.keyimages"));
+            }
+            _ => panic!("/key-images import path"),
+        }
+        assert!(filter_menu("key-images", true)
+            .iter()
+            .any(|m| m.name == "key-images"));
+    }
+
+    /// A cue can be named, so the send tick is hearable without spending.
+    #[test]
+    fn sound_takes_an_optional_cue() {
+        match parse("/sound").unwrap() {
+            Parsed::Sound { cue } => assert_eq!(cue, None),
+            _ => panic!("bare /sound"),
+        }
+        match parse("/sound send").unwrap() {
+            Parsed::Sound { cue } => assert_eq!(cue.as_deref(), Some("send")),
+            _ => panic!("/sound send"),
+        }
+        match parse("/sound receive").unwrap() {
+            Parsed::Sound { cue } => assert_eq!(cue.as_deref(), Some("receive")),
+            _ => panic!("/sound receive"),
+        }
+    }
+
     /// `/password` takes no words: the current one is asked for on the
     /// card, not typed into the prompt where it would sit in the history.
     #[test]
@@ -725,6 +1177,14 @@ mod tests {
             Parsed::Request { amount } => assert_eq!(amount.as_deref(), Some("0.25")),
             _ => panic!("/request"),
         }
+        match parse("/request 10 cad").unwrap() {
+            Parsed::Request { amount } => assert_eq!(amount.as_deref(), Some("10 cad")),
+            _ => panic!("/request 10 cad"),
+        }
+        match parse("/request 10 us").unwrap() {
+            Parsed::Request { amount } => assert_eq!(amount.as_deref(), Some("10 us")),
+            _ => panic!("/request 10 us"),
+        }
     }
 
     #[test]
@@ -745,13 +1205,62 @@ mod tests {
             Parsed::Send {
                 amount,
                 dest,
+                from,
                 multi,
             } => {
                 assert_eq!(amount.as_deref(), Some("0.5"));
                 assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from, None);
                 assert!(!multi, "one recipient is the plain form");
             }
             _ => panic!(),
+        }
+        match parse("/send 0.5 4AGJ from 3").unwrap() {
+            Parsed::Send {
+                amount, dest, from, ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("0.5"));
+                assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from.as_deref(), Some("3"));
+            }
+            _ => panic!("trailing from"),
+        }
+        match parse("/send from 1/2 0.5 4AGJ").unwrap() {
+            Parsed::Send {
+                amount, dest, from, ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("0.5"));
+                assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from.as_deref(), Some("1/2"));
+            }
+            _ => panic!("leading from"),
+        }
+        match parse("/send 50 eur 4AGJ").unwrap() {
+            Parsed::Send {
+                amount, dest, from, ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("50 eur"));
+                assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from, None);
+            }
+            _ => panic!("fiat send amount"),
+        }
+        match parse("/send from 3 50 eur 4AGJ").unwrap() {
+            Parsed::Send {
+                amount, dest, from, ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("50 eur"));
+                assert_eq!(dest.as_deref(), Some("4AGJ"));
+                assert_eq!(from.as_deref(), Some("3"));
+            }
+            _ => panic!("fiat send amount with from"),
+        }
+        match parse("/send 50 eur").unwrap() {
+            Parsed::Send { amount, dest, .. } => {
+                assert_eq!(amount.as_deref(), Some("50 eur"));
+                assert_eq!(dest, None);
+            }
+            _ => panic!("fiat send amount only"),
         }
         // `/send +` is the only way into the batch form: a `+` cannot be
         // an amount or an address, so it is unambiguous.
@@ -759,18 +1268,23 @@ mod tests {
             Parsed::Send {
                 amount,
                 dest,
+                from,
                 multi,
             } => {
                 assert!(multi);
                 assert!(amount.is_none() && dest.is_none());
+                assert_eq!(from, None);
             }
             _ => panic!("bare +"),
         }
         assert!(parse("send").is_none());
         assert!(parse("/nope").is_none());
         assert!(parse("/set").is_none());
-        // No argument: the cue is played, not configured.
-        assert!(matches!(parse("/sound").unwrap(), Parsed::Sound));
+        // No argument: the arrival cue is played, not configured.
+        assert!(matches!(
+            parse("/sound").unwrap(),
+            Parsed::Sound { cue: None }
+        ));
         // Bare opens the list; a currency may be named in words, so the
         // whole rest of the line is the argument.
         assert!(matches!(

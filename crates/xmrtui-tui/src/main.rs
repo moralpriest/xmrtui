@@ -1,5 +1,6 @@
 mod cmd;
 mod daemon;
+mod i18n;
 #[cfg(test)]
 mod render_tests;
 mod theme;
@@ -8,7 +9,7 @@ mod tui;
 // The wallet, daemon transport, curated node list and swap client are
 // UI-free and live in `xmrtui-core`, so the MCP server shares them
 // rather than a second copy.
-use xmrtui_core::{contacts, local, nodes, price, swap, tor, wallet};
+use xmrtui_core::{contacts, local, miner, node_auth, nodes, price, swap, tor, wallet, watch};
 
 use crossterm::{
     event::{
@@ -20,6 +21,8 @@ use crossterm::{
 };
 use ratatui::prelude::*;
 use std::{
+    collections::HashMap,
+    fmt::Write as _,
     io::{self, Write},
     path::PathBuf,
     sync::{
@@ -29,17 +32,17 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
+use zeroize::Zeroizing;
 
 use monero_address::Network;
 use monero_simple_request_rpc::SimpleRequestTransport;
 use monero_wallet::address::MoneroAddress;
-use ratatui_image::protocol::Protocol;
 use theme::Severity;
-use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane};
+use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane, WalletFileAction};
 use wallet::{
-    apply_batch, build_and_send, change_password, default_file, draft_send, fetch_batch,
-    next_batch, open_locked, parse_xmr, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet,
-    ScanPhase, FETCH_LANES,
+    apply_batch, build_and_send_from, change_password, default_file, draft_send_from, fetch_batch,
+    next_batch, open_locked, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet, ScanPhase,
+    FETCH_LANES,
 };
 
 /// Blocks per batch in the TUI. One batch is one `get_blocks.bin` request
@@ -84,8 +87,30 @@ const NODE_PROBE_WAIT: Duration = Duration::from_secs(8);
 /// Eight seconds would report a healthy node as `timed out`.
 const ONION_PROBE_WAIT: Duration = Duration::from_secs(30);
 
+/// A failing node gets this many curated replacements tried before the
+/// app says no other node answered. Three dials rides out one operator's
+/// outage without spending a minute on a dead list behind a live screen.
+const FAILOVER_ATTEMPTS: usize = 3;
+
+/// One failover dial gets this long for a clearnet node. Shorter than a
+/// `/connect`: the person did not ask for this dial, so a silent node is
+/// left behind rather than waited on. Onions get `ONION_PROBE_WAIT`.
+const FAILOVER_WAIT: Duration = Duration::from_secs(5);
+
+/// Immutable identity of the open wallet (`file`, `keys`, `network`),
+/// kept outside the wallet mutex so read-only cards (`/seed`, `/keys`)
+/// never wait behind an active scan batch. Cleared (and its keys zeroized)
+/// whenever the wallet is locked or replaced.
+#[derive(Clone)]
+pub struct WalletIdentity {
+    pub file: PathBuf,
+    pub keys: wallet::Keys,
+    pub network: Network,
+}
+
 pub struct Shared {
     pub wallet: Option<Arc<tokio::sync::Mutex<OpenWallet>>>,
+    pub wallet_identity: Option<WalletIdentity>,
     pub daemon: Option<Daemon>,
     pub daemon_url: String,
     /// The network `daemon_url` was dialled for. A stagenet host is not a
@@ -94,6 +119,10 @@ pub struct Shared {
     pub daemon_net: String,
     pub daemon_status: daemon::ConnStatus,
     pub daemon_error: String,
+    /// Whether a node that stops answering mid-session is replaced by the
+    /// next curated one. Session-only (`/set failover off`), never saved:
+    /// which node the wallet talks to next is the user's call at unlock.
+    pub failover: bool,
     pub network: Network,
     pub tip: u64,
     /// When `tip` was last read from a node. The height is a measurement,
@@ -114,17 +143,37 @@ pub struct Shared {
     /// next frame, which is where the flash and the bell belong: the
     /// scan task has no screen and must not know about one.
     pub paid: Option<(u64, Instant)>,
+    /// A send was broadcast. Same contract as [`paid`](Self::paid): set by
+    /// the worker that talked to the daemon, taken by the frame that turns
+    /// it into the tick.
+    pub sent: bool,
     pub swap_rate: Option<swap::Rate>,
     pub swap_trade: Option<swap::Trade>,
     pub swap_msg: String,
     /// The catalogue of assets and chains, once it has been read. Taken
     /// by the UI on the next frame, like the rate.
     pub swap_assets: Option<Vec<swap::Asset>>,
+    pub swap_sell_price: Option<(String, price::Price)>,
+    pub swap_sell_price_fetching: Option<(String, String)>,
+    /// Key and time of the last failed on-demand swap quote, so a failing
+    /// price API is not asked again on every frame.
+    pub swap_sell_price_failed: Option<(String, String, Instant)>,
+    /// Resolved OpenAlias `(monero_address, status_message)` ready to fill `app.s_addr`.
+    pub resolved_openalias: Option<(String, String)>,
+    pub send_fiat_price: Option<price::Price>,
+    pub send_fiat_fetching: Option<String>,
+    /// Currency and time of the last failed on-demand send/card quote.
+    pub send_fiat_failed: Option<(String, Instant)>,
     /// A send whose fee has been quoted by the worker, with the built
     /// transaction that produced the quote. The UI takes both on the next
     /// refresh and turns them into the confirm screen, which is the only
     /// place a fee belongs — it is not a notice.
     pub send_draft: Option<(tui::SendConfirm, wallet::SendDraft)>,
+    /// Why a send quote or broadcast failed, taken by the next frame and
+    /// shown as a persistent note on the send form. The footer alone is
+    /// six seconds and a scan notice can overwrite it before the person
+    /// looks up from the form.
+    pub send_error: Option<String>,
     /// The file that was open last. A lock drops the wallet, not the
     /// name: the unlock form reopens this one without making anyone
     /// remember which of their wallets they had up.
@@ -139,6 +188,14 @@ pub struct Shared {
     /// The last quote, with the currency it is in and when it arrived.
     /// Kept through a failed poll so an outage dims to an age, not a gap.
     pub price: Option<price::Price>,
+    /// Historical XMR/fiat points for the activity rows, cached per
+    /// currency so switching `/fiat` back and forth does not refetch a
+    /// range that is already in memory.
+    pub hist_prices: HashMap<String, Arc<price::HistSeries>>,
+    /// The last historical fetch started: `(currency, from, to, when)`.
+    /// Stops the frame loop from starting a request every frame while
+    /// one runs or after one failed.
+    pub hist_fetch: Option<(String, u64, u64, Instant)>,
     /// Results of the Node pane's re-test, replaced as one round when all
     /// probes finish. A per-row stream would draw half a round as if it
     /// were the answer.
@@ -175,6 +232,69 @@ pub struct Shared {
     /// `/connect local` arrived while the child was starting: dial it as
     /// soon as the RPC answers instead of waiting to catch up.
     pub local_connect_now: bool,
+    /// `x` on `/local` this session: the auto-start is not undone at the
+    /// next unlock. Only a restart, `/set local on`, or an explicit start
+    /// brings it back, so a stop means stopped.
+    pub local_declined: bool,
+    /// What systemd says about the local node's unit, refreshed by
+    /// `spawn_local_service_poll` — never by the draw or the event loop.
+    pub local_service: local::ServiceState,
+    /// The network whose unit the pane is showing. `None` while `/local` is
+    /// closed, which is what tells the poller it can skip the call.
+    pub local_service_network: Option<String>,
+    /// The network [`local_service`](Self::local_service) describes. Kept
+    /// with the state so a unit for one network is never read as the other's
+    /// after a switch.
+    pub local_service_for: Option<String>,
+    /// A detail poll is already reading that unit's RPC, so the service
+    /// poller must not start a second one.
+    pub local_service_detail: bool,
+    /// Solo mining: the control the worker threads obey, and the run's
+    /// published state for the pane. The loop that owns the threads
+    /// keeps `miner_control` set for exactly the run's lifetime, so a
+    /// stop from the event loop is just `stop()` on it.
+    pub miner_control: Option<Arc<miner::Control>>,
+    pub miner_running: bool,
+    pub miner_pool: Option<String>,
+    pub miner_threads: usize,
+    pub miner_height: Option<u64>,
+    pub miner_difficulty: u128,
+    pub miner_reward: u64,
+    pub miner_hashrate: f64,
+    /// This template's hashes. Published per-template, reset on each fetch.
+    pub miner_hashes: u64,
+    /// Hashes across the whole run, never reset while the miner runs.
+    pub miner_total_hashes: u64,
+    pub miner_found: u64,
+    /// Solutions the daemon refused: a stale template, a bad block, a
+    /// node that will not take submissions. Counted apart from found.
+    pub miner_rejected: u64,
+    pub miner_templates: u64,
+    /// Current phase for the pane: fetching / dataset / searching /
+    /// submitting / stopped. Published by the loop, never guessed.
+    pub miner_phase: String,
+    /// Hex id of the last block this run submitted and the daemon took.
+    pub miner_last_block: Option<String>,
+    /// `(seed_height, seed_hash)` of the template under search.
+    pub miner_seed_height: u64,
+    pub miner_seed_hash: [u8; 32],
+    /// Where the daemon left the reserve space in the coinbase extra.
+    pub miner_reserved_offset: u64,
+    /// Hash of the block the current template builds on.
+    pub miner_prev_hash: [u8; 32],
+    pub miner_elapsed: Duration,
+    pub miner_template_elapsed: Duration,
+    pub miner_workers_alive: usize,
+    pub miner_error: Option<String>,
+    /// Completed async `/seed` verification when the wallet lock was held
+    /// by a scan batch at Enter time. Zeroized on drop if the card closed or
+    /// the wallet locked before the frame loop consumed it.
+    pub seed_result: Option<Result<Zeroizing<String>, String>>,
+    /// Completed async `/keys` read when the wallet lock was held by a scan.
+    pub keys_result: Option<tui::KeysCard>,
+    /// Bumped on every start/stop so a loop from an older run retires
+    /// instead of publishing over the new one.
+    pub miner_gen: u64,
 }
 
 impl Shared {
@@ -202,11 +322,13 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             wallet: None,
+            wallet_identity: None,
             daemon: None,
             daemon_url: String::new(),
             daemon_net: String::new(),
             daemon_status: daemon::ConnStatus::Idle,
             daemon_error: String::new(),
+            failover: true,
             network: Network::Mainnet,
             tip: 0,
             tip_seen: None,
@@ -215,15 +337,26 @@ impl Default for Shared {
             gen: 0,
             scan_stats: String::new(),
             paid: None,
+            sent: false,
             swap_rate: None,
             swap_trade: None,
             swap_msg: String::new(),
             swap_assets: None,
+            swap_sell_price: None,
+            swap_sell_price_fetching: None,
+            swap_sell_price_failed: None,
+            resolved_openalias: None,
+            send_fiat_price: None,
+            send_fiat_fetching: None,
+            send_fiat_failed: None,
             send_draft: None,
+            send_error: None,
             pending_file: None,
             fiat: None,
             fiat_last: None,
             price: None,
+            hist_prices: HashMap::new(),
+            hist_fetch: None,
             node_health: Vec::new(),
             node_testing: false,
             tor_state: tui::TorState::default(),
@@ -234,8 +367,39 @@ impl Default for Shared {
             local_rate: 0.0,
             local_log: Vec::new(),
             local_starting: false,
+            local_declined: false,
             local_cancel: false,
             local_connect_now: false,
+            local_service: local::ServiceState::default(),
+            local_service_network: None,
+            local_service_for: None,
+            local_service_detail: false,
+            miner_control: None,
+            miner_running: false,
+            miner_pool: None,
+            miner_threads: 0,
+            miner_height: None,
+            miner_difficulty: 0,
+            miner_reward: 0,
+            miner_hashrate: 0.0,
+            miner_hashes: 0,
+            miner_total_hashes: 0,
+            miner_found: 0,
+            miner_rejected: 0,
+            miner_templates: 0,
+            miner_phase: String::new(),
+            miner_last_block: None,
+            miner_seed_height: 0,
+            miner_seed_hash: [0; 32],
+            miner_reserved_offset: 0,
+            miner_prev_hash: [0; 32],
+            miner_elapsed: Duration::ZERO,
+            miner_template_elapsed: Duration::ZERO,
+            miner_workers_alive: 0,
+            miner_error: None,
+            seed_result: None,
+            keys_result: None,
+            miner_gen: 0,
         }
     }
 }
@@ -244,9 +408,15 @@ struct Ctx {
     rt: Runtime,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<Stop>,
+    /// Wakes the price worker immediately when the currency changes (or
+    /// fiat is turned off) instead of waiting out the current sleep.
+    price_wake: Arc<tokio::sync::Notify>,
     /// `--local-node` was passed: start the local node once a wallet is open,
     /// then switch to it after it catches up. Consumed on the first unlock.
     local_on_open: AtomicBool,
+    /// `--no-local-node` was passed: do not start the local node this run,
+    /// not even from a saved preference or an existing chain.
+    local_off: bool,
 }
 
 /// A one-way "stop now" that a signal can set and the event loop, or an
@@ -318,8 +488,9 @@ const QUIT_SAVE_WAIT: Duration = Duration::from_secs(2);
 /// next crash report is evidence instead of a memory of what was on
 /// screen. `~/.xmrtui/crash.log`, epoch seconds, appended.
 fn log_crash(info: &std::panic::PanicHookInfo<'_>) {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let dir = std::path::PathBuf::from(home).join(".xmrtui");
+    let dir = xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui");
     let _ = std::fs::create_dir_all(&dir);
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -339,17 +510,50 @@ fn log_crash(info: &std::panic::PanicHookInfo<'_>) {
     }
 }
 
+const USAGE: &str = "\
+xmrtui — terminal UI for the xmrtui Monero wallet
+
+USAGE:
+    xmrtui [--local-node | --no-local-node]
+
+OPTIONS:
+    --local-node       Start the local Monero node once a wallet is open
+    --no-local-node    Do not start the local node this run
+    -h, --help         Print this help
+    -V, --version      Print the version";
+
 fn main() -> io::Result<()> {
+    // `--help` and `--version` must work with no terminal attached: the
+    // release smoke test pipes them from a runner with no /dev/tty.
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--help" || a == "-h")
+    {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--version" || a == "-V")
+    {
+        println!("xmrtui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // The node child is this same binary. Handle it before the terminal,
     // theme or wallet state are touched: it has no screen and must not take
     // the TUI's raw-mode path.
     if let Some(code) = local::child_entry() {
         std::process::exit(code);
     }
+    if let Some(code) = watch::watch_entry() {
+        std::process::exit(code);
+    }
     let local_on_open = std::env::args_os().skip(1).any(|a| a == "--local-node");
+    let local_off = std::env::args_os().skip(1).any(|a| a == "--no-local-node");
     // Before the runtime: scanning allocates a batch inside whichever
     // worker thread fetched it, and an uncapped glibc keeps that memory in
     // a per-thread arena forever.
+    xmrtui_core::harden_process();
     xmrtui_core::cap_malloc_arenas();
     // A panic mid-loop would otherwise leave the terminal in raw mode on
     // the alternate screen: restore it first, then let the default hook
@@ -372,7 +576,9 @@ fn main() -> io::Result<()> {
         rt,
         shared: Arc::new(Mutex::new(Shared::default())),
         stop: Stop::new(),
+        price_wake: Arc::new(tokio::sync::Notify::new()),
         local_on_open: AtomicBool::new(local_on_open),
+        local_off,
     };
     let mut app = App::new();
     // The wallets already on this machine are the welcome screen's list,
@@ -380,13 +586,34 @@ fn main() -> io::Result<()> {
     app.refresh_wallets();
     // A priority picked last session is the one this one starts at.
     app.fee_level = load_fee_level();
+    // The local node is preferred at unlock when this machine has chosen
+    // it, or has a chain for the network already. `--no-local-node` is
+    // carried by the context so it can override both for this run only.
+    app.local_auto = local_auto_on();
     // Currencies pinned to the top of `/fiat` last session.
     app.fiat_favorites = load_fiat_favorites();
+    // Resume the newest unfinished swap saved by a previous session. The
+    // stored row has no addresses; the first status refresh fills them in.
+    let resumed_swap = swap::load_saved_orders()
+        .into_iter()
+        .find(|o| !o.status.done())
+        .map(|o| o.to_trade());
+    if let Some(trade) = resumed_swap.clone() {
+        ctx.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .swap_trade = Some(trade);
+    }
     // The title bar quotes in USD unless a saved choice says otherwise.
+    // Paint the last cached quote first so a launch is not blank while
+    // the network answer is in flight.
     {
-        let mut sh = ctx.shared.lock().unwrap();
-        sh.fiat = load_fiat();
+        let fiat = load_fiat();
+        let cached = fiat.as_deref().and_then(price::cached_quote);
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.fiat = fiat;
         sh.fiat_last = sh.fiat.clone();
+        sh.price = cached;
     }
     // Terminal query must run before raw mode / alternate screen.
     let (logo, logo_sm, gfx) = init_logo();
@@ -394,6 +621,7 @@ fn main() -> io::Result<()> {
     app.logo_sm = logo_sm;
     app.flash(Severity::Info, &gfx);
 
+    i18n::load_saved();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     // Bracketed paste turns a paste into one `Event::Paste` instead of a
@@ -415,15 +643,22 @@ fn main() -> io::Result<()> {
     spawn_signal_watch(&ctx);
     spawn_price_poll(&ctx);
     spawn_tor_poll(&ctx);
+    spawn_local_service_poll(&ctx);
     // A saved Tor mode is a standing choice, so the proxy it needs is
     // brought up at launch rather than on the first onion dial that fails.
     // One that already answers is left alone, quietly.
     if app.tor != tor::Mode::Off {
         start_tor(&ctx, true);
     }
+    if resumed_swap.is_some() {
+        swap_refresh(&ctx);
+    }
 
     loop {
         refresh_view(&ctx.shared, &mut app);
+        ensure_swap_sell_price(&ctx, &app);
+        ensure_send_fiat_price(&ctx, &app);
+        ensure_hist_prices(&ctx, &app);
         // Between frames is the only place idle time can be measured:
         // nothing in a draw knows whether anyone is still watching.
         if app.unlocked && tui::lock_due(app.last_input, Instant::now(), app.lock_after) {
@@ -434,28 +669,55 @@ fn main() -> io::Result<()> {
             app.chime = false;
             coin_sound();
         }
-        if event::poll(Duration::from_millis(100))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    // Release events double every keystroke on some
-                    // terminals (kitty keyboard protocol, Windows).
-                    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                        continue;
+        if app.send_chime {
+            app.send_chime = false;
+            send_tick();
+        }
+        if let Some(amount) = app.notify_paid.take() {
+            notify_paid(amount);
+        }
+        let poll_timeout = if app.view.scanned < app.view.tip
+            || app.daemon.local
+            || app.miner_running
+            || app.pending_backup.is_some()
+        {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(250)
+        };
+        if event::poll(poll_timeout)? {
+            // Drain any queued events before the next draw so rapid typing or
+            // mouse scrolling stays responsive without redundant intermediate frames.
+            loop {
+                match event::read()? {
+                    Event::Key(key) => {
+                        // Release events double every keystroke on some
+                        // terminals (kitty keyboard protocol, Windows).
+                        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                            if !event::poll(Duration::ZERO)? {
+                                break;
+                            }
+                            continue;
+                        }
+                        app.last_input = Instant::now();
+                        if handle_key(&ctx, &mut app, key.code, key.modifiers) {
+                            app.should_quit = true;
+                            break;
+                        }
                     }
-                    app.last_input = Instant::now();
-                    if handle_key(&ctx, &mut app, key.code, key.modifiers) {
-                        break;
+                    Event::Paste(text) => {
+                        app.last_input = Instant::now();
+                        app.insert_text(&text);
                     }
+                    Event::Mouse(m) => {
+                        app.last_input = Instant::now();
+                        handle_mouse(&ctx, &mut app, m);
+                    }
+                    _ => {}
                 }
-                Event::Paste(text) => {
-                    app.last_input = Instant::now();
-                    app.insert_text(&text);
+                if !event::poll(Duration::ZERO)? {
+                    break;
                 }
-                Event::Mouse(m) => {
-                    app.last_input = Instant::now();
-                    handle_mouse(&ctx, &mut app, m);
-                }
-                _ => {}
             }
         }
         if app.should_quit || ctx.stop.requested() {
@@ -468,7 +730,12 @@ fn main() -> io::Result<()> {
     // lock reads as a hung app — the very bug this replaces. So the wait
     // is capped and a busy wallet is simply skipped; the timed checkpoint
     // in the scan loop means a skipped save costs at most `SAVE_EVERY`.
-    let w = ctx.shared.lock().unwrap().wallet.clone();
+    let w = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
     if let Some(w) = w {
         ctx.rt.block_on(async {
             // Busy (Err) is fine: the timed checkpoint on the scan loop
@@ -492,22 +759,82 @@ fn main() -> io::Result<()> {
 
 /// Copy wallet/daemon/swap snapshot into the render view.
 fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
-    let mut sh = shared.lock().unwrap();
-    app.daemon.url = sh.daemon_url.clone();
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    // Clone-on-change: this runs every frame, and most fields are
+    // unchanged between frames. `String`/`Vec` assignment only allocates
+    // when the value actually differs (the old code cloned ~10 strings
+    // and vecs unconditionally per poll).
+    if app.daemon.url != sh.daemon_url {
+        app.daemon.url.clone_from(&sh.daemon_url);
+    }
     app.daemon.height = sh.tip;
-    app.daemon.status = sh.daemon_status.clone();
-    app.daemon.error = sh.daemon_error.clone();
-    app.daemon.stats = sh.scan_stats.clone();
+    app.daemon.status = sh.daemon_status;
+    if app.daemon.error != sh.daemon_error {
+        app.daemon.error.clone_from(&sh.daemon_error);
+    }
+    if app.daemon.stats != sh.scan_stats {
+        app.daemon.stats.clone_from(&sh.scan_stats);
+    }
     app.node_testing = sh.node_testing;
-    app.node_health = sh.node_health.clone();
-    app.tor_state = sh.tor_state.clone();
-    app.local_running = sh.local.is_some();
+    if app.node_health != sh.node_health {
+        app.node_health.clone_from(&sh.node_health);
+    }
+    if app.tor_state != sh.tor_state {
+        app.tor_state.clone_from(&sh.tor_state);
+    }
+    // A node running as a user service is just as much this machine's local
+    // node as a child is, and it reports the same things over RPC.
+    let service_here = sh.local_service_for.as_deref() == Some(app.network_name());
+    app.local_service = if service_here {
+        sh.local_service
+    } else {
+        local::ServiceState::default()
+    };
+    app.local_service_active = service_here && sh.local_service.active;
+    app.local_child = sh.local.is_some();
+    app.local_running = app.local_child || app.local_service_active;
     app.local_tip = sh.local_tip;
-    app.local_error = sh.local_error.clone();
-    app.local_info = sh.local_info.clone();
+    if app.local_error != sh.local_error {
+        app.local_error.clone_from(&sh.local_error);
+    }
+    if app.local_info != sh.local_info {
+        app.local_info.clone_from(&sh.local_info);
+    }
     app.local_rate = sh.local_rate;
-    app.local_log = sh.local_log.clone();
+    if app.local_log != sh.local_log {
+        app.local_log.clone_from(&sh.local_log);
+    }
     app.local_up = sh.local.as_ref().map(|node| node.started.elapsed());
+    app.miner_running = sh.miner_running;
+    app.miner_pool.clone_from(&sh.miner_pool);
+    app.miner_threads = sh.miner_threads;
+    app.miner_height = sh.miner_height;
+    app.miner_difficulty = sh.miner_difficulty;
+    app.miner_reward = sh.miner_reward;
+    app.miner_hashrate = sh.miner_hashrate;
+    app.miner_hashes = sh.miner_hashes;
+    app.miner_total_hashes = sh.miner_total_hashes;
+    app.miner_found = sh.miner_found;
+    app.miner_rejected = sh.miner_rejected;
+    app.miner_templates = sh.miner_templates;
+    if app.miner_phase != sh.miner_phase {
+        app.miner_phase.clone_from(&sh.miner_phase);
+    }
+    if app.miner_last_block != sh.miner_last_block {
+        app.miner_last_block.clone_from(&sh.miner_last_block);
+    }
+    app.miner_seed_height = sh.miner_seed_height;
+    app.miner_seed_hash = sh.miner_seed_hash;
+    app.miner_reserved_offset = sh.miner_reserved_offset;
+    app.miner_prev_hash = sh.miner_prev_hash;
+    app.miner_elapsed = sh.miner_elapsed;
+    app.miner_template_elapsed = sh.miner_template_elapsed;
+    app.miner_workers_alive = sh.miner_workers_alive;
+    if app.miner_error != sh.miner_error {
+        app.miner_error.clone_from(&sh.miner_error);
+    }
+    // The poller is idle unless the pane that shows the unit is open.
+    sh.local_service_network = (app.pane == Pane::Local).then(|| app.network_name().to_string());
     // "Local" describes the connection in use, not merely a running child:
     // while a started node syncs in the background the wallet may still be
     // on a remote daemon, and the pane should say so.
@@ -519,12 +846,24 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     // only if the form still says what was quoted: an amount edited while
     // the worker was building makes the draft describe a different send.
     if let Some((c, draft)) = sh.send_draft.take() {
-        let still_wanted =
-            app.pane == Pane::Send && app.send_confirm.is_none() && app.send_request() == c.request;
+        let still_wanted = app.pane == Pane::Send
+            && app.send_confirm.is_none()
+            && app.send_request() == c.request
+            && app.send_source().ok() == Some(c.source)
+            && app.sweep_tx.map(hex::encode) == c.sweep_tx
+            && app.sweep_below == c.sweep_below;
         if still_wanted {
             app.send_confirm = Some(c);
             app.send_prebuilt = Some(draft);
+            zeroize::Zeroize::zeroize(&mut *app.s_password);
+            app.focus = Some(tui::Focus::SPassword);
+            app.clear_note();
             sh.notice.clear();
+        }
+    }
+    if let Some(err) = sh.send_error.take() {
+        if app.pane == Pane::Send && app.send_confirm.is_none() {
+            app.note(Severity::Err, err);
         }
     }
     app.shared_notice(sh.notice_sev, &sh.notice);
@@ -533,42 +872,112 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     if let Some((amount, at)) = sh.paid.take() {
         app.on_paid(amount, at);
     }
+    if std::mem::take(&mut sh.sent) {
+        app.on_sent();
+        app.clear_note();
+    }
     app.view.tip = sh.tip;
     app.view.tip_seen = sh.tip_seen;
     // Formatting lives here: the title row should not need to know what a
     // currency is, and a quote's age is only meaningful at draw time.
     let price = sh.price.clone();
+    app.view.fiat_on = sh.fiat.is_some();
     app.view.fiat = price.as_ref().map(|p| p.label(unix_now()));
-    app.view.xmr_price = price.clone();
+    app.view.xmr_price.clone_from(&price);
+    // Historical points only apply while their currency is the one on
+    // screen; a `/fiat` change must never price a row in the old one.
+    let hist = sh
+        .fiat
+        .as_ref()
+        .and_then(|c| sh.hist_prices.get(c).cloned());
     let tip_fresh = app.tip_fresh();
     app.daemon.tip_stale = app.view.tip > 0 && !tip_fresh;
-    app.swap.rate = sh.swap_rate.clone();
+    // A re-quote re-ranks the partner list, so an index picked against
+    // the old order would silently order the swap with a different
+    // exchange. The picked exchange stays picked while it is still
+    // quoted; one that dropped out hands the choice back to the best
+    // row. An untouched selection keeps following the best: zero never
+    // chases an exchange that is no longer at the top.
+    if let (Some(old), Some(new)) = (&app.swap.rate, &sh.swap_rate) {
+        if old.trade_id != new.trade_id && app.quote_sel != 0 {
+            let picked = old
+                .quotes
+                .get(app.quote_sel.min(old.quotes.len().saturating_sub(1)))
+                .map(|q| q.provider.clone());
+            app.quote_sel = picked
+                .and_then(|name| new.quotes.iter().position(|q| q.provider == name))
+                .unwrap_or(0);
+        }
+    }
+    app.swap.rate.clone_from(&sh.swap_rate);
     // A new trade makes the deposit card the subject. Leaving the amount
     // field focused would send `c` into it instead of copying the
     // address the card tells the user to copy.
-    let old_trade = app.swap.trade.as_ref().map(|t| t.trade_id.clone());
-    app.swap.trade = sh.swap_trade.clone();
+    let old_trade = app
+        .swap
+        .trade
+        .as_ref()
+        .map(|t| (t.trade_id.clone(), t.status.clone(), t.rail));
+    app.swap.trade.clone_from(&sh.swap_trade);
     if let Some(t) = &app.swap.trade {
-        if old_trade.as_deref() != Some(t.trade_id.as_str()) {
+        if old_trade.as_ref().map(|o| o.0.as_str()) != Some(t.trade_id.as_str()) {
             app.focus = None;
         }
+        let now = (t.trade_id.clone(), t.status.clone(), t.rail);
+        if old_trade.as_ref() != Some(&now)
+            && !t.trade_id.trim().is_empty()
+            && swap::swap_save_enabled()
+        {
+            swap::save_swap_order(&swap::SavedOrder::from_trade(t, unix_now()));
+        }
     }
-    app.swap.message = sh.swap_msg.clone();
+    if app.swap.message != sh.swap_msg {
+        app.swap.message.clone_from(&sh.swap_msg);
+    }
     // The catalogue replaces the built-in copy only when it arrived: an
     // empty or failed read leaves the list the picker already draws
     // from rather than blanking it.
+    if let Some(res) = sh.seed_result.take() {
+        if app.unlocked && app.seed_card.is_some() {
+            match res {
+                Ok(words) => app.show_seed(words),
+                Err(e) => app.note(Severity::Err, e),
+            }
+        }
+    }
+    if let Some(card) = sh.keys_result.take() {
+        if app.unlocked {
+            app.clear_note();
+            app.keys_card = Some(card);
+        }
+    }
+    if let Some((addr, msg)) = sh.resolved_openalias.take() {
+        app.s_addr = addr;
+        app.note(Severity::Ok, msg);
+    }
     if let Some(assets) = sh.swap_assets.take() {
         app.swap_assets = assets;
         app.swap_assets_fetched = true;
     }
+    if sh.send_fiat_price.is_some() {
+        app.send_fiat_price = sh.send_fiat_price.clone();
+    }
+    if sh.swap_sell_price.is_some() {
+        app.swap_sell_price = sh.swap_sell_price.clone();
+    }
     // Auto-fill the send form when an xmr-funded swap is created.
     if let Some(t) = &app.swap.trade {
-        if t.ticker_from == "xmr" && app.swap_paid_for.as_deref() != Some(&t.trade_id) {
+        if t.ticker_from == "xmr"
+            && !t.deposit_addr.is_empty()
+            && app.swap_paid_for.as_deref() != Some(&t.trade_id)
+        {
             app.swap_paid_for = Some(t.trade_id.clone());
             app.s_addr = t.deposit_addr.clone();
             app.s_amount = format!("{:.12}", t.amount_from);
+            app.s_from.clear();
             app.sweeping = false;
             app.sweep_below = None;
+            app.sweep_tx = None;
             app.send_confirm = None;
             app.send_prebuilt = None;
             app.flash(
@@ -581,29 +990,40 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
         drop(sh);
         if let Ok(w) = w.try_lock() {
             app.view.loaded = true;
-            app.view.address = w.address();
+            let acct = w.active_account;
+            app.view.active_account = acct;
+            app.view.account_label = w.account_label(acct).map(str::to_string);
+            app.view.address = w.account_address(acct);
             // The receive pane offers a subaddress as soon as one has been
             // handed out. The address itself is derived here because the
             // screen has no keys: only the index and the count cross over.
+            let known = w.known_subaddresses();
             app.view.issued = w.issued_subaddresses();
-            app.view.known = w.known_subaddresses();
+            app.view.known = known;
             // Names are copied out once per frame so the receive pane can
             // label an address it walks to, and so a row keeps its name
             // after the wallet handle is dropped.
             app.view.labels = w.labels.clone();
-            let shown = app.receive_shown();
-            app.view.receive_address = w
-                .address_for((shown > 0).then_some((0, shown)))
-                .unwrap_or_default();
-            app.view.balance = w.balance();
+            // Derive the whole receive list once per change, not once per
+            // walk: the screen has no keys, and switching then stays local
+            // while a scan batch owns the wallet lock.
+            let main = w.address();
+            if app.view.receive_addresses.len() != known as usize + 1
+                || app.view.receive_addresses.first() != Some(&main)
+            {
+                let mut addrs = Vec::with_capacity(known as usize + 1);
+                addrs.push(main);
+                for minor in 1..=known {
+                    addrs.push(w.address_for(Some((0, minor))).unwrap_or_default());
+                }
+                app.view.receive_addresses = addrs;
+            }
+            app.view.balance = if acct == 0 {
+                w.balance()
+            } else {
+                w.account_balance(acct)
+            };
             app.view.unlocked = w.unlocked_balance(app.view.tip);
-            // Priced from the same quote as the title, so the hero and the
-            // chrome cannot quote different rates. Zero stays blank: the
-            // XMR zero above is the whole truth about an empty wallet.
-            app.view.fiat_balance = price
-                .as_ref()
-                .filter(|_| app.view.balance > 0)
-                .map(|p| p.amount_label(app.view.balance, unix_now()));
             // Percent is of the region being scanned: the near-tip pass
             // is 1% of the chain, so a whole-chain percent would sit at
             // 0% for its entire run.
@@ -640,9 +1060,24 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                     },
                     height: h.height,
                     amount: h.amount,
-                    // Priced at the quote the title and hero already show,
-                    // so a row can never carry a rate of its own.
-                    fiat: price.as_ref().map(|p| p.value(h.amount)),
+                    // Priced at the historical rate at that transaction's
+                    // block time, never today's rate. No price found means
+                    // blank, never a guessed zero.
+                    fiat: hist.as_ref().and_then(|s| s.rate_at(h.time)).map(|r| {
+                        price::Price {
+                            currency: hist
+                                .as_ref()
+                                .map(|s| s.currency.clone())
+                                .unwrap_or_default(),
+                            per_xmr: r,
+                            at: 0,
+                        }
+                        .value(h.amount)
+                    }),
+                    fiat_value: hist
+                        .as_ref()
+                        .and_then(|s| s.rate_at(h.time))
+                        .map(|r| r * h.amount as f64 / wallet::PICO as f64),
                     tx_hash: hex::encode(h.tx_hash),
                     label: h.label.clone(),
                     subaddress: h.subaddress,
@@ -683,7 +1118,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                 .collect();
             // Newest first: a restored wallet has years of coins, and the
             // one just received is the one being looked for.
-            outputs.sort_by(|a, b| b.height.cmp(&a.height));
+            outputs.sort_by_key(|o| std::cmp::Reverse(o.height));
             app.view.outputs = outputs;
             app.view.frozen_balance = w.frozen_balance();
             if !app.view.outputs.is_empty() {
@@ -694,8 +1129,41 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
                 .history
                 .get(app.hist_sel)
                 .and_then(|h| w.address_for(h.subaddress));
+        } else {
+            // Even when the background scan currently holds the wallet lock,
+            // keep historical fiat columns in sync with newly arrived rates
+            // or a `/fiat off` toggle so the screen updates on the next frame.
+            for row in &mut app.view.history {
+                let rate = hist.as_ref().and_then(|s| s.rate_at(row.time));
+                row.fiat = rate.map(|r| {
+                    price::Price {
+                        currency: hist
+                            .as_ref()
+                            .map(|s| s.currency.clone())
+                            .unwrap_or_default(),
+                        per_xmr: r,
+                        at: 0,
+                    }
+                    .value(row.amount)
+                });
+                row.fiat_value = rate.map(|r| r * row.amount as f64 / wallet::PICO as f64);
+            }
         }
+        // Priced from the same quote as the title, outside `try_lock` so a
+        // running scan cannot stall the hero's fiat figure or leave an old
+        // currency on screen after `/fiat` changes. Zero stays blank: the
+        // XMR zero above is the whole truth about an empty wallet.
+        app.view.fiat_balance = price
+            .as_ref()
+            .filter(|_| app.view.balance > 0)
+            .map(|p| p.amount_label(app.view.balance, unix_now()));
+    } else {
+        app.view.fiat_balance = None;
     }
+    // The wallet lock is held by a scan batch while it applies blocks, so
+    // the snapshot above may have been skipped. The cached addresses keep
+    // the shown address with the selection the user just moved.
+    app.sync_receive_address();
 }
 
 /// The sample played when a payment lands. Embedded so the binary stays
@@ -704,49 +1172,127 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
 /// "Cha-Ching Sound Effect" by Royalty Free Sounds (youtube.com/watch?v=OaoXw8W1dkQ),
 /// cut down to the hit itself and normalised — a synthesised imitation read
 /// as a doorbell, and a cue that sounds wrong is worse than no cue.
-const KA_CHING: &[u8] = include_bytes!("../assets/ka-ching.wav");
-
-/// `/sound`: play the receive cue on demand.
 ///
-/// The cue only ever fires behind a block, so waiting for a payment is not
-/// how someone decides whether to keep it. Playing it is also the moment to
-/// say where the off switch is.
-fn sound_cmd(ctx: &Ctx, app: &mut App) {
-    coin_sound();
-    toast(
-        ctx,
-        if app.sound {
-            "ka-ching — /set sound off mutes payments"
-        } else {
-            "ka-ching — payments stay muted"
-        },
-    );
+/// Ogg Opus, 48 kHz mono at 48 kbps: 7 KB instead of the 96 KB WAV, and
+/// the difference is inaudible for a one-second hit. Nothing decodes it
+/// here; the player does, so no audio crate is added.
+const KA_CHING: &[u8] = include_bytes!("../assets/ka-ching.opus");
+
+/// `/sound [receive|send]`: play a cue on demand.
+///
+/// The cues only ever fire on their own events, so waiting for a payment or
+/// a send is not how someone decides whether to keep the sound. Playing one
+/// is also the moment to say where the off switch is, and the send cue is
+/// only hearable this way until money actually leaves.
+fn sound_cmd(ctx: &Ctx, app: &mut App, cue: Option<&str>) {
+    let muted = if app.sound { "" } else { " — muted" };
+    match cue {
+        None | Some("receive") => {
+            coin_sound();
+            toast(
+                ctx,
+                format!("ka-ching{muted} · /set sound off mutes payments"),
+            );
+        }
+        Some("send") => {
+            send_tick();
+            toast(
+                ctx,
+                format!("send tick{muted} · plays when a send is broadcast"),
+            );
+        }
+        Some(_) => toast_err(ctx, "usage: /sound [receive|send]"),
+    }
 }
 
 /// A cash register for an incoming payment.
 ///
 /// A TUI has no audio backend of its own, and pulling one in (plus a
 /// decoder) for a one-second sound would outweigh the feature: the sample
-/// is handed to whichever player the machine already has — PulseAudio,
-/// PipeWire, ALSA, ffmpeg or macOS `afplay`. If none of them exists, or the
-/// machine is headless, the terminal bell stands in: a beep is poorer than
-/// a ka-ching but still a sound, and silence on a payment would be worse
-/// than either.
+/// is handed to whichever player the machine already has. Opus narrows
+/// that list to players that decode Ogg Opus — PipeWire and PulseAudio
+/// (libsndfile 1.0.29+), ffplay and mpv. `aplay` is WAV-only and macOS
+/// `afplay` has no Ogg, so neither is tried; where none of these exist,
+/// or the machine is headless, the terminal bell stands in: a beep is
+/// poorer than a ka-ching but still a sound, and silence on a payment
+/// would be worse than either.
 fn coin_sound() {
-    let path = std::env::temp_dir().join("xmrtui-ka-ching.wav");
-    // Compare the bytes, not the length: a rebuilt binary that carries a
-    // reworked sample must not keep playing the old one left in /tmp.
-    let fresh = std::fs::read(&path).is_ok_and(|on_disk| on_disk == KA_CHING);
-    if !fresh && std::fs::write(&path, KA_CHING).is_err() {
+    play_sample("xmrtui-ka-ching.opus", KA_CHING);
+}
+
+/// A short descending tick for a send that was broadcast.
+///
+/// Money leaving is not the register: the person just pressed enter, the
+/// footer already names the tx, and the cue is a confirmation, not an
+/// alert. Synthesised at run time instead of shipped — a tick has no
+/// recognisable sample to preserve, so this is a few dozen lines of code
+/// and no asset at all.
+fn send_tick() {
+    play_sample("xmrtui-send-tick.wav", &send_tick_wav());
+}
+
+/// Two notes, G5 down to C5, 142 ms, mono 16-bit 44.1 kHz: fast attack and
+/// exponential decay make it a click rather than a tone, and the low
+/// amplitude keeps it under the arrival cue.
+fn send_tick_wav() -> Vec<u8> {
+    const RATE: u32 = 44_100;
+    const AMPLITUDE: f32 = 0.22;
+    // (frequency, seconds) — the fall is what says "out", not "in".
+    let notes = [(784.0_f32, 0.055_f32), (523.25, 0.075)];
+    let gap = (RATE as f32 * 0.012) as usize;
+    let mut pcm: Vec<i16> = Vec::new();
+    for (i, (freq, secs)) in notes.iter().enumerate() {
+        let n = (RATE as f32 * secs) as usize;
+        for j in 0..n {
+            let t = j as f32 / RATE as f32;
+            let attack = (t / 0.004).min(1.0);
+            let decay = (-6.0 * t / secs).exp();
+            let v = (std::f32::consts::TAU * freq * t).sin() * attack * decay * AMPLITUDE;
+            pcm.push((v * f32::from(i16::MAX)) as i16);
+        }
+        // A gap between the notes only: the tick should end on the fall.
+        if i + 1 < notes.len() {
+            pcm.extend(std::iter::repeat_n(0i16, gap));
+        }
+    }
+    let data_len = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for sample in pcm {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+/// Hand `bytes` to the first player on the machine that can decode them.
+///
+/// The temp file is compared by bytes, not length, so a rebuilt binary that
+/// carries a reworked sample does not keep playing the old one left in /tmp.
+fn play_sample(name: &str, bytes: &[u8]) {
+    let path = std::env::temp_dir().join(name);
+    let fresh = std::fs::read(&path).is_ok_and(|on_disk| on_disk == bytes);
+    if !fresh && std::fs::write(&path, bytes).is_err() {
         bell();
         return;
     }
     const PLAYERS: &[(&str, &[&str])] = &[
         ("paplay", &[]),
         ("pw-play", &[]),
-        ("aplay", &["-q"]),
         ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
-        ("afplay", &[]),
+        ("mpv", &["--no-video", "--really-quiet"]),
+        ("play-audio", &[]),
+        ("termux-media-player", &["play"]),
     ];
     for (player, args) in PLAYERS {
         let Ok(mut child) = std::process::Command::new(player)
@@ -760,13 +1306,34 @@ fn coin_sound() {
             continue;
         };
         // Reaped on its own thread: a player left as a zombie for every
-        // payment would be a slower leak than any sound is worth.
+        // cue would be a slower leak than any sound is worth.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
         return;
     }
     bell();
+}
+
+/// Desktop notification for an incoming payment, via OSC 777 — the
+/// sequence urxvt/kitty-style terminals turn into a real notification
+/// even when the window is unfocused, which is when a terminal payment
+/// alert actually matters. Title and body are sanitised to one line:
+/// the amount is ours, but a stray control character in a title would
+/// end the sequence early and print the rest as commands. Terminals
+/// that ignore 777 simply skip it; `/set sound off` mutes it with the
+/// sound.
+fn notify_paid(amount: u64) {
+    let body = format!("+{} XMR received", wallet::format_xmr_short(amount));
+    let one_line = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    let seq = format!("\x1b]777;notify;xmrtui;{}\x07", one_line(&body));
+    let mut out = io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
 }
 
 /// The fallback when no player can play the sample. Terminals differ on
@@ -778,29 +1345,33 @@ fn bell() {
 }
 
 fn toast(ctx: &Ctx, msg: impl Into<String>) {
-    ctx.shared.lock().unwrap().say(Severity::Info, msg);
+    ctx.shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .say(Severity::Info, msg);
 }
 
 fn toast_err(ctx: &Ctx, msg: impl Into<String>) {
-    ctx.shared.lock().unwrap().say(Severity::Err, msg);
+    ctx.shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .say(Severity::Err, msg);
 }
 
 /// Pre-encode the logo as unicode halfblocks — pure cells, no
 /// terminal-specific placement. Kitty placement doubled the logo on
-/// Ghostty (two stacked copies, one gray) and ratatui-image has no
-/// delete API, so stateful graphics aren't worth it for a static mark.
-/// None → block-art fallback.
-fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
+/// Ghostty (two stacked copies, one gray), so stateful graphics aren't
+/// worth it for a static mark. None → block-art fallback.
+fn init_logo() -> (Option<tui::Halfblocks>, Option<tui::Halfblocks>, String) {
     let img = match image::load_from_memory(include_bytes!("../assets/xmr-symbol.png")) {
         Ok(img) => img,
         Err(_) => return (None, None, "gfx: bad png (ascii)".to_string()),
     };
     // Composite transparent PNG onto the TUI background (0x1A1B1E) before
-    // handing to ratatui-image. The halfblocks encoder does `to_rgb8()`
-    // which drops alpha — transparent pixels would become black (0,0,0)
-    // and appear as black squares around the logo. Also pre-blends
-    // semi-transparent antialiased edges so Triangle filtering inside
-    // halfblocks (on RGB) produces correctly blended edge colors.
+    // encoding. `to_rgb8()` drops alpha — transparent pixels would become
+    // black (0,0,0) and appear as black squares around the logo. Also
+    // pre-blends semi-transparent antialiased edges so Triangle filtering
+    // (on RGB) produces correctly blended edge colors.
     const BG_R: u16 = 0x1A;
     const BG_G: u16 = 0x1B;
     const BG_B: u16 = 0x1E;
@@ -823,15 +1394,25 @@ fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
             px[3] = 255;
         }
     }
-    let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
-    let composited = image::DynamicImage::ImageRgb8(rgb);
-    let encode = |w, h| {
-        ratatui_image::protocol::halfblocks::Halfblocks::new(
-            composited.clone(),
-            ratatui::layout::Rect::new(0, 0, w, h),
-        )
-        .ok()
-        .map(Protocol::Halfblocks)
+    let composited = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+    let encode = |w: u16, h: u16| {
+        let px = image::imageops::resize(
+            &composited,
+            u32::from(w),
+            u32::from(h) * 2,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut cells = Vec::with_capacity(usize::from(w) * usize::from(h));
+        for y in 0..u32::from(h) {
+            for x in 0..u32::from(w) {
+                cells.push((px.get_pixel(x, y * 2).0, px.get_pixel(x, y * 2 + 1).0));
+            }
+        }
+        Some(tui::Halfblocks {
+            width: w,
+            height: h,
+            cells,
+        })
     };
     let large = encode(tui::LOGO_W, tui::LOGO_H);
     let small = encode(tui::LOGO_SM_W, tui::LOGO_SM_H);
@@ -883,6 +1464,217 @@ fn swap_amount_digit(app: &App, c: char) -> bool {
 
 /// Prompt owns the keyboard unless a field is focused.
 /// Returns true when the app should exit.
+/// Route a key event to whichever modal overlay [`App::active_overlay`]
+/// reports. Exhaustive over [`tui::OverlayKind`] so a new overlay cannot be
+/// added without wiring its key handling.
+fn handle_overlay_key(
+    ctx: &Ctx,
+    app: &mut App,
+    overlay: tui::OverlayKind,
+    code: KeyCode,
+    mods: KeyModifiers,
+) -> bool {
+    use tui::OverlayKind;
+    match overlay {
+        OverlayKind::Seed => match code {
+            KeyCode::Esc => app.cancel_seed_card(),
+            KeyCode::Enter => submit_seed(ctx, app),
+            KeyCode::Char('c' | 'C') if app.seed_words.is_some() => copy_seed(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        },
+        OverlayKind::Donate => match code {
+            KeyCode::Esc => app.cancel_donate_card(),
+            KeyCode::Enter => submit_donate(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char('c' | 'C')
+                if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && app
+                        .donate_card
+                        .as_ref()
+                        .is_some_and(|d| d.amount.is_empty()) =>
+            {
+                copy_donate(ctx)
+            }
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Request => match code {
+            KeyCode::Esc => app.cancel_request_card(),
+            KeyCode::Enter => submit_request(ctx, app),
+            KeyCode::Up => app.step_receive(-1),
+            KeyCode::Down => app.step_receive(1),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        },
+        OverlayKind::ContactAdd => match code {
+            KeyCode::Esc => app.cancel_contact_add(),
+            KeyCode::Enter => submit_contact_add(ctx, app),
+            KeyCode::Tab | KeyCode::Down => app.cycle_focus(),
+            KeyCode::BackTab | KeyCode::Up => app.cycle_focus_back(),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Contact => match code {
+            KeyCode::Esc => app.cancel_contact_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.contact_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.contact_picker_move(1),
+            KeyCode::Home => app.contact_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.contact_picker_move(PAGE_JUMP),
+            KeyCode::Char('a' | 'A') => app.open_contact_add(),
+            KeyCode::Enter => contact_enter(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Asset => match code {
+            KeyCode::Esc => {
+                if !app.asset_picker_escape() {
+                    app.cancel_asset_picker();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => app.asset_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.asset_picker_move(1),
+            KeyCode::PageUp => app.asset_picker_move(-PAGE_JUMP),
+            KeyCode::PageDown => app.asset_picker_move(PAGE_JUMP),
+            KeyCode::Home => app.asset_picker_goto(0),
+            KeyCode::End => app.asset_picker_goto(usize::MAX),
+            KeyCode::Enter => asset_enter(ctx, app),
+            KeyCode::Backspace => app.asset_picker_backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.asset_picker_type(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Payout => match code {
+            KeyCode::Esc => app.cancel_payout_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.payout_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.payout_picker_move(1),
+            KeyCode::Home => app.payout_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.payout_picker_move(PAGE_JUMP),
+            KeyCode::Enter => payout_enter(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Fiat => match code {
+            KeyCode::Esc => {
+                if !app.fiat_picker_escape() {
+                    app.cancel_fiat_picker();
+                }
+            }
+            KeyCode::Up => app.fiat_picker_move(-1),
+            KeyCode::Down => app.fiat_picker_move(1),
+            KeyCode::PageUp => app.fiat_picker_move(-FIAT_PAGE),
+            KeyCode::PageDown => app.fiat_picker_move(FIAT_PAGE),
+            KeyCode::Home => app.fiat_picker_goto(0),
+            KeyCode::End => app.fiat_picker_goto(usize::MAX),
+            KeyCode::Enter => fiat_enter(ctx, app),
+            KeyCode::Backspace => app.fiat_picker_backspace(),
+            KeyCode::Char('p' | 'P') if app.fiat_command_letter('p') => pin_fiat(ctx, app),
+            KeyCode::Char('s' | 'S') if app.fiat_command_letter('s') => sort_fiat(ctx, app),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.fiat_picker_type(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Keys => match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                app.keys_card = None;
+                app.clear_note();
+            }
+            KeyCode::Char('v') => {
+                if let Some(k) = app.keys_card.as_ref() {
+                    copy_osc52(&k.view_hex);
+                    toast(ctx, "copied private view key (auto-clears in 30s)");
+                    ctx.rt.spawn(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        copy_osc52("");
+                    });
+                }
+            }
+            KeyCode::Char('b') => match backup_wallet(ctx, None) {
+                Ok(msg) => app.note(Severity::Info, msg),
+                Err(e) => app.note(Severity::Err, e),
+            },
+            KeyCode::Char('s') => {
+                if let Some(k) = app.keys_card.as_ref() {
+                    if let Some(spend) = k.spend_hex.as_deref() {
+                        copy_osc52(spend);
+                        toast(ctx, "copied private spend key (auto-clears in 30s)");
+                        ctx.rt.spawn(async {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            copy_osc52("");
+                        });
+                    } else {
+                        toast_err(ctx, "watch-only wallet has no spend key");
+                    }
+                }
+            }
+            _ => {}
+        },
+        OverlayKind::Account => match code {
+            KeyCode::Esc => app.cancel_account_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.account_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.account_picker_move(1),
+            KeyCode::Home => app.account_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.account_picker_move(PAGE_JUMP),
+            KeyCode::Enter => apply_account_picker(ctx, app),
+            KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                if let Some(idx) = app.selected_account_picker() {
+                    account_cmd(ctx, app, Some("delete".to_string()), Some(idx.to_string()));
+                }
+            }
+            _ => {}
+        },
+        OverlayKind::Lang => match code {
+            KeyCode::Esc => app.cancel_lang_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.lang_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.lang_picker_move(1),
+            KeyCode::Home => app.lang_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.lang_picker_move(PAGE_JUMP),
+            KeyCode::Enter => {
+                if let Some(lang) = app.take_lang_picker() {
+                    i18n::save_current();
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
+                }
+            }
+            _ => {}
+        },
+        OverlayKind::Theme => match code {
+            KeyCode::Esc => app.cancel_theme_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.theme_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.theme_picker_move(1),
+            KeyCode::Home => app.theme_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.theme_picker_move(PAGE_JUMP),
+            KeyCode::Enter => keep_theme(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Fee => match code {
+            KeyCode::Esc => app.cancel_fee_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.fee_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.fee_picker_move(1),
+            KeyCode::Home => app.fee_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.fee_picker_move(PAGE_JUMP),
+            KeyCode::Enter => fee_enter(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Network => match code {
+            KeyCode::Esc => app.cancel_network_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.network_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.network_picker_move(1),
+            KeyCode::Home => app.network_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.network_picker_move(PAGE_JUMP),
+            KeyCode::Enter => network_enter(ctx, app),
+            _ => {}
+        },
+    }
+    false
+}
+
 fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     if mods.contains(KeyModifiers::CONTROL) {
         // The send form's two chords. They only mean something while
@@ -919,6 +1711,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             && app.contact_picker.is_none()
             && app.fiat_picker.is_none()
             && app.theme_picker.is_none()
+            && app.fee_picker.is_none()
+            && app.network_picker.is_none()
             && app.pw_change.is_none()
             && matches!(code, KeyCode::Char('o' | 'O'))
         {
@@ -932,6 +1726,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             && app.pane == Pane::Swap
             && app.fiat_picker.is_none()
             && app.theme_picker.is_none()
+            && app.fee_picker.is_none()
+            && app.network_picker.is_none()
         {
             match code {
                 KeyCode::Char('n' | 'N') => {
@@ -961,9 +1757,15 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             }
         }
         // `^L` locks rather than redraws: the terminal repaints on its
-        // own, and the key is the fastest way to put the keys away.
+        // own, and the key is the fastest way to put the keys away. `^W`
+        // closes back to the wallet list instead of asking for the same
+        // file's password.
         if matches!(code, KeyCode::Char('l' | 'L')) {
             lock_wallet(ctx, app);
+            return false;
+        }
+        if matches!(code, KeyCode::Char('w' | 'W')) {
+            close_wallet(ctx, app);
             return false;
         }
         // The fiat list's two chords belong to the list, not the app: the
@@ -986,6 +1788,12 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         // key goes through the multiplexer first (herdr, tmux, screen),
         // and when that layer drops the bracketed-paste markers the seed
         // arrives as a burst of keystrokes instead of one paste.
+        // On the donation card `c` is an amount character (`10 cad`), so
+        // copying the fixed address moves to the conventional chord.
+        if app.donate_card.is_some() && matches!(code, KeyCode::Char('c' | 'C')) {
+            copy_donate(ctx);
+            return false;
+        }
         return match code {
             KeyCode::Char('v' | 'V') => {
                 paste_clipboard(ctx, app);
@@ -997,9 +1805,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     // The seed gate takes the whole keyboard: Enter acknowledges, and
     // nothing may navigate away from an unbacked-up seed.
     if app.pending_backup.is_some() {
-        if code == KeyCode::Enter {
-            app.pending_backup = None;
-            app.backup_passphrase = false;
+        match code {
+            KeyCode::Enter => {
+                app.pending_backup = None;
+                app.backup_passphrase = false;
+            }
+            KeyCode::Char('c' | 'C') => {
+                if let Some(words) = app.pending_backup.as_deref() {
+                    copy_words(ctx, words);
+                }
+            }
+            _ => {}
         }
         return false;
     }
@@ -1059,6 +1875,22 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
+    // The Add node card is modal too: its fields are editing buffers, so
+    // no shortcut may fire while it is open.
+    if app.add_node.is_some() {
+        match code {
+            KeyCode::Esc => app.cancel_add_node(),
+            KeyCode::Enter => submit_add_node(ctx, app),
+            KeyCode::Tab => app.cycle_focus(),
+            KeyCode::BackTab => app.cycle_focus_back(),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
+            _ => {}
+        }
+        return false;
+    }
     // The password card is a modal too, and stricter than the rest: the
     // buffer holds the file password, so no shortcut may fire while it
     // is open. Enter is the only key that writes.
@@ -1074,160 +1906,55 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
-    // The seed card holds the master secret, so it owns the keyboard for
-    // the same reason the password card does.
-    if app.seed_card.is_some() {
+    if app.delete_account_card.is_some() {
         match code {
-            KeyCode::Esc => app.cancel_seed_card(),
-            KeyCode::Enter => submit_seed(ctx, app),
-            // Once the words are up there is no field to type into, so
-            // `c` takes the words instead of a letter for the password.
-            KeyCode::Char('c' | 'C') if app.seed_words.is_some() => copy_seed(ctx, app),
+            KeyCode::Esc => app.cancel_delete_account_card(),
+            KeyCode::Enter => submit_delete_account(ctx, app),
             KeyCode::Backspace => app.backspace(),
             KeyCode::Char(c) => app.type_char(c),
             _ => {}
         }
         return false;
     }
-    // The donation card is a form too: the amount is a buffer, and Enter
-    // hands it to the send review rather than paying it directly. `c`
-    // still copies the address — it cannot be part of an amount, so the
-    // two never compete for the key.
-    if app.donate_card.is_some() {
+    // Deleting or renaming a wallet file asks for its password first, so
+    // the card is modal until the password is typed or esc drops it.
+    if app.wallet_file_card.is_some() {
         match code {
-            KeyCode::Esc => app.cancel_donate_card(),
-            KeyCode::Enter => submit_donate(ctx, app),
-            KeyCode::Backspace => app.backspace(),
-            KeyCode::Char('c' | 'C') => copy_donate(ctx),
-            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => app.type_char(c),
-            _ => {}
-        }
-        return false;
-    }
-    // The request card is a modal too: the amount is a buffer, so no
-    // shortcut may fire while it is open. ↑↓ picks the address the ask is
-    // for, which is the other input the card has.
-    if app.request_card.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_request_card(),
-            KeyCode::Enter => submit_request(ctx, app),
-            KeyCode::Up => app.step_receive(-1),
-            KeyCode::Down => app.step_receive(1),
+            KeyCode::Esc => app.cancel_wallet_file_card(),
+            KeyCode::Enter => submit_wallet_file(app),
             KeyCode::Backspace => app.backspace(),
             KeyCode::Char(c) => app.type_char(c),
             _ => {}
         }
         return false;
     }
-    // The address book is a modal list: arrows walk it, Enter uses the
-    // highlighted contact, esc closes it.
-    if app.contact_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_contact_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.contact_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.contact_picker_move(1),
-            KeyCode::Home => app.contact_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.contact_picker_move(PAGE_JUMP),
-            KeyCode::Enter => contact_enter(ctx, app),
-            _ => {}
-        }
-        return false;
-    }
-    // The swap form's two lists are modals, and they own the keyboard:
-    // a letter typed here is a search, never a ticker in the field behind
-    // them.
-    if app.asset_picker.is_some() {
-        match code {
-            KeyCode::Esc => {
-                if !app.asset_picker_escape() {
-                    app.cancel_asset_picker();
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') => app.asset_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.asset_picker_move(1),
-            KeyCode::PageUp => app.asset_picker_move(-PAGE_JUMP),
-            KeyCode::PageDown => app.asset_picker_move(PAGE_JUMP),
-            KeyCode::Home => app.asset_picker_goto(0),
-            KeyCode::End => app.asset_picker_goto(usize::MAX),
-            KeyCode::Enter => asset_enter(ctx, app),
-            KeyCode::Backspace => app.asset_picker_backspace(),
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.asset_picker_type(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.payout_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_payout_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.payout_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.payout_picker_move(1),
-            KeyCode::Home => app.payout_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.payout_picker_move(PAGE_JUMP),
-            KeyCode::Enter => payout_enter(ctx, app),
-            _ => {}
-        }
-        return false;
-    }
-    // The fiat list is a modal too, and quieter than the theme picker:
-    // moving the highlight only moves the highlight, because a poll per
-    // row would be fifty requests to a rate-limited API.
-    if app.fiat_picker.is_some() {
-        match code {
-            KeyCode::Esc => {
-                // The first press clears the filter, the second closes.
-                if !app.fiat_picker_escape() {
-                    app.cancel_fiat_picker();
-                }
-            }
-            KeyCode::Up => app.fiat_picker_move(-1),
-            KeyCode::Down => app.fiat_picker_move(1),
-            KeyCode::PageUp => app.fiat_picker_move(-FIAT_PAGE),
-            KeyCode::PageDown => app.fiat_picker_move(FIAT_PAGE),
-            KeyCode::Home => app.fiat_picker_goto(0),
-            KeyCode::End => app.fiat_picker_goto(usize::MAX),
-            KeyCode::Enter => fiat_enter(ctx, app),
-            KeyCode::Backspace => app.fiat_picker_backspace(),
-            // `p` and `s` act as soon as they cannot be another letter
-            // of the search: `canadian` then `p` pins CAD and `swiss`
-            // then `s` sorts, while `php` and `pkr` still take the `p`
-            // they need.
-            KeyCode::Char('p' | 'P') if app.fiat_command_letter('p') => pin_fiat(ctx, app),
-            KeyCode::Char('s' | 'S') if app.fiat_command_letter('s') => sort_fiat(ctx, app),
-            // Everything else printable narrows the list, so `cad` is a
-            // search rather than a sequence of actions.
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.fiat_picker_type(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    // The theme picker is a modal: every palette it walks past is on
-    // screen, so Enter is the only key that may keep one and esc is the
-    // only way out without.
-    if app.theme_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_theme_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.theme_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.theme_picker_move(1),
-            KeyCode::Home => app.theme_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.theme_picker_move(PAGE_JUMP),
-            KeyCode::Enter => keep_theme(ctx, app),
-            _ => {}
-        }
-        return false;
+    if let Some(overlay) = app.active_overlay() {
+        return handle_overlay_key(ctx, app, overlay, code, mods);
     }
     match code {
         KeyCode::Esc => {
-            app.close();
+            if !app.close() {
+                close_wallet(ctx, app);
+            }
             false
         }
         // `?` is not a second door. It opens the same palette `/` does.
         KeyCode::Char('?') if idle(app) => {
             app.prompt = "/".to_string();
             app.menu_sel = 0;
+            false
+        }
+        // `q` quits cleanly (saving first) when nothing is being typed into
+        // and the debug console is not waiting for a plain command.
+        KeyCode::Char('q')
+            if idle(app) && !mods.intersects(KeyModifiers::ALT) && app.pane != Pane::Debug =>
+        {
+            true
+        }
+        // `w` closes the wallet to the wallet list, the same as `^W`.
+        // The debug console keeps its letters for its own commands.
+        KeyCode::Char('w') if app.unlocked && idle(app) && app.pane != Pane::Debug => {
+            close_wallet(ctx, app);
             false
         }
         // `o` is the detail view's way out to a block explorer, and only
@@ -1256,6 +1983,46 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                 && app.focus != Some(tui::Focus::SwPayout) =>
         {
             copy_key(ctx, app);
+            false
+        }
+        // `r` re-quotes on the swap form when the amount is still a plain
+        // number; once fiat words are being typed (`50 eur`) the letter
+        // belongs to the field. A pointer field keeps its letters too. A
+        // live trade is left alone: its deposit address is the one thing
+        // a new quote would throw away, and Enter already refreshes its
+        // status.
+        KeyCode::Char('r')
+            if app.unlocked
+                && app.pane == Pane::Swap
+                && !swap_trade_live(app)
+                && (idle(app)
+                    || (app.focus == Some(tui::Focus::SwAmount)
+                        && !app.swap.amount.is_empty()
+                        && app
+                            .swap
+                            .amount
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || c == '.')))
+                && app.prompt.is_empty()
+                && app.asset_picker.is_none()
+                && app.payout_picker.is_none() =>
+        {
+            swap_quote(ctx, app);
+            false
+        }
+        // `g` switches which service new quotes are asked of. Idle only,
+        // unlike `r`: the amount field takes fiat words (`50 gbp`), so a
+        // `g` typed there is a character, not a command. A live trade
+        // keeps the rail that made it either way.
+        KeyCode::Char('g')
+            if app.unlocked
+                && app.pane == Pane::Swap
+                && !swap_trade_live(app)
+                && idle(app)
+                && app.asset_picker.is_none()
+                && app.payout_picker.is_none() =>
+        {
+            toggle_swap_rail(ctx, app);
             false
         }
         // One key each for the three things the shelf is for. The
@@ -1307,6 +2074,17 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             app.cycle_node_net();
             false
         }
+        // `a` in the Node pane opens the Add node card: a custom host and
+        // optional login, never credentials typed into the URL field.
+        KeyCode::Char('a')
+            if idle(app)
+                && !app.show_help
+                && (app.lock_pane == Some(Pane::Node)
+                    || (app.unlocked && app.pane == Pane::Node)) =>
+        {
+            app.open_add_node();
+            false
+        }
         // `r` names the address on screen, the same as the shelf's rename
         // key. Only on the receive pane: elsewhere `r` is a letter.
         // `/local` has two keys of its own: `o` for the node's settings and
@@ -1318,6 +2096,18 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         KeyCode::Char('x') if idle(app) && app.pane == Pane::Local => {
             local_stop(ctx);
+            false
+        }
+        // `s` on `/local` installs the node as a systemd user service; once
+        // it is installed the same key reports it instead of rewriting it.
+        KeyCode::Char('s') if idle(app) && app.pane == Pane::Local => {
+            let network = app.network_name().to_string();
+            let action = if local::service_installed(&network) {
+                None
+            } else {
+                Some("install".to_string())
+            };
+            run_service(ctx, network, action);
             false
         }
         KeyCode::Char('r') if idle(app) && app.pane == Pane::Receive => {
@@ -1417,16 +2207,71 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             if swap_amount_digit(app, c) {
                 app.focus = Some(tui::Focus::SwAmount);
                 app.type_char(c);
-            // `esc` closes the unlock form, so a `/` typed into an empty
-            // field is the only way to reach `/nodes`, `/theme` and
-            // `/network` from the card. A field with text in it keeps the
-            // character: a password may contain a slash.
-            } else if c == '/' && !app.unlocked && app.prompt.is_empty() && app.field_empty() {
+            // A `/` typed into an empty field opens the command palette
+            // from any form (unlock, send, swap, node). A field with text
+            // in it keeps the character: passwords, `account/minor` specs,
+            // and daemon URLs may all contain slashes.
+            } else if c == '/' && app.prompt.is_empty() && app.field_empty() {
                 app.focus = None;
                 app.prompt.push(c);
                 app.menu_sel = 0;
+            } else if app.unlocked && app.prompt.is_empty() && c == '`' {
+                // The debug drawer is a global toggle: it works even while
+                // a field owns the keys, and no field accepts a backtick.
+                app.debug_drawer = !app.debug_drawer;
             } else if app.focus.is_some() {
                 app.type_char(c);
+            } else if app.unlocked
+                && app.pane == Pane::Miner
+                && app.focus.is_none()
+                && app.prompt.is_empty()
+                && c == 'p'
+            {
+                let next = match app.miner_pool.as_deref() {
+                    None => Some(tui::POPULAR_POOLS[0].1.to_string()),
+                    Some(cur) => {
+                        let idx = tui::POPULAR_POOLS.iter().position(|(_, a)| *a == cur);
+                        match idx {
+                            Some(i) if i + 1 < tui::POPULAR_POOLS.len() => {
+                                Some(tui::POPULAR_POOLS[i + 1].1.to_string())
+                            }
+                            _ => None,
+                        }
+                    }
+                };
+                app.miner_pool = next.clone();
+                ctx.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .miner_pool = next.clone();
+                let msg = match next.as_deref() {
+                    None => "miner mode: solo (daemon)".to_string(),
+                    Some(addr) => {
+                        let name = tui::POPULAR_POOLS
+                            .iter()
+                            .find(|(_, a)| *a == addr)
+                            .map(|(n, _)| *n)
+                            .unwrap_or(addr);
+                        format!("miner pool: {name} ({addr})")
+                    }
+                };
+                toast(ctx, &msg);
+            } else if app.unlocked
+                && app.prompt.is_empty()
+                && matches!(c, '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8')
+            {
+                let target = match c {
+                    '1' => Pane::Balance,
+                    '2' => Pane::Send,
+                    '3' => Pane::Receive,
+                    '4' => Pane::Swap,
+                    '5' => Pane::Outputs,
+                    '6' => Pane::Node,
+                    '7' => Pane::Local,
+                    '8' => Pane::Miner,
+                    _ => unreachable!(),
+                };
+                app.set_pane(target);
             } else {
                 app.prompt.push(c);
                 app.menu_sel = 0;
@@ -1456,9 +2301,28 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
             Some(Click::Menu) => {
                 action_enter(ctx, app);
             }
+            Some(Click::Account(i)) => {
+                app.account_picker_goto(i);
+                apply_account_picker(ctx, app);
+            }
+            Some(Click::Lang(i)) => {
+                app.lang_picker_goto(i);
+                if let Some(lang) = app.take_lang_picker() {
+                    i18n::save_current();
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
+                }
+            }
             Some(Click::Theme(i)) => {
                 app.theme_picker_goto(i);
                 keep_theme(ctx, app);
+            }
+            Some(Click::Fee(i)) => {
+                app.fee_picker_goto(i);
+                fee_enter(ctx, app);
+            }
+            Some(Click::Network(i)) => {
+                app.network_picker_goto(i);
+                network_enter(ctx, app);
             }
             // A currency row is the whole action: there is nothing to
             // preview, so a click that only moved the highlight would
@@ -1483,7 +2347,9 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
         },
         // Right-click is the back key: it closes the detail view, the
         // palette, or a pane, and never sends anything.
-        MouseEventKind::Down(MouseButton::Right) => app.close(),
+        MouseEventKind::Down(MouseButton::Right) => {
+            app.close();
+        }
         _ => {}
     }
 }
@@ -1516,6 +2382,7 @@ fn open_explorer(ctx: &Ctx, app: &App) {
             launchers.push(b);
         }
     }
+    launchers.push("termux-open-url".to_string());
     launchers.push("xdg-open".to_string());
     launchers.push("open".to_string());
     let launched = launchers.iter().any(|cmd| {
@@ -1584,7 +2451,7 @@ fn copy_tx_proof(ctx: &Ctx, app: &App) {
 /// answer is a normal notice, because the check has no state to keep.
 fn check_tx_proof(ctx: &Ctx, app: &mut App, txid: String, tx_key: String, address: String) {
     let (daemon, daemon_url, network) = {
-        let sh = ctx.shared.lock().unwrap();
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         (sh.daemon.clone(), sh.daemon_url.clone(), sh.network)
     };
     let Some(daemon) = daemon else {
@@ -1598,7 +2465,7 @@ fn check_tx_proof(ctx: &Ctx, app: &mut App, txid: String, tx_key: String, addres
     ctx.rt.spawn(async move {
         let result =
             wallet::check_tx_key(&daemon, &daemon_url, &txid, &tx_key, &address, network).await;
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         match result {
             Ok(check) => {
                 let when = match check.height {
@@ -1682,7 +2549,7 @@ fn copy_key(ctx: &Ctx, app: &App) {
     }
 }
 
-/// `c` on the donation card: the project's address, not the wallet's,
+/// `^C` on the donation card: the project's address, not the wallet's,
 /// with the same fingerprint the copy toast shows everywhere else.
 fn copy_donate(ctx: &Ctx) {
     copy_osc52(tui::DONATE_ADDRESS);
@@ -1705,10 +2572,26 @@ fn submit_donate(ctx: &Ctx, app: &mut App) {
         return;
     }
     let text = card.amount.trim().to_string();
-    match wallet::parse_xmr(&text) {
+    let quote = app.send_quote_for(&text).cloned();
+    if let Some(ccy) = price::detect_currency(&text) {
+        if quote
+            .as_ref()
+            .is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))
+        {
+            app.note(
+                Severity::Info,
+                format!(
+                    "fetching XMR/{} price — try again in a moment",
+                    ccy.to_uppercase()
+                ),
+            );
+            return;
+        }
+    }
+    match App::parse_send_amount(&text, quote.as_ref()) {
         Ok(p) if p > 0 => {}
         _ => {
-            toast_err(ctx, "a tip needs an amount in XMR");
+            toast_err(ctx, "a tip needs an amount in XMR or fiat");
             return;
         }
     }
@@ -1716,8 +2599,10 @@ fn submit_donate(ctx: &Ctx, app: &mut App) {
     app.set_pane(Pane::Send);
     app.s_addr = tui::DONATE_ADDRESS.to_string();
     app.s_amount = text;
+    app.s_from.clear();
     app.sweeping = false;
     app.sweep_below = None;
+    app.sweep_tx = None;
     send_review(ctx, app);
 }
 
@@ -1802,23 +2687,18 @@ fn action_enter(ctx: &Ctx, app: &mut App) -> bool {
                 Some(tui::Focus::SwPayout) if app.swap.to.eq_ignore_ascii_case("xmr") => {
                     app.open_payout_picker()
                 }
-                _ => match &app.swap.trade {
-                    Some(t) if !t.status.done() => swap_refresh(ctx),
-                    _ if app.swap.rate.is_some() => swap_create(ctx, app),
-                    _ => swap_quote(ctx, app),
-                },
+                _ => swap_enter(ctx, app),
             }
         }
-        Pane::Swap => match &app.swap.trade {
-            Some(t) if !t.status.done() => swap_refresh(ctx),
-            _ if app.swap.rate.is_some() => swap_create(ctx, app),
-            _ => swap_quote(ctx, app),
-        },
+        Pane::Swap => swap_enter(ctx, app),
         Pane::Node => {
             node_enter(ctx, app);
         }
         Pane::Local => {
             local_enter(ctx, app);
+        }
+        Pane::Miner => {
+            miner_toggle(ctx, app);
         }
         // Enter picks the highlighted coin, the same action `s` takes:
         // the two keys a list normally answers to should agree.
@@ -1923,6 +2803,7 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
         app.network_idx = net;
         app.note(Severity::Info, format!("network: {}", net_name(net)));
     }
+    let url = node_auth::adopt(&nodes::resolve(net, &url));
     app.u_daemon = url.clone();
     app.node_url = url.clone();
     if !app.unlocked {
@@ -1933,6 +2814,43 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
     false
 }
 
+/// Enter in Add node: normalize the host, store an optional login, and
+/// dial it. Validation leaves the card open with focus on the field to fix.
+fn submit_add_node(ctx: &Ctx, app: &mut App) {
+    let result = {
+        let Some(card) = app.add_node.as_ref() else {
+            return;
+        };
+        let raw = card.url.trim();
+        let user = card.user.trim();
+        if raw.is_empty() {
+            Err((tui::Focus::AddNodeUrl, "enter a node host or URL"))
+        } else if user.is_empty() && !card.password.is_empty() {
+            Err((
+                tui::Focus::AddNodeUser,
+                "enter a username for that password",
+            ))
+        } else {
+            let url = nodes::resolve(app.network_idx, raw);
+            Ok(node_auth::adopt_login(&url, user, card.password.as_str()))
+        }
+    };
+    let url = match result {
+        Ok(url) => url,
+        Err((focus, msg)) => {
+            app.focus = Some(focus);
+            app.note(Severity::Err, msg);
+            return;
+        }
+    };
+    app.cancel_add_node();
+    app.lock_pane = None;
+    app.focus = None;
+    app.u_daemon = url.clone();
+    app.node_url = url.clone();
+    connect_daemon(ctx, app, url);
+}
+
 /// `x` on `/local`: stop the child, and only the child.
 ///
 /// The chain on disk is untouched, so the next start resumes from the last
@@ -1940,7 +2858,11 @@ fn node_enter(ctx: &Ctx, app: &mut App) -> bool {
 /// flight has no handle to terminate yet, so it is told to stop as soon as it
 /// has one rather than being forgotten.
 fn local_stop(ctx: &Ctx) {
-    let mut sh = ctx.shared.lock().unwrap();
+    let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+    // Stopped means stopped: the auto-start at the next unlock must not
+    // resurrect what the user just turned off. A restart or `/set local
+    // on` is the way back.
+    sh.local_declined = true;
     if sh.local_starting {
         sh.local_cancel = true;
         sh.say(
@@ -1950,6 +2872,19 @@ fn local_stop(ctx: &Ctx) {
         return;
     }
     if sh.local.is_none() {
+        // A unit is not this app's to kill: `s` reports it, and stopping it
+        // is systemd's job, because it would come back at the next login.
+        if sh.local_service.active {
+            let network = sh.local_service_for.clone().unwrap_or_default();
+            sh.say(
+                Severity::Info,
+                format!(
+                    "the node runs under systemd — systemctl --user stop {}",
+                    local::service_name(&network)
+                ),
+            );
+            return;
+        }
         sh.say(Severity::Info, "no local node is running");
         return;
     }
@@ -1993,7 +2928,305 @@ fn local_enter(ctx: &Ctx, app: &mut App) {
         toast(ctx, "already on the local node");
         return;
     }
+    // Something already answering is either a service node or a manual
+    // one; spawning a child would only fight it for the RPC port. A TCP
+    // probe, not `systemctl`: this runs on the event loop.
+    if !app.local_running && local::rpc_answers(&url) {
+        toast(ctx, "local node is already running — dialling it");
+        let url = node_auth::adopt(&url);
+        connect_daemon(ctx, app, url);
+        return;
+    }
     launch_local(ctx, app.network_name().to_string(), true);
+}
+
+/// `/service`: the same local child, under the user's systemd instead of this
+/// process. Nothing is installed on a bare invocation — writing a unit, and
+/// enabling and starting it, is an explicit act.
+fn run_service(ctx: &Ctx, network: String, action: Option<String>) {
+    let action = action.map(|a| a.to_ascii_lowercase());
+    match action.as_deref() {
+        None | Some("status") => {
+            // `systemctl` can block on a wedged user manager; asking it from
+            // here would freeze the TUI, since this is the event loop.
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let asked = network.clone();
+                let state = tokio::task::spawn_blocking(move || local::service_state(&asked))
+                    .await
+                    .unwrap_or_default();
+                let unit = local::service_unit_path(&network);
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.installed {
+                    sh.say(
+                        Severity::Info,
+                        format!("no cuprate service for {network} — /service install"),
+                    );
+                    return;
+                }
+                let what = match (state.enabled, state.active) {
+                    (_, true) => "running",
+                    (true, false) => "enabled, stopped",
+                    (false, false) => "installed, disabled",
+                };
+                sh.say(
+                    Severity::Info,
+                    format!("cuprate service {what} — {}", unit.display()),
+                );
+            });
+        }
+        Some("install") => {
+            // The lock is released before the toast: `toast_err` takes the
+            // same `std::sync::Mutex`, which is not reentrant, so reporting
+            // it from inside this block would hang the event loop for good.
+            let ours = {
+                let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.local.is_some() || sh.local_starting
+            };
+            if ours {
+                toast_err(
+                    ctx,
+                    "stop this app's local node first (x on /local) — the service needs its port",
+                );
+                return;
+            }
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let result = tokio::task::spawn_blocking({
+                    let network = network.clone();
+                    move || local::install_service(&network)
+                })
+                .await;
+                report_service(shared, result, |path| {
+                    format!("cuprate service installed and started — {}", path.display())
+                });
+            });
+        }
+        Some("remove" | "uninstall") => {
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let result = tokio::task::spawn_blocking({
+                    let network = network.clone();
+                    move || local::remove_service(&network)
+                })
+                .await;
+                report_service(shared, result, |_| {
+                    format!("cuprate service removed for {network} — the chain is kept")
+                });
+            });
+        }
+        Some(other) => toast_err(
+            ctx,
+            format!("usage: /service [install|remove|status] — not {other}"),
+        ),
+    }
+}
+
+fn report_service(
+    shared: Arc<Mutex<Shared>>,
+    result: Result<Result<std::path::PathBuf, String>, tokio::task::JoinError>,
+    ok: impl FnOnce(&std::path::PathBuf) -> String,
+) {
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(Ok(path)) => sh.say(Severity::Ok, ok(&path)),
+        Ok(Err(e)) => sh.say(Severity::Err, format!("service: {e}")),
+        Err(e) => sh.say(Severity::Err, format!("service: {e}")),
+    }
+}
+
+/// `/watch [status|install <password-file> [mins]|remove]`: manage the
+/// watch-only background sync & desktop notification timer.
+fn run_watch(
+    ctx: &Ctx,
+    app: &App,
+    action: Option<String>,
+    arg1: Option<String>,
+    arg2: Option<String>,
+) {
+    let network = app.network_name().to_string();
+    let action = action.map(|a| a.to_ascii_lowercase());
+    match action.as_deref() {
+        None | Some("status") => {
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let asked = network.clone();
+                let state = tokio::task::spawn_blocking(move || watch::timer_status(&asked))
+                    .await
+                    .unwrap_or(watch::TimerState::NotInstalled);
+                let unit = watch::timer_unit_path(&network);
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if state == watch::TimerState::NotInstalled {
+                    sh.say(
+                        Severity::Info,
+                        format!(
+                            "no watch-only timer for {network} — /watch enable [mins]"
+                        ),
+                    );
+                } else {
+                    sh.say(
+                        Severity::Info,
+                        format!(
+                            "watch-only timer {} — {}",
+                            state.label(),
+                            unit.display()
+                        ),
+                    );
+                }
+            });
+        }
+        Some("enable" | "on") => {
+            let interval = match arg1.as_deref() {
+                None => watch::DEFAULT_INTERVAL_MINS,
+                Some(s) => match s.parse::<u32>() {
+                    Ok(m) if m >= 1 => m,
+                    _ => {
+                        toast_err(ctx, "interval must be a positive number of minutes");
+                        return;
+                    }
+                },
+            };
+            let (wallet_arc, daemon_url) = {
+                let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let url = if sh.daemon_url.is_empty() {
+                    local::rpc_url(&network)
+                } else {
+                    sh.daemon_url.clone()
+                };
+                (sh.wallet.clone(), url)
+            };
+            let Some(wallet_arc) = wallet_arc else {
+                toast_err(ctx, "unlock a wallet first");
+                return;
+            };
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let provisioned = {
+                    let w = wallet_arc.lock().await;
+                    watch::provision_watch_wallet(&w, &network)
+                };
+                let (wallet_path, pass_file) = match provisioned {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.say(Severity::Err, format!("watch: {e}"));
+                        return;
+                    }
+                };
+                let net_for_job = network.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    watch::install_timer(
+                        &net_for_job,
+                        &wallet_path,
+                        &pass_file,
+                        &daemon_url,
+                        interval,
+                        false,
+                    )
+                })
+                .await;
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(Ok((_, tmr))) => sh.say(
+                        Severity::Ok,
+                        format!(
+                            "watch-only alerts enabled ({interval}m, view key only) — {}",
+                            tmr.display()
+                        ),
+                    ),
+                    Ok(Err(e)) => sh.say(Severity::Err, format!("watch: {e}")),
+                    Err(e) => sh.say(Severity::Err, format!("watch: {e}")),
+                }
+            });
+        }
+        Some("install") => {
+            let Some(pass_arg) = arg1 else {
+                toast_err(ctx, "usage: /watch install <password-file> [mins]");
+                return;
+            };
+            let interval = match arg2.as_deref() {
+                None => watch::DEFAULT_INTERVAL_MINS,
+                Some(s) => match s.parse::<u32>() {
+                    Ok(m) if m >= 1 => m,
+                    _ => {
+                        toast_err(ctx, "interval must be a positive number of minutes");
+                        return;
+                    }
+                },
+            };
+            let (wallet_arc, daemon_url) = {
+                let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let url = if sh.daemon_url.is_empty() {
+                    local::rpc_url(&network)
+                } else {
+                    sh.daemon_url.clone()
+                };
+                (sh.wallet.clone(), url)
+            };
+            let Some(wallet_arc) = wallet_arc else {
+                toast_err(ctx, "unlock a watch-only wallet first");
+                return;
+            };
+            let pass_file = PathBuf::from(pass_arg);
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let wallet_path = {
+                    let w = wallet_arc.lock().await;
+                    if let Err(e) = watch::require_watch_only(&w) {
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.say(Severity::Err, e);
+                        return;
+                    }
+                    w.file.clone()
+                };
+                let net_for_job = network.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    watch::install_timer(
+                        &net_for_job,
+                        &wallet_path,
+                        &pass_file,
+                        &daemon_url,
+                        interval,
+                        false,
+                    )
+                })
+                .await;
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(Ok((_, tmr))) => sh.say(
+                        Severity::Ok,
+                        format!(
+                            "watch-only timer installed ({interval}m) — {}",
+                            tmr.display()
+                        ),
+                    ),
+                    Ok(Err(e)) => sh.say(Severity::Err, format!("watch: {e}")),
+                    Err(e) => sh.say(Severity::Err, format!("watch: {e}")),
+                }
+            });
+        }
+        Some("remove" | "uninstall" | "disable" | "off") => {
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let net_for_job = network.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || watch::remove_timer(&net_for_job)).await;
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(Ok(())) => sh.say(
+                        Severity::Ok,
+                        format!("watch-only timer removed for {network}"),
+                    ),
+                    Ok(Err(e)) => sh.say(Severity::Err, format!("watch: {e}")),
+                    Err(e) => sh.say(Severity::Err, format!("watch: {e}")),
+                }
+            });
+        }
+        Some(other) => toast_err(
+            ctx,
+            format!("usage: /watch [status|enable [mins]|disable|install <password-file> [mins]|remove] — not {other}"),
+        ),
+    }
 }
 
 /// `r` in the Node pane: ask every listed node for its height and keep the
@@ -2002,7 +3235,11 @@ fn local_enter(ctx: &Ctx, app: &mut App) {
 fn nodes_test(ctx: &Ctx, app: &App) {
     // A second round would race the first one's answers into the same
     // rows; the running round is already the answer to another press.
-    let busy = ctx.shared.lock().unwrap().node_testing;
+    let busy = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .node_testing;
     if busy {
         toast_err(ctx, "a node test is already running");
         return;
@@ -2014,7 +3251,7 @@ fn nodes_test(ctx: &Ctx, app: &App) {
     let asked: Vec<String> = urls.clone();
     let shared = ctx.shared.clone();
     {
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         sh.node_testing = true;
         sh.node_health.clear();
         sh.say(Severity::Info, format!("testing {total} nodes…"));
@@ -2032,7 +3269,7 @@ fn nodes_test(ctx: &Ctx, app: &App) {
         }
         let results: Vec<tui::NodeHealth> = results.into_iter().flatten().collect();
         let up = results.iter().filter(|h| h.error.is_empty()).count();
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         sh.node_testing = false;
         // Only the rows just measured are replaced: changing the filter
         // must not throw away the answers for the networks it hid.
@@ -2056,8 +3293,7 @@ async fn probe_node(url: String) -> tui::NodeHealth {
         NODE_PROBE_WAIT
     };
     let ask = async {
-        let dial = tor::dial(&url).await?;
-        let daemon = SimpleRequestTransport::with_custom_timeout(dial, wait)
+        let daemon = xmrtui_core::session::Session::connect_with_timeout(&url, wait)
             .await
             .map_err(|e| e.to_string())?;
         use monero_wallet::interface::ProvidesBlockchainMeta;
@@ -2094,44 +3330,14 @@ async fn probe_node(url: String) -> tui::NodeHealth {
 fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
     app.prompt.clear();
     app.menu_sel = 0;
-    // A half-typed delete is stale the moment anything else is run.
-    if !matches!(c, cmd::Parsed::WalletDelete { .. }) {
-        app.rm_pending = None;
-    }
     match c {
         cmd::Parsed::WalletDelete { name } => wallet_delete(app, name),
         cmd::Parsed::WalletRename { from, to } => wallet_rename(app, from, to),
-        cmd::Parsed::UnlockMode(m, name_arg) => {
-            open_unlock_form(
-                app,
-                match m {
-                    cmd::UnlockModeCmd::Create => tui::UnlockMode::Create,
-                    cmd::UnlockModeCmd::Restore => tui::UnlockMode::Restore,
-                    cmd::UnlockModeCmd::Open => tui::UnlockMode::Open,
-                },
-            );
-            app.focus = Some(match app.unlock_mode {
-                tui::UnlockMode::Restore => tui::Focus::USeed,
-                tui::UnlockMode::Open => {
-                    app.refresh_wallets();
-                    // An explicit `/open name` wins over the highlight. A
-                    // name with no file stays typed so Enter can report
-                    // it missing instead of opening something else.
-                    if let Some(name) = name_arg {
-                        app.u_name = name;
-                    }
-                    if let Some(i) = app.wallet_files.iter().position(|n| *n == app.u_name) {
-                        app.wallet_sel = i;
-                    }
-                    if app.wallet_files.is_empty() {
-                        tui::Focus::UName
-                    } else {
-                        tui::Focus::UPassword
-                    }
-                }
-                _ => tui::Focus::UName,
-            });
-        }
+        cmd::Parsed::UnlockMode(m, name_arg) => match m {
+            cmd::UnlockModeCmd::Open => open_wallet_picker(app, name_arg),
+            cmd::UnlockModeCmd::Create => open_unlock_form(app, tui::UnlockMode::Create),
+            cmd::UnlockModeCmd::Restore => open_unlock_form(app, tui::UnlockMode::Restore),
+        },
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Check {
             txid,
@@ -2149,9 +3355,25 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
         // A palette is a preference, not wallet state: it works on the
         // lock screen too, which is where a new user first sees the app.
+        cmd::Parsed::Lang { name } => match name.as_deref() {
+            Some(n) => match i18n::Lang::parse(n) {
+                Some(lang) => {
+                    i18n::set(lang);
+                    i18n::save_current();
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
+                }
+                None => toast_err(
+                    ctx,
+                    "unknown language — try: en, es, fr, de, pt, ru, zh, ja",
+                ),
+            },
+            None => {
+                app.open_lang_picker();
+            }
+        },
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
         // A cue nobody can hear on demand is a cue nobody knows about.
-        cmd::Parsed::Sound => sound_cmd(ctx, app),
+        cmd::Parsed::Sound { cue } => sound_cmd(ctx, app, cue.as_deref()),
         // Nor is a currency a wallet thing: the welcome screen quotes a
         // price too, so this belongs here beside the theme.
         cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, app, arg.as_deref()),
@@ -2162,7 +3384,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             // start before one is open.
             Some("local") => app.note(Severity::Err, "open a wallet first — then 5 Node → local"),
             Some(a) => {
-                let url = nodes::resolve(app.network_idx, a);
+                let url = node_auth::adopt(&nodes::resolve(app.network_idx, a));
                 app.u_daemon = url.clone();
                 app.node_url = url.clone();
                 connect_daemon(ctx, app, url);
@@ -2176,6 +3398,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         // A route is not wallet state: choosing Tor before opening a file
         // is the normal order when the node is a `.onion`.
         cmd::Parsed::Tor { arg } => set_tor(ctx, app, arg.as_deref()),
+        cmd::Parsed::Close => app.note(Severity::Info, "no wallet is open — nothing to close"),
         cmd::Parsed::Quit => return true,
         _ => app.note(Severity::Err, "that needs an open wallet"),
     }
@@ -2226,7 +3449,127 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             Err(_) => toast_err(ctx, "usage: /set lock <seconds, 0 = off>"),
         },
         "tor" => set_tor(ctx, app, Some(value)),
-        _ => toast_err(ctx, "usage: /set theme|fiat|lock|sound|tor <value>"),
+        "local" => set_local(ctx, app, Some(value)),
+        "failover" => match value.trim() {
+            "on" => {
+                ctx.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failover = true;
+                toast(ctx, "node failover on");
+            }
+            "off" => {
+                ctx.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failover = false;
+                toast(
+                    ctx,
+                    "node failover off — a dead node is reported, not replaced",
+                );
+            }
+            _ => toast_err(ctx, "usage: /set failover on|off"),
+        },
+        "swap" => set_swap(ctx, app, value),
+        "swap-save" => match value.trim() {
+            "on" => {
+                swap::set_swap_save(true);
+                toast(ctx, "swap order saving on");
+            }
+            "off" => {
+                swap::set_swap_save(false);
+                toast(ctx, "swap order saving off — saved orders cleared");
+            }
+            _ => toast_err(ctx, "usage: /set swap-save on|off"),
+        },
+        _ => toast_err(
+            ctx,
+            "usage: /set theme|fiat|lock|sound|tor|local|swap|swap-save|failover <value>",
+        ),
+    }
+}
+
+/// `/set swap cyphergoat|ghostswap`: which service new quotes are asked
+/// of this session. The choice is never written down — which counterparty
+/// someone traded with is not a setting this app keeps.
+fn set_swap(ctx: &Ctx, app: &mut App, value: &str) {
+    match swap::parse_rail(Some(value)) {
+        Ok(rail) => switch_rail(ctx, app, rail),
+        Err(e) => toast_err(ctx, e),
+    }
+}
+
+/// Point new quotes at another rail. A switch throws the quote on screen
+/// away — it was priced by the other service — but a live trade is left
+/// alone: it belongs to the rail that made it, and refreshing it asks
+/// there regardless of this choice.
+fn switch_rail(ctx: &Ctx, app: &mut App, rail: swap::Rail) {
+    if app.swap.rail == rail {
+        toast(ctx, format!("swaps already via {}", rail.label()));
+        return;
+    }
+    if rail == swap::Rail::GhostSwap && !swap::GhostSwap::from_env().ready() {
+        toast_err(ctx, swap::NO_KEY_GHOST);
+        return;
+    }
+    app.swap.rail = rail;
+    app.swap.rate = None;
+    app.quote_sel = 0;
+    toast(ctx, format!("swaps via {} — enter to quote", rail.label()));
+}
+
+/// `g` on the swap pane: the other rail, with the same rules as
+/// [`set_swap`].
+fn toggle_swap_rail(ctx: &Ctx, app: &mut App) {
+    let next = match app.swap.rail {
+        swap::Rail::CypherGoat => swap::Rail::GhostSwap,
+        swap::Rail::GhostSwap => swap::Rail::CypherGoat,
+    };
+    switch_rail(ctx, app, next);
+}
+
+/// `/set local [on|off]`: whether the local node is preferred at unlock.
+///
+/// A bare command reports. Turning it on starts the node now when a wallet
+/// is open — the setting would otherwise wait for the next unlock, and
+/// someone who just asked for local should not be told to come back later.
+/// Turning it off leaves a running child alone: `x` on `/local` stops it,
+/// and the chain on disk is kept either way.
+fn set_local(ctx: &Ctx, app: &mut App, value: Option<&str>) {
+    match value.map(str::trim) {
+        Some("on") => {
+            app.local_auto = Some(true);
+            save_local_auto(true);
+            // Asking for it again undoes an `x` from this session; the
+            // stop only refuses the start nobody asked for.
+            ctx.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .local_declined = false;
+            if app.unlocked {
+                let dial_now = app.daemon.url.is_empty();
+                launch_local(ctx, app.network_name().to_string(), dial_now);
+            } else {
+                toast(ctx, "local node preferred — starts at the next unlock");
+            }
+        }
+        Some("off") => {
+            app.local_auto = Some(false);
+            save_local_auto(false);
+            toast(
+                ctx,
+                "local node not started at unlock — x on /local stops a running one",
+            );
+        }
+        Some("") | None => {
+            let state = match app.local_auto {
+                Some(true) => "preferred at unlock",
+                Some(false) => "started only on request",
+                None => "starts at unlock once its chain exists",
+            };
+            toast(ctx, format!("local node: {state}"));
+        }
+        _ => toast_err(ctx, "usage: /set local on|off"),
     }
 }
 
@@ -2269,16 +3612,27 @@ fn set_tor(ctx: &Ctx, app: &mut App, value: Option<&str>) {
                     ),
                     // The report is also where a missing proxy is fixed.
                     Err(_) => {
-                        shared.lock().unwrap().tor_state.starting = true;
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .tor_state
+                            .starting = true;
                         let start = tor::start_local().await;
-                        shared.lock().unwrap().tor_state.starting = false;
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .tor_state
+                            .starting = false;
                         match start {
                             Ok(msg) => (Severity::Ok, msg),
                             Err(e) => (Severity::Err, e),
                         }
                     }
                 };
-                shared.lock().unwrap().say(level, msg);
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .say(level, msg);
             });
         }
         return;
@@ -2315,7 +3669,7 @@ fn set_tor(ctx: &Ctx, app: &mut App, value: Option<&str>) {
                             ),
                             Err(e) => (Severity::Err, e),
                         };
-                        shared.lock().unwrap().say(level, msg);
+                        shared.lock().unwrap_or_else(|e| e.into_inner()).say(level, msg);
                     });
                 } else {
                     // The saved mode is only half the switch: a proxy has to
@@ -2337,18 +3691,26 @@ fn set_tor(ctx: &Ctx, app: &mut App, value: Option<&str>) {
 /// way, because it is the reply to the command. [`tor::start_local`] is
 /// what actually tries, and a proxy that already answers is left alone.
 fn start_tor(ctx: &Ctx, quiet_if_up: bool) {
-    ctx.shared.lock().unwrap().tor_state.starting = true;
+    ctx.shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .tor_state
+        .starting = true;
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
         if quiet_if_up && tor::reachable().await.is_ok() {
-            shared.lock().unwrap().tor_state.starting = false;
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tor_state
+                .starting = false;
             return;
         }
         let (level, msg) = match tor::start_local().await {
             Ok(msg) => (Severity::Ok, msg),
             Err(e) => (Severity::Err, e),
         };
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         sh.tor_state.starting = false;
         sh.say(level, msg);
     });
@@ -2359,6 +3721,63 @@ fn start_tor(ctx: &Ctx, quiet_if_up: bool) {
 /// The state is measured off the event loop: a draw only reads it, and a
 /// SOCKS probe per frame would be a connect every 100ms for a line that
 /// changes every few seconds.
+/// Keep `/local`'s service row live without ever calling `systemctl` from
+/// the event loop: a user manager that stops answering would freeze the TUI
+/// with the terminal still in raw mode, and Ctrl+C would not be read.
+fn spawn_local_service_poll(ctx: &Ctx) {
+    let shared = ctx.shared.clone();
+    let stop = ctx.stop.clone();
+    ctx.rt.spawn(async move {
+        loop {
+            let network = shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .local_service_network
+                .clone();
+            if let Some(network) = network {
+                let asked = network.clone();
+                let state = tokio::task::spawn_blocking(move || local::service_state(&asked))
+                    .await
+                    .unwrap_or_default();
+                let start_details = {
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    // A pane closed while the answer was in flight needs no
+                    // update; the row will be refreshed on the next visit.
+                    if sh.local_service_network.is_some() {
+                        sh.local_service = state;
+                        sh.local_service_for = Some(network.clone());
+                    }
+                    // A unit answers the same RPC a child does, so the pane
+                    // gets the same numbers from its `get_info`. Everything
+                    // that reads them lives in `local_poll`, which needs to be
+                    // started here because a service has no launch handle.
+                    let start = sh.local_service_network.is_some()
+                        && state.active
+                        && sh.local.is_none()
+                        && !sh.local_service_detail;
+                    if start {
+                        sh.local_service_detail = true;
+                    }
+                    start
+                };
+                if start_details {
+                    tokio::spawn(local_poll(
+                        shared.clone(),
+                        local::rpc_url(&network),
+                        network,
+                        stop.clone(),
+                        LocalSource::Service,
+                    ));
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(tui::SERVICE_REFRESH) => {}
+                _ = stop.wait() => break,
+            }
+        }
+    });
+}
+
 fn spawn_tor_poll(ctx: &Ctx) {
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
@@ -2371,7 +3790,7 @@ fn spawn_tor_poll(ctx: &Ctx) {
                 (Some(up), tor::bootstrap())
             };
             {
-                let mut sh = shared.lock().unwrap();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.tor_state.up = up;
                 sh.tor_state.bootstrap = bootstrap;
             }
@@ -2382,18 +3801,27 @@ fn spawn_tor_poll(ctx: &Ctx) {
 
 /// `/fee [level]`: the priority the next quote and send are built at. It
 /// is a preference, so it works before a wallet is open — nothing about
-/// it needs keys, and choosing it early is the point.
+/// it needs keys, and choosing it early is the point. Bare `/fee` opens
+/// the picker; a named level applies straight away.
 fn set_fee_level(ctx: &Ctx, app: &mut App, arg: Option<&str>) {
-    let level = match arg {
-        Some(a) => match FeeLevel::from_name(a) {
-            Some(l) => l,
-            None => {
-                toast_err(ctx, "usage: /fee [low|normal|elevated|priority]");
-                return;
-            }
-        },
-        None => app.fee_level.next(),
+    let Some(a) = arg else {
+        app.open_fee_picker();
+        return;
     };
+    match FeeLevel::from_name(a) {
+        Some(level) => apply_fee_level(ctx, app, level),
+        None => toast_err(ctx, "usage: /fee [low|normal|elevated|priority]"),
+    }
+}
+
+/// Keep the highlighted priority from the picker.
+fn fee_enter(ctx: &Ctx, app: &mut App) {
+    if let Some(level) = app.take_fee_picker() {
+        apply_fee_level(ctx, app, level);
+    }
+}
+
+fn apply_fee_level(ctx: &Ctx, app: &mut App, level: FeeLevel) {
     // A screen already showing a quoted fee paid for the old level; keep
     // the two from disagreeing by dropping the quote.
     let quoted = app.send_confirm.take().is_some();
@@ -2422,8 +3850,25 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Send {
             amount,
             dest,
+            from,
             multi,
         } => {
+            if let Some(spec) = from.as_deref() {
+                match wallet::SendSource::parse(spec) {
+                    Ok(s) => {
+                        app.s_from = match s {
+                            wallet::SendSource::Aggregate => String::new(),
+                            s => s.label(),
+                        };
+                    }
+                    Err(e) => {
+                        toast_err(ctx, e);
+                        return false;
+                    }
+                }
+            } else if !multi && (amount.is_some() || dest.is_some()) {
+                app.s_from.clear();
+            }
             if let Some(a) = amount {
                 app.s_amount = a;
             }
@@ -2433,23 +3878,75 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             // A typed send is not a sweep, even if the last one was.
             app.sweeping = false;
             app.sweep_below = None;
+            app.sweep_tx = None;
             app.set_pane(Pane::Send);
             if multi {
                 // `/send +`: a batch is opened rather than guessed at
                 // from a syntax nobody would remember.
                 app.open_multi_send();
             } else if !app.s_amount.is_empty() && !app.s_addr.is_empty() {
-                send_review(ctx, app);
+                // A non-default fiat quote is fetched between frames; keep
+                // the filled form up until it arrives instead of refusing a
+                // valid amount just because the rate is still in flight.
+                let pending = price::detect_currency(&app.s_amount)
+                    .filter(|ccy| {
+                        !app
+                            .send_quote_for(&app.s_amount)
+                            .is_some_and(|q| q.currency.eq_ignore_ascii_case(ccy))
+                    })
+                    .map(str::to_uppercase);
+                if let Some(ccy) = pending {
+                    app.focus = Some(tui::Focus::SAddr);
+                    app.note(
+                        Severity::Info,
+                        format!("fetching XMR/{ccy} price — enter when it arrives"),
+                    );
+                } else {
+                    send_review(ctx, app);
+                }
             } else {
                 app.focus = Some(tui::Focus::SAddr);
             }
         }
         cmd::Parsed::SweepUsage => toast_err(
             ctx,
-            "usage: /sweep <address> [below <xmr>] — empties the wallet",
+            "usage: /sweep <address> [below <xmr>] [tx <txid>] [from <source>] — empties the wallet or one address",
         ),
         cmd::Parsed::Outputs => app.set_pane(Pane::Outputs),
+        cmd::Parsed::Account { action, label } => account_cmd(ctx, app, action, label),
         cmd::Parsed::Local => app.set_pane(Pane::Local),
+        cmd::Parsed::MinerPool { addr } => {
+            app.set_pane(Pane::Miner);
+            app.miner_pool = addr.clone();
+            {
+                let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.miner_pool = addr.clone();
+            }
+            if let Some(pool) = addr {
+                toast(
+                    ctx,
+                    format!("miner pool set to {pool} — press enter to mine"),
+                );
+            } else {
+                toast(ctx, "miner set to solo mode — press enter to mine");
+            }
+        }
+        cmd::Parsed::Miner { threads } => {
+            app.set_pane(Pane::Miner);
+            if let Some(n) = threads
+                .as_deref()
+                .and_then(|t| t.parse::<usize>().ok())
+                .filter(|n| *n > 0)
+            {
+                app.miner_threads = n;
+                let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.miner_threads = n;
+            }
+        }
+        cmd::Parsed::Service { action } => run_service(ctx, app.network_name().to_string(), action),
+        cmd::Parsed::Watch { action, arg1, arg2 } => {
+            run_watch(ctx, app, action, arg1, arg2);
+        }
         cmd::Parsed::Check {
             txid,
             tx_key,
@@ -2460,7 +3957,12 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             "usage: /check <txid> <tx key> <address> — p in a send copies all three",
         ),
         cmd::Parsed::Donate { amount } => app.open_donate_card(amount.as_deref()),
-        cmd::Parsed::Sweep { dest, below } => {
+        cmd::Parsed::Sweep {
+            dest,
+            below,
+            tx,
+            from,
+        } => {
             // The bound is parsed here, where the network is known and a
             // usage message can be shown; the core takes piconero.
             let below = match below.as_deref() {
@@ -2468,7 +3970,35 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
                 Some(xmr) => match wallet::parse_xmr(xmr) {
                     Ok(p) if p > 0 => Some(p),
                     _ => {
-                        toast_err(ctx, "usage: /sweep <address> [below <xmr>]");
+                        toast_err(
+                            ctx,
+                            "usage: /sweep <address> [below <xmr>] [tx <txid>] [from <source>]",
+                        );
+                        return false;
+                    }
+                },
+            };
+            let tx = match tx.as_deref() {
+                None => None,
+                Some(raw) => {
+                    let s = raw.trim().trim_start_matches("0x");
+                    let mut bytes = [0u8; 32];
+                    if s.len() != 64
+                        || !s.chars().all(|c| c.is_ascii_hexdigit())
+                        || hex::decode_to_slice(s, &mut bytes).is_err()
+                    {
+                        toast_err(ctx, "tx must be a 64-character hex txid");
+                        return false;
+                    }
+                    Some(bytes)
+                }
+            };
+            let source = match from.as_deref() {
+                None => wallet::SendSource::Aggregate,
+                Some(spec) => match wallet::SendSource::parse(spec) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        toast_err(ctx, e);
                         return false;
                     }
                 },
@@ -2488,7 +4018,12 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             // panes.
             app.sweeping = true;
             app.sweep_below = below;
-            let network = ctx.shared.lock().unwrap().network;
+            app.sweep_tx = tx;
+            app.s_from = match source {
+                wallet::SendSource::Aggregate => String::new(),
+                s => s.label(),
+            };
+            let network = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).network;
             if wallet::addr_valid(network, &app.s_addr) {
                 send_review(ctx, app);
             } else {
@@ -2540,9 +4075,9 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Connect { arg } => match arg.as_deref() {
             Some("local") => launch_local(ctx, app.network_name().to_string(), true),
             Some(a) => {
-                let url = nodes::resolve(app.network_idx, a);
-                app.node_url = url.clone();
-                connect_daemon(ctx, app, url);
+                let url = node_auth::adopt(&nodes::resolve(app.network_idx, a));
+                let url = connect_daemon(ctx, app, url);
+                app.node_url = url;
             }
             None => {
                 app.set_pane(Pane::Node);
@@ -2550,8 +4085,24 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             }
         },
         cmd::Parsed::Network { arg } => network_cmd(ctx, app, arg),
+        cmd::Parsed::Lang { name } => match name.as_deref() {
+            Some(n) => match i18n::Lang::parse(n) {
+                Some(lang) => {
+                    i18n::set(lang);
+                    i18n::save_current();
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
+                }
+                None => toast_err(
+                    ctx,
+                    "unknown language — try: en, es, fr, de, pt, ru, zh, ja",
+                ),
+            },
+            None => {
+                app.open_lang_picker();
+            }
+        },
         cmd::Parsed::Theme { name } => theme_cmd(ctx, app, name),
-        cmd::Parsed::Sound => sound_cmd(ctx, app),
+        cmd::Parsed::Sound { cue } => sound_cmd(ctx, app, cue.as_deref()),
         cmd::Parsed::Fiat { arg } => fiat_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Stealth { arg } => stealth_cmd(ctx, app, arg.as_deref()),
         cmd::Parsed::Set { key, value } => apply_set(ctx, app, &key, &value),
@@ -2590,13 +4141,20 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Find { text } => find_history(ctx, app, &text),
         cmd::Parsed::Contact { rest } => contact_cmd(ctx, app, &rest),
         cmd::Parsed::Export { path } => export_csv_cmd(ctx, path),
+        cmd::Parsed::Backup { path } => backup_wallet_cmd(ctx, path),
+        cmd::Parsed::KeyImages { action, path } => key_images_cmd(ctx, action, path),
         cmd::Parsed::Copy => copy_key(ctx, app),
         cmd::Parsed::Password => app.open_password_change(),
         cmd::Parsed::Seed => app.open_seed_card(),
+        cmd::Parsed::Keys => export_keys_cmd(ctx, app),
         cmd::Parsed::Lock => lock_wallet(ctx, app),
+        cmd::Parsed::Close => close_wallet(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::Rescan { height } => rescan(ctx, height),
-        cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "wallet already open"),
+        cmd::Parsed::UnlockMode(cmd::UnlockModeCmd::Open, name) => {
+            switch_wallet(ctx, app, name)
+        }
+        cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "close the wallet first — /close"),
         // The file being deleted or renamed may be the one the wallet is
         // writing to; lock first, so nothing is saved over the change.
         cmd::Parsed::WalletDelete { .. } | cmd::Parsed::WalletRename { .. } => {
@@ -2617,24 +4175,38 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
         app.prompt.clear();
         return;
     }
-    let before = app.network_idx;
-    match arg.as_deref().map(|s| s.to_lowercase()).as_deref() {
-        Some("mainnet") | Some("main") => app.network_idx = 0,
-        Some("stagenet") | Some("stage") => app.network_idx = 1,
-        Some("testnet") | Some("test") => app.network_idx = 2,
-        Some(_) => {
+    let Some(arg) = arg else {
+        app.open_network_picker();
+        return;
+    };
+    let target = match arg.to_lowercase().as_str() {
+        "mainnet" | "main" => 0usize,
+        "stagenet" | "stage" => 1,
+        "testnet" | "test" => 2,
+        _ => {
             app.note(Severity::Err, "usage: /network mainnet|stagenet|testnet");
+            app.prompt.clear();
+            return;
         }
-        None => {
-            app.note(Severity::Info, format!("network: {}", app.network_name()));
-        }
+    };
+    apply_network(ctx, app, target, app.network_idx);
+    app.prompt.clear();
+}
+
+fn network_enter(ctx: &Ctx, app: &mut App) {
+    if let Some((chosen, origin)) = app.take_network_picker() {
+        apply_network(ctx, app, chosen, origin);
     }
+}
+
+fn apply_network(ctx: &Ctx, app: &mut App, target: usize, before: usize) {
+    app.network_idx = target.min(2);
     // A local node runs one chain, so a network change is the one case where
     // a running child cannot follow: stop it instead of leaving a mainnet
     // node under a stagenet screen. Its data stays, so switching back and
     // starting again resumes where it left off.
     if app.network_idx != before {
-        let mut sh = ctx.shared.lock().unwrap();
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         let was = sh.local.is_some();
         sh.local = None;
         sh.local_cancel = sh.local_starting;
@@ -2650,20 +4222,23 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
             );
         }
     }
-    app.prompt.clear();
 }
 
 /// `~/.xmrtui/theme`: the last palette chosen, one name, no config file to
 /// parse. A theme is a preference, not state — a missing or unreadable
 /// file just means the default.
 fn theme_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".xmrtui").join("theme")
+    xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui")
+        .join("theme")
 }
 
 fn fee_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".xmrtui").join("fee")
+    xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui")
+        .join("fee")
 }
 
 /// The priority chosen last time, `normal` if none was ever chosen. A
@@ -2685,8 +4260,10 @@ fn save_fee_level(level: FeeLevel) {
 }
 
 fn fiat_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".xmrtui").join("fiat")
+    xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui")
+        .join("fiat")
 }
 
 fn fiat_favorites_path() -> std::path::PathBuf {
@@ -2792,6 +4369,70 @@ fn save_node(network: &str, url: &str) {
     let _ = std::fs::write(&path, node_rows(&text, network, url));
 }
 
+fn local_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home).join(".xmrtui").join("local")
+}
+
+/// `on` / `off`, and nothing else. An absent file is `None`: this machine
+/// never chose, so whether to start is decided by the chain on disk.
+fn local_pref(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn local_auto_on() -> Option<bool> {
+    std::fs::read_to_string(local_path())
+        .ok()
+        .and_then(|text| local_pref(&text))
+}
+
+fn save_local_auto(on: bool) {
+    let path = local_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, if on { "on\n" } else { "off\n" });
+}
+
+/// A local start is the choice that makes it preferred from then on, but
+/// only when the choice was never made: an explicit `/set local off` is
+/// not undone by one manual start.
+fn mark_local_used() {
+    if !local_path().exists() {
+        save_local_auto(true);
+    }
+}
+
+/// Whether this unlock should start the local node.
+///
+/// `forced` (`--local-node`) wins. `disabled` (`--no-local-node`) and a
+/// session stop (`x` on `/local`) lose to nothing. An explicit `off`
+/// keeps it off. Otherwise local is preferred when the node this network
+/// was last on is the local one (`saved_local`: the previous node must be
+/// reconnected and only the child can answer) or when its chain is
+/// already on disk (`has_chain`). A machine that has never run it stays
+/// remote-only, because a 200–300 GB mainnet sync is a choice.
+fn local_auto_plan(
+    forced: bool,
+    disabled: bool,
+    pref: Option<bool>,
+    declined: bool,
+    saved_local: bool,
+    has_chain: bool,
+) -> bool {
+    if forced {
+        return true;
+    }
+    if disabled || declined || pref == Some(false) {
+        return false;
+    }
+    saved_local || pref == Some(true) || has_chain
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2803,38 +4444,146 @@ fn unix_now() -> u64 {
 /// one: a `/set fiat` typed while the request was in flight must not land
 /// a euro rate under a dollar label. Failure is deliberately silent —
 /// a price is a nicety, and the last quote (if any) stays on screen with
-/// its age rather than being replaced by an error.
-async fn refresh_price(shared: Arc<Mutex<Shared>>, currency: String) {
-    let Ok(rate) = price::rate(&currency).await else {
-        return;
+/// its age rather than being replaced by an error. Returns whether the
+/// fetch produced a quote so the worker can reset or back off its retry.
+async fn refresh_price(shared: Arc<Mutex<Shared>>, currency: String) -> bool {
+    let Ok(quote) = price::quote("xmr", &currency).await else {
+        return false;
     };
-    let mut sh = shared.lock().unwrap();
+    // Remembered even if the currency changed mid-flight: it is still a
+    // valid public quote, and switching back paints it immediately.
+    price::remember_quote(&quote);
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
     if sh.fiat.as_deref() == Some(currency.as_str()) {
-        sh.price = Some(price::Price {
-            currency,
-            per_xmr: rate,
-            at: unix_now(),
-        });
+        sh.price = Some(quote);
     }
+    true
 }
 
-/// One poll for the whole process. It re-reads the currency each round,
+/// Wait before retrying a failed quote: 15s, 30s, 60s, 120s, 240s, then
+/// the normal five-minute poll. A transient error recovers quickly without
+/// hammering the price API when it is rate-limiting or unreachable.
+fn price_retry_wait(attempt: u32) -> Duration {
+    let secs = 15u64.saturating_mul(1u64 << attempt.min(5));
+    Duration::from_secs(secs.min(price::POLL_SECS))
+}
+
+/// One worker for the whole process. It re-reads the currency each round,
 /// so `/set fiat` changes what is polled without stacking a second task;
-/// with no currency it makes no request at all.
+/// with no currency it makes no request at all. A currency change wakes
+/// it immediately instead of waiting out the current sleep, and a failure
+/// retries with exponential backoff rather than waiting the full poll.
 fn spawn_price_poll(ctx: &Ctx) {
     let shared = ctx.shared.clone();
     let stop = ctx.stop.clone();
+    let wake = ctx.price_wake.clone();
     ctx.rt.spawn(async move {
+        let mut failures: u32 = 0;
         loop {
-            let wanted = shared.lock().unwrap().fiat.clone();
-            if let Some(currency) = wanted {
-                refresh_price(shared.clone(), currency).await;
-            }
+            let wanted = shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .fiat
+                .clone();
+            let wait = match wanted {
+                Some(currency) => {
+                    if refresh_price(shared.clone(), currency).await {
+                        failures = 0;
+                        Duration::from_secs(price::POLL_SECS)
+                    } else {
+                        let w = price_retry_wait(failures);
+                        failures = failures.saturating_add(1);
+                        w
+                    }
+                }
+                None => {
+                    failures = 0;
+                    Duration::from_secs(price::POLL_SECS)
+                }
+            };
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(price::POLL_SECS)) => {}
+                _ = tokio::time::sleep(wait) => {}
+                _ = wake.notified() => {}
                 // Quitting should not wait out a five-minute sleep.
                 _ = stop.wait() => return,
             }
+        }
+    });
+}
+
+/// How long a failed historical price request waits before the frame
+/// loop tries again: one fetch covers the whole list, and a failing
+/// price API must not turn into a request per frame.
+const HIST_FETCH_BACKOFF: Duration = Duration::from_secs(300);
+
+/// Keep the activity list's historical fiat prices in step with the
+/// wallet: one range request per currency covering every known block
+/// time. Skipped when fiat is off, when the series already covers the
+/// history, or while a recent attempt covers the same range.
+fn ensure_hist_prices(ctx: &Ctx, app: &App) {
+    let currency = match ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .fiat
+        .clone()
+    {
+        Some(c) => c,
+        None => return,
+    };
+    let mut bounds: Option<(u64, u64)> = None;
+    for h in &app.view.history {
+        if h.pending() || h.time == 0 {
+            continue;
+        }
+        bounds = Some(match bounds {
+            Some((lo, hi)) => (lo.min(h.time), hi.max(h.time)),
+            None => (h.time, h.time),
+        });
+    }
+    let Some((min_t, max_t)) = bounds else {
+        return;
+    };
+    // Pad by a day on each side so the nearest point is always inside
+    // the range, even for a transaction mined just after midnight UTC.
+    let from = (min_t / 86_400).saturating_sub(1) * 86_400;
+    let to = (max_t / 86_400 + 2) * 86_400;
+    let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+    if sh
+        .hist_prices
+        .get(&currency)
+        .is_some_and(|s| s.covers(&currency, from, to))
+    {
+        return;
+    }
+    if let Some((c, f, t, at)) = &sh.hist_fetch {
+        if *c == currency {
+            // One is still in flight, or a failed attempt covers this
+            // same range and its backoff has not run out.
+            if at.elapsed() < Duration::from_secs(30) {
+                return;
+            }
+            if *f <= from && *t >= to && at.elapsed() < HIST_FETCH_BACKOFF {
+                return;
+            }
+        }
+    }
+    sh.hist_fetch = Some((currency.clone(), from, to, Instant::now()));
+    drop(sh);
+    let shared = ctx.shared.clone();
+    let cur = currency;
+    ctx.rt.spawn(async move {
+        if let Ok(points) = price::historical_series(&cur, from, to).await {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.hist_prices.insert(
+                cur.clone(),
+                Arc::new(price::HistSeries {
+                    currency: cur,
+                    from,
+                    to,
+                    points,
+                }),
+            );
         }
     });
 }
@@ -2847,7 +4596,7 @@ fn spawn_price_poll(ctx: &Ctx) {
 /// Enter — the file is never rewritten by a question.
 fn fiat_cmd(ctx: &Ctx, app: &mut App, value: Option<&str>) {
     let Some(value) = value else {
-        let sh = ctx.shared.lock().unwrap();
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         // An off quote opens on the currency `f` would bring back, so the
         // list starts where a choice left off rather than at the top.
         let at = sh.fiat.clone().or_else(|| sh.fiat_last.clone());
@@ -2861,11 +4610,12 @@ fn fiat_cmd(ctx: &Ctx, app: &mut App, value: Option<&str>) {
     }
     if value.eq_ignore_ascii_case("off") {
         {
-            let mut sh = ctx.shared.lock().unwrap();
+            let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.fiat = None;
             sh.price = None;
         }
         let _ = std::fs::write(&path, "off");
+        ctx.price_wake.notify_one();
         toast(ctx, "fiat off — no price requests");
         return;
     }
@@ -2879,18 +4629,20 @@ fn fiat_cmd(ctx: &Ctx, app: &mut App, value: Option<&str>) {
         return;
     };
     {
-        let mut sh = ctx.shared.lock().unwrap();
-        sh.price = None;
+        // Paint the last known quote for this currency immediately; the
+        // worker refreshes it right away instead of leaving the title
+        // blank for a network round trip.
+        let cached = price::cached_quote(currency);
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.price = cached;
         sh.fiat = Some(currency.to_string());
         // Remembered even when this session later turns the quote off, so
         // the `f` key has something to come back to.
         sh.fiat_last = Some(currency.to_string());
     }
     let _ = std::fs::write(&path, currency);
+    ctx.price_wake.notify_one();
     toast(ctx, quoting(currency));
-    // Fetch now instead of waiting for the next five-minute round.
-    ctx.rt
-        .spawn(refresh_price(ctx.shared.clone(), currency.to_string()));
 }
 
 /// `/stealth [on|off]`, and the command behind the `s` key.
@@ -2940,14 +4692,20 @@ fn stealth_cmd(ctx: &Ctx, app: &mut App, arg: Option<&str>) {
 /// `/fiat off` is the way to make it stick. Nothing is fetched while it is
 /// off, which is the point: the request is what a price API learns.
 fn toggle_fiat(ctx: &Ctx, app: &mut App) {
-    let now = ctx.shared.lock().unwrap().fiat.clone();
+    let now = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .fiat
+        .clone();
     match now {
         Some(_) => {
             {
-                let mut sh = ctx.shared.lock().unwrap();
+                let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.fiat = None;
                 sh.price = None;
             }
+            ctx.price_wake.notify_one();
             toast(ctx, "fiat off — f brings it back, /fiat off keeps it off");
         }
         None => {
@@ -3084,9 +4842,44 @@ fn open_unlock_form(app: &mut App, mode: tui::UnlockMode) {
     });
 }
 
+/// Put the open-wallet picker on screen, with `name` typed if given.
+/// Shared by `/open` on the lock screen and while another wallet is open:
+/// the form is the same either way.
+fn open_wallet_picker(app: &mut App, name: Option<String>) {
+    open_unlock_form(app, tui::UnlockMode::Open);
+    app.refresh_wallets();
+    // An explicit `/open name` wins over the highlight. A name with no
+    // file stays typed so Enter can report it missing instead of opening
+    // something else.
+    if let Some(name) = name {
+        app.u_name = name;
+    }
+    if let Some(i) = app.wallet_files.iter().position(|n| *n == app.u_name) {
+        app.wallet_sel = i;
+    }
+    app.focus = Some(if app.wallet_files.is_empty() {
+        tui::Focus::UName
+    } else {
+        tui::Focus::UPassword
+    });
+}
+
+/// `/open` while a wallet is already open: drop it (saving first, the
+/// same release `/close` uses) and put the picker up for another. The
+/// seed gate still wins: an unbacked-up seed must not leave the screen.
+fn switch_wallet(ctx: &Ctx, app: &mut App, name: Option<String>) {
+    if seed_gate_holds(app) {
+        toast_err(ctx, "back up the seed first — /open waits");
+        return;
+    }
+    let old = release_wallet(ctx, true);
+    app.close_wallet(old);
+    open_wallet_picker(app, name);
+}
+
 /// `r` on the shelf: the old name is the argument already, so only the new
 /// one is typed. The command line is the editor for it — the same
-/// `/rename` handler applies the rules, and no second form has to exist.
+/// `/rename` handler applies the rules, then the password card confirms.
 fn rename_shelf_wallet(app: &mut App) {
     let Some(name) = app.wallet_files.get(app.wallet_sel).cloned() else {
         app.note(Severity::Err, "no wallet to rename — c creates one");
@@ -3097,9 +4890,9 @@ fn rename_shelf_wallet(app: &mut App) {
     app.menu_sel = 0;
 }
 
-/// `d` on the shelf: the highlight is the pointer, and the second press is
-/// the confirmation — the same `rm_pending` a typed `/rm` uses, so either
-/// way the file is named twice before it goes.
+/// `d` on the shelf: the highlight is the subject, and the password card
+/// is the confirmation — the same card a typed `/rm` opens, so either way
+/// the file password has to be entered before the keys are gone.
 fn delete_shelf_wallet(app: &mut App) {
     let Some(name) = app.wallet_files.get(app.wallet_sel).cloned() else {
         app.note(Severity::Err, "no wallet to delete — c creates one");
@@ -3122,7 +4915,7 @@ fn say_name_taken(app: &mut App) {
 fn do_unlock(ctx: &Ctx, app: &mut App) {
     let network = nodes::network_of(app.network_idx);
     let name = app.u_name.trim().to_string();
-    let pass = app.u_password.clone();
+    let pass = zeroize::Zeroizing::new(app.u_password.clone());
     // Asked before the password because the answer does not depend on it:
     // create and restore both write a new file, and an existing one holds
     // keys that are not this form's to replace. The branches below still
@@ -3153,8 +4946,8 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             if file.exists() {
                 Err("wallet file exists — use open mode".to_string())
             } else {
-                let (keys, words) = match Keys::generate_mnemonic_with_passphrase(&app.u_passphrase)
-                {
+                let seed_lang = wallet::seed_language_from_code(i18n::current().code());
+                let (keys, words) = match Keys::generate_mnemonic_in(seed_lang, &app.u_passphrase) {
                     Ok(pair) => pair,
                     Err(e) => return app.note(Severity::Err, e),
                 };
@@ -3166,7 +4959,7 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                 // empty: start at the tip instead of replaying the chain.
                 // `tip == 0` means no daemon has answered yet; the wallet
                 // remembers to do this at its first connect.
-                let tip = ctx.shared.lock().unwrap().tip;
+                let tip = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).tip;
                 let mut w = OpenWallet::new_at_tip(keys, network, tip);
                 open_msg = if tip > 0 {
                     format!("new wallet — scanning from tip {}", theme::num(tip + 1))
@@ -3174,7 +4967,7 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                     "new wallet — starts at the tip once a daemon connects".to_string()
                 };
                 w.file = file;
-                w.password = zeroize::Zeroizing::new(pass);
+                w.password = pass;
                 match save(&w) {
                     Ok(()) => {
                         app.pending_backup = Some(words.to_string());
@@ -3194,7 +4987,15 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                 );
             }
             // Auto-detect: spaces = mnemonic, colon = legacy hex pair.
-            let keys = if app.u_seed.contains(':') {
+            let keys = if let Some(view_hex) = app.u_seed.trim().strip_prefix("viewonly:") {
+                match Keys::from_view_only_hex(view_hex) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        app.note(Severity::Err, e);
+                        return;
+                    }
+                }
+            } else if app.u_seed.contains(':') {
                 // A raw key pair is already the offset spend key, so a
                 // passphrase here would be silently ignored — say so.
                 if !app.u_passphrase.is_empty() {
@@ -3252,7 +5053,7 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             w.scanned = restore;
             w.start_hint = hint;
             w.file = file;
-            w.password = zeroize::Zeroizing::new(pass);
+            w.password = pass;
             match save(&w) {
                 Ok(()) => Ok(w),
                 Err(e) => Err(e),
@@ -3265,8 +5066,13 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             let addr = w.address();
             let opened = w.file.clone();
             let (daemon_url, daemon_net) = {
-                let mut sh = ctx.shared.lock().unwrap();
+                let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.network = network;
+                sh.wallet_identity = Some(WalletIdentity {
+                    file: w.file.clone(),
+                    keys: w.keys.clone(),
+                    network: w.network,
+                });
                 sh.wallet = Some(Arc::new(tokio::sync::Mutex::new(w)));
                 sh.pending_file = Some(opened);
                 sh.say(Severity::Ok, open_msg);
@@ -3275,12 +5081,13 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             app.unlocked = true;
             app.last_input = Instant::now();
             app.view.address = addr;
+            app.form_open = false;
             app.focus = None;
             app.prompt.clear();
             app.clear_note();
-            app.u_password.clear();
-            app.u_passphrase.clear();
-            app.u_seed.clear();
+            zeroize::Zeroize::zeroize(&mut app.u_password);
+            zeroize::Zeroize::zeroize(&mut app.u_passphrase);
+            zeroize::Zeroize::zeroize(&mut app.u_seed);
             // A lock drops the wallet, and the scan task reading it
             // returns rather than spin. Reconnecting the daemon is what
             // starts a fresh one — which is also what an unlock of a
@@ -3291,7 +5098,8 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             // down is reported by the connect that tries it; nothing is
             // silently swapped for a public node the person did not pick.
             let net = app.network_name().to_lowercase();
-            let typed = app.u_daemon.trim().to_string();
+            let typed = node_auth::adopt(app.u_daemon.trim());
+            app.u_daemon = typed.clone();
             let url = if !typed.is_empty() {
                 typed
             } else if !daemon_url.is_empty() && daemon_net == net {
@@ -3299,15 +5107,40 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
             } else {
                 load_node(&net).unwrap_or_default()
             };
+            let url = node_auth::adopt(&url);
             app.node_url = url.clone();
-            if !url.is_empty() {
-                connect_daemon(ctx, app, url);
+            // The last node on this network may be the local child, which
+            // is not running until the start below. Dialling its port
+            // first would only report "connection refused", so that start
+            // is what connects it.
+            let local_url = local::rpc_url(&net);
+            let saved_local = !url.is_empty() && url == local_url;
+            let forced = ctx.local_on_open.swap(false, Ordering::SeqCst);
+            let declined = ctx
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .local_declined;
+            let start_local = local_auto_plan(
+                forced,
+                ctx.local_off,
+                app.local_auto,
+                declined,
+                saved_local,
+                local::has_chain(&net),
+            );
+            if (!saved_local || !start_local) && !url.is_empty() {
+                connect_daemon(ctx, app, url.clone());
             }
-            // `--local-node` waited for a wallet so the network is known.
-            // Start it now and switch once it has caught up, so a fresh
-            // mainnet node does not replace a working remote connection.
-            if ctx.local_on_open.swap(false, Ordering::SeqCst) {
-                launch_local(ctx, app.network_name().to_string(), false);
+            // With a remote to keep, the local node starts behind it and
+            // the wallet switches at tip parity; with no remote, or the
+            // local one saved, it is dialled as soon as its RPC answers.
+            if start_local {
+                launch_local(
+                    ctx,
+                    app.network_name().to_string(),
+                    url.is_empty() || saved_local,
+                );
             }
         }
         Err(e) => app.note(Severity::Err, e),
@@ -3321,9 +5154,10 @@ fn wallet_name_ok(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
-/// `/rm <name>`. The same line typed twice is the confirmation: a wallet
-/// file is the only copy of those keys on the machine, so pointing at a
-/// row and pressing Enter is too cheap a way to lose it.
+/// `/rm <name>`. The name opens the confirmation card, and the card asks
+/// for the file password: a wallet file is the only copy of those keys on
+/// the machine, so pointing at a row and pressing Enter is too cheap a way
+/// to lose it.
 fn wallet_delete(app: &mut App, name: Option<String>) {
     let Some(name) = name else {
         app.note(
@@ -3336,26 +5170,64 @@ fn wallet_delete(app: &mut App, name: Option<String>) {
         app.note(Severity::Err, format!("no wallet named {name}"));
         return;
     }
-    if app.rm_pending.as_deref() != Some(name.as_str()) {
-        app.rm_pending = Some(name.clone());
-        app.note(
-            Severity::Err,
-            format!("press d or type /rm {name} again to delete it — cannot be undone"),
-        );
+    app.open_delete_wallet_card(name);
+}
+
+/// Enter on the wallet-file card: check the file password against the
+/// encrypted file, then delete or rename it. A wrong or empty password
+/// leaves the file and the card alone.
+fn submit_wallet_file(app: &mut App) {
+    let Some(card) = app.wallet_file_card.as_ref() else {
+        return;
+    };
+    if card.password.is_empty() {
+        app.focus = Some(tui::Focus::WalletFilePassword);
+        app.note(Severity::Err, "the file password is required");
         return;
     }
-    app.rm_pending = None;
-    match std::fs::remove_file(wallet::default_file(&name)) {
-        Ok(()) => {
-            app.refresh_wallets();
-            app.note(Severity::Ok, format!("deleted {name}"));
+    let name = card.name.clone();
+    let action = card.action.clone();
+    let typed = Zeroizing::new(card.password.to_string());
+    let file = wallet::default_file(&name);
+    if wallet::check_password_path(&file, &typed).is_err() {
+        app.note(Severity::Err, "that is not the file password");
+        return;
+    }
+    match action {
+        WalletFileAction::Delete => match std::fs::remove_file(&file) {
+            Ok(()) => {
+                app.cancel_wallet_file_card();
+                app.refresh_wallets();
+                app.note(Severity::Ok, format!("deleted {name}"));
+            }
+            Err(e) => app.note(Severity::Err, format!("delete failed: {e}")),
+        },
+        WalletFileAction::Rename { to } => {
+            let target = wallet::default_file(&to);
+            // A file that appeared while the card was open is still not
+            // this rename's to replace.
+            if target.exists() {
+                app.note(Severity::Err, format!("{to} already exists"));
+                return;
+            }
+            match std::fs::rename(&file, &target) {
+                Ok(()) => {
+                    if app.u_name == name {
+                        app.u_name = to.clone();
+                    }
+                    app.cancel_wallet_file_card();
+                    app.refresh_wallets();
+                    app.note(Severity::Ok, format!("renamed {name} to {to}"));
+                }
+                Err(e) => app.note(Severity::Err, format!("rename failed: {e}")),
+            }
         }
-        Err(e) => app.note(Severity::Err, format!("delete failed: {e}")),
     }
 }
 
 /// `/rename <old> <new>`. Refused while a wallet is open (see
-/// `run_command`), so the file is not the one a save is aimed at.
+/// `run_command`), so the file is not the one a save is aimed at. The
+/// card asks for the source wallet's file password before moving it.
 fn wallet_rename(app: &mut App, from: Option<String>, to: Option<String>) {
     let (Some(from), Some(to)) = (from, to) else {
         app.note(Severity::Err, "usage: /rename <old> <new>");
@@ -3375,42 +5247,30 @@ fn wallet_rename(app: &mut App, from: Option<String>, to: Option<String>) {
         app.note(Severity::Err, format!("{to} already exists"));
         return;
     }
-    match std::fs::rename(wallet::default_file(&from), wallet::default_file(&to)) {
-        Ok(()) => {
-            if app.u_name == from {
-                app.u_name = to.clone();
-            }
-            app.refresh_wallets();
-            app.note(Severity::Ok, format!("renamed {from} to {to}"));
-        }
-        Err(e) => app.note(Severity::Err, format!("rename failed: {e}")),
-    }
+    app.open_rename_wallet_card(from, to);
 }
 
-/// Drop the wallet and put the unlock form back. The name is kept (in
-/// `Shared.pending_file`) so reopening is one password away from the
-/// same wallet; the password itself is not kept, because unlocking is
-/// what derives the keys again.
-fn lock_wallet(ctx: &Ctx, app: &mut App) {
-    if !app.unlocked {
-        return;
-    }
-    // A wallet created moments ago has its seed on screen and nowhere
-    // else. A lock would hide the only copy, so the gate stays until the
-    // seed is written down.
-    if app.pending_backup.is_some() {
-        return;
-    }
+/// Drop the open wallet from `Shared`: clear the cards that describe money
+/// in flight, save if the wallet is free, and return its name. `forget_file`
+/// also clears `pending_file` (closing to the wallet list); locking keeps
+/// it for the unlock form.
+fn release_wallet(ctx: &Ctx, forget_file: bool) -> Option<String> {
     let (file, wallet) = {
-        let mut sh = ctx.shared.lock().unwrap();
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         let wallet = sh.wallet.take();
+        sh.wallet_identity = None;
         let file = sh.pending_file.clone();
+        if forget_file {
+            sh.pending_file = None;
+        }
         // A quoted send and a live swap both describe money in flight;
         // neither belongs on a screen that no longer has the keys.
         sh.send_draft = None;
         sh.swap_rate = None;
         sh.swap_trade = None;
         sh.swap_msg.clear();
+        sh.seed_result = None;
+        sh.keys_result = None;
         (file, wallet)
     };
     // The last chance to keep what the scan applied. Not a wait: a batch
@@ -3421,16 +5281,48 @@ fn lock_wallet(ctx: &Ctx, app: &mut App) {
         }
     }
     drop(wallet);
-    let name = file
-        .as_ref()
+    file.as_ref()
         .and_then(|f| f.file_stem())
         .and_then(|s| s.to_str())
-        .map(str::to_string);
+        .map(str::to_string)
+}
+
+/// A wallet created moments ago has its seed on screen and nowhere else.
+/// Locking or closing would hide the only copy, so the gate stays until
+/// the seed is written down.
+fn seed_gate_holds(app: &App) -> bool {
+    app.pending_backup.is_some()
+}
+
+/// Drop the wallet and put the unlock form back. The name is kept (in
+/// `Shared.pending_file`) so reopening is one password away from the
+/// same wallet; the password itself is not kept, because unlocking is
+/// what derives the keys again.
+fn lock_wallet(ctx: &Ctx, app: &mut App) {
+    if !app.unlocked || seed_gate_holds(app) {
+        return;
+    }
+    let name = release_wallet(ctx, false);
     app.lock(name);
-    ctx.shared.lock().unwrap().say(
+    ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).say(
         Severity::Info,
         "wallet locked — enter the password to continue",
     );
+}
+
+/// Drop the wallet and return to the wallet list: the same release as
+/// locking, but no unlock form is left up, so the next step can be another
+/// wallet or the same one picked from the shelf.
+fn close_wallet(ctx: &Ctx, app: &mut App) {
+    if !app.unlocked || seed_gate_holds(app) {
+        return;
+    }
+    let name = release_wallet(ctx, true);
+    app.close_wallet(name);
+    ctx.shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .say(Severity::Info, "wallet closed — pick a wallet or type /");
 }
 
 // --- daemon + scan -----------------------------------------------------
@@ -3448,6 +5340,9 @@ fn short_error(e: &str) -> String {
     if e.contains("refused") {
         return "connection refused".to_string();
     }
+    if stale_channel(e) {
+        return "connection closed".to_string();
+    }
     if e.contains("timed out") || e.contains("timeout") {
         return "timed out".to_string();
     }
@@ -3463,7 +5358,11 @@ fn short_error(e: &str) -> String {
 /// turns into a genesis scan; on failure the hint stays and `scan_loop`
 /// keeps waiting instead of guessing.
 async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) -> Option<u64> {
-    let pending = shared.lock().unwrap().wallet.clone()?;
+    let pending = shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone()?;
     let (hint, at_tip) = {
         let w = pending.lock().await;
         (w.start_hint.clone(), w.start_at_tip)
@@ -3480,13 +5379,10 @@ async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) 
             return None;
         }
         let h = tip + 1;
-        w.restore_height = h;
-        w.scanned = h;
-        w.fast = None;
-        w.start_at_tip = false;
+        w.apply_start_height(h);
         let _ = save(&w);
         drop(w);
-        shared.lock().unwrap().say(
+        shared.lock().unwrap_or_else(|e| e.into_inner()).say(
             Severity::Ok,
             format!("new wallet — scanning from tip {}", theme::num(tip)),
         );
@@ -3494,13 +5390,10 @@ async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) 
     }
     match wallet::resolve_restore_start(url, &hint, tip).await {
         Ok(h) => {
-            w.restore_height = h;
-            w.scanned = h;
-            w.fast = None;
-            w.start_hint.clear();
+            w.apply_start_height(h);
             let _ = save(&w);
             drop(w);
-            shared.lock().unwrap().say(
+            shared.lock().unwrap_or_else(|e| e.into_inner()).say(
                 Severity::Ok,
                 format!("restore height {} ({hint})", theme::num(h)),
             );
@@ -3508,7 +5401,7 @@ async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) 
         }
         Err(e) => {
             drop(w);
-            shared.lock().unwrap().say(
+            shared.lock().unwrap_or_else(|e| e.into_inner()).say(
                 Severity::Err,
                 format!("restore height {hint}: {e} — scanning paused"),
             );
@@ -3517,14 +5410,62 @@ async fn resolve_restore_hint(shared: &Arc<Mutex<Shared>>, url: &str, tip: u64) 
     }
 }
 
-fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
+/// Adopt a daemon that has answered and restart the loops that follow it.
+///
+/// `/connect` and failover both end here, so "connected" means the same
+/// thing either way: the same tip, the same remembered node, the same
+/// generation bump that retires the old scan and heartbeat.
+#[allow(clippy::too_many_arguments)]
+async fn install_daemon(
+    shared: &Arc<Mutex<Shared>>,
+    daemon: Daemon,
+    url: &str,
+    network: &str,
+    tip: u64,
+    started: Instant,
+    ok: String,
+    stop: &Arc<Stop>,
+) {
+    let gen = {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.daemon_url = url.to_string();
+        sh.daemon_net = network.to_string();
+        sh.daemon = Some(daemon.clone());
+        sh.set_tip(tip);
+        sh.daemon_status = daemon::ConnStatus::Ready;
+        sh.daemon_error.clear();
+        sh.node_health.retain(|h| h.url != url);
+        sh.node_health.push(tui::NodeHealth {
+            url: url.to_string(),
+            ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            height: tip,
+            error: String::new(),
+        });
+        sh.say(Severity::Ok, ok);
+        sh.bump_gen()
+    };
+    // Only a node that answered is worth remembering: a typo in `/connect`
+    // should not be dialled again on the next unlock. This is also the line
+    // that remembers the local node, so the next unlock restores it instead
+    // of the remote it replaced.
+    save_node(network, url);
+    resolve_restore_hint(shared, url, tip).await;
+    let lanes = FetchLanes::connect(url, daemon, FETCH_LANES - 1).await;
+    spawn_scan(shared, lanes, url, gen, stop);
+    tokio::spawn(tip_heartbeat(shared.clone(), gen, stop.clone()));
+}
+
+/// Dial a daemon and keep the wallet pointed at it. Returns the URL to
+/// hold in app state; callers pass a URL already through
+/// [`node_auth::adopt`] so any login is stored and stripped once.
+fn connect_daemon(ctx: &Ctx, app: &App, url: String) -> String {
     let shared = ctx.shared.clone();
     let stop = Arc::clone(&ctx.stop);
     // Read now, not on success: a `/network` typed while the dial is in
     // flight must not file this node under the other network.
     let network = app.network_name().to_lowercase();
     {
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         // Dialling a remote does not stop a local node. A node is a process
         // with its own chain to sync, not a property of the wallet's
         // connection: locking the wallet, reopening it, or pointing it at a
@@ -3536,68 +5477,50 @@ fn connect_daemon(ctx: &Ctx, app: &App, url: String) {
         sh.daemon_error.clear();
         sh.say(Severity::Info, format!("connecting {url}…"));
     }
+    let shown = url.clone();
     ctx.rt.spawn(async move {
         // The Node pane's probe column starts with this dial: the row for
         // the node just connected must not look untested.
         let started = Instant::now();
         // An onion host becomes a loopback bridge here; `only` mode
-        // refuses a clearnet host before a socket is opened.
-        let dial = match tor::dial(&url).await {
-            Ok(dial) => dial,
-            Err(e) => {
-                let mut sh = shared.lock().unwrap();
-                sh.daemon_status = daemon::ConnStatus::Failed;
-                sh.daemon_error = short_error(&e);
-                sh.say(Severity::Err, format!("connect {url}: {e}"));
-                return;
-            }
-        };
-        match SimpleRequestTransport::new(dial.clone()).await {
+        // refuses a clearnet host before a socket is opened. A stored
+        // login is proved here too, so a 401 says what to do about it.
+        match xmrtui_core::session::Session::connect_with_timeout(&shown, Duration::from_secs(30))
+            .await
+        {
             Ok(daemon) => {
                 use monero_wallet::interface::ProvidesBlockchainMeta;
                 match daemon.latest_block_number().await {
                     Ok(tip) => {
-                        let gen = {
-                            let mut sh = shared.lock().unwrap();
-                            sh.daemon = Some(daemon.clone());
-                            sh.set_tip(tip as u64);
-                            sh.daemon_status = daemon::ConnStatus::Ready;
-                            sh.daemon_error.clear();
-                            sh.node_health.retain(|h| h.url != url);
-                            sh.node_health.push(tui::NodeHealth {
-                                url: url.clone(),
-                                ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                                height: tip as u64,
-                                error: String::new(),
-                            });
-                            sh.say(Severity::Ok, format!("connected, tip {tip}"));
-                            sh.bump_gen()
-                        };
-                        // Only a node that answered is worth remembering: a
-                        // typo in `/connect` should not be dialled again
-                        // on the next unlock.
-                        save_node(&network, &url);
-                        resolve_restore_hint(&shared, &url, tip as u64).await;
-                        let lanes = FetchLanes::connect(&dial, daemon, FETCH_LANES - 1).await;
-                        spawn_scan(&shared, lanes, &url, gen, &stop);
-                        tokio::spawn(tip_heartbeat(shared.clone(), gen, stop.clone()));
+                        install_daemon(
+                            &shared,
+                            daemon,
+                            &shown,
+                            &network,
+                            tip as u64,
+                            started,
+                            format!("connected, tip {tip}"),
+                            &stop,
+                        )
+                        .await;
                     }
                     Err(e) => {
-                        let mut sh = shared.lock().unwrap();
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                         sh.daemon_status = daemon::ConnStatus::Failed;
                         sh.daemon_error = short_error(&e.to_string());
-                        sh.say(Severity::Err, format!("tip {url}: {e}"));
+                        sh.say(Severity::Err, format!("tip {shown}: {e}"));
                     }
                 }
             }
             Err(e) => {
-                let mut sh = shared.lock().unwrap();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.daemon_status = daemon::ConnStatus::Failed;
-                sh.daemon_error = short_error(&e.to_string());
-                sh.say(Severity::Err, format!("connect {url}: {e}"));
+                sh.daemon_error = short_error(&e);
+                sh.say(Severity::Err, e);
             }
         }
     });
+    url
 }
 
 /// Start the scan task, and watch it.
@@ -3623,7 +5546,7 @@ fn spawn_scan(
     let watched = shared.clone();
     tokio::spawn(async move {
         if scan.await.is_err() {
-            watched.lock().unwrap().say(
+            watched.lock().unwrap_or_else(|e| e.into_inner()).say(
                 Severity::Err,
                 "scan task stopped — /connect to restart syncing",
             );
@@ -3649,7 +5572,7 @@ async fn scan_loop(
             return;
         }
         let wallet = {
-            let sh = shared.lock().unwrap();
+            let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             if sh.gen != gen {
                 return; // superseded
             }
@@ -3745,7 +5668,7 @@ async fn scan_loop(
                 }
             }
         }
-        let tip = shared.lock().unwrap().tip;
+        let tip = shared.lock().unwrap_or_else(|e| e.into_inner()).tip;
         let pending = {
             let w = wallet.lock().await;
             !w.start_hint.is_empty() || w.start_at_tip
@@ -3789,7 +5712,7 @@ async fn scan_loop(
                     }
                     lanes.rebuild(&url, FETCH_LANES - 1).await;
                     {
-                        let mut sh = shared.lock().unwrap();
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                         sh.scan_stats = format!(
                             "fetch failed after {fetch_ms}ms — lanes rebuilt ({})",
                             lanes.count()
@@ -3872,7 +5795,7 @@ async fn scan_loop(
         // rather than letting the arena hold them until the next batch.
         xmrtui_core::trim_heap();
         {
-            let mut sh = shared.lock().unwrap();
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.scan_stats = stats;
             // A payment found after the backfill is news; the same output
             // during it is history, and announcing a restore as "you were
@@ -3907,10 +5830,10 @@ async fn scan_loop(
                     _ => format!("scanned {}", theme::num(scanned)),
                 };
                 if partial && total > 0 {
-                    notice += &format!(" ({}% of chain)", done * 100 / total);
+                    let _ = write!(notice, " ({}% of chain)", done * 100 / total);
                 }
                 if step.new_outputs > 0 {
-                    notice += &format!(" (+{} outputs)", step.new_outputs);
+                    let _ = write!(notice, " (+{} outputs)", step.new_outputs);
                 }
                 sh.say(Severity::Info, notice);
             }
@@ -3949,6 +5872,14 @@ async fn scan_loop(
     }
 }
 
+/// A node that drops an idle keep-alive channel makes the next read fail
+/// with hyper's "ChannelClosed" error. The node is still up: a second
+/// read opens a fresh connection, so this is retried, not reported.
+fn stale_channel(e: &str) -> bool {
+    let e = e.to_ascii_lowercase();
+    e.contains("channelclosed") || e.contains("channel closed")
+}
+
 /// Re-read the node tip after a pass finishes.
 ///
 /// The tip is the yardstick every "synced" claim uses, so it has to be
@@ -3963,11 +5894,16 @@ async fn refresh_tip(
     url: &str,
 ) -> Option<u64> {
     use monero_wallet::interface::ProvidesBlockchainMeta;
-    let read = tokio::time::timeout(TIP_WAIT, lanes.primary().latest_block_number()).await;
+    let mut read = tokio::time::timeout(TIP_WAIT, lanes.primary().latest_block_number()).await;
+    if let Ok(Err(e)) = &read {
+        if stale_channel(&e.to_string()) {
+            read = tokio::time::timeout(TIP_WAIT, lanes.primary().latest_block_number()).await;
+        }
+    }
     let why = match read {
         Ok(Ok(t)) => {
             let t = t as u64;
-            let mut sh = shared.lock().unwrap();
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.set_tip(t);
             if sh.daemon_status == daemon::ConnStatus::Failed {
                 sh.daemon_status = daemon::ConnStatus::Ready;
@@ -3979,13 +5915,180 @@ async fn refresh_tip(
         Err(_) => "tip check timed out".to_string(),
     };
     {
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         sh.daemon_status = daemon::ConnStatus::Failed;
         sh.daemon_error = why.clone();
         sh.say(Severity::Err, format!("tip check: {why}"));
     }
     lanes.rebuild(url, FETCH_LANES - 1).await;
     None
+}
+
+/// Curated-list index for a stored network name. Anything unrecognized
+/// reads mainnet, matching [`nodes::for_network_idx`].
+fn network_idx_of(name: &str) -> usize {
+    match name.to_ascii_lowercase().as_str() {
+        "stagenet" => 1,
+        "testnet" => 2,
+        _ => 0,
+    }
+}
+
+fn same_node(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/')
+        .eq_ignore_ascii_case(b.trim_end_matches('/'))
+}
+
+/// Whether a daemon URL points at this machine. A local node has its own
+/// lifecycle and was chosen for privacy, so failover neither leaves one
+/// for a public node nor replaces a remote with one.
+fn loopback_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match host.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(inner),
+        None => host.split(':').next().unwrap_or(host),
+    };
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The curated nodes worth trying after `dead` stopped answering, best
+/// first: a node whose last probe answered (fastest first), then one never
+/// measured, then one whose probe failed. `.onion` rows are skipped while
+/// Tor is off, and nothing on this machine is ever a candidate.
+fn failover_candidates(
+    sh: &Shared,
+    dead: &str,
+    net: &str,
+    local: &str,
+    tor_off: bool,
+) -> Vec<String> {
+    let idx = network_idx_of(net);
+    let mut ranked: Vec<(u8, u64, String)> = nodes::for_network_idx(idx)
+        .iter()
+        .map(|r| r.url())
+        .filter(|url| !same_node(url, dead))
+        .filter(|url| !same_node(url, local) && !loopback_url(url))
+        .filter(|url| !(tor_off && tor::is_onion(url)))
+        .map(
+            |url| match sh.node_health.iter().find(|h| same_node(&h.url, &url)) {
+                Some(h) if h.error.is_empty() => (0, h.ms, url),
+                Some(_) => (2, u64::MAX, url),
+                None => (1, u64::MAX, url),
+            },
+        )
+        .collect();
+    ranked.sort_by_key(|(rank, ms, _)| (*rank, *ms));
+    ranked.into_iter().map(|(_, _, url)| url).collect()
+}
+
+/// Replace a node that stopped answering with the next curated one.
+///
+/// Only the tip heartbeat calls this, and only once per outage: a list of
+/// dead nodes must not be re-dialled every 30 seconds. The switch is
+/// announced — a node change is visible, not silent.
+async fn try_failover(
+    shared: &Arc<Mutex<Shared>>,
+    gen: u64,
+    stop: &Arc<Stop>,
+    dead: &str,
+    net: &str,
+) {
+    if loopback_url(dead) {
+        return;
+    }
+    let local = local::rpc_url(net);
+    let tor_off = tor::mode() == tor::Mode::Off;
+    let candidates = {
+        let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.gen != gen || !sh.failover {
+            return;
+        }
+        failover_candidates(&sh, dead, net, &local, tor_off)
+    };
+    if candidates.is_empty() {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.gen == gen {
+            sh.say(
+                Severity::Err,
+                format!(
+                    "{dead} is down — no other {} node to try",
+                    nodes::name(network_idx_of(net))
+                ),
+            );
+        }
+        return;
+    }
+    {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.gen != gen || !sh.failover {
+            return;
+        }
+        sh.daemon_status = daemon::ConnStatus::Connecting;
+        sh.say(
+            Severity::Info,
+            format!("{dead} is down — trying another node…"),
+        );
+    }
+    for url in candidates.into_iter().take(FAILOVER_ATTEMPTS) {
+        if stop.requested() {
+            return;
+        }
+        let wait = if tor::is_onion(&url) {
+            ONION_PROBE_WAIT
+        } else {
+            FAILOVER_WAIT
+        };
+        let started = Instant::now();
+        let Ok(daemon) = xmrtui_core::session::Session::connect_with_timeout(&url, wait).await
+        else {
+            continue;
+        };
+        use monero_wallet::interface::ProvidesBlockchainMeta;
+        let tip = match tokio::time::timeout(wait, daemon.latest_block_number()).await {
+            Ok(Ok(tip)) => tip as u64,
+            _ => continue,
+        };
+        {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.gen != gen {
+                return;
+            }
+            if !sh.failover {
+                sh.daemon_status = daemon::ConnStatus::Failed;
+                return;
+            }
+        }
+        install_daemon(
+            shared,
+            daemon,
+            &url,
+            net,
+            tip,
+            started,
+            format!("failed over to {url}, tip {tip}"),
+            stop,
+        )
+        .await;
+        return;
+    }
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if sh.gen == gen {
+        sh.daemon_status = daemon::ConnStatus::Failed;
+        sh.say(
+            Severity::Err,
+            format!(
+                "{dead} is down — no other {} node answered",
+                nodes::name(network_idx_of(net))
+            ),
+        );
+    }
 }
 
 /// Re-read the node's height on its own clock.
@@ -3999,56 +6102,146 @@ async fn refresh_tip(
 /// screen goes on claiming to be at the chain head hours after it was.
 /// This loop owns the tip instead, with its own bounded read, so the
 /// footer keeps advancing whenever a node answers.
-async fn tip_heartbeat(shared: Arc<Mutex<Shared>>, gen: u64, stop: Arc<Stop>) {
-    use monero_wallet::interface::ProvidesBlockchainMeta;
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(TIP_POLL) => {}
-            _ = stop.wait() => return,
-        }
-        let daemon = {
-            let sh = shared.lock().unwrap();
-            if sh.gen != gen || stop.requested() {
-                return; // a newer connection owns the tip now
+// Boxed so its `Send` is a fact at the spawn site: failover awaits
+// `install_daemon`, which restarts this loop, and an opaque async fn
+// makes that auto-trait check circular.
+fn tip_heartbeat(
+    shared: Arc<Mutex<Shared>>,
+    gen: u64,
+    stop: Arc<Stop>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        use monero_wallet::interface::ProvidesBlockchainMeta;
+        // One failover per outage: retrying the candidate list every poll
+        // would hammer dead nodes behind a screen that already said why.
+        let mut tried_failover = false;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(TIP_POLL) => {}
+                _ = stop.wait() => return,
             }
-            sh.daemon.clone()
-        };
-        let Some(daemon) = daemon else { return };
-        let read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
-        let mut sh = shared.lock().unwrap();
-        if sh.gen != gen {
-            return;
-        }
-        match read {
-            Ok(Ok(t)) => {
-                sh.set_tip(t as u64);
-                if sh.daemon_status == daemon::ConnStatus::Failed {
-                    sh.daemon_status = daemon::ConnStatus::Ready;
-                    sh.daemon_error.clear();
+            let daemon = {
+                let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.gen != gen || stop.requested() {
+                    return; // a newer connection owns the tip now
+                }
+                sh.daemon.clone()
+            };
+            let Some(daemon) = daemon else { return };
+            let mut read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
+            if let Ok(Err(e)) = &read {
+                if stale_channel(&e.to_string()) {
+                    read = tokio::time::timeout(TIP_WAIT, daemon.latest_block_number()).await;
                 }
             }
-            // One notice per outage, not one every 30 seconds: the title
-            // bar goes red and stays red until a read succeeds.
-            Ok(Err(e)) => {
-                let why = short_error(&e.to_string());
-                if sh.daemon_status != daemon::ConnStatus::Failed {
-                    sh.say(Severity::Err, format!("tip check: {why}"));
+            let failover = {
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.gen != gen {
+                    return;
                 }
-                sh.daemon_status = daemon::ConnStatus::Failed;
-                sh.daemon_error = why;
-            }
-            Err(_) => {
-                if sh.daemon_status != daemon::ConnStatus::Failed {
-                    sh.say(Severity::Err, "tip check timed out");
+                let mut failover = None;
+                match read {
+                    Ok(Ok(t)) => {
+                        sh.set_tip(t as u64);
+                        if sh.daemon_status == daemon::ConnStatus::Failed {
+                            sh.daemon_status = daemon::ConnStatus::Ready;
+                            sh.daemon_error.clear();
+                        }
+                        tried_failover = false;
+                    }
+                    // One notice per outage, not one every 30 seconds: the title
+                    // bar goes red and stays red until a read succeeds.
+                    Ok(Err(e)) => {
+                        let why = short_error(&e.to_string());
+                        if sh.daemon_status != daemon::ConnStatus::Failed {
+                            sh.say(Severity::Err, format!("tip check: {why}"));
+                        }
+                        sh.daemon_status = daemon::ConnStatus::Failed;
+                        sh.daemon_error = why;
+                        if sh.failover && !tried_failover {
+                            failover = Some((sh.daemon_url.clone(), sh.daemon_net.clone()));
+                        }
+                        tried_failover = true;
+                    }
+                    Err(_) => {
+                        if sh.daemon_status != daemon::ConnStatus::Failed {
+                            sh.say(Severity::Err, "tip check timed out");
+                        }
+                        sh.daemon_status = daemon::ConnStatus::Failed;
+                        sh.daemon_error = "tip check timed out".to_string();
+                        if sh.failover && !tried_failover {
+                            failover = Some((sh.daemon_url.clone(), sh.daemon_net.clone()));
+                        }
+                        tried_failover = true;
+                    }
                 }
-                sh.daemon_status = daemon::ConnStatus::Failed;
-                sh.daemon_error = "tip check timed out".to_string();
+                failover
+            };
+            if let Some((dead, net)) = failover {
+                try_failover(&shared, gen, &stop, &dead, &net).await;
+                // A replacement bumps the generation and owns the tip now.
+                if shared.lock().unwrap_or_else(|e| e.into_inner()).gen != gen {
+                    return;
+                }
             }
         }
-    }
+    })
 }
 
 // --- send ---------------------------------------------------------------
+
+fn resolve_openalias_async(
+    ctx: &Ctx,
+    app: &mut App,
+    alias: String,
+    network: monero_address::Network,
+) {
+    app.note(Severity::Info, format!("resolving OpenAlias {alias}…"));
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        match xmrtui_core::openalias::resolve(&alias).await {
+            Ok(rec) => {
+                if MoneroAddress::from_str(network, &rec.address).is_err() {
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).say(
+                        Severity::Err,
+                        format!("OpenAlias {alias} resolved to an address for another network"),
+                    );
+                    return;
+                }
+                let who = rec
+                    .recipient_name
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
+                let sec = if rec.dnssec_verified {
+                    " [DNSSEC]"
+                } else {
+                    " [no DNSSEC]"
+                };
+                let msg = format!("resolved {alias}{who}{sec} — press enter to review");
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.resolved_openalias = Some((rec.address, msg));
+            }
+            Err(e) => {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .say(Severity::Err, format!("OpenAlias: {e}"));
+            }
+        }
+    });
+}
+
+/// Report a send quote/broadcast failure on the next frame as an in-pane
+/// note as well as the footer notice. The note stays until the send form
+/// changes or is retried, so a failure is never just a six-second flash
+/// the scan can overwrite.
+fn send_failed(shared: &Arc<Mutex<Shared>>, msg: impl Into<String>) {
+    let msg = msg.into();
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    sh.send_error = Some(msg.clone());
+    sh.say(Severity::Err, msg);
+}
 
 fn send_review(ctx: &Ctx, app: &mut App) {
     // A sweep is a send whose amount the wallet solves, so it shares the
@@ -4058,14 +6251,28 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         sweep_review(ctx, app);
         return;
     }
+    app.clear_note();
     let (wallet, network) = {
-        let sh = ctx.shared.lock().unwrap();
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         (sh.wallet.clone(), sh.network)
     };
-    if wallet.is_none() {
+    let Some(w_arc) = wallet else {
         app.note(Severity::Err, "no wallet");
         return;
+    };
+    if let Ok(w) = w_arc.try_lock() {
+        if w.keys.is_view_only() {
+            app.note(Severity::Err, "watch-only wallet — cannot spend");
+            return;
+        }
     }
+    let source = match app.send_source() {
+        Ok(s) => s,
+        Err(e) => {
+            app.note(Severity::Err, e);
+            return;
+        }
+    };
     // Every row is parsed before anything is built, so a batch is either
     // wholly reviewable or refused with the row that is wrong — never
     // half-priced. Nothing here needs the wallet, so a typo is reported
@@ -4077,12 +6284,24 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         let dest = match MoneroAddress::from_str(network, addr_s) {
             Ok(a) => a,
             Err(_) => {
+                if xmrtui_core::openalias::looks_like_openalias(addr_s) {
+                    resolve_openalias_async(ctx, app, addr_s.clone(), network);
+                    return;
+                }
                 app.note(Severity::Err, "bad address (wrong network?)");
                 return;
             }
         };
-        let amount = match parse_xmr(amount_s) {
+        // Fiat amounts (`$50`) convert at the quote the title shows;
+        // the same helper the form validates with, so what previewed
+        // is what is priced.
+        let quote = app.send_quote_for(amount_s).cloned();
+        let amount = match tui::App::parse_send_amount(amount_s, quote.as_ref()) {
             Ok(a) if a > 0 => a,
+            Err(e) => {
+                app.note(Severity::Err, format!("bad amount: {e}"));
+                return;
+            }
             _ => {
                 app.note(Severity::Err, "bad amount");
                 return;
@@ -4115,14 +6334,11 @@ fn send_review(ctx: &Ctx, app: &mut App) {
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
         let (wallet, daemon, tip) = {
-            let sh = shared.lock().unwrap();
+            let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             (sh.wallet.clone(), sh.daemon.clone(), sh.tip)
         };
         let (Some(wallet), Some(daemon)) = (wallet, daemon) else {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "no wallet/daemon");
+            send_failed(&shared, "no wallet/daemon");
             return;
         };
         // The scan holds this lock only while it applies a batch, never
@@ -4135,25 +6351,31 @@ fn send_review(ctx: &Ctx, app: &mut App) {
         // change reads wrong afterwards. Refuse until the backfill joins
         // up.
         if w.is_partial() {
-            shared.lock().unwrap().say(
-                Severity::Err,
+            send_failed(
+                &shared,
                 "still backfilling history — balance is provisional, retry when synced",
             );
             return;
         }
-        let own = w.address();
-        if payments.iter().any(|(a, _)| a.to_string() == own) {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "refusing self-send (change handles that)");
+        if let Err(e) = w.validate_send_source(source) {
+            send_failed(&shared, e);
             return;
         }
-        let mut cands: Vec<u64> = if picked.is_empty() {
+        let own = w.address();
+        let own_source = source.address().and_then(|i| w.address_for(Some(i)));
+        if payments.iter().any(|(a, _)| {
+            let s = a.to_string();
+            s == own || own_source.as_deref() == Some(s.as_str())
+        }) {
+            send_failed(&shared, "refusing self-send (change handles that)");
+            return;
+        }
+        let cands: Vec<u64> = if picked.is_empty() {
             w.outputs
                 .iter()
                 .filter(|o| {
                     !o.spent
+                        && source.matches_tag(o.subaddress_tag())
                         && !w.is_frozen(&o.key_image)
                         && o.seen_height + wallet::UNLOCK_WINDOW <= tip
                 })
@@ -4163,30 +6385,46 @@ fn send_review(ctx: &Ctx, app: &mut App) {
             // Resolve the picks now so a stale one is reported before a
             // build, not as a confusing sign error.
             match wallet::picked_indexes(&w, &picked, tip) {
-                Ok(idxs) => idxs.iter().map(|&i| w.outputs[i].amount).collect(),
+                Ok(idxs) => {
+                    if idxs
+                        .iter()
+                        .any(|&i| !source.matches_tag(w.outputs[i].subaddress_tag()))
+                    {
+                        send_failed(
+                            &shared,
+                            format!(
+                                "a picked output is not on {} — pick coins on that address or clear the source",
+                                source.label()
+                            ),
+                        );
+                        return;
+                    }
+                    idxs.iter().map(|&i| w.outputs[i].amount).collect()
+                }
                 Err(e) => {
-                    shared.lock().unwrap().say(Severity::Err, e);
+                    send_failed(&shared, e);
                     return;
                 }
             }
         };
-        cands.sort();
         if cands.is_empty() {
-            shared.lock().unwrap().say(
-                Severity::Err,
-                "no unlocked outputs (10-block lock, or all frozen)",
-            );
+            let msg = if source == wallet::SendSource::Aggregate {
+                "no unlocked outputs (10-block lock, or all frozen)".to_string()
+            } else {
+                format!(
+                    "no unlocked outputs on {} (10-block lock, or all frozen)",
+                    source.label()
+                )
+            };
+            send_failed(&shared, msg);
             return;
         }
-        let take = if picked.is_empty() {
-            2.min(cands.len())
-        } else {
-            cands.len()
-        };
-        let inputs_sum: u64 = cands[..take].iter().sum();
+        // The build may use every unlocked output, not just the first
+        // two, so the quick balance check sums them all.
+        let inputs_sum: u64 = cands.iter().sum();
         if inputs_sum <= total {
-            shared.lock().unwrap().say(
-                Severity::Err,
+            send_failed(
+                &shared,
                 if picked.is_empty() {
                     "amount exceeds unlocked balance"
                 } else {
@@ -4195,17 +6433,18 @@ fn send_review(ctx: &Ctx, app: &mut App) {
             );
             return;
         }
-        let quote = draft_send(
+        let quote = draft_send_from(
             &daemon,
             &w,
             &payments,
             tip,
             priority.priority(),
             (!picked.is_empty()).then_some(picked.as_slice()),
+            source,
         )
         .await;
         drop(w);
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         match quote {
             Ok(draft) => {
                 let q = draft.estimate;
@@ -4220,12 +6459,19 @@ fn send_review(ctx: &Ctx, app: &mut App) {
                         change: q.change,
                         priority,
                         sweep: false,
+                        sweep_tx: None,
+                        sweep_below: None,
                         picked_inputs: picked.len(),
+                        source,
                     },
                     draft,
                 ))
             }
-            Err(e) => sh.say(Severity::Err, format!("cannot quote a fee: {e}")),
+            Err(e) => {
+                let msg = format!("cannot quote a fee: {e}");
+                sh.send_error = Some(msg.clone());
+                sh.say(Severity::Err, msg);
+            }
         }
     });
 }
@@ -4234,18 +6480,37 @@ fn send_review(ctx: &Ctx, app: &mut App) {
 /// bound) to one address, with no change. The only input is the
 /// destination, so this is a much shorter path than [`send_review`].
 fn sweep_review(ctx: &Ctx, app: &mut App) {
+    app.clear_note();
     let (wallet, network) = {
-        let sh = ctx.shared.lock().unwrap();
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         (sh.wallet.clone(), sh.network)
     };
-    if wallet.is_none() {
+    let Some(w_arc) = wallet else {
         app.note(Severity::Err, "no wallet");
         return;
+    };
+    if let Ok(w) = w_arc.try_lock() {
+        if w.keys.is_view_only() {
+            app.note(Severity::Err, "watch-only wallet — cannot spend");
+            return;
+        }
     }
+    let source = match app.send_source() {
+        Ok(s) => s,
+        Err(e) => {
+            app.note(Severity::Err, e);
+            return;
+        }
+    };
+    let sweep_tx = app.sweep_tx;
     let dest_s = app.s_addr.trim().to_string();
     let dest = match MoneroAddress::from_str(network, &dest_s) {
         Ok(a) => a,
         Err(_) => {
+            if xmrtui_core::openalias::looks_like_openalias(&dest_s) {
+                resolve_openalias_async(ctx, app, dest_s, network);
+                return;
+            }
             app.note(Severity::Err, "bad address (wrong network?)");
             return;
         }
@@ -4261,46 +6526,55 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
         let (wallet, daemon, tip) = {
-            let sh = shared.lock().unwrap();
+            let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             (sh.wallet.clone(), sh.daemon.clone(), sh.tip)
         };
         let (Some(wallet), Some(daemon)) = (wallet, daemon) else {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "no wallet/daemon");
+            send_failed(&shared, "no wallet/daemon");
             return;
         };
         // Wait for a scanning batch rather than calling the wallet busy:
         // the lock is only held while a batch is applied.
         let w = wallet.lock().await;
+        if let Err(e) = w.validate_send_source(source) {
+            send_failed(&shared, e);
+            return;
+        }
         // Sweeping to yourself pays a fee to move coins between your own
         // outputs; the change address already does that for free.
-        if dest.to_string() == w.address() {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "refusing to sweep to this wallet's address");
+        let dest_str = dest.to_string();
+        let own_source = source.address().and_then(|i| w.address_for(Some(i)));
+        if dest_str == w.address() || own_source.as_deref() == Some(dest_str.as_str()) {
+            send_failed(&shared, "refusing to sweep to this wallet's address");
             return;
         }
         if w.is_partial() {
-            shared.lock().unwrap().say(
-                Severity::Err,
+            send_failed(
+                &shared,
                 "still backfilling history — a sweep now could miss an old output",
             );
             return;
         }
-        if wallet::sweep_candidates(&w, tip, below).is_empty() {
-            let msg = match below {
-                Some(_) => "no unlocked outputs small enough to sweep",
-                None => "no unlocked outputs (10-block lock)",
-            };
-            shared.lock().unwrap().say(Severity::Err, msg);
-            return;
-        }
-        let quote = wallet::draft_sweep(&daemon, &w, dest, tip, priority.priority(), below).await;
+        let quote = match sweep_tx {
+            Some(tx) => {
+                wallet::draft_sweep_tx_from(
+                    &daemon,
+                    &w,
+                    dest,
+                    &tx,
+                    tip,
+                    priority.priority(),
+                    source,
+                )
+                .await
+            }
+            None => {
+                wallet::draft_sweep_from(&daemon, &w, dest, tip, priority.priority(), below, source)
+                    .await
+            }
+        };
         drop(w);
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         match quote {
             Ok(draft) => {
                 let q = draft.estimate;
@@ -4315,17 +6589,59 @@ fn sweep_review(ctx: &Ctx, app: &mut App) {
                         change: q.change,
                         priority,
                         sweep: true,
+                        sweep_tx: sweep_tx.map(hex::encode),
+                        sweep_below: below,
                         picked_inputs: 0,
+                        source,
                     },
                     draft,
                 ));
             }
-            Err(e) => sh.say(Severity::Err, format!("cannot price the sweep: {e}")),
+            Err(e) => {
+                let msg = format!("cannot price the sweep: {e}");
+                sh.send_error = Some(msg.clone());
+                sh.say(Severity::Err, msg);
+            }
         }
     });
 }
 
 fn send_broadcast(ctx: &Ctx, app: &mut App) {
+    if app.send_confirm.is_none() {
+        return;
+    }
+    if app.s_password.is_empty() {
+        app.focus = Some(tui::Focus::SPassword);
+        app.note(Severity::Err, "the wallet password is required");
+        return;
+    }
+    let typed = Zeroizing::new(app.s_password.to_string());
+    let wallet_arc = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet_arc) = wallet_arc else {
+        app.note(Severity::Err, "no wallet");
+        return;
+    };
+    match wallet_arc.try_lock() {
+        Ok(w) => {
+            if wallet::check_password(&w, &typed).is_err() {
+                zeroize::Zeroize::zeroize(&mut *app.s_password);
+                app.focus = Some(tui::Focus::SPassword);
+                app.note(Severity::Err, "wrong wallet password");
+                return;
+            }
+        }
+        Err(_) => {
+            app.note(Severity::Err, "wallet busy — press enter again");
+            return;
+        }
+    }
+    zeroize::Zeroize::zeroize(&mut *app.s_password);
+    app.focus = None;
     let c = match app.send_confirm.take() {
         Some(c) => c,
         None => return,
@@ -4335,13 +6651,17 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
     // the send is built again at the confirmed priority.
     let prebuilt = app.send_prebuilt.take();
     let shared = ctx.shared.clone();
-    let network = shared.lock().unwrap().network;
+    let network = shared.lock().unwrap_or_else(|e| e.into_inner()).network;
     let payments: Vec<(MoneroAddress, u64)> = c
         .recipients
         .iter()
         .filter_map(|(a, n)| MoneroAddress::from_str(network, a).ok().map(|p| (p, *n)))
         .collect();
     if payments.len() != c.recipients.len() {
+        app.note(
+            Severity::Err,
+            "a recipient address could not be parsed — review the send again",
+        );
         return;
     }
     // A sweep cannot be re-derived from the confirm screen: the amount
@@ -4358,20 +6678,27 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
     app.note(Severity::Info, "building + broadcasting…");
     ctx.rt.spawn(async move {
         let (wallet, daemon, tip) = {
-            let sh = shared.lock().unwrap();
+            let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             (sh.wallet.clone(), sh.daemon.clone(), sh.tip)
         };
         let (Some(wallet), Some(daemon)) = (wallet, daemon) else {
-            shared
-                .lock()
-                .unwrap()
-                .say(Severity::Err, "no wallet/daemon");
+            send_failed(&shared, "no wallet/daemon");
             return;
         };
         let mut w = wallet.lock().await;
         let sent = match prebuilt {
             Some(draft) => wallet::send_draft(&daemon, &mut w, draft, &payments).await,
-            None => build_and_send(&daemon, &mut w, &payments, tip, c.priority.priority()).await,
+            None => {
+                build_and_send_from(
+                    &daemon,
+                    &mut w,
+                    &payments,
+                    tip,
+                    c.priority.priority(),
+                    c.source,
+                )
+                .await
+            }
         };
         match sent {
             Ok(res) => {
@@ -4385,7 +6712,7 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
                 } else {
                     format!(" (quoted {})", wallet::format_xmr(c.fee))
                 };
-                shared.lock().unwrap().say(
+                shared.lock().unwrap_or_else(|e| e.into_inner()).say(
                     Severity::Ok,
                     format!(
                         "{} {} to {} · fee {}{} · {} inputs of {} · tx {}",
@@ -4402,13 +6729,11 @@ fn send_broadcast(ctx: &Ctx, app: &mut App) {
                         hex::encode(res.tx_hash)
                     ),
                 );
+                // The tick belongs to the broadcast, not to a later block:
+                // this is the moment the money actually left.
+                shared.lock().unwrap_or_else(|e| e.into_inner()).sent = true;
             }
-            Err(e) => {
-                shared
-                    .lock()
-                    .unwrap()
-                    .say(Severity::Err, format!("send failed: {e}"));
-            }
+            Err(e) => send_failed(&shared, format!("send failed: {e}")),
         }
     });
 }
@@ -4443,7 +6768,7 @@ fn rescan(ctx: &Ctx, arg: Option<String>) {
 /// The numeric path: range-check against the tip, then move the cursor.
 fn rescan_height(ctx: &Ctx, height: u64) {
     let (wallet, tip) = {
-        let sh = ctx.shared.lock().unwrap();
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         (sh.wallet.clone(), sh.tip)
     };
     let Some(wallet) = wallet else {
@@ -4481,10 +6806,16 @@ fn rescan_height(ctx: &Ctx, height: u64) {
 /// cursor move. Runs off the UI thread because the search is ~20 requests.
 fn rescan_date(ctx: &Ctx, date: String, ts: u64) {
     let (url, tip) = {
-        let sh = ctx.shared.lock().unwrap();
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
         (sh.daemon_url.clone(), sh.tip)
     };
-    if ctx.shared.lock().unwrap().wallet.is_none() {
+    if ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .is_none()
+    {
         toast_err(ctx, "open a wallet first");
         return;
     }
@@ -4502,7 +6833,7 @@ fn rescan_date(ctx: &Ctx, date: String, ts: u64) {
         // Read the wallet out before the let-else: a guard held in the
         // scrutinee would still be alive in the else block, and locking
         // the same mutex there would deadlock this task.
-        let wallet = shared.lock().unwrap().wallet.clone();
+        let wallet = shared.lock().unwrap_or_else(|e| e.into_inner()).wallet.clone();
         let Some(wallet) = wallet else {
             // Locked while the search ran: the height is useless now, and
             // saying so beats moving a cursor nobody owns.
@@ -4518,7 +6849,7 @@ fn rescan_date(ctx: &Ctx, date: String, ts: u64) {
                 w.rescan_from(height);
                 let saved = save(&w);
                 drop(w);
-                let mut sh = shared.lock().unwrap();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 match saved {
                     Ok(()) => sh.say(
                         Severity::Info,
@@ -4548,7 +6879,12 @@ fn rescan_date(ctx: &Ctx, date: String, ts: u64) {
 /// is saved at once — a payer told `0/3` has to be told the same thing
 /// tomorrow, and the next payer must not get it.
 fn issue_subaddress(ctx: &Ctx, app: &mut App, stay: bool) {
-    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
     let Some(wallet) = wallet else {
         toast_err(ctx, "open a wallet first");
         return;
@@ -4645,7 +6981,12 @@ fn expand_path(raw: &str) -> std::path::PathBuf {
 /// collide, and an existing path is refused instead of overwritten — an
 /// accounting export is evidence, not scratch space.
 fn export_csv_cmd(ctx: &Ctx, path: Option<String>) {
-    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
     let Some(wallet) = wallet else {
         toast_err(ctx, "open a wallet first");
         return;
@@ -4693,6 +7034,222 @@ fn export_csv_cmd(ctx: &Ctx, path: Option<String>) {
         }
         Err(e) => toast_err(ctx, format!("export: {}: {e}", path.display())),
     }
+}
+
+/// `/backup [path]`: an explicit copy of the encrypted wallet file.
+///
+/// The file *is* the backup — keys, history and labels are all inside it,
+/// sealed under the wallet password — so a backup is a byte-for-byte copy
+/// made after a save. The copy is created fresh (`0600`) instead of
+/// overwriting anything, and a bare `/backup` writes
+/// `~/.xmrtui/exports/<name>-<unix>.xmrw`. Restoring is copying the file
+/// back into `~/.xmrtui/wallets/` under a new name and opening it.
+fn backup_wallet_cmd(ctx: &Ctx, path: Option<String>) {
+    match backup_wallet(ctx, path) {
+        Ok(msg) => toast(ctx, msg),
+        Err(e) => toast_err(ctx, e),
+    }
+}
+
+/// The work behind `/backup`, split out so the keys card can show the
+/// outcome inside the card instead of in the footer it covers.
+fn backup_wallet(ctx: &Ctx, path: Option<String>) -> Result<String, String> {
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet) = wallet else {
+        return Err("open a wallet first".to_string());
+    };
+    // The copy has to include the latest scan and history, so save first.
+    let src = {
+        let Ok(w) = wallet.try_lock() else {
+            return Err("wallet busy scanning — try again".to_string());
+        };
+        if w.file.as_os_str().is_empty() {
+            return Err("no wallet file set".to_string());
+        }
+        save(&w)?;
+        w.file.clone()
+    };
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "wallet".to_string());
+    let dest = match path {
+        Some(p) => expand_path(&p),
+        None => exports_dir().join(format!("{stem}-{}.xmrw", unix_now())),
+    };
+    if dest == src {
+        return Err("backup: that is the wallet file itself".to_string());
+    }
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("backup: {}: {e}", dir.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let written = opts.open(&dest).and_then(|mut out| {
+        let mut input = std::fs::File::open(&src)?;
+        std::io::copy(&mut input, &mut out).map(|_| ())
+    });
+    match written {
+        Ok(()) => Ok(format!(
+            "backed up the encrypted wallet · {}",
+            dest.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(format!("backup: {} already exists", dest.display()))
+        }
+        Err(e) => Err(format!("backup: {}: {e}", dest.display())),
+    }
+}
+
+/// `/key-images export|import`: move the key images a watch-only wallet
+/// cannot derive from the spending wallet. The file is encrypted under the
+/// view key, so only a wallet with the same view key can read it.
+fn key_images_cmd(ctx: &Ctx, action: Option<String>, path: Option<String>) {
+    match action.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("export") => export_key_images_cmd(ctx, path),
+        Some("import") => import_key_images_cmd(ctx, path),
+        _ => toast_err(
+            ctx,
+            "usage: /key-images export [path] | /key-images import <path>",
+        ),
+    }
+}
+
+/// `/key-images export [path]`: the spending wallet's images, 0600, never
+/// overwriting an existing path. A bare command writes
+/// `~/.xmrtui/exports/key-images-<unix>.keyimages`.
+fn export_key_images_cmd(ctx: &Ctx, path: Option<String>) {
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let (data, count) = {
+        let Ok(w) = wallet.try_lock() else {
+            toast_err(ctx, "wallet busy scanning — try again");
+            return;
+        };
+        let count = w.outputs.len();
+        match wallet::export_key_images(&w) {
+            Ok(data) => (data, count),
+            Err(e) => {
+                toast_err(ctx, e);
+                return;
+            }
+        }
+    };
+    let path = match path {
+        Some(p) => expand_path(&p),
+        None => exports_dir().join(format!("key-images-{}.keyimages", unix_now())),
+    };
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            toast_err(ctx, format!("key images: {}: {e}", dir.display()));
+            return;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    match opts.open(&path).and_then(|mut f| f.write_all(&data)) {
+        Ok(()) => toast(
+            ctx,
+            format!("exported {count} key images · {}", path.display()),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => toast_err(
+            ctx,
+            format!("key images: {} already exists", path.display()),
+        ),
+        Err(e) => toast_err(ctx, format!("key images: {}: {e}", path.display())),
+    }
+}
+
+/// `/key-images import <path>`: decrypt the file, ask the daemon which
+/// images are spent, and apply the answer. The network call runs outside
+/// the wallet lock so a scan batch is not held up by it.
+fn import_key_images_cmd(ctx: &Ctx, path: Option<String>) {
+    let Some(raw) = path else {
+        toast_err(ctx, "usage: /key-images import <path>");
+        return;
+    };
+    let path = expand_path(&raw);
+    let (wallet, daemon_url, connected) = {
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            sh.wallet.clone(),
+            sh.daemon_url.clone(),
+            sh.daemon.is_some(),
+        )
+    };
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    if !connected {
+        toast_err(
+            ctx,
+            "connect a node first — importing key images asks which are spent",
+        );
+        return;
+    }
+    ctx.shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .say(Severity::Info, "importing key images…");
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        let result = async {
+            let data =
+                std::fs::read(&path).map_err(|e| format!("key images: {}: {e}", path.display()))?;
+            let records = {
+                let w = wallet.lock().await;
+                wallet::decode_key_images(&w, &data)?
+            };
+            let status = wallet::fetch_key_images_status(&daemon_url, &records).await?;
+            let mut w = wallet.lock().await;
+            let report = wallet::apply_key_images(&mut w, &records, &status)?;
+            let save_error = wallet::save(&w).err();
+            let mut msg = format!(
+                "key images: {} matched ({} spent, {} unspent, {} XMR)",
+                report.matched,
+                report.spent,
+                report.unspent,
+                wallet::format_xmr_short(report.unspent_amount)
+            );
+            if report.unmatched > 0 {
+                msg.push_str(&format!(", {} not in this wallet", report.unmatched));
+            }
+            if let Some(e) = save_error {
+                return Err(format!("{msg}, but the wallet was not saved: {e}"));
+            }
+            Ok::<String, String>(msg)
+        }
+        .await;
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(msg) => sh.say(Severity::Ok, msg),
+            Err(e) => sh.say(Severity::Err, e),
+        }
+    });
 }
 
 /// `/find [text]`: narrow the activity list to rows whose columns or note
@@ -4787,6 +7344,39 @@ fn contact_enter(ctx: &Ctx, app: &mut App) {
     }
 }
 
+/// Enter in the new-contact form: save name → address for this network.
+/// A bad address leaves the form open on the address field so it can be
+/// fixed rather than retyped; the list behind it is reloaded on success.
+fn submit_contact_add(ctx: &Ctx, app: &mut App) {
+    let network = nodes::network_of(app.network_idx);
+    let (name, addr) = {
+        let Some(form) = app.contact_add.as_ref() else {
+            return;
+        };
+        (form.name.trim().to_string(), form.addr.trim().to_string())
+    };
+    if name.is_empty() {
+        app.focus = Some(tui::Focus::ContactName);
+        toast_err(ctx, "enter a name for the contact");
+        return;
+    }
+    match contacts::add(network, &name, &addr) {
+        Ok(c) => {
+            app.cancel_contact_add();
+            app.reload_contacts();
+            let fp = address_fingerprint(&c.address).unwrap_or_default();
+            toast(
+                ctx,
+                format!("{} saved · {fp}", theme::clip(&c.name, contacts::NAME_MAX)),
+            );
+        }
+        Err(e) => {
+            app.focus = Some(tui::Focus::ContactAddr);
+            toast_err(ctx, e);
+        }
+    }
+}
+
 /// `/note [text]`: a memo on the selected transaction. Blank clears it.
 /// Written through the wallet lock and saved at once — a note that only
 /// lived until the next redraw would be a lie; the file is where it lives.
@@ -4796,7 +7386,12 @@ fn note_selected(ctx: &Ctx, app: &App, text: &str) {
         return;
     };
     let hash = row.tx_hash.clone();
-    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
     let Some(wallet) = wallet else {
         toast_err(ctx, "open a wallet first");
         return;
@@ -4842,7 +7437,23 @@ fn submit_request(ctx: &Ctx, app: &mut App) {
         );
         return;
     }
-    match wallet::parse_xmr(&text) {
+    let quote = app.send_quote_for(&text).cloned();
+    if let Some(ccy) = price::detect_currency(&text) {
+        if quote
+            .as_ref()
+            .is_none_or(|p| !p.currency.eq_ignore_ascii_case(ccy))
+        {
+            app.note(
+                Severity::Info,
+                format!(
+                    "fetching XMR/{} price — try again in a moment",
+                    ccy.to_uppercase()
+                ),
+            );
+            return;
+        }
+    }
+    match App::parse_send_amount(&text, quote.as_ref()) {
         Ok(p) if p > 0 => {
             app.recv_amount = Some(p);
             app.cancel_request_card();
@@ -4905,7 +7516,12 @@ fn rename_output(ctx: &Ctx, app: &mut App) {
 /// Enter after `r` on `/outputs`: write the name and save, the same way a
 /// freeze is saved. Clearing the text removes the name.
 fn name_output(ctx: &Ctx, app: &mut App, key_image: [u8; 32], text: &str) {
-    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
     let Some(wallet) = wallet else {
         toast_err(ctx, "open a wallet first");
         return;
@@ -4942,7 +7558,12 @@ fn name_output(ctx: &Ctx, app: &mut App, key_image: [u8; 32], text: &str) {
 }
 
 fn name_subaddress(ctx: &Ctx, app: &mut App, shown: u32, text: &str) {
-    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
     let Some(wallet) = wallet else {
         toast_err(ctx, "open a wallet first");
         return;
@@ -5001,7 +7622,12 @@ fn submit_password_change(ctx: &Ctx, app: &mut App) {
         return;
     }
     let (current, new) = (pw.current.to_string(), pw.new.to_string());
-    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
     let Some(wallet) = wallet else {
         app.cancel_password_change();
         toast_err(ctx, "open a wallet first");
@@ -5041,27 +7667,81 @@ fn submit_seed(ctx: &Ctx, app: &mut App) {
         app.note(Severity::Err, "the file password is required");
         return;
     }
-    let typed = card.password.to_string();
-    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let typed = Zeroizing::new(card.password.to_string());
+    let (wallet, identity) = {
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        (sh.wallet.clone(), sh.wallet_identity.clone())
+    };
     let Some(wallet) = wallet else {
         app.cancel_seed_card();
         toast_err(ctx, "open a wallet first");
         return;
     };
-    let Ok(w) = wallet.try_lock() else {
-        app.note(Severity::Err, "wallet busy scanning — try again");
-        return;
-    };
-    // The file's own error says "or corrupt file", which is a worrying
-    // thing to read when all that happened is a typo in a password.
-    if wallet::check_password(&w, &typed).is_err() {
-        app.note(Severity::Err, "that is not the file password");
+    if let Some(id) = identity {
+        app.note(Severity::Info, "checking password…");
+        let shared = ctx.shared.clone();
+        ctx.rt.spawn(async move {
+            let file = id.file;
+            let mnemonic = id.keys.mnemonic();
+            let pw = typed;
+            let check =
+                tokio::task::spawn_blocking(move || wallet::check_password_path(&file, &pw))
+                    .await
+                    .unwrap_or_else(|_| Err("password check cancelled".to_string()));
+            let result = match check {
+                Err(_) => Err("that is not the file password".to_string()),
+                Ok(()) => mnemonic,
+            };
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh
+                .wallet
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &wallet))
+            {
+                sh.seed_result = Some(result);
+            }
+        });
         return;
     }
-    match w.keys.mnemonic() {
-        Ok(words) => app.show_seed(words),
-        Err(e) => app.note(Severity::Err, e),
+    if let Ok(w) = wallet.try_lock() {
+        // The file's own error says "or corrupt file", which is a worrying
+        // thing to read when all that happened is a typo in a password.
+        if wallet::check_password(&w, &typed).is_err() {
+            app.note(Severity::Err, "that is not the file password");
+            return;
+        }
+        match w.keys.mnemonic() {
+            Ok(words) => app.show_seed(words),
+            Err(e) => app.note(Severity::Err, e),
+        }
+        return;
     }
+    // A scan batch currently holds the wallet mutex: queue behind it
+    // asynchronously instead of bouncing the user with "wallet busy".
+    app.note(Severity::Info, "waiting for scan batch…");
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        let (file, mnemonic) = {
+            let w = wallet.lock().await;
+            (w.file.clone(), w.keys.mnemonic())
+        };
+        let pw = typed;
+        let check = tokio::task::spawn_blocking(move || wallet::check_password_path(&file, &pw))
+            .await
+            .unwrap_or_else(|_| Err("password check cancelled".to_string()));
+        let result = match check {
+            Err(_) => Err("that is not the file password".to_string()),
+            Ok(()) => mnemonic,
+        };
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh
+            .wallet
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &wallet))
+        {
+            sh.seed_result = Some(result);
+        }
+    });
 }
 
 /// `c` in the `/seed` card: the words on screen, as one spaced line the
@@ -5074,11 +7754,21 @@ fn copy_seed(ctx: &Ctx, app: &App) {
     let Some(words) = app.seed_words.as_deref() else {
         return;
     };
+    copy_words(ctx, words);
+}
+
+/// Put `words` on the terminal clipboard via OSC52 and clear it again after
+/// 30 seconds. Shared by the `/seed` card and the post-create backup gate.
+fn copy_words(ctx: &Ctx, words: &str) {
     copy_osc52(words);
     toast(
         ctx,
-        "copied the 25 words (OSC52) — clear the clipboard after",
+        "copied the 25 words (OSC52) — will auto-clear the clipboard in 30s",
     );
+    ctx.rt.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        copy_osc52("");
+    });
 }
 
 /// `f` on `/outputs`: freeze or thaw the highlighted coin.
@@ -5087,12 +7777,222 @@ fn copy_seed(ctx: &Ctx, app: &App) {
 /// pick, if there was one, is dropped: a frozen coin cannot fund the send
 /// it was picked for, and leaving it picked would fail at review with a
 /// message about a state the screen no longer shows.
+fn apply_account_picker(ctx: &Ctx, app: &mut App) {
+    let Some(choice) = app.take_account_picker() else {
+        return;
+    };
+    match choice {
+        Some(idx) => account_cmd(ctx, app, Some(idx.to_string()), None),
+        None => account_cmd(ctx, app, Some("new".to_string()), None),
+    }
+}
+
+fn export_keys_cmd(ctx: &Ctx, app: &mut App) {
+    let (wallet, identity) = {
+        let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        (sh.wallet.clone(), sh.wallet_identity.clone())
+    };
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    if let Some(id) = identity {
+        app.clear_note();
+        app.keys_card = Some(tui::KeysCard {
+            address: id.keys.main_address(id.network),
+            view_hex: id.keys.view_hex(),
+            spend_hex: (!id.keys.is_view_only()).then(|| id.keys.spend_hex()),
+        });
+        return;
+    }
+    if let Ok(w) = wallet.try_lock() {
+        let address = w.address();
+        let view_hex = w.keys.view_hex();
+        let spend_hex = (!w.keys.is_view_only()).then(|| w.keys.spend_hex());
+        drop(w);
+        app.clear_note();
+        app.keys_card = Some(tui::KeysCard {
+            address,
+            view_hex,
+            spend_hex,
+        });
+        return;
+    }
+    toast(ctx, "waiting for scan batch…");
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        let card = {
+            let w = wallet.lock().await;
+            tui::KeysCard {
+                address: w.address(),
+                view_hex: w.keys.view_hex(),
+                spend_hex: (!w.keys.is_view_only()).then(|| w.keys.spend_hex()),
+            }
+        };
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh
+            .wallet
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &wallet))
+        {
+            sh.keys_result = Some(card);
+        }
+    });
+}
+
+fn account_cmd(ctx: &Ctx, app: &mut App, action: Option<String>, label: Option<String>) {
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet) = wallet else {
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(mut w) = wallet.try_lock() else {
+        toast_err(ctx, "wallet busy scanning — try again");
+        return;
+    };
+    match action.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None => {
+            let cur = w.active_account;
+            let rows: Vec<tui::AccountRow> = w
+                .accounts()
+                .into_iter()
+                .map(|i| tui::AccountRow {
+                    index: i,
+                    label: w.account_label(i).map(str::to_string),
+                    balance: if i == 0 {
+                        w.balance()
+                    } else {
+                        w.account_balance(i)
+                    },
+                })
+                .collect();
+            drop(w);
+            app.open_account_picker(rows, cur);
+        }
+        Some("new") => {
+            let idx = w.create_account(label.as_deref());
+            let _ = save(&w);
+            let name = w
+                .account_label(idx)
+                .map(|l| format!(" ({l})"))
+                .unwrap_or_default();
+            toast(ctx, format!("created & switched to account #{idx}{name}"));
+        }
+        Some("name") | Some("label") => {
+            let cur = w.active_account;
+            let text = label.unwrap_or_default();
+            w.set_account_label(cur, &text);
+            let _ = save(&w);
+            if text.trim().is_empty() {
+                toast(ctx, format!("cleared label on account #{cur}"));
+            } else {
+                toast(ctx, format!("account #{cur} named {}", text.trim()));
+            }
+        }
+        Some("delete") | Some("del") | Some("rm") => {
+            let target = match label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => match s.parse::<u32>() {
+                    Ok(idx) => idx,
+                    Err(_) => {
+                        toast_err(ctx, "usage: /account delete [N]");
+                        return;
+                    }
+                },
+                None => w.active_account,
+            };
+            if target == 0 {
+                toast_err(ctx, "cannot delete primary account #0");
+                return;
+            }
+            if w.account_balance(target) > 0 {
+                toast_err(
+                    ctx,
+                    format!("account #{target} still has a balance — sweep or move funds first"),
+                );
+                return;
+            }
+            let acct_label = w.account_label(target).map(str::to_string);
+            drop(w);
+            app.open_delete_account_card(target, acct_label);
+        }
+        Some(other) => match other.parse::<u32>() {
+            Ok(idx) => {
+                w.switch_account(idx);
+                let name = w
+                    .account_label(idx)
+                    .map(|l| format!(" ({l})"))
+                    .unwrap_or_default();
+                toast(ctx, format!("switched to account #{idx}{name}"));
+            }
+            Err(_) => {
+                toast_err(
+                    ctx,
+                    "usage: /account [N | new <label> | name <label> | delete [N]]",
+                );
+            }
+        },
+    }
+}
+
+fn submit_delete_account(ctx: &Ctx, app: &mut App) {
+    let Some(card) = app.delete_account_card.as_ref() else {
+        return;
+    };
+    if card.password.is_empty() {
+        app.focus = Some(tui::Focus::DeleteAccountPassword);
+        app.note(Severity::Err, "the file password is required");
+        return;
+    }
+    let account = card.account;
+    let typed = Zeroizing::new(card.password.to_string());
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
+    let Some(wallet) = wallet else {
+        app.cancel_delete_account_card();
+        toast_err(ctx, "open a wallet first");
+        return;
+    };
+    let Ok(mut w) = wallet.try_lock() else {
+        app.note(Severity::Err, "wallet busy scanning — try again");
+        return;
+    };
+    if wallet::check_password(&w, &typed).is_err() {
+        app.note(Severity::Err, "that is not the file password");
+        return;
+    }
+    match w.delete_account(account) {
+        Ok(()) => {
+            let _ = save(&w);
+            drop(w);
+            app.cancel_delete_account_card();
+            toast(ctx, format!("deleted account #{account}"));
+        }
+        Err(e) => {
+            app.note(Severity::Err, e);
+        }
+    }
+}
+
 fn freeze_output(ctx: &Ctx, app: &mut App) {
     let Some(row) = app.view.outputs.get(app.out_sel).cloned() else {
         toast_err(ctx, "no output selected");
         return;
     };
-    let wallet = ctx.shared.lock().unwrap().wallet.clone();
+    let wallet = ctx
+        .shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wallet
+        .clone();
     let Some(wallet) = wallet else {
         toast_err(ctx, "open a wallet first");
         return;
@@ -5172,14 +8072,21 @@ fn pick_output(ctx: &Ctx, app: &mut App) {
 fn save_now(ctx: &Ctx) {
     let shared = ctx.shared.clone();
     ctx.rt.spawn(async move {
-        let w = shared.lock().unwrap().wallet.clone();
+        let w = shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wallet
+            .clone();
         if let Some(w) = w {
             let w = w.lock().await;
             let msg = match save(&w) {
                 Ok(()) => (Severity::Ok, "wallet saved".to_string()),
                 Err(e) => (Severity::Err, format!("save: {e}")),
             };
-            shared.lock().unwrap().say(msg.0, msg.1);
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .say(msg.0, msg.1);
         }
     });
 }
@@ -5204,11 +8111,11 @@ fn swap_load_assets(ctx: &Ctx, app: &mut App) {
     let t = cyphergoat_client();
     ctx.rt.spawn(async move {
         match t.assets().await {
-            Ok(list) => shared.lock().unwrap().swap_assets = Some(list),
+            Ok(list) => shared.lock().unwrap_or_else(|e| e.into_inner()).swap_assets = Some(list),
             // Trading still works on the built-in list, so this is a note
             // rather than a failure: say why the newest chains did not
             // arrive instead of pretending the list is current.
-            Err(e) => shared.lock().unwrap().say(
+            Err(e) => shared.lock().unwrap_or_else(|e| e.into_inner()).say(
                 Severity::Info,
                 format!("asset list: {e} — using the built-in list"),
             ),
@@ -5254,10 +8161,191 @@ fn payout_enter(ctx: &Ctx, app: &mut App) {
     }
 }
 
+/// A trade that is still moving money. A finished, expired or refunded
+/// trade keeps its card but no longer blocks a fresh quote.
+fn swap_trade_live(app: &App) -> bool {
+    app.swap.trade.as_ref().is_some_and(|t| !t.status.done())
+}
+
+/// An amount for a message: up to four decimals, no trailing zeros —
+/// `0.01886` reads as `0.0189`, and `1` never as `1.0000`.
+fn trim_num(v: f64) -> String {
+    format!("{v:.4}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
+/// Whether the quote on screen was made for the form as it stands now.
+/// Pair and chain edits already drop the rate; the amount is the one
+/// field a user can change while the estimate stays up, and creating a
+/// swap from the old number would order a different trade.
+/// On-demand price lookups (typing a fiat amount in a form) can fail when
+/// the API is rate-limiting; wait before asking for the same currency
+/// again instead of spawning a request every frame.
+const ON_DEMAND_PRICE_BACKOFF: Duration = Duration::from_secs(60);
+
+fn ensure_send_fiat_price(ctx: &Ctx, app: &App) {
+    let text = if let Some(card) = app.request_card.as_ref() {
+        card.amount.as_str()
+    } else if let Some(card) = app.donate_card.as_ref() {
+        card.amount.as_str()
+    } else if app.pane == Pane::Send {
+        if app.s_multi {
+            app.s_rows
+                .get(app.s_row)
+                .map(|row| row.amount.as_str())
+                .unwrap_or("")
+        } else {
+            app.s_amount.as_str()
+        }
+    } else {
+        return;
+    };
+    let Some(ccy) = price::detect_currency(text) else {
+        return;
+    };
+    if app
+        .view
+        .xmr_price
+        .as_ref()
+        .is_some_and(|p| p.currency.eq_ignore_ascii_case(ccy))
+        || app
+            .send_fiat_price
+            .as_ref()
+            .is_some_and(|p| p.currency.eq_ignore_ascii_case(ccy))
+    {
+        return;
+    }
+    let currency = ccy.to_string();
+    {
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.send_fiat_fetching.as_deref() == Some(currency.as_str()) {
+            return;
+        }
+        if sh
+            .send_fiat_failed
+            .as_ref()
+            .is_some_and(|(c, at)| c == &currency && at.elapsed() < ON_DEMAND_PRICE_BACKOFF)
+        {
+            return;
+        }
+        sh.send_fiat_fetching = Some(currency.clone());
+    }
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        if let Ok(p) = price::quote("xmr", &currency).await {
+            price::remember_quote(&p);
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.send_fiat_price = Some(p);
+            sh.send_fiat_fetching = None;
+            sh.send_fiat_failed = None;
+        } else {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.send_fiat_fetching = None;
+            sh.send_fiat_failed = Some((currency, Instant::now()));
+        }
+    });
+}
+
+fn ensure_swap_sell_price(ctx: &Ctx, app: &App) {
+    if app.pane != Pane::Swap {
+        return;
+    }
+    let ticker = app.swap.from.trim().to_ascii_lowercase();
+    if ticker.is_empty() || price::coingecko_id(&ticker).is_none() {
+        return;
+    }
+    let currency = price::detect_currency(&app.swap.amount)
+        .map(str::to_string)
+        .or_else(|| app.view.xmr_price.as_ref().map(|p| p.currency.clone()))
+        .unwrap_or_else(|| "usd".to_string());
+    // When selling XMR in the same currency as the main XMR quote, reuse it.
+    if ticker == "xmr"
+        && app
+            .view
+            .xmr_price
+            .as_ref()
+            .is_some_and(|p| p.currency.eq_ignore_ascii_case(&currency))
+    {
+        return;
+    }
+    let already_cached = app
+        .swap_sell_price
+        .as_ref()
+        .is_some_and(|(t, p)| t == &ticker && p.currency.eq_ignore_ascii_case(&currency));
+    if already_cached {
+        return;
+    }
+    let key = (ticker.clone(), currency.clone());
+    {
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.swap_sell_price_fetching.as_ref() == Some(&key) {
+            return;
+        }
+        if sh
+            .swap_sell_price_failed
+            .as_ref()
+            .is_some_and(|(t, c, at)| {
+                t == &key.0 && c == &key.1 && at.elapsed() < ON_DEMAND_PRICE_BACKOFF
+            })
+        {
+            return;
+        }
+        sh.swap_sell_price_fetching = Some(key.clone());
+    }
+    let shared = ctx.shared.clone();
+    ctx.rt.spawn(async move {
+        if let Ok(p) = price::quote(&ticker, &currency).await {
+            if ticker == "xmr" {
+                price::remember_quote(&p);
+            }
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.swap_sell_price = Some((ticker, p));
+            sh.swap_sell_price_fetching = None;
+            sh.swap_sell_price_failed = None;
+        } else {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.swap_sell_price_fetching = None;
+            sh.swap_sell_price_failed = Some((key.0, key.1, Instant::now()));
+        }
+    });
+}
+
+fn swap_quote_matches(app: &App) -> bool {
+    let Some(rate) = app.swap.rate.as_ref() else {
+        return false;
+    };
+    let amount = tui::App::parse_swap_amount_for(
+        &app.swap.amount,
+        &app.swap.from,
+        app.swap_sell_price.as_ref(),
+        app.view.xmr_price.as_ref(),
+    )
+    .unwrap_or(0.0);
+    amount > 0.0 && (amount - rate.amount_from).abs() < 1e-9
+}
+
+/// Enter on the swap pane. A live trade refreshes; a finished one asks
+/// for a fresh quote instead of creating a second order from the stale
+/// estimate; an edited amount re-quotes before anything is created.
+fn swap_enter(ctx: &Ctx, app: &mut App) {
+    if swap_trade_live(app) {
+        swap_refresh(ctx);
+    } else if app.swap.trade.is_some() {
+        swap_quote(ctx, app);
+    } else if app.swap.rate.is_some() && swap_quote_matches(app) {
+        swap_create(ctx, app);
+    } else {
+        swap_quote(ctx, app);
+    }
+}
+
 fn swap_quote(ctx: &Ctx, app: &mut App) {
-    let t = cyphergoat_client();
-    if !t.ready() {
-        app.swap.message = swap::NO_KEY.to_string();
+    let rail = app.swap.rail;
+    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
+    if let Err(no_key) = router.require_ready(rail) {
+        app.swap.message = no_key;
         return;
     }
     let from = app.swap.from.to_lowercase();
@@ -5268,31 +8356,84 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
         app.swap.net_of(true, &app.swap_assets),
         app.swap.net_of(false, &app.swap_assets),
     );
-    let amount: f64 = app.swap.amount.trim().parse().unwrap_or(0.0);
-    if amount <= 0.0 {
-        app.swap.message = "enter an amount first".to_string();
-        return;
-    }
+    // Fiat amounts convert through the same helper the form previews
+    // with, so what the field showed is what gets quoted. If the sell coin's
+    // fiat price is still being fetched, resolve it inside the async task.
+    let raw_amount = app.swap.amount.clone();
+    let fiat_currency = price::detect_currency(&raw_amount)
+        .map(str::to_string)
+        .or_else(|| app.view.xmr_price.as_ref().map(|p| p.currency.clone()))
+        .unwrap_or_else(|| "usd".to_string());
+    let parsed_amount = tui::App::parse_swap_amount_for(
+        &raw_amount,
+        &from,
+        app.swap_sell_price.as_ref(),
+        app.view.xmr_price.as_ref(),
+    );
+    let resolved_amount = match parsed_amount {
+        Ok(a) if a > 0.0 => Some(a),
+        Ok(_) => {
+            app.swap.message = "enter an amount first".to_string();
+            return;
+        }
+        Err(_) if price::Price::looks_fiat(&raw_amount) && price::coingecko_id(&from).is_some() => {
+            None
+        }
+        Err(e) => {
+            app.swap.message = e;
+            return;
+        }
+    };
     if from == to {
         app.swap.message = "pick two different tickers".to_string();
         return;
     }
     let shared = ctx.shared.clone();
     {
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         sh.swap_msg = "quoting…".to_string();
     }
     ctx.rt.spawn(async move {
+        let amount = match resolved_amount {
+            Some(a) => a,
+            None => match price::quote(&from, &fiat_currency).await {
+                Ok(p) => {
+                    if from == "xmr" {
+                        price::remember_quote(&p);
+                    }
+                    let converted = p.parse_coin_amount(&raw_amount);
+                    shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .swap_sell_price = Some((from.clone(), p));
+                    match converted {
+                        Ok(a) if a > 0.0 => a,
+                        Ok(_) => {
+                            shared.lock().unwrap_or_else(|e| e.into_inner()).swap_msg =
+                                "enter an amount first".to_string();
+                            return;
+                        }
+                        Err(e) => {
+                            shared.lock().unwrap_or_else(|e| e.into_inner()).swap_msg = e;
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).swap_msg = e;
+                    return;
+                }
+            },
+        };
         // Ask about Tor first: a stopped proxy is the usual reason a quote
         // never starts, and a local connect says so in milliseconds
         // instead of a request timeout.
-        let quoted = async {
-            t.preflight().await?;
-            t.quote(&from, &to, &from_net, &to_net, amount).await
-        };
-        let msg = match quoted.await {
+        let msg = match router
+            .quote(rail, &from, &to, &from_net, &to_net, amount)
+            .await
+        {
             Ok(rate) => {
-                let mut sh = shared.lock().unwrap();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.swap_rate = Some(rate);
                 sh.swap_trade = None;
                 sh.swap_msg.clear();
@@ -5300,7 +8441,7 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
             }
             Err(e) => e,
         };
-        shared.lock().unwrap().swap_msg = msg;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).swap_msg = msg;
     });
 }
 
@@ -5318,11 +8459,6 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         .get(sel)
         .map(|q| q.provider.clone())
         .unwrap_or_else(|| rate.provider.clone());
-    let t = cyphergoat_client();
-    if !t.ready() {
-        app.swap.message = swap::NO_KEY.to_string();
-        return;
-    }
     let (from, to) = (app.swap.from.to_lowercase(), app.swap.to.to_lowercase());
     let (from_net, to_net) = (
         app.swap.net_of(true, &app.swap_assets),
@@ -5340,18 +8476,42 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         String::new()
     };
     if payout.is_empty() {
-        app.swap.message = format!("a {} payout address is needed", to.to_uppercase());
+        app.swap.message = crate::trf!("a {} payout address is needed", to.to_uppercase());
+        return;
+    }
+    // The pair's minimum rides with the quote. Creating below it is a
+    // guaranteed refusal — a 400 whose body names no reason — so the
+    // form says what the number should have been before the request is
+    // spent. Partner minimums above the pair's own are still the
+    // service's to refuse; the refusal now at least names the order.
+    if rate.min_from > 0.0 && rate.amount_from < rate.min_from {
+        app.swap.message = crate::trf!(
+            "{} is below the {} {} minimum",
+            trim_num(rate.amount_from),
+            trim_num(rate.min_from),
+            from.to_uppercase()
+        );
+        return;
+    }
+    // Asked after the form's own checks: a client that cannot send is
+    // not worth naming while the form still has a fixable mistake in it.
+    // The rail is the quote's, not the pane's current choice: the number
+    // on screen was offered by one service and must be taken up there.
+    let rail = rate.rail;
+    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
+    if let Err(no_key) = router.require_ready(rail) {
+        app.swap.message = no_key;
         return;
     }
     let shared = ctx.shared.clone();
-    shared.lock().unwrap().swap_msg = "creating swap…".to_string();
+    shared.lock().unwrap_or_else(|e| e.into_inner()).swap_msg = "creating swap…".to_string();
     ctx.rt.spawn(async move {
         // A swap is not repeated (it is not idempotent), so the proxy is
         // checked rather than retried: a stopped Tor fails here in
         // milliseconds with its own name.
-        let created = async {
-            t.preflight().await?;
-            t.create(
+        let msg = match router
+            .create(
+                rail,
                 &rate.trade_id,
                 &from,
                 &to,
@@ -5362,47 +8522,66 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
                 &provider,
             )
             .await
-        };
-        let msg = match created.await {
+        {
             Ok(trade) => {
-                let mut sh = shared.lock().unwrap();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.swap_trade = Some(trade);
                 sh.swap_msg.clear();
                 return;
             }
             Err(e) => e,
         };
-        shared.lock().unwrap().swap_msg = msg;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).swap_msg = msg;
     });
 }
 
 fn swap_refresh(ctx: &Ctx) {
     let shared = ctx.shared.clone();
-    let (t, id) = {
-        let sh = shared.lock().unwrap();
-        let id = sh
-            .swap_trade
-            .clone()
-            .map(|t| t.trade_id)
-            .unwrap_or_default();
-        if id.is_empty() {
+    // The trade's own rail decides who is asked, never the pane's current
+    // choice: switching rails mid-swap must not send the status read to a
+    // service that has never heard of this order.
+    let (rail, id) = {
+        let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(trade) = sh.swap_trade.clone() else {
+            return;
+        };
+        if trade.trade_id.is_empty() {
             return;
         }
-        (cyphergoat_client(), id)
+        (trade.rail, trade.trade_id)
     };
+    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
     ctx.rt.spawn(async move {
-        let read = async {
-            t.preflight().await?;
-            t.status(&id).await
-        };
-        match read.await {
+        match router.status(rail, &id).await {
             Ok(trade) => {
-                let mut sh = shared.lock().unwrap();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.swap_trade = Some(trade);
                 sh.swap_msg.clear();
             }
+            Err(e) if swap::order_not_found(&e) => {
+                // The service has forgotten this order. Keeping the stub
+                // on screen and in the saved list would only bring the
+                // same error back at every launch, so drop both.
+                swap::remove_saved_order(rail, &id);
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh
+                    .swap_trade
+                    .as_ref()
+                    .is_some_and(|t| t.rail == rail && t.trade_id == id)
+                {
+                    sh.swap_trade = None;
+                }
+                sh.swap_msg.clear();
+                sh.say(
+                    Severity::Info,
+                    format!(
+                        "order {id} not found by {} — removed from saved orders",
+                        rail.name()
+                    ),
+                );
+            }
             Err(e) => {
-                shared.lock().unwrap().swap_msg = e;
+                shared.lock().unwrap_or_else(|e| e.into_inner()).swap_msg = e;
             }
         }
     });
@@ -5422,14 +8601,14 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
     // A second start while the child is alive is a reconnect, not another
     // process: its RPC port can only be bound once.
     let (existing, starting) = {
-        let sh = shared.lock().unwrap();
+        let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         (
             sh.local.as_ref().map(|node| node.rpc_url.clone()),
             sh.local_starting,
         )
     };
     if starting {
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         if connect_now {
             sh.local_connect_now = true;
         }
@@ -5441,7 +8620,7 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
         // One child at a time: a second one would fight for the same RPC
         // port, and a node for another network has to be stopped first.
         if running != url {
-            ctx.shared.lock().unwrap().say(
+            ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).say(
                 Severity::Err,
                 format!("a node is already running on {running} — stop it first (x on /local)"),
             );
@@ -5455,26 +8634,50 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
         }
         return;
     }
+    // A node is already answering — a systemd service, or one started by
+    // hand. A child could not bind the port, so dial what is there. This is
+    // a TCP probe on the event loop, not a `systemctl` call.
+    if local::rpc_answers(&url) {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.say(
+            Severity::Info,
+            "local node is already running — connecting to it",
+        );
+        drop(sh);
+        ctx.rt
+            .spawn(connect_daemon_inner(shared, url, network, stop));
+        return;
+    }
     {
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         sh.daemon_error.clear();
         sh.local_starting = true;
         sh.local_connect_now = connect_now;
+        // A first mainnet sync is the one worth warning about; the other
+        // networks are small enough that the size would be noise.
+        let cost = if network.eq_ignore_ascii_case("mainnet") {
+            ", ~200–300 GB"
+        } else {
+            ""
+        };
         sh.say(
             Severity::Info,
-            format!("starting local cuprate ({network}, ~200GB mainnet)…"),
+            format!("starting local cuprate ({network}{cost})…"),
         );
         if connect_now {
             sh.daemon_url = url.clone();
             sh.daemon_status = daemon::ConnStatus::Connecting;
         }
     }
+    // A child is about to start: this is the choice that makes the local
+    // node preferred at every later unlock.
+    mark_local_used();
     ctx.rt.spawn(async move {
         match local::launch(&network).await {
             Ok(node) => {
                 let url = node.rpc_url.clone();
                 let (immediate, cancelled) = {
-                    let mut sh = shared.lock().unwrap();
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                     sh.local_starting = false;
                     let immediate = sh.local_connect_now;
                     sh.local_connect_now = false;
@@ -5494,7 +8697,7 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
                 if cancelled {
                     // `node` was dropped above, which SIGTERMs it: a stop
                     // pressed during the startup wait still stops it.
-                    let mut sh = shared.lock().unwrap();
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                     if immediate {
                         sh.daemon_status = daemon::ConnStatus::Failed;
                         sh.daemon_error = "local node stopped".to_string();
@@ -5509,6 +8712,7 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
                     url.clone(),
                     network.clone(),
                     stop.clone(),
+                    LocalSource::Child,
                 ));
                 if immediate {
                     connect_daemon_inner(shared, url, network, stop).await;
@@ -5518,7 +8722,7 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
             }
             Err(e) => {
                 let short = short_error(&e);
-                let mut sh = shared.lock().unwrap();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.local_starting = false;
                 if connect_now {
                     sh.daemon_status = daemon::ConnStatus::Failed;
@@ -5530,21 +8734,55 @@ fn launch_local(ctx: &Ctx, network: String, connect_now: bool) {
     });
 }
 
-/// Re-read the local child's own status on its own clock, for `/local`.
+/// What keeps a `/local` detail poll alive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalSource {
+    /// This app's own child, which dies with the app.
+    Child,
+    /// A unit under systemd, which outlives it and has no handle here.
+    Service,
+}
+
+impl LocalSource {
+    /// Whether the node this poll describes is still the one running. Both
+    /// cases answer the same RPC; only the thing that owns the process
+    /// differs, and with it how the poll learns it is over.
+    fn running(self, sh: &Shared, url: &str, network: &str) -> bool {
+        match self {
+            Self::Child => sh.local.as_ref().is_some_and(|node| node.rpc_url == url),
+            Self::Service => {
+                sh.local.is_none()
+                    && sh.local_service.active
+                    && sh.local_service_for.as_deref() == Some(network)
+            }
+        }
+    }
+}
+
+/// Re-read the local node's own status on its own clock, for `/local`.
 ///
 /// `daemon.height` is the tip of whichever node the wallet has dialled, and a
 /// node that was started to catch up is deliberately not that node until it
-/// has. This loop talks to the child directly, so it keeps reporting while the
+/// has. This loop talks to the node directly, so it keeps reporting while the
 /// wallet is locked, while the wallet is on a remote, and while nobody is
 /// looking at the pane — the node does not stop for any of those. A failed
 /// read clears the number instead of leaving a height no answering node stands
-/// behind, and the loop ends only when that child is gone.
-async fn local_poll(shared: Arc<Mutex<Shared>>, url: String, network: String, stop: Arc<Stop>) {
+/// behind, and the loop ends only when that node is gone.
+///
+/// It is the same loop for a child and for a systemd unit: the only difference
+/// is what says "still running", since a service has no handle to drop.
+async fn local_poll(
+    shared: Arc<Mutex<Shared>>,
+    url: String,
+    network: String,
+    stop: Arc<Stop>,
+    source: LocalSource,
+) {
     let mut prev: Option<(u64, Instant)> = None;
     loop {
         let running = {
-            let sh = shared.lock().unwrap();
-            !stop.requested() && sh.local.as_ref().is_some_and(|node| node.rpc_url == url)
+            let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            !stop.requested() && source.running(&sh, &url, &network)
         };
         if !running {
             break;
@@ -5554,8 +8792,8 @@ async fn local_poll(shared: Arc<Mutex<Shared>>, url: String, network: String, st
         // The guard is scoped to the update: it must not live across the
         // sleep below, which the spawn requires to be a Send future.
         {
-            let mut sh = shared.lock().unwrap();
-            if sh.local.as_ref().is_some_and(|node| node.rpc_url == url) {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if source.running(&sh, &url, &network) {
                 match read {
                     Ok(Ok(info)) => {
                         // Rate only from a measurement that moved, and only from
@@ -5598,9 +8836,13 @@ async fn local_poll(shared: Arc<Mutex<Shared>>, url: String, network: String, st
             _ = stop.wait() => break,
         }
     }
-    // Leave no status behind for a child that is no longer running, unless
+    // Leave no status behind for a node that is no longer running, unless
     // a newer one has already taken the field.
-    let mut sh = shared.lock().unwrap();
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if source == LocalSource::Service {
+        // The unit is gone: the next start may spawn a poll of its own.
+        sh.local_service_detail = false;
+    }
     if !sh.local.as_ref().is_some_and(|node| node.rpc_url != url) {
         sh.local_tip = None;
         sh.local_error = None;
@@ -5620,7 +8862,7 @@ async fn local_catch_up(shared: Arc<Mutex<Shared>>, url: String, network: String
             return;
         }
         let (running, remote_tip, connected) = {
-            let sh = shared.lock().unwrap();
+            let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             (
                 sh.local.as_ref().is_some_and(|node| node.rpc_url == url),
                 sh.tip,
@@ -5646,13 +8888,13 @@ async fn local_catch_up(shared: Arc<Mutex<Shared>>, url: String, network: String
                 failures = 0;
                 if local_tip >= remote_tip {
                     {
-                        let mut sh = shared.lock().unwrap();
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                         sh.say(Severity::Ok, "local node caught up — switching to it");
                     }
                     connect_daemon_inner(shared, url, network, stop).await;
                     return;
                 }
-                let mut sh = shared.lock().unwrap();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.say(
                     Severity::Info,
                     format!("local node syncing {local_tip}/{remote_tip}…"),
@@ -5661,7 +8903,7 @@ async fn local_catch_up(shared: Arc<Mutex<Shared>>, url: String, network: String
             None => {
                 failures += 1;
                 if failures >= 3 {
-                    let mut sh = shared.lock().unwrap();
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                     sh.say(
                         Severity::Err,
                         "local node stopped answering — it may have died",
@@ -5674,6 +8916,569 @@ async fn local_catch_up(shared: Arc<Mutex<Shared>>, url: String, network: String
     }
 }
 
+// --- miner ---------------------------------------------------------------
+
+/// Enter on `/miner`: start the search, or stop a running one.
+///
+/// Starting needs the two things the loop cannot guess: a daemon that
+/// will hand out templates, and the address the coinbase pays. Both are
+/// snapshots taken here, on the event loop, because the loop that owns
+/// the worker threads must not reach into `App` or lock the wallet.
+fn miner_toggle(ctx: &Ctx, app: &mut App) {
+    let running = {
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if sh.miner_running {
+            if let Some(control) = &sh.miner_control {
+                control.stop();
+            }
+            sh.miner_gen += 1;
+            sh.miner_running = false;
+            sh.miner_control = None;
+            sh.miner_phase = "stopped".to_string();
+            sh.miner_workers_alive = 0;
+            sh.say(Severity::Info, "miner stopping");
+            true
+        } else {
+            false
+        }
+    };
+    if running {
+        return;
+    }
+    // The primary address, not whichever subaddress the receive pane
+    // is showing: a coinbase pays a legacy address, and monerod's
+    // template call refuses anything else. The pane says so.
+    let address = app.view.address.clone();
+    if address.is_empty() {
+        toast_err(ctx, "miner: no wallet address — open a wallet first");
+        return;
+    }
+    let daemon_url = app.daemon.url.clone();
+    if daemon_url.is_empty() {
+        toast_err(ctx, "miner: not connected to a daemon — /connect first");
+        return;
+    }
+    // Every core but two: the wallet, the daemon sync and the terminal
+    // still need a machine to run on (never fewer than one).
+    let threads = if app.miner_threads == 0 {
+        miner::default_threads()
+    } else {
+        app.miner_threads
+    };
+    let control = Arc::new(miner::Control::new());
+    let gen = {
+        let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.miner_gen += 1;
+        sh.miner_running = true;
+        sh.miner_threads = threads;
+        sh.miner_control = Some(Arc::clone(&control));
+        sh.miner_error = None;
+        sh.miner_height = None;
+        sh.miner_difficulty = 0;
+        sh.miner_reward = 0;
+        sh.miner_hashrate = 0.0;
+        sh.miner_hashes = 0;
+        sh.miner_total_hashes = 0;
+        sh.miner_found = 0;
+        sh.miner_rejected = 0;
+        sh.miner_templates = 0;
+        sh.miner_phase = "fetching template".to_string();
+        sh.miner_last_block = None;
+        sh.miner_seed_height = 0;
+        sh.miner_seed_hash = [0; 32];
+        sh.miner_reserved_offset = 0;
+        sh.miner_prev_hash = [0; 32];
+        sh.miner_elapsed = Duration::ZERO;
+        sh.miner_template_elapsed = Duration::ZERO;
+        sh.miner_workers_alive = 0;
+        sh.miner_gen
+    };
+    let shared = ctx.shared.clone();
+    let stop = Arc::clone(&ctx.stop);
+    ctx.rt.spawn(async move {
+        miner_loop(shared, stop, daemon_url, address, threads, gen).await;
+    });
+    toast(
+        ctx,
+        format!(
+            "miner starting on {threads} thread{}",
+            if threads == 1 { "" } else { "s" }
+        ),
+    );
+}
+
+/// End this run after a failure that retrying cannot fix: the reason
+/// goes on the pane (`miner_error`) and in the status line + `/debug`
+/// log (`say`), so a dead miner is visible from any pane. Guarded by
+/// generation: a loop from an older run must not publish over a newer.
+/// Stratum pool mining loop (P2Pool, MoneroOcean, SupportXMR, etc.).
+/// Reuses `miner::DatasetCache` and `miner::spawn_pool_workers` and includes
+/// the 1% Mainnet dev fee (1 in 100 jobs mines to `tui::DONATE_ADDRESS`).
+async fn run_pool_miner(
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<Stop>,
+    gen: u64,
+    pool_addr: String,
+    address: String,
+    threads: usize,
+) {
+    let ours = |sh: &Arc<Mutex<Shared>>| -> bool {
+        let g = sh.lock().unwrap_or_else(|e| e.into_inner());
+        g.miner_running && g.miner_gen == gen
+    };
+    let cached = Arc::new(miner::DatasetCache::new());
+    let started = Instant::now();
+    let mut job_count: u64 = 0;
+
+    loop {
+        if stop.requested() || !ours(&shared) {
+            break;
+        }
+        job_count += 1;
+        let is_mainnet = shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .daemon_net
+            .eq_ignore_ascii_case("mainnet");
+        let dev_round = is_mainnet && job_count.is_multiple_of(100);
+        let login_addr = if dev_round {
+            tui::DONATE_ADDRESS
+        } else {
+            &address
+        };
+        {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.miner_gen == gen {
+                sh.miner_phase = if dev_round {
+                    format!("connecting {pool_addr} (1% dev)")
+                } else {
+                    format!("connecting {pool_addr}")
+                };
+            }
+        }
+        let (mut client, mut job) =
+            match miner::StratumClient::connect(&pool_addr, login_addr).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let m = short_error(&e);
+                    miner_fatal(&shared, gen, m.clone(), format!("miner pool: {m}"));
+                    break;
+                }
+            };
+
+        // Mine jobs on this connection until stopped, error, or dev-round boundary.
+        loop {
+            if stop.requested() || !ours(&shared) {
+                break;
+            }
+            {
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.miner_gen == gen {
+                    sh.miner_height = Some(job.height);
+                    sh.miner_difficulty = job.difficulty;
+                    sh.miner_seed_hash = job.seed_hash;
+                    sh.miner_templates = sh.miner_templates.saturating_add(1);
+                    sh.miner_phase = if dev_round {
+                        "mining pool (1% dev)".to_string()
+                    } else {
+                        "mining pool".to_string()
+                    };
+                }
+            }
+            let dataset = {
+                let c = Arc::clone(&cached);
+                let seed = job.seed_hash;
+                tokio::task::spawn_blocking(move || c.get(&seed))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+            };
+            let control = Arc::new(miner::Control::new());
+            let found_share = Arc::new(Mutex::new(None));
+            {
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.miner_gen == gen {
+                    sh.miner_control = Some(Arc::clone(&control));
+                }
+            }
+            let handles = miner::spawn_pool_workers(
+                job.clone(),
+                Arc::clone(&control),
+                Arc::clone(&found_share),
+                threads,
+                dataset,
+            );
+            let mut next_job: Option<miner::StratumJob> = None;
+            let mut last_tick = Instant::now();
+            let mut prev_hashes: u64 = 0;
+            loop {
+                if stop.requested() || !ours(&shared) {
+                    control.stop();
+                    break;
+                }
+                let maybe_share = found_share.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(share) = maybe_share {
+                    match client.submit(&share).await {
+                        Ok(()) => {
+                            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if sh.miner_gen == gen {
+                                sh.miner_found = sh.miner_found.saturating_add(1);
+                                sh.miner_last_block =
+                                    Some(format!("share {}", &share.result_hex[..12]));
+                            }
+                        }
+                        Err(e) => {
+                            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if sh.miner_gen == gen {
+                                sh.miner_rejected = sh.miner_rejected.saturating_add(1);
+                                sh.miner_phase = format!("share err: {}", short_error(&e));
+                            }
+                        }
+                    }
+                    break;
+                }
+                match client.poll_job(Duration::from_millis(250)).await {
+                    Ok(Some(new_job)) => {
+                        control.stop();
+                        next_job = Some(new_job);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        control.stop();
+                        let m = short_error(&e);
+                        miner_fatal(&shared, gen, m.clone(), format!("miner pool: {m}"));
+                        break;
+                    }
+                }
+                let dt = last_tick.elapsed().as_secs_f64();
+                if dt >= 0.5 {
+                    let now_hashes = control.hashes();
+                    let delta = now_hashes.saturating_sub(prev_hashes);
+                    prev_hashes = now_hashes;
+                    last_tick = Instant::now();
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if sh.miner_gen == gen {
+                        sh.miner_hashes = sh.miner_hashes.saturating_add(delta);
+                        sh.miner_total_hashes = sh.miner_total_hashes.saturating_add(delta);
+                        sh.miner_hashrate = delta as f64 / dt;
+                        sh.miner_elapsed = started.elapsed();
+                    }
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            if dev_round {
+                // Finished the 1% dev job; reconnect with user's address.
+                break;
+            }
+            if let Some(nj) = next_job {
+                job = nj;
+                job_count += 1;
+                if is_mainnet && job_count.is_multiple_of(100) {
+                    // Reconnect on the 100th job for the 1% dev round.
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn miner_fatal(shared: &Arc<Mutex<Shared>>, gen: u64, pane_err: String, say_msg: String) {
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if sh.miner_gen == gen {
+        sh.miner_error = Some(pane_err);
+        sh.miner_phase = "stopped".to_string();
+        sh.miner_workers_alive = 0;
+        sh.miner_running = false;
+        sh.miner_control = None;
+        sh.say(Severity::Err, say_msg);
+    }
+}
+
+/// The mining run: fetch a template, build (or reuse) the dataset for
+/// its seed, search with plain OS threads, submit a solution, repeat
+/// until stopped or the node stops answering.
+///
+/// The template is re-fetched whenever the workers stop without a
+/// solution or the height moves: a stale template's block would be
+/// orphaned by the next block, so searching it longer is wasted heat.
+/// The dataset is cached by seed across templates — it is 2 GiB and
+/// only changes at an epoch boundary (~2048 blocks).
+async fn miner_loop(
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<Stop>,
+    daemon_url: String,
+    address: String,
+    threads: usize,
+    gen: u64,
+) {
+    let pool_addr = shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .miner_pool
+        .clone();
+    if let Some(pool_addr) = pool_addr {
+        run_pool_miner(shared, stop, gen, pool_addr, address, threads).await;
+        return;
+    }
+    let cached = Arc::new(miner::DatasetCache::new());
+    let run_started = Instant::now();
+    let mut run_total: u64 = 0;
+    // This run still owns the pane: generation unchanged and running.
+    // A user stop (Enter) bumps the generation and clears `running`,
+    // which is how the loop tells "stopped by the user" apart from
+    // "this template is finished, fetch the next".
+    let ours = |s: &Arc<Mutex<Shared>>| {
+        let sh = s.lock().unwrap_or_else(|e| e.into_inner());
+        sh.miner_gen == gen && sh.miner_running
+    };
+    let mut control = Arc::new(miner::Control::new());
+    {
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.miner_control = Some(Arc::clone(&control));
+    }
+    loop {
+        // Per-template stops (a find, an orphan, spent workers) land on
+        // the fresh `control` below; only the user, a newer run, or the
+        // app going away ends the whole run here.
+        if stop.requested() || !ours(&shared) {
+            break;
+        }
+        let dev_round = {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let is_dev = sh.daemon_net.eq_ignore_ascii_case("mainnet")
+                && (sh.miner_templates + 1).is_multiple_of(100);
+            if sh.miner_gen == gen && sh.miner_phase != "fetching template" {
+                sh.miner_phase = if is_dev {
+                    "fetching template (1% dev)".to_string()
+                } else {
+                    "fetching template".to_string()
+                };
+            }
+            is_dev
+        };
+        let target_address = if dev_round {
+            tui::DONATE_ADDRESS
+        } else {
+            &address
+        };
+        let template = match miner::fetch_template(&daemon_url, target_address).await {
+            Ok(t) => t,
+            Err(e) => {
+                let m = short_error(&e);
+                miner_fatal(&shared, gen, m.clone(), format!("miner: {m}"));
+                break;
+            }
+        };
+        let template_height = template.height;
+        {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.miner_gen == gen {
+                sh.miner_height = Some(template_height);
+                sh.miner_difficulty = template.difficulty;
+                sh.miner_reward = template.expected_reward;
+                sh.miner_seed_height = template.seed_height;
+                sh.miner_seed_hash = template.seed_hash;
+                sh.miner_prev_hash = template.prev_hash;
+                sh.miner_reserved_offset = template.reserved_offset;
+                sh.miner_templates += 1;
+                sh.miner_hashes = 0;
+                sh.miner_phase = "building dataset".to_string();
+            }
+        }
+        // Dataset for this seed, built once and reused across templates.
+        let seed = template.seed_hash;
+        let cache = Arc::clone(&cached);
+        let dataset = match tokio::task::spawn_blocking(move || cache.get(&seed)).await {
+            Ok(Ok(ds)) => Some(ds),
+            Ok(Err(e)) => {
+                let m = format!("miner: dataset: {e}");
+                miner_fatal(&shared, gen, m.clone(), m);
+                break;
+            }
+            Err(e) => {
+                let m = format!("miner: dataset task: {e}");
+                miner_fatal(&shared, gen, m.clone(), m);
+                break;
+            }
+        };
+        control = Arc::new(miner::Control::new());
+        {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.miner_gen != gen {
+                break;
+            }
+            sh.miner_control = Some(Arc::clone(&control));
+        }
+        let handles =
+            miner::spawn_workers(template.clone(), Arc::clone(&control), threads, dataset);
+        // While the workers search, publish the hashrate on the pane's
+        // clock. Joining them here would hold the loop until they stop,
+        // which is exactly when the numbers matter least.
+        let mut last = Instant::now();
+        let template_started = Instant::now();
+        let mut found: Option<miner::Found> = None;
+        // Set when the tip moved past this template: stopping the
+        // workers then is a rotation, not a failure.
+        let mut orphaned = false;
+        // Set when every worker died without a find and it was not an
+        // orphan rotation: reported as fatal after the join.
+        let mut rotate_fatal: Option<String> = None;
+        {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.miner_gen == gen {
+                sh.miner_phase = "searching".to_string();
+                sh.miner_workers_alive = threads;
+            }
+        }
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = stop.wait() => break,
+            }
+            if let Some(f) = control.take_found() {
+                found = Some(f);
+                break;
+            }
+            if stop.requested() || !ours(&shared) {
+                break;
+            }
+            let now = Instant::now();
+            let dt = now.duration_since(last).as_secs_f64();
+            if dt > 0.0 {
+                let delta = control.hashes_since_last_read();
+                let alive = handles.iter().filter(|h| !h.is_finished()).count();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.miner_gen == gen {
+                    sh.miner_hashrate = delta as f64 / dt;
+                    sh.miner_hashes = control.hashes();
+                    sh.miner_total_hashes = run_total + control.hashes();
+                    sh.miner_workers_alive = alive;
+                    sh.miner_elapsed = run_started.elapsed();
+                    sh.miner_template_elapsed = template_started.elapsed();
+                    if sh.miner_phase != "searching" {
+                        sh.miner_phase = "searching".to_string();
+                    }
+                }
+            }
+            last = now;
+            // Someone else's block moved the tip: this template is an
+            // orphan now, and every hash into it is wasted heat. Stop
+            // the workers and let the outer loop fetch the new one.
+            {
+                let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.miner_gen == gen && sh.tip > template_height {
+                    orphaned = true;
+                    control.stop();
+                }
+            }
+            if handles.iter().all(|h| h.is_finished()) {
+                if !orphaned && !stop.requested() && ours(&shared) {
+                    // Every worker gave up (a RandomX failure on each)
+                    // with no find and no newer block to blame: name it
+                    // instead of spinning on empty templates at 0 H/s.
+                    rotate_fatal = Some(
+                        control
+                            .error()
+                            .unwrap_or_else(|| "workers stopped without a solution".to_string()),
+                    );
+                }
+                break;
+            }
+            if control.stopped() {
+                break;
+            }
+        }
+        control.stop();
+        // Join off the runtime: a worker may be mid-hash, and blocking
+        // the executor on it would stall every other poll.
+        let joined = handles;
+        let _ = tokio::task::spawn_blocking(move || {
+            for h in joined {
+                let _ = h.join();
+            }
+        })
+        .await;
+        // Publish totals before the next template resets its counters.
+        // `miner_hashes` keeps this template's count until the next
+        // template's first tick replaces it.
+        run_total += control.hashes();
+        {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.miner_gen == gen {
+                sh.miner_hashes = control.hashes();
+                sh.miner_total_hashes = run_total;
+                sh.miner_hashrate = 0.0;
+                sh.miner_workers_alive = 0;
+                sh.miner_elapsed = run_started.elapsed();
+                sh.miner_template_elapsed = template_started.elapsed();
+            }
+        }
+        if let Some(msg) = rotate_fatal.take() {
+            let m = format!("miner: {msg}");
+            miner_fatal(&shared, gen, m.clone(), m);
+            break;
+        }
+        if stop.requested() {
+            break;
+        }
+        if let Some(f) = found.or_else(|| control.take_found()) {
+            {
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.miner_gen == gen {
+                    sh.miner_phase = "submitting block".to_string();
+                }
+            }
+            let blob = f.template.blob_with_nonce(f.nonce);
+            match miner::submit_block(&daemon_url, &blob).await {
+                Ok(id) => {
+                    let short: String = id.chars().take(16).collect();
+                    let shown = if id.is_empty() {
+                        "block submitted".to_string()
+                    } else if id.chars().count() > 16 {
+                        format!("block submitted {short}…")
+                    } else {
+                        format!("block submitted {short}")
+                    };
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if sh.miner_gen == gen {
+                        sh.miner_found += 1;
+                        if !id.is_empty() {
+                            sh.miner_last_block = Some(id);
+                        }
+                        sh.miner_error = None;
+                        sh.say(Severity::Ok, format!("miner: {shown}"));
+                    }
+                }
+                Err(e) => {
+                    let m = short_error(&e);
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if sh.miner_gen == gen {
+                        sh.miner_rejected += 1;
+                        sh.miner_error = Some(m.clone());
+                        sh.say(Severity::Err, format!("miner: submission refused: {m}"));
+                    }
+                }
+            }
+        }
+    }
+    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if sh.miner_gen == gen {
+        sh.miner_running = false;
+        sh.miner_control = None;
+        sh.miner_hashrate = 0.0;
+        sh.miner_workers_alive = 0;
+        sh.miner_elapsed = run_started.elapsed();
+        if sh.miner_phase != "stopped" {
+            sh.miner_phase = "stopped".to_string();
+        }
+    }
+}
+
 async fn connect_daemon_inner(
     shared: Arc<Mutex<Shared>>,
     url: String,
@@ -5681,7 +9486,7 @@ async fn connect_daemon_inner(
     stop: Arc<Stop>,
 ) {
     {
-        let mut sh = shared.lock().unwrap();
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         // This is the connection the rest of the app measures against;
         // catch-up switches here too, not just in `connect_daemon`.
         sh.daemon_url = url.clone();
@@ -5692,7 +9497,7 @@ async fn connect_daemon_inner(
     let dial = match tor::dial(&url).await {
         Ok(dial) => dial,
         Err(e) => {
-            let mut sh = shared.lock().unwrap();
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.daemon_status = daemon::ConnStatus::Failed;
             sh.daemon_error = short_error(&e);
             sh.say(Severity::Err, format!("local rpc: {e}"));
@@ -5705,7 +9510,7 @@ async fn connect_daemon_inner(
             match daemon.latest_block_number().await {
                 Ok(tip) => {
                     let gen = {
-                        let mut sh = shared.lock().unwrap();
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                         sh.daemon = Some(daemon.clone());
                         sh.set_tip(tip as u64);
                         sh.daemon_status = daemon::ConnStatus::Ready;
@@ -5713,13 +9518,18 @@ async fn connect_daemon_inner(
                         sh.say(Severity::Ok, format!("local node up, tip {tip}"));
                         sh.bump_gen()
                     };
+                    // The local node is now this network's previous node:
+                    // the next unlock restores it, not the remote it
+                    // replaced. `network` arrives capitalised from the
+                    // picker, and `node` rows are keyed lowercase.
+                    save_node(&network.to_ascii_lowercase(), &url);
                     resolve_restore_hint(&shared, &url, tip as u64).await;
                     let lanes = FetchLanes::connect(&dial, daemon, FETCH_LANES - 1).await;
                     spawn_scan(&shared, lanes, &url, gen, &stop);
                     tokio::spawn(tip_heartbeat(shared.clone(), gen, stop.clone()));
                 }
                 Err(e) => {
-                    let mut sh = shared.lock().unwrap();
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                     sh.daemon_status = daemon::ConnStatus::Failed;
                     sh.daemon_error = short_error(&e.to_string());
                     sh.say(Severity::Err, format!("local tip: {e}"));
@@ -5727,7 +9537,7 @@ async fn connect_daemon_inner(
             }
         }
         Err(e) => {
-            let mut sh = shared.lock().unwrap();
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.daemon_status = daemon::ConnStatus::Failed;
             sh.daemon_error = short_error(&e.to_string());
             sh.say(Severity::Err, format!("local rpc: {e}"));
@@ -5745,6 +9555,7 @@ const CLIPBOARD_CMDS: &[(&str, &[&str])] = &[
     ("xclip", &["-o", "-selection", "clipboard"]),
     ("xsel", &["-b"]),
     ("pbpaste", &[]),
+    ("termux-clipboard-get", &[]),
 ];
 
 /// `ctrl+v`: read the clipboard ourselves instead of waiting for a paste
@@ -5787,6 +9598,52 @@ fn copy_osc52(text: &str) {
 
 #[cfg(test)]
 fn copy_osc52(_text: &str) {}
+
+#[cfg(test)]
+mod sound_tests {
+    use super::send_tick_wav;
+
+    fn u16_at(bytes: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes([bytes[at], bytes[at + 1]])
+    }
+
+    fn u32_at(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
+    /// The tick is decoded by an external player, so a malformed header is
+    /// silence at the one moment it matters: check the bytes a player reads.
+    #[test]
+    fn the_send_tick_is_a_valid_short_mono_wav() {
+        let wav = send_tick_wav();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32_at(&wav, 4) as usize + 8, wav.len(), "RIFF size");
+        assert_eq!(u32_at(&wav, 16), 16, "fmt chunk length");
+        assert_eq!(u16_at(&wav, 20), 1, "PCM");
+        assert_eq!(u16_at(&wav, 22), 1, "mono");
+        assert_eq!(u32_at(&wav, 24), 44_100, "sample rate");
+        assert_eq!(u16_at(&wav, 34), 16, "bits per sample");
+        let data = u32_at(&wav, 40) as usize;
+        assert_eq!(44 + data, wav.len(), "data chunk length");
+
+        // Around 142 ms: short enough to read as a tick, long enough to
+        // hear on laptop speakers.
+        let secs = (data / 2) as f32 / 44_100.0;
+        assert!((0.13..0.16).contains(&secs), "{secs} s");
+
+        let peak = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 4_000 && peak < 9_000, "peak {peak}");
+    }
+}
 
 #[cfg(test)]
 mod node_file_tests {
@@ -5833,6 +9690,175 @@ mod node_file_tests {
         assert_eq!(
             node_rows("", "testnet", "http://t:1"),
             "testnet http://t:1\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod failover_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_urls_are_recognised() {
+        assert!(loopback_url("http://127.0.0.1:18081"));
+        assert!(loopback_url("http://localhost:38081"));
+        assert!(loopback_url("http://[::1]:18081"));
+        assert!(loopback_url("http://user:pass@127.0.0.1:18081"));
+        assert!(!loopback_url("http://node.sethforprivacy.com:18089"));
+        assert!(!loopback_url("http://127.example.com:18081"));
+    }
+
+    #[test]
+    fn fails_over_away_from_the_dead_node_and_local() {
+        let dead = "http://node.sethforprivacy.com:18089";
+        let sh = Shared::default();
+        let got = failover_candidates(&sh, dead, "mainnet", "http://127.0.0.1:18081", true);
+        assert!(!got.iter().any(|u| same_node(u, dead)));
+        assert!(!got.iter().any(|u| loopback_url(u)));
+        assert!(!got.iter().any(|u| tor::is_onion(u)), "tor off: no onion");
+        assert!(!got.is_empty());
+        // The same dead node with a trailing slash or another case is the
+        // same node, not a candidate.
+        let got = failover_candidates(
+            &sh,
+            "HTTP://NODE.SETHFORPRIVACY.COM:18089/",
+            "mainnet",
+            "http://127.0.0.1:18081",
+            true,
+        );
+        assert!(!got.iter().any(|u| u.contains("sethforprivacy")));
+    }
+
+    #[test]
+    fn onion_candidates_appear_when_tor_is_on() {
+        let sh = Shared::default();
+        let off = failover_candidates(
+            &sh,
+            "http://dead:18081",
+            "mainnet",
+            "http://127.0.0.1:18081",
+            true,
+        );
+        let on = failover_candidates(
+            &sh,
+            "http://dead:18081",
+            "mainnet",
+            "http://127.0.0.1:18081",
+            false,
+        );
+        assert!(!off.iter().any(|u| tor::is_onion(u)));
+        assert!(on.iter().any(|u| tor::is_onion(u)));
+    }
+
+    #[test]
+    fn healthy_candidates_come_before_unmeasured_and_errored() {
+        let sh = Shared {
+            node_health: vec![
+                tui::NodeHealth {
+                    url: "http://xmr.stormycloud.org:18089".into(),
+                    ms: 0,
+                    height: 0,
+                    error: "timed out".into(),
+                },
+                tui::NodeHealth {
+                    url: "http://node2.monerodevs.org:18089".into(),
+                    ms: 90,
+                    height: 1,
+                    error: String::new(),
+                },
+                tui::NodeHealth {
+                    url: "http://node.monerodevs.org:18089".into(),
+                    ms: 30,
+                    height: 1,
+                    error: String::new(),
+                },
+            ],
+            ..Shared::default()
+        };
+        let got = failover_candidates(
+            &sh,
+            "http://dead:18081",
+            "mainnet",
+            "http://127.0.0.1:18081",
+            true,
+        );
+        assert_eq!(got[0], "http://node.monerodevs.org:18089");
+        assert_eq!(got[1], "http://node2.monerodevs.org:18089");
+        assert_eq!(got.last().unwrap(), "http://xmr.stormycloud.org:18089");
+    }
+
+    #[test]
+    fn candidates_belong_to_the_networks_own_list() {
+        let sh = Shared::default();
+        let got = failover_candidates(&sh, "http://dead:18081", "stagenet", "", true);
+        assert!(got
+            .iter()
+            .all(|u| u.contains(":38089") || u.contains(":38081")));
+        assert!(got.iter().any(|u| u.contains("sethforprivacy.com:38089")));
+        assert!(!got.iter().any(|u| u.contains(".onion")));
+    }
+}
+
+#[cfg(test)]
+mod fiat_poll_tests {
+    use super::price_retry_wait;
+    use std::time::Duration;
+
+    #[test]
+    fn failed_quote_retries_back_off_to_the_normal_poll() {
+        assert_eq!(price_retry_wait(0), Duration::from_secs(15));
+        assert_eq!(price_retry_wait(1), Duration::from_secs(30));
+        assert_eq!(price_retry_wait(2), Duration::from_secs(60));
+        assert_eq!(price_retry_wait(3), Duration::from_secs(120));
+        assert_eq!(price_retry_wait(4), Duration::from_secs(240));
+        assert_eq!(price_retry_wait(5), Duration::from_secs(300));
+        assert_eq!(price_retry_wait(50), Duration::from_secs(300));
+    }
+}
+
+#[cfg(test)]
+mod service_key_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// `s` refusing an install because this app's own node is running must
+    /// report and return. The notice takes the same `Shared` mutex the
+    /// refusal is decided under, and that mutex is not reentrant: holding it
+    /// across the toast parked the event loop for good, so the whole TUI
+    /// froze and Ctrl+C was never read.
+    #[test]
+    fn a_refused_install_reports_without_deadlocking() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let ctx = Ctx {
+                rt: Runtime::new().expect("tokio runtime"),
+                shared: Arc::new(Mutex::new(Shared::default())),
+                stop: Stop::new(),
+                price_wake: Arc::new(tokio::sync::Notify::new()),
+                local_on_open: AtomicBool::new(false),
+                local_off: true,
+            };
+            // The child this app started is still alive, so the key has to
+            // refuse instead of installing over its port.
+            ctx.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .local_starting = true;
+            run_service(&ctx, "mainnet".to_string(), Some("install".to_string()));
+            let notice = ctx
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .notice
+                .clone();
+            let _ = tx.send(notice);
+        });
+        let notice = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the shared lock was taken twice — the event loop would hang");
+        assert!(
+            notice.contains("stop this app's local node first"),
+            "notice: {notice:?}"
         );
     }
 }

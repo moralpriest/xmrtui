@@ -14,7 +14,7 @@ the activity list, pricing, swaps, daemons. It describes the code in
 | --- | --- | --- |
 | `xmrtui-core` | — | keys, encrypted store, scanning, sends, swaps, daemon transport, curated nodes, headless `Session` |
 | `xmrtui-tui` | `xmrtui` | ratatui chrome, panes, key routing, forms |
-| `xmrtui-mcp` | `xmrtui-mcp` | MCP over stdio: `get_balance`, `quote_swap`, `create_swap`, `send` |
+| `xmrtui-mcp` | `xmrtui-mcp` | MCP over stdio: `get_balance`, `get_address`, `list_addresses`, `new_subaddress`, `list_transactions`, `get_keys`, `get_tx_key`, `check_tx_key`, `quote_swap`, `create_swap`, `swap_status`, `send` |
 
 Nothing that needs a screen lives in the core. The MCP server and the TUI
 therefore cannot disagree about what a balance or a fee means: both call
@@ -91,8 +91,9 @@ already filled in, so unlocking is one typed secret and no filename.
 
 On that screen the shelf has one key per action, acting on the highlighted
 file: `c` opens the create form, `r` starts a rename at the prompt with the
-old name already in it, and `d` deletes — pressed twice, because the file
-is the only copy of those keys. `/create`, `/rename` and `/rm` remain the
+old name already in it, and `d` deletes. Rename and delete both open a
+card that asks for that wallet's file password first, because the file is
+the only copy of those keys. `/create`, `/rename` and `/rm` remain the
 same actions spelled out.
 
 A create or restore form with a name that already exists says so as the
@@ -102,24 +103,33 @@ through. No wallet is ever replaced by creating over it — `/open` is how
 an existing file is used.
 
 Files are managed while no wallet is open, so nothing can be saved over
-the change: `/rm <name>` deletes one only when the same name is given a
-second time (`d` twice on the shelf is the same confirmation), and
-`/rename <old> <new>` refuses a name that already exists. A name is a file name, not a path — a separator or `..` is
+the change: `/rm <name>` (or `d` on the shelf) opens a confirmation card
+that deletes the file only after that wallet's file password is entered,
+and `/rename <old> <new>` asks for the old wallet's password before moving
+it, refusing a target name that already exists. A name is a file name, not a path — a separator or `..` is
 rejected rather than resolved.
 
 ### Container
 
 ```
-"XMRWAL01"    8 bytes, magic and layout version
+"XMRWAL02"    8 bytes, magic and layout version
+m_cost        4 bytes (u32 LE), Argon2id memory in KiB (default 65536 = 64 MiB)
+t_cost        4 bytes (u32 LE), Argon2id iterations (default 3)
+p_cost        4 bytes (u32 LE), Argon2id lanes (default 1)
 salt         16 bytes, fresh random per save
 nonce        12 bytes, fresh random per save
-ciphertext   ChaCha20-Poly1305 over the plaintext below
+ciphertext   ChaCha20-Poly1305 over the plaintext below, with the full
+             48-byte header authenticated as AEAD Associated Data (AAD)
 ```
 
-The key is `Argon2(password, salt, 32 bytes)` using the `argon2` crate's
-defaults (Argon2id, 19 MiB, 2 passes, 1 lane). The password is never
-written to disk, never logged, and is zeroized after the key is derived.
-Every save re-randomises salt and nonce and rewrites the whole file.
+The key is `Argon2id(password, salt, 32 bytes)` using the parameters stored in
+the header (default 64 MiB, 3 passes, 1 lane). Because the entire 48-byte
+header is bound as AEAD Associated Data, tampering with the magic or KDF
+parameters fails authentication. The password is never written to disk, never
+logged, and is zeroized after the key is derived; derived keys are best-effort
+locked in physical RAM (`mlock`/`VirtualLock`) and zeroized on drop. Every save
+re-randomises salt and nonce and atomically rewrites the file (`0600`, `fsync`,
+rename).
 
 ### Plaintext layout
 
@@ -149,14 +159,14 @@ In order:
 16. coin names, key image plus the text, sorted by key image
 17. tx keys, transaction hash plus the per-transaction secret key,
     sorted by hash — only sends this wallet built have one
+18. deleted account indices, sorted
 
 Notes are keyed by txid rather than row on purpose: a rescan rebuilds the
 history, and a note must follow its payment, not whatever now sits at
-that index.
+that index. Opening a file with unexpected trailing bytes fails loudly so
+an older binary cannot silently strip newer metadata on save.
 
-File permissions follow the process umask; the contents are encrypted
-regardless. Exports (below) are created `0600` because they are plain
-text.
+Wallet files and exports are created `0600` on Unix.
 
 ### Other files under `~/.xmrtui`
 
@@ -164,7 +174,8 @@ text.
 | --- | --- |
 | `wallets/<name>.xmrw` | encrypted wallet |
 | `restore-index` | plain text `fingerprint -> earliest receive height`, so restoring a seed this machine has scanned starts near its funds instead of block 0 |
-| `node` | daemon that last answered, one `<network> <url>` row per network |
+| `node` | daemon that last answered, one `<network> <url>` row per network; never holds a login |
+| `node-auth` | daemon logins, JSON `host:port -> [user, pass]`, `0600` (plain text: Digest needs the original password) |
 | `tor` | `off`, `on` or `only` — whether daemons go through Tor, `0600` |
 | `fee` | chosen fee priority (a preference of the person, not of the wallet) |
 | `fiat` | chosen quote currency, or `off` |
@@ -217,7 +228,44 @@ words as one line (OSC52); the clipboard is a copy of the wallet, so the
 status line reminds you to clear it, since that copy outlives the card.
 Enter or esc puts the words away; neither locks the wallet.
 
-Only one wallet is open per process. Locking drops it entirely.
+**Backup** (`/backup [path]`, or `b` on the keys card) writes an explicit
+copy of the encrypted wallet file. The file *is* the backup: keys, history
+and labels are inside it, sealed under the file password, so a backup is a
+byte-for-byte copy taken after a save. A bare `/backup` writes
+`~/.xmrtui/exports/<name>-<unix>.xmrw`; the copy is created `0600` and
+never overwrites an existing path. The keys card shows the outcome in the
+card, `/backup` in the footer. Restoring is copying the file back into
+`~/.xmrtui/wallets/` — under a different name if the original still
+exists — and opening it with `/open`. A backup is only as good as its
+password: there is no recovery without it.
+
+**Key images** (`/key-images export [path]` and `/key-images import
+<path>`, also `keyimages` / `key_images`) let a watch-only wallet on a
+second machine account for spending without holding the private spend
+key. A watch-only wallet cannot derive a coin's key image, so the
+spending wallet exports the images it knows: a bare `/key-images export`
+writes `~/.xmrtui/exports/key-images-<unix>.keyimages`, mode `0600`,
+never overwriting an existing path. The file is xmrtui-specific and
+sealed with ChaCha20-Poly1305 under the wallet's view secret key, so a
+watch-only wallet with the same view key can decrypt it and a different
+wallet cannot; a truncated or edited file fails the authentication tag.
+Export refuses a watch-only wallet, whose images would only be
+placeholders.
+
+`/key-images import <path>` needs a connected node: it decrypts the file,
+asks the daemon which images are spent (block or pool) and writes the
+real key image and spent flag into each matching output, carrying any
+freeze flag and coin name that had been attached to the watch-only
+placeholder. Records are matched by `(txid, output index in
+transaction)`, not list position, so scan order does not matter; images
+for outputs this wallet has not seen are reported as unmatched. The
+existing per-output key-image field already holds the value, so the
+wallet file format gains no new section and older files still open. The
+format is not `monero-wallet-cli`'s binary export.
+
+Only one wallet is open per process. Locking or closing drops it entirely;
+`/open [name]` while a wallet is open saves it, closes it, and opens the
+picker for another file.
 
 ## Locking
 
@@ -225,6 +273,11 @@ Only one wallet is open per process. Locking drops it entirely.
 keys are gone, and the unlock form returns with the same name filled in.
 The password is not kept; unlocking derives the keys again from encrypted
 keys on disk.
+
+`w`, `^W`, `/close` or `esc` on the balance closes the wallet back to the
+wallet list instead: the same keys and screen state are scrubbed, but no
+unlock form is left up, so the next step is picking a wallet from the shelf
+or typing `/`. From another pane `esc` returns to the balance first.
 
 Auto-lock fires after five idle minutes by default. Idle is measured from
 the last keystroke, click or paste, not the last repaint, so a screen
@@ -281,20 +334,41 @@ filled in for history rows the scan already has but has not dated yet.
 
 Amounts are piconero (`u64`) everywhere in the core. XMR decimals exist
 only at the edges: parsing a typed amount and formatting for display or
-CSV. Formatting is exact, never a float.
+CSV. Formatting is exact, never a float. The send form additionally
+accepts a fiat amount — `$50`, `€ 50`, `50 USD`, `10 us` — converted at the
+quote the title shows (`Price::parse_amount` in `price.rs`); the field
+previews the XMR it becomes and the review prints both numbers. The
+request and donation cards accept the same fiat amounts against their
+loaded quote. A fiat-looking amount with no quote loaded, or in a
+different currency than the quote, is refused with the reason named.
 
 ## Sending
 
-`/send [amount] [address]` is one payee; `/send +` opens the batch form
-(one row per recipient, `^A` adds, `^D` removes, `↑↓` walk rows). A batch
-is a single transaction: one fee, one change output back to the main
-address.
+`/send [amount] [address] [from <source>]` is one payee; `/send +`
+opens the batch form (one row per recipient, `^A` adds, `^D` removes,
+`↑↓` walk rows). A batch is a single transaction: one fee, one change
+output back to the source address. On the single-send form, `from`
+accepts the same source syntax:
+
+- empty, `all` or `auto` — the whole wallet (the default), change to the
+  main address;
+- `main`, `0` or `0/0` — outputs on the main address only, change to
+  main;
+- `3` (or `sub 3`) — account 0 subaddress 3 only, change back to sub 3;
+- `1/12` — account 1 subaddress 12, change back to `1/12`.
+
+The chosen source must be inside the scanned range. An explicit `from`
+on the command line sets the source, and `/send` with a typed amount or
+address but no `from` resets it to the whole wallet so an earlier source
+does not linger silently. The send form shows the parsed source beside
+the `from` field and refuses a malformed one before building.
 
 The flow is build → review → sign:
 
 1. Enter on the form builds and prices the transaction but does not sign
    it. The review shows the recipients, total, the fee the build
-   actually reported, and the change returned.
+   actually reported, the source when one address was chosen, and the
+   change returned (naming the source it goes back to).
 2. Enter on the review signs **that exact build** and publishes it. The
    fee shown is the fee paid; it is not re-quoted between the two steps.
 
@@ -304,9 +378,11 @@ Guards:
   fingerprint to lend it false confidence,
 - every amount must be above zero; no address may appear twice,
 - a partial wallet is refused (an unseen output could be the one spent),
-- sending to the wallet's own main address is refused,
-- change always returns to the main address; subaddresses are for
-  receiving,
+- sending to the wallet's own main address, or to the chosen source
+  address, is refused,
+- with no source chosen, inputs come from the whole wallet and change
+  returns to the main address; with a source chosen, only that address's
+  outputs are spent (including explicit picks) and change returns there,
 - only CLSAG inputs are spendable; outputs from before RingCT are
   reported as unspendable rather than failed obscurely.
 
@@ -324,22 +400,30 @@ characters once parsed, and the copy toast repeats them.
 
 ### Sweep
 
-`/sweep <address>` sends everything: every unlocked output becomes an
-input, and the amount is whatever is left after the fee. Because fee
-depends on the input count and the amount depends on the fee, the build
-iterates until the two add to the inputs sum exactly — no change back to
-the wallet.
+`/sweep <address> [from <source>]` sends everything: every unlocked
+output becomes an input, and the amount is whatever is left after the
+fee. Because fee depends on the input count and the amount depends on
+the fee, the build iterates until the two add to the inputs sum exactly —
+no value is left as change.
 
+- `from <source>` narrows the sweep and its zero-amount change output to
+  one address using the same syntax as `/send` (`main`, `3`, `1/12`);
+  without it, every unlocked output in the wallet is swept. A sweep
+  without `from` resets any earlier source to the whole wallet.
 - `/sweep <address> below 0.01` takes only outputs up to that size, which
   is how dust gets consolidated without emptying the wallet.
+- `/sweep <address> tx <txid>` takes only the unspent, unlocked, unfrozen
+  outputs created by that transaction (64 hex characters, optional `0x`
+  prefix), optionally narrowed further by `from`. All outputs of that
+  transaction go together so a split payment is still one sweep.
 - Candidates are chosen oldest-first.
 - `monero-wallet` refuses a transaction with one output and no change, so
-  the sweep keeps a zero-amount change output; `amount + fee == inputs`
-  still holds exactly.
+  the sweep keeps a zero-amount change output (at the source's address);
+  `amount + fee == inputs` still holds exactly.
 - The fee must stay within a tenth of the quoted fee, or the sweep is
   refused rather than paying a surprise.
 - Refused while the wallet is partial, and refused to the wallet's own
-  address.
+  main address or chosen source address.
 
 ### Coin control
 
@@ -378,9 +462,10 @@ and a QR code.
   payer is never handed to another, even after a restart.
 - `↑↓` / `/receive main` / `/receive <n>` walks what exists, including
   subaddresses a CLI wallet created before xmrtui ever ran.
-- `a` (or `/request [xmr]`) opens the request card: an amount field,
-  the address it is for (`↑↓` walks the addresses), and the QR those two
-  produce, redrawn as the number is typed. Enter sets the request and
+- `a` (or `/request [amount]`) opens the request card: an amount field
+  (XMR or a fiat amount like `$50` / `10 us`), the address it is for
+  (`↑↓` walks the addresses), and the QR those two produce, redrawn as
+  the number is typed. Enter sets the request and
   closes the card, esc cancels. An empty field on Enter clears it. The
   pane then shows a `request` row, the QR carries
   `monero:<address>?tx_amount=1.5`, and `c` copies that link instead of
@@ -410,27 +495,46 @@ is not a reason to pay for it. Issuing an index past the covered range
 widens the range and re-reads from the restore height, because a payment
 to that address may already be on chain.
 
-Subaddresses receive only. Spends and change come out of the aggregate
-balance and go to the main address.
+By default spends come out of the aggregate balance and change goes to
+the main address. To spend from one address instead, set the send form's
+`from` field or pass `from <source>` to `/send` or `/sweep` — `main`,
+`N` for account 0 subaddress N, or `account/minor`. Only that address's
+outputs are spent and change returns there, so a subaddress's remainder
+does not leak into the main address.
 
 A payment that arrives while the wallet is already at the tip announces
 itself: the balance card flickers green for a second and a half, holds
 `+0.250000 XMR received` under the balance for a few seconds, flashes
-its row in the activity list, states the amount in the footer, and plays
-a short cash-register ka-ching. Outputs found during the initial scan or
-a rescan do not — that is history being read, not money arriving, and a
-restore that made a noise for every old payment would be unusable.
-`/set sound off` keeps the flash and the row and mutes the sound;
+its row in the activity list, states the amount in the footer, plays
+  a short cash-register ka-ching, and — on terminals that support it —
+  raises a desktop notification via OSC 777, which is what reaches you
+  when the window is unfocused. Outputs found during the initial scan
+  or a rescan do not announce — that is history being read, not money
+  arriving, and a restore that made a noise for every old payment would
+  be unusable. `/set sound off` keeps the flash and the row and mutes
+  both the sound and the notification;
 `/sound` plays the cue on demand, which is the only way to hear it before
 a payment decides to arrive.
 
-The ka-ching is a WAV compiled into the binary, handed to whichever
-player the machine already has (`paplay`, `pw-play`, `aplay`, `ffplay`,
-`afplay`); with none installed, or on a machine with no audio device,
-the terminal bell stands in. A TUI has no audio backend of its own, and
-a decoder plus mixer for one second of sound would cost more than it is
-worth. The sample is the royalty-free "Cha-Ching Sound Effect" from
-Royalty Free Sounds, trimmed to the hit and normalised.
+A send that is broadcast plays a short descending tick instead of the
+register: money leaving is not money arriving, and a cue that cannot be
+told apart would be worse than none. It fires once, at broadcast — the
+moment the transaction leaves — not when the review prices it, not on
+failure, and not when the block later confirms it, since a chime minutes
+later reads as an incoming payment. `/sound send` plays it for a listen.
+The tick is synthesised at run time (two notes, 142 ms), so it adds no
+asset to the binary.
+
+The ka-ching is an Ogg Opus file compiled into the binary (48 kHz mono,
+48 kbps, 7 KB), handed to whichever Opus-capable player the machine
+already has (`paplay`, `pw-play`, `ffplay`, `mpv`); with none installed,
+or on a machine with no audio device, the terminal bell stands in. A TUI
+has no audio backend of its own, and a decoder plus mixer for one second
+of sound would cost more than it is worth — the player decodes, the app
+only writes the bytes to a temp file. `aplay` and macOS `afplay` cannot
+read Ogg, which is the one place the bell is what you hear. The sample is
+the royalty-free "Cha-Ching Sound Effect" from Royalty Free Sounds,
+trimmed to the hit and normalised.
 
 ## Address book
 
@@ -602,12 +706,29 @@ screen before a wallet is open, and it is remembered in `~/.xmrtui/fiat`
 (`off` included) across restarts.
 
 The quote comes from CoinGecko every five minutes, and once immediately
-when the setting changes rather than at the next round. If the API cannot be
-reached nothing changes — the last quote stays, and once it is older than
-15 minutes both labels say how old it is — a balance priced with an
-hour-old rate is a guess, and the number alone does not admit it. A price
-is a display figure; it is never used to size a send, and a wrong one
-cannot move funds.
+when the setting changes rather than at the next round. If CoinGecko
+fails, XMR/USD and XMR/EUR fall back to Kraken's public ticker so a rate
+limit or outage does not blank the title. One background worker handles
+the title, the send form and swap lookups, so they share one HTTP client
+and an in-process quote cache (60 seconds) instead of each building a
+fresh TLS connection. The last successful rate for each
+currency is also kept in `~/.xmrtui/price-cache` (public numbers and
+timestamps only), so the next launch or a currency switch paints the last
+known quote at once and refreshes it in the background. If the API cannot
+be reached nothing changes — the last quote stays, and once it is older
+than 15 minutes both labels say how old it is — a balance priced with an
+hour-old rate is a guess, and the number alone does not admit it. A failed
+refresh retries after 15s, then 30s, 60s, 120s, 240s and finally the
+normal five-minute poll, so a transient error recovers quickly without
+hammering a rate-limited API. A price is a display figure; it is never
+used to size a send, and a wrong one cannot move funds.
+
+Activity rows are priced at their block time from one historical range
+request per currency, cached in memory while the app runs. CoinGecko's
+public endpoint only serves the past 365 days, so the request asks for
+that window; older USD/EUR rows fall back to Kraken's daily candles, and
+rows neither source can cover stay blank rather than retrying a range
+that will always be refused.
 
 `f` turns the quote off and on with one key, without touching the file:
 the request stops for this session, and pressing it again returns to the
@@ -634,16 +755,29 @@ cannot read is one you cannot check.
 
 ## Swaps
 
-`/swap` is a non-custodial instant exchange through the CypherGoat
-aggregator, which quotes several exchanges and shows each one's
-identity-verification level: 0 says the provider does not routinely ask
-for ID, 1 that it asks infrequently, 2 that it may ask. That is a risk
+`/swap` is an instant exchange with a choice of rails. The default is
+the CypherGoat aggregator, which quotes several exchanges and shows each
+one's identity-verification level: 0 says the provider does not routinely
+ask for ID, 1 that it asks infrequently, 2 that it may ask. That is a risk
 rating, not a promise — any provider can still ask where its policy or
-the law requires.
+the law requires. The second rail, GhostSwap, is the direct
+counterparty: there is no provider ranking (it is the only counterparty,
+and its level is always `may ask`) and it holds the deposit itself while
+a swap runs — the opposite custody story to the aggregator, which holds
+nothing. `/set swap cyphergoat|ghostswap` picks the rail for new quotes
+(memory only; nothing about the choice is saved), and `g` on `/swap`
+toggles it while the pane is idle rather than typing in a form field.
+Switching rails drops any quote on screen, since rates are not
+comparable across services. A trade, once created, is always refreshed
+from the service that created it, whatever rail is selected now.
 The flow is:
 
 1. **Quote** — pick sell/buy tickers and an amount; the pane lists
-   providers and the best rate. Read-only.
+   providers and the best rate. Read-only. When the coin being sold is
+   XMR, the amount field takes fiat too — `$50` — converted at the quote
+   the title shows and previewed as the XMR it becomes (`= 0.5 XMR`);
+   selling any other coin, a fiat amount is refused naming the reason,
+   since the only feed here is XMR/fiat.
 2. **Create** — returns a deposit address and the exact amount to send.
    The trade only advances once funds arrive there.
 3. **Fund** — pay the deposit address. For an XMR-funded swap the TUI
@@ -651,6 +785,22 @@ The flow is:
    still leaves through a normal send review; for any other ticker the
    address is paid from wherever that coin lives, and the trade card
    shows a QR of it for a phone wallet to scan.
+
+A quote carries the pair's minimum, so an amount below it is refused on
+the form — with the number that would pass — instead of being sent and
+answered with a `400` whose body names no reason. `r` asks for a fresh
+quote without creating anything, and editing the amount after a quote
+makes Enter quote again rather than order the old number. A refusal that
+does get through from the service names the order it was about
+(pair, amount, exchange), never the payout address.
+
+The trade card names the exchange holding the swap and colours its state:
+a dot while the deposit is owed, a spinner while the provider is
+confirming or sending, a tick when finished, a cross when it failed or
+halted. A closed trade keeps its id and deposit address for the record —
+support asks for both — but drops the code and the "send exactly" line:
+an address that no longer wants money must not be offered as one to
+scan.
 
 Ticker networks are the chain ids CypherGoat uses: `btc`, `xmr`, `eth`,
 `trx` and the rest of the long tail ride their own ticker, while the two
@@ -663,10 +813,24 @@ the exchange named in the quote is the one that gets the deposit, so the
 pane says exactly that and nothing is marked up on the way through. There
 is no partner setting to configure, which is why `/set markup` is gone.
 
+GhostSwap is different in kind: it is the counterparty, so it does hold
+the deposit during the swap, and its quoted rate is already net of the
+network fee (the gross `amountTo` is never what is displayed). The
+partner commission — 35% of GhostSwap's own 0.7% service fee — is paid
+out of that fee at account level, decided by the partner credentials
+alone: the GhostSwap API has no per-request referral parameter, so
+there is nothing extra to send and the user's rate is the normal one.
+Because the service is the counterparty, a swap can also land in states
+the aggregator never produces: `hold` (held for review — poll slower and
+contact GhostSwap support; it is not terminal) and `overdue` (the float
+deposit window closed with no deposit; terminal).
+
 The API key is a credential, so it is read at run time instead of being
 compiled in: set `CYPHERGOAT_API_KEY`, or leave it in the `.env` at the
 directory the binary is launched from — `cargo run` picks that up
-without an export line, and only that one variable is read from the file.
+without an export line, and only the swap credential variables are read
+from the file (the CypherGoat key, plus `GHOSTSWAP_PUBLIC_KEY` and
+`GHOSTSWAP_SECRET` for the GhostSwap rail).
 When both exist the file wins, so a placeholder sitting in the
 environment cannot shadow the key a checkout is configured with.
 `/set key` refuses on purpose and says where the key belongs. Without
@@ -678,8 +842,9 @@ set `XMRTUI_RELAY` to its base URL. On that path the client has no key and
 sends no affiliate or source — the relay owns both and sets the referral
 on the swap it creates. `XMRTUI_RELAY=direct` (or `off`) forces a direct
 connection, which is how a build with a relay compiled in
-(`RELAY_DEFAULT`) is overridden. Both routes take the same Tor proxy and
-the same payout handling; only the host and the credential change.
+(`RELAY_DEFAULT`, as released builds have) is overridden. Both routes take
+the same Tor proxy and the same payout handling; only the host and the
+credential change.
 
 The `receive to` field pays the wallet's own address when it is left
 empty on an XMR payout. It borrows the receive pane's selection, so `↑↓`
@@ -690,8 +855,8 @@ another coin needs an address this wallet cannot derive, so the field
 stays empty there and the swap refuses to start without one.
 
 After a swap is created the pane tracks it: `enter` refetches the status
-from CypherGoat and the trade line follows it until the exchange is
-done. The trade card shows the deposit address in full, a `you get` line
+from the service that created it and the trade line follows it until the
+exchange is done. The trade card shows the deposit address in full, a `you get` line
 with the quoted payout, and a QR of the deposit — the chain's own URI
 with the amount where the chain has one (`bitcoin:…?amount=`,
 `monero:…?tx_amount=`, `ethereum:…?value=` in wei), and the bare address
@@ -740,8 +905,35 @@ scan and build.
   the first scan, so a local node is not re-picked every launch. A saved
   node that is down is reported by that connect; it is never swapped for
   a public node behind the person's back.
-- `/network mainnet|stagenet|testnet` switches; the address encoding and
-  the node list follow.
+  A node started with `--rpc-login user:pass` (or behind a reverse proxy
+  asking for Basic auth) is typed as `/connect http://user:pass@host:18081`.
+  The `user:pass@` is taken out before the URL is shown, toasted, or saved
+  to `~/.xmrtui/node`, and the pair is kept per `host:port` in
+  `~/.xmrtui/node-auth` (mode 0600). Every request the app makes — the
+  transport's sync calls, date and transaction-height lookups, pool checks
+  and mining — answers the node's Digest or Basic challenge, so an
+  `.onion` node keeps its login through the Tor bridge too. A 401 on
+  connect reports that the node wants a login instead of looking like a
+  dead node; a password with `:`, `@` or `/` may be typed raw for `:` and
+  `@` and percent-encoded for `/`. In the Node pane, `a` opens an Add node
+  card with separate host/URL, username and password fields, so the login
+  is not typed into the URL; the login is optional, a password needs a
+  username, and enter stores the pair and dials the host.
+- **Failover**: a node that dies mid-session is replaced automatically.
+  When its 30-second tip check fails, the next curated node for the same
+  network is dialled and its tip read before the switch; the replacement
+  is announced (`failed over to <url>, tip N`) and remembered in
+  `~/.xmrtui/node`. Candidates are ranked from the last `r` probe — a node
+  that answered first (fastest first), then unmeasured, then failed probes
+  — and at most three are tried (5s for clearnet, 30s for an `.onion`).
+  `.onion` rows are skipped while Tor is off, and local addresses are
+  neither left nor chosen: a local node has its own lifecycle and privacy.
+  One failover runs per outage, so a dead list is not re-dialled every 30
+  seconds. `/set failover off` reports a dead node instead of replacing
+  it. This never runs at unlock: a saved node that is down is still
+  reported by that connect, not silently swapped for a public one.
+- `/network mainnet|stagenet|testnet` switches; bare `/network` opens a
+  picker. The address encoding and the node list follow.
 - **Tor**: `/tor off|on|only` (`/set tor ...` still works; persisted in
   `~/.xmrtui/tor`). A bare `/tor` names the mode and checks that the
   SOCKS port answers. A `.onion` daemon is reachable with `on` or `only`: the client cannot
@@ -783,21 +975,89 @@ scan and build.
   a fast node is a reason to open the picker before a wallet exists.
 - **Local node**: the `local` row runs Cuprate from the same binary. The
   TUI re-executes itself as the node child; `/connect local` dials it
-  immediately, while `--local-node` starts it at unlock and switches when
-  its tip catches up. `cuprated` is linked in, so every build is AGPL-3.0.
+  immediately. Local is the preferred node once its chain exists on disk:
+  every unlock starts it and switches when its tip catches up, behind the
+  remote that is already scanning, and the node that last answered — local
+  or remote — is the one restored. A machine that has never run it stays
+  remote-only, because starting a 200–300 GB mainnet sync is a choice, not
+  a default. That choice lives in `~/.xmrtui/local`: `/set local off`
+  turns the auto-start off again (a manual start still works), `/set local
+  on` turns it back on and starts the node now when a wallet is open, `x`
+  on `/local` declines it for the session, and `--local-node` /
+  `--no-local-node` force it either way for one run. While unlocked, the
+  title bar and the balance header name the node serving the wallet beside
+  the sync state (`local` when Cuprate is the one); the `/nodes` picker
+  has the full host and probe. `cuprated` is linked in, so every build is
+  AGPL-3.0.
   `/local` is the pane for it: state, a bar and the child's height against
-  the wallet's tip, peer count, sync rate, database size, tx pool,
-  version, how long it has been up, where its chain and log live, and the
-  RPC error when a read gives no height — a row cannot hold that, and a
-  start that never answers has to say why rather than keep saying
-  `starting`. `enter` there starts it (or dials it if it is already up),
-  `x` stops it, and `o` opens its settings.
+  the wallet's tip, sync rate, database size, tx pool, version, how long
+  it has been up, where its chain and log live, and the RPC error when a
+  read gives no height — a row cannot hold that, and a start that never
+  answers has to say why rather than keep saying `starting`. The peer
+  count reads `peers unknown`: cuprated's `get_info` returns placeholder
+  connection counters, and a zero it did not measure would read as a node
+  with no peers. Its `status` command and the log tail have the real
+  connections.   `enter` there starts it (or dials it if it is already up),
+  `x` stops it, and `o` opens its settings. `s` installs the node as a
+  background user service (systemd on Linux, `launchd` on macOS, Task
+  Scheduler on Windows) and reports it once installed, and the pane's
+  `service` row holds the live state — not installed, running, enabled
+  but stopped — refreshed every few seconds while the pane is open.
+  `/service install` puts the same node under that user service — same binary, config,
+  data directory and RPC port, enabled and started for the user, running
+  after the TUI exits and at login; a bare `/service` reports whether it
+  is installed, enabled and active, and `/service remove` stops, disables
+  and deletes the unit but keeps the chain. A running service is dialled,
+  not owned, and the pane reports it the same way it reports a child: the
+  same `get_info` poll fills the state, height, rate, size, tx pool and
+  version, and the steps below come from cuprated's own tracing files
+  because the unit's stdout belongs to the journal. Only `x` is a child's:
+  a unit is stopped with `systemctl --user stop`, since it would come back
+  at the next login. Installing refuses while a
+  node already answers on the RPC port (stop the child with `x` first),
+  and a later start dials a running service rather than spawning a child
+  that could not bind the port.
   The node belongs to the app, not to the wallet: locking, unlocking, or
   connecting this wallet to a remote daemon leaves it syncing, and only
-  `x`, a `/network` switch to another chain, or leaving the TUI stops it.
+  `x`, a `/network` switch to another chain, or leaving the TUI stops it
+  (a service outlives all three).
   That is why a restart resumes from the chain on disk instead of
   bootstrapping again: the child is never killed as a side effect of
   wallet state.
+
+  `/miner` is the other half of running your own node: solo mining
+  against the connected daemon. Ordinarily the daemon builds the
+  template (`get_block_template` with `reserve_size` 60), but
+  cuprated's handler there is still an upstream `todo!()` — it
+  answers a bare HTTP 500, and rejects any non-primary address first
+  — so when that call is refused the template is built here instead,
+  from `get_miner_data` (height, previous hash, difficulty, the
+  transaction backlog with each fee) plus one header lookup for the
+  RandomX seed: the coinbase pays the base reward plus the fitting
+  backlog fees to the wallet's primary address, and `submit_block`
+  (implemented on both nodes) takes either template. Mining always
+  pays the primary address, never a receive-pane subaddress. One
+  RandomX worker thread per nonce stream hashes the
+  `blockhashing_blob` — seed key from the template, dataset built once
+  per epoch and shared — until a digest drops under
+  `2^256 / difficulty`, and the finished `blocktemplate_blob` goes
+  back through `submit_block`. When the tip moves the template is
+  replaced and the run continues onto the next height; only Enter
+  (to stop), locking the wallet, or quitting the TUI ends it, and
+  leaving the pane keeps mining. `/miner 4` sets the thread count
+  (default: every core but two, so the node and UI stay schedulable).
+  The pane shows the phase, live workers and per-thread rate, the
+  template's height, difficulty and reward, seed height/hash,
+  previous hash and reserve offset, hashes for this template and
+  the run total, expected wait at the measured rate, elapsed and
+  template times, templates tried, blocks found or refused, and the
+  last accepted block. Template refusals (with the HTTP status and a
+  snippet of the daemon's body), dataset or worker failures, and
+  rejected submissions are reported in the pane, the footer, and
+  `/debug` — never as silence. A public node that refuses the
+  mining RPCs says so there: mine against your own node (`/local`
+  or `/service`) and the reward lands in the primary address like
+  any other coinbase.
   Below the numbers the pane tails the child's own log, because
   cuprated reports the interesting steps — peers, the syncer, cache
   initialisation, block downloads, a failed launch — only as text. The
@@ -840,34 +1100,50 @@ under the wallet lock, so a slow node cannot wedge the UI.
 
 ## Terminal UI
 
-Panes: **Balance**, **Send**, **Receive**, **Swap**, **Node**,
-**Local**, **Outputs**. A pane is opened by its command (`/send`,
-`/receive`, `/swap`, `/connect`, `/local`, `/outputs`) or by picking it
-in the palette: `/`
+Eight panes, each with a number on the top tab row: **1 Wallet**,
+**2 Send**, **3 Receive**, **4 Swap**, **5 Outputs**, **6 Node**,
+**7 Local**, **8 Miner**. Press the number to open its pane. A pane also
+opens by its command (`/send`, `/receive`, `/swap`, `/outputs`,
+`/connect`, `/local`, `/miner`) or by picking it in the palette: `/`
 opens it, typing filters it, and `esc` returns to the balance. The debug
 console (`/debug`) is another screen, not part of that cycle.
+
+The tab row hides itself when the window is too narrow for all eight
+tabs. The numbers still work, and `/` still lists every pane. No tab is
+cut off. A non-English name can be wider than the English one, so the
+row hides later in a language with long words.
 
 | Key | Action |
 | --- | --- |
 | `/` | command palette (also `?`) |
+| `1`–`8` | open the pane with that tab number |
 | `tab` / `shift-tab` | next / previous field |
 | `↑↓`, `pgup`/`pgdn` | move selection, page |
 | `enter` | act on selection, or build the form |
-| `esc` | back to the balance |
+| `esc` | back to the balance; from the balance, close to the wallet list |
 | `c` | copy the address or hash on screen |
 | `^L` | lock now |
+| `w` / `^W` | close to the wallet list |
 | `^A` / `^D` | add / remove a row in the batch send form |
 | `n` | new receive address |
-| `a` | amount to request on the receive pane |
+| `a` | amount to request on the receive pane; add a custom node (Node pane) |
 | `r` | name the address on screen (Receive pane); re-test nodes (Node pane) |
 | `f` | fiat quote on / off |
 | `s` | stealth: hide amounts, balances and addresses |
-| `^C` | quit (saves first) |
+| `q` / `^C` | quit (saves first) |
 | `?` | help |
 | mouse | click to select, again to open, wheel to scroll |
 
 20 palettes are built in (`/theme <name>`, or `/theme` for a live
 picker). The choice is stored in `~/.xmrtui/theme`.
+
+The interface speaks eight languages: English, Spanish, French, German,
+Portuguese, Russian, Chinese and Japanese. `/lang` opens a live picker
+and `/lang <code>` sets one (for example `/lang de`). The panes, the tab
+row, the pickers, the help card and the common messages change. A wrong
+code gets the list of codes in the error. The choice lasts for this
+session only: it is not written to a file, so a new launch starts in
+English.
 
 The debug pane (`/debug`, `/debug clear`) is an event log for this
 session only: locking clears it, because every line may name an address.
@@ -876,58 +1152,74 @@ session only: locking clears it, because every line may name an address.
 
 | Command | Effect |
 | --- | --- |
-| `/create`, `/restore`, `/open [name]` | get into a wallet |
-| `/rm <name>` | delete a wallet file (the name typed twice) |
-| `/rename <old> <new>` | rename a wallet file |
-| `/send [amount] [address]` | one payment; `/send +` for several |
-| `/sweep <address> [below <xmr>]` | empty the wallet, or its small outputs |
+| `/create`, `/restore`, `/open [name]` | get into a wallet; `/open` also switches while one is open |
+| `/rm <name>` | delete a wallet file (asks for its file password; alias `/delete`) |
+| `/rename <old> <new>` | rename a wallet file (asks for its file password) |
+| `/lang [code]` | UI language: `en`, `es`, `fr`, `de`, `pt`, `ru`, `zh`, `ja`; bare for a picker (alias `/language`) |
+| `/send [amount] [address] [from <source>]` | one payment; `/send +` for several |
+| `/sweep <address> [below <xmr>] [tx <txid>] [from <source>]` | empty the wallet or one source, small outputs, or one transaction's outputs |
 | `/outputs` | coins: name one, freeze one, pick the ones a send spends (alias `/coins`) |
+| `/account [N\|new <label>\|name <label>]` | accounts: switch, create or label (aliases `/acct`, `/accounts`) |
 | `/check <txid> <tx key> <address>` | verify a payment proof against the chain |
 | `/receive [new\|main\|N]` | show or mint an address |
-| `/request [xmr]` | request card: amount + address + QR (`a`; empty clears) |
+| `/request [amount]` | request card: amount + address + QR (`a`; empty clears) |
 | `/swap` | instant exchange |
-| `/donate [xmr]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
-| `/connect [label\|url\|local]` | pick a daemon (alias `/node`) |
-| `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths |
-| `/network [mainnet\|stagenet\|testnet]` | show or switch network |
-| `/theme [name]` | pick or set the palette |
-| `/fee [low\|normal\|elevated\|priority]` | next send's priority |
+| `/donate [amount]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
+| `/connect [label\|url\|local]` | pick a daemon (aliases `/node`, `/nodes`); `user:pass@` in the URL logs in |
+| `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths (alias `/cuprate`) |
+| `/service [install\|remove\|status]` | run the local node under systemd (alias `/svc`) |
+| `/watch [status\|enable [mins]\|disable]` | one-command watch-only background sync & desktop payment notifications (Linux/macOS/Windows) |
+| `/miner [threads]` | solo-mine to the primary address: enter starts/stops (alias `/mine`) |
+| `/network [mainnet\|stagenet\|testnet]` | network; bare opens the picker |
+| `/theme [name]` | pick or set the palette (alias `/themes`) |
+| `/fee [low\|normal\|elevated\|priority]` | next send's priority; bare opens the picker |
 | `/sort [date\|amount\|fiat\|address\|direction] [asc\|desc]` | activity order |
 | `/note [text]` | note on the selected payment (bare clears) |
 | `/find [text]` | filter activity (bare clears) |
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
-| `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive) |
+| `/backup [path]` | encrypted wallet copy (bare: `~/.xmrtui/exports/`) |
+| `/key-images export [path]` / `/key-images import <path>` | move key images between a spending wallet and a watch-only one (aliases `/keyimages`, `/key_images`) |
+| `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive; alias `/contacts`) |
 | `/fiat [code\|off]` | quote currency (bare opens the list; type to filter, `^s` sorts, `^p` pins) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
-| `/set theme\|fiat\|lock\|sound\|tor <value>` | settings (see below) |
-| `/sound` | play the receive cue now |
+| `/set theme\|fiat\|lock\|sound\|tor\|local\|failover <value>` | settings (see below) |
+| `/sound` | play a payment cue now (`/sound send` for the send tick) |
+| `/keys` | export private view and spend key hex (aliases `/viewkey`, `/spendkey`) |
 | `/seed` | show the 25 words again (asks for the file password) |
 | `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
+| `/close` | drop the wallet and return to the wallet list (`w` / `^W`) |
 | `/save` | write the wallet now |
 | `/rescan <height\|YYYY-MM-DD>` | re-read the chain from a height or a date |
 | `/copy` | copy the address on screen |
 | `/debug [clear]` | session event log |
-| `/exit` | save and leave |
+| `/exit` | save and leave (aliases `/quit`, `/q`) |
 
 `/set` keys: `theme`, `fiat` (any quoted code, or `off`), `lock` (seconds
-idle, 0 = off), `sound` (`on`/`off`, the bell that rings when a payment
-lands), `tor` (`off`, `on` or `only`; see Daemons). There is no `key`: the CypherGoat key comes from
-`CYPHERGOAT_API_KEY` or the `.env`, or from `XMRTUI_RELAY` pointing at a
-relay (see Swaps), and `/set key` explains that instead of accepting one.
+idle, 0 = off), `sound` (`on`/`off`, the cues that ring when a payment
+lands or a send leaves), `tor` (`off`, `on` or `only`; see Daemons), `swap` (`cyphergoat`
+or `ghostswap`; see Swaps), `failover` (`on`/`off`, session-only: whether
+a node that dies mid-session is replaced by the next curated one; see
+Daemons). There is no `key`: the CypherGoat key comes
+from `CYPHERGOAT_API_KEY` or the `.env`, or from `XMRTUI_RELAY` pointing
+at a relay (see Swaps), and `/set key` explains that instead of accepting
+one.
 
 ## Donations
 
-`/donate [xmr]` (or `/tip`) opens a card with the project's mainnet
-address, an amount to type, and a QR of the two — so a tip does not
-depend on typing 95 characters correctly. Enter hands the address and the
-amount to the normal send form and quotes it; the review's Enter is still
-what signs and broadcasts, so a tip is seen before it is paid. The
-destination is fixed: the card cannot be pointed at another address, and
-the amount is still the wallet's to refuse (bad amount, provisional
-balance, not enough funds). The card opens on the welcome screen for
-reading or scanning, but paying from it needs an unlocked wallet.
+`/donate [amount]` (or `/tip`) opens a card with the project's mainnet
+address, an amount to type (XMR or fiat, e.g. `$50` or `10 us`), and a
+QR of the two — so a tip does not depend on typing 95 characters
+correctly. A fiat amount converts at the loaded quote (fetching one when
+needed) and previews the XMR it becomes. Enter hands the address and the
+amount to the normal send form and quotes it; the review's Enter is
+still what signs and broadcasts, so a tip is seen before it is paid.
+`^c` copies the fixed address. The destination is fixed: the card cannot
+be pointed at another address, and the amount is still the wallet's to
+refuse (bad amount, provisional balance, not enough funds). The card
+opens on the welcome screen for reading or scanning, but paying from it
+needs an unlocked wallet.
 
 ```
 869qCzHTLkJEX4Q9B1KK8sdFroX1FQt1hWgojzVjSsAwDFrESZox3DeCGDNwcQTtR74jwawfAkKYh3WzHLPXT8C93XCtos6
@@ -949,9 +1241,16 @@ sees a command line anyone typed.
 | `XMRTUI_PASSWORD_FILE` | file holding the password — preferred |
 | `XMRTUI_PASSWORD` | password inline (visible in `/proc/<pid>/environ`) |
 | `XMRTUI_NETWORK` | `mainnet` \| `stagenet` \| `testnet` |
-| `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` |
+| `XMRTUI_DAEMON` | daemon URL, default `http://127.0.0.1:18081` (may carry `user:pass@`) |
+| `XMRTUI_DAEMON_LOGIN` | `user:pass` when the node wants a login |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
+| `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (`0` = refuse all; neither cap set = refuse all, see below) |
+| `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends |
+| `XMRTUI_ALLOW_UNCAPPED_SEND` | `1` opts into sends with no caps at all (default: refuse-all when no caps are set) |
+| `XMRTUI_MCP_READS` | `1` enables the wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`, `get_keys`, `get_tx_key`, `check_tx_key`); default off |
 | `CYPHERGOAT_API_KEY` | CypherGoat key; a `.env` in the launch directory wins |
+| `GHOSTSWAP_PUBLIC_KEY` | GhostSwap partner public key (ghostswap rail; a `.env` wins too) |
+| `GHOSTSWAP_SECRET` | GhostSwap partner secret; both halves are required |
 | `XMRTUI_RELAY` | relay base URL instead of a key (see Swaps); `direct` turns one off |
 
 A missing wallet is not fatal: the server starts and each tool explains
@@ -959,18 +1258,57 @@ why it cannot work.
 
 | Tool | Input | Output |
 | --- | --- | --- |
-| `get_balance` | — | address, network, balance/unlocked XMR, scanned and chain height, `synced`, `partial`, new outputs, daemon, wallet file, `sync_error` if any |
+| `get_balance` | — | address, network, balance/unlocked XMR, scanned and chain height, `synced`, `partial`, new outputs, `sync_error` if any |
+| `get_address` | — | the main address and network, from the keys alone (no daemon round-trip) |
+| `list_addresses` | — | main plus subaddresses up to the highest handed out or used on chain: label (`main`, `sub 3 rent`), account/minor, address, name, unspent balance; plus `known_subaddresses`, `partial`, heights and `sync_error` if any |
+| `new_subaddress` | — | the next account-0 subaddress (`minor` past every handed-out and chain-used index), saved at once; `widened`/`rescanned_from` when the lookahead had to grow and the scan cursor rewound; `save_error`/`sync_error` if any |
+| `list_transactions` | `limit` (default 50, cap 500), `kind` (`in`/`out`) | rows newest first (pending first): direction, amount, height, time (null when unknown), tx hash, label, note, fee when this wallet built the send, subaddress label; plus `total`, `returned`, `partial`, heights and `sync_error` if any |
+| `get_keys` | — | address, network, view key, spend key (`null` on a watch-only wallet), `view_only`, warning; no sync or network |
+| `get_tx_key` | `txid` (64 hex) | a send this wallet built: tx hash, tx key, usage note and its history row when present; no sync; incoming payments return an error |
+| `check_tx_key` | `txid`, `tx_key`, `address` (all 64-hex keys plus address) | verify a payment proof against the chain: amount in XMR, height (null while pending), confirmations, `pending`, address, network; needs a connected daemon |
 | `quote_swap` | `from`, `to` (default `xmr`), `amount` | best rate plus the provider list with each provider's KYC level and risk note |
 | `create_swap` | `from`, `to`, `amount`, `payout_address` (default: this wallet), `provider` | deposit address and exact amount to send |
-| `send` | `address`, `amount` | tx hash, inputs count and total, change plus fee |
+| `send` | `address`, `amount`, optional `from` (`all`, `main`, `N`, `account/minor`) | tx hash, inputs count and total, change plus fee, `source` label |
 
-`get_balance` and `send` sync first, bounded by `SCAN_BATCH ×
+`get_balance`, `list_addresses`, `new_subaddress`,
+`list_transactions` and `send` sync first, bounded by `SCAN_BATCH ×
 SCAN_BATCHES`, so a tool call cannot run for the length of a chain. A
-sync failure is reported next to the balances, not instead of them.
+sync failure is reported next to the numbers, not instead of them:
+stale balances with a `sync_error` beat no answer, and the list calls
+exist so an agent can report on a wallet, not only spend from it.
+`new_subaddress` syncs so an index another wallet already used on
+chain is never reissued, then saves the cursor at once.
 
-`create_swap` and `send` have no confirmation step. An agent holding this
-server can spend from the wallet it is pointed at; size that wallet
+`send` defaults to the aggregate wallet with change to main; its
+optional `from` selects one source address (`main`, `N`, or
+`account/minor`), restricting inputs and returning change there. A
+malformed source is refused before syncing, and the result reports the
+`source` label used.
+
+`create_swap` and `send` have no confirmation step. `send` is bounded
+by the owner-set spend caps (`XMRTUI_MAX_SEND` per send,
+`XMRTUI_DAILY_CAP` per rolling 24 hours), checked in core and
+reported under `caps` in `get_balance`/`get_address`; a refusal
+names the cap and happens before any sync. Only broadcasts count
+toward the daily total — history is the ledger, deduped by
+transaction hash, and dropped or refused sends never consume the
+allowance. With neither cap set, `send` refuses everything until
+the owner opts into uncapped sends with
+`XMRTUI_ALLOW_UNCAPPED_SEND=1` — a server nobody configured caps
+for must not be an open wallet. The wallet read tools are likewise
+off until the owner sets `XMRTUI_MCP_READS=1`: an agent host logs
+what it is told, so enumerating balances, addresses and history is
+opt-in, not ambient. `quote_swap` needs no opt-in. An agent holding
+this server can still spend up to the caps; size that wallet
 accordingly, and start on stagenet.
+
+`get_keys` and `get_tx_key` read the wallet directly with no daemon
+round-trip; `get_keys` is the most sensitive read tool, exposing the
+view and spend keys, and the server instructions say to call it only
+when the owner asked for a key export. `check_tx_key` validates its
+three arguments (txid and tx key as 32 bytes of hex, then the address)
+before the network call, and does not hold the tool-state lock across
+that call, so a slow node blocks only the proof check.
 
 ## Security model
 
@@ -987,6 +1325,11 @@ What is protected, and how:
   one against the file before overwriting it.
 - **Addresses are parsed at the UI edge**, so core only ever receives a
   valid destination plus a parsed amount in piconero.
+- **Key image exports** are sealed under the wallet's view key with
+  ChaCha20-Poly1305, created `0600`, and never overwrite an existing
+  path. Anyone holding the view key can decrypt the file, which is the
+  point — it is what lets a watch-only wallet read it — so treat it as
+  sensitive as the view key itself.
 - **Locking is real**: it drops the wallet, not just the screen, and the
   keys are re-derived from the encrypted file on unlock.
 
@@ -995,8 +1338,9 @@ What it does not protect against:
 - No hardware wallet, no multisig, no air gap. Keys are in process memory
   while unlocked, and the OS can swap them; nothing here calls
   `mlock`/`mlockall`.
-- Wallet files are written with the process umask, not forced to `0600`.
-  The contents are encrypted, but the filename and timing are visible.
+- Wallet, contacts, lock and restore-index files are created `0600`.
+  The wallet's contents are encrypted regardless; the filename and
+  timing are still visible to anyone who can list the directory.
 - Metadata leaks where it is inherent: the daemon sees your IP and which
   blocks you fetch, CoinGecko sees that you asked for a rate, CypherGoat
   and the exchange it routes to see the trade. Use Tor or a local node
@@ -1026,16 +1370,19 @@ The first line is the prebuilt Linux x86_64 release, fetched by
 tag with `XMRTUI_VERSION`; `GITHUB_TOKEN` is only needed for a private fork.
 Every other platform uses the Cargo lines, from a checkout or with
 `cargo install --git … --locked -p xmrtui-tui`. The release workflow
-(.github/workflows/release.yml) runs only on a `v*` tag, because cuprated
-makes a cold build much too slow to run on every push.
+(.github/workflows/release.yml) runs on `main` and bumps the version, changelog
+and tag itself when release-worthy conventional commits land; manual runs can
+force a patch, minor or major bump. It does not run a cold cuprated build on
+every push that only touches docs, CI or chores.
 
 | Feature | Package | Effect |
 | --- | --- | --- |
 | `seed-passphrase` | `xmrtui-core`, `xmrtui-tui` | seed offset support; needs a C compiler and AES-NI |
 
 `seed-passphrase` is off by default. The Cuprate node is always linked and
-started at runtime (`--local-node`, `/connect local`, or the Node pane), so
-the binary is AGPL-3.0. The default build is otherwise Rust-only.
+started at runtime (`/connect local`, the Node pane, or the unlock
+auto-start once the machine has chosen it), so the binary is AGPL-3.0.
+The default build is otherwise Rust-only.
 
 Tests worth knowing about: a wallet2-compatible mnemonic vector
 (spend/view/address checked against monero-seed's suite), a seed-offset
@@ -1047,8 +1394,9 @@ needed fails as a test instead of as a mistyped address.
 
 ## Known limits
 
-- Subaddresses receive but do not pay: spends and change use the
-  aggregate balance and the main address.
+- Only account 0 subaddresses can be created from the UI; other accounts
+  a CLI wallet created are scanned and can be used as send sources
+  (`account/minor`).
 - Issuing an address past the lookahead re-reads from the restore height;
   inside the range it is free.
 - A scan that looks short is redone by hand with `/rescan <height>` or

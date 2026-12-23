@@ -28,9 +28,9 @@ Everything else returns 404, so it cannot be used as an open proxy.
 | a base URL         | This relay. No key, no `affiliate`, no `source`.      |
 | `direct` / `off`   | The API with a user key, even if a default is built in. |
 
-`RELAY_DEFAULT` is empty in the repository, so a build from source behaves
-exactly as before. Setting it to the deployed URL is what makes a release
-need no configuration; do that once the relay answers, not before, or a
+`RELAY_DEFAULT` is `https://swap.cypher-punks.com`, so a released build
+swaps with no key and no configuration. Keep it in step with wherever this
+relay actually answers, not with a hostname that has no record yet, or a
 shipped client points at nothing.
 
 ## Environment
@@ -72,7 +72,13 @@ not `latest`.
 ## Deploy
 
 Terminate TLS in front of it and bind the container to loopback. On the
-`cypher-punks-server` NixOS host that is four pieces:
+`cypher-punks-server` NixOS host it is deployed as
+`podman-swap-relay.service`, pinned to digest
+`sha256:ce93b515c9b0ee4acc2cc8da965d50f2eea69f16b107f9497701eca6eb528d77`,
+reading its key from `/run/secrets/rendered/swap-relay.env` (mode 0400).
+The container itself is reachable on `127.0.0.1:8099` only; Caddy terminates
+TLS in front of it, so the relay answers publicly at
+`https://swap.cypher-punks.com` (`/healthz` → `ok`, `/estimate` → quotes).
 
 ```nix
 # nixos/containers.nix — digest, not `latest`
@@ -104,7 +110,8 @@ swap.cypher-punks.com {
 }
 ```
 
-Plus an A record for the hostname. No `log` directive.
+Plus an A record for the hostname. No `log` directive. Caddy obtains and
+renews the certificate once the record resolves.
 
 Do not add a Caddy `log` directive to that vhost and do not add request
 logging to the relay. A request names a caller, a pair, an amount and a

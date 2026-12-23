@@ -81,8 +81,10 @@ impl Mode {
 }
 
 pub fn path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".xmrtui").join("tor")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("tor")
 }
 
 /// The configured mode, or `off` for a missing or unreadable file.
@@ -136,11 +138,112 @@ pub fn proxy_url() -> Option<String> {
 /// Route a reqwest client through Tor when it is on. `socks5h` makes the
 /// proxy resolve the name, which is what keeps a leak from happening at
 /// the local resolver. A mode of `off` leaves the builder untouched.
-pub fn proxy_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    match proxy_url().and_then(|p| reqwest::Proxy::all(p).ok()) {
-        Some(proxy) => builder.proxy(proxy),
-        None => builder,
+///
+/// Fails closed: a proxy that cannot even be constructed (or `only`
+/// mode) is an error, never a silent clearnet fallback — the old
+/// `.ok()` dropped the proxy and sent the request out in the clear.
+/// Returns the builder itself when Tor is `off` (direct is the intent
+/// then). Loopback still bypasses the proxy via `no_proxy`, so a local
+/// or embedded daemon never detours through Tor.
+pub fn proxy_builder_result(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::ClientBuilder, String> {
+    match proxy_url() {
+        None => Ok(builder),
+        Some(p) => {
+            let proxy = reqwest::Proxy::all(&p).map_err(|e| format!("tor proxy: {e}"))?;
+            let no_proxy = reqwest::NoProxy::from_string("127.0.0.1,::1,localhost")
+                .ok_or_else(|| "tor proxy: bad no-proxy list".to_string())?;
+            Ok(builder.proxy(proxy.no_proxy(Some(no_proxy))))
+        }
     }
+}
+
+/// [`proxy_builder_result`] for call sites that build a client once and
+/// have no error channel (the swap client). On a proxy misconfiguration
+/// it substitutes a dead SOCKS endpoint so every request fails closed
+/// instead of silently going out over clearnet.
+pub fn proxy_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    match proxy_builder_result(builder) {
+        Ok(b) => b,
+        Err(_) => client_builder()
+            .proxy(reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static proxy")),
+    }
+}
+
+/// A client builder with rustls' process-wide crypto provider installed.
+///
+/// reqwest 0.13 no longer picks a TLS provider on its own when the
+/// `rustls-no-provider` feature is used, and the Monero crates already
+/// pull in `ring`, so that is the one to install: one provider keeps
+/// rustls from refusing to start. `install_default` fails harmlessly when
+/// it is already set, which is why the result is dropped.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // `ring` is deprecated in rustls only for lacking post-quantum
+        // algorithms. It is what the Monero transport is built against,
+        // so using it keeps a single provider in the process.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    let builder = reqwest::Client::builder();
+    // On Android reqwest verifies through `rustls-platform-verifier`, which
+    // calls into Java over JNI and fails in a plain CLI process such as
+    // Termux. With the device's roots handed over, rustls verifies them
+    // itself and JNI is never touched.
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(android_root_certs().iter().cloned());
+    builder
+}
+
+/// The CA roots a Termux or Android CLI process can read, parsed once.
+#[cfg(target_os = "android")]
+fn android_root_certs() -> &'static [reqwest::Certificate] {
+    static CERTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+    CERTS.get_or_init(|| {
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        };
+        if let Some(f) = std::env::var_os("SSL_CERT_FILE") {
+            push_unique(f.into());
+        }
+        if let Some(prefix) = std::env::var_os("PREFIX") {
+            push_unique(PathBuf::from(prefix).join("etc/tls/cert.pem"));
+        }
+        push_unique("/data/data/com.termux/files/usr/etc/tls/cert.pem".into());
+        let mut dirs: Vec<PathBuf> = std::env::var_os("SSL_CERT_DIR")
+            .map(|d| std::env::split_paths(&d).collect())
+            .unwrap_or_default();
+        dirs.push("/apex/com.android.conscrypt/cacerts".into());
+        dirs.push("/system/etc/security/cacerts".into());
+        load_pem_certs_from_paths(&files, &dirs)
+    })
+}
+
+/// Every certificate in the PEM bundles at `files` and in the regular files
+/// directly inside `dirs`. Unreadable or malformed entries are skipped so
+/// one bad file cannot cost the rest.
+#[cfg(any(target_os = "android", test))]
+fn load_pem_certs_from_paths(files: &[PathBuf], dirs: &[PathBuf]) -> Vec<reqwest::Certificate> {
+    let dir_files = dirs
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file());
+    files
+        .iter()
+        .cloned()
+        .chain(dir_files)
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter_map(|pem| reqwest::Certificate::from_pem_bundle(&pem).ok())
+        .flatten()
+        .collect()
 }
 
 /// True for a daemon URL that can only be reached through Tor.
@@ -187,7 +290,11 @@ async fn dial_with(url: &str, mode: Mode, proxy: &str) -> Result<String, String>
         return Err("onion daemons are http, not https".to_string());
     }
     let key = format!("{host}:{port}");
-    if let Some(base) = bridges().lock().unwrap().get(&key) {
+    if let Some(base) = bridges()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
         return Ok(base.clone());
     }
     // A stopped proxy is the common failure, and it would otherwise show
@@ -204,7 +311,7 @@ async fn dial_with(url: &str, mode: Mode, proxy: &str) -> Result<String, String>
     // Four lanes dial the same daemon at once; the second check keeps one
     // bridge rather than four, and the loser's listener is dropped here.
     {
-        let mut map = bridges().lock().unwrap();
+        let mut map = bridges().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
             return Ok(existing.clone());
         }
@@ -254,21 +361,14 @@ pub async fn start_local() -> Result<String, String> {
     if reachable().await.is_ok() {
         return Ok(format!("tor socks {socks} is already up"));
     }
-    let mut why: Vec<String> = Vec::new();
-    for args in [&["--user", "start", "tor"][..], &["start", "tor"][..]] {
-        match service("systemctl", args).await {
-            Ok(()) => {
-                if reachable().await.is_ok() {
-                    return Ok(format!("started the tor service — socks {socks} is up"));
-                }
-                why.push(format!(
-                    "systemctl {} started, but nothing answered",
-                    args.join(" ")
-                ));
-            }
-            Err(e) => why.push(e),
-        }
-    }
+    #[cfg(not(target_os = "android"))]
+    let why = match start_service(&socks).await {
+        Ok(up) => return Ok(up),
+        Err(why) => why,
+    };
+    // Android has no systemd: Termux goes straight to `tor` on `PATH`.
+    #[cfg(target_os = "android")]
+    let why: Vec<String> = Vec::new();
     let Some(port) = local_port(&socks) else {
         return Err(format!(
             "tor socks {socks} is not on this machine — start tor there"
@@ -353,8 +453,31 @@ fn start_lock() -> &'static tokio::sync::Mutex<()> {
     START.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// Try the system Tor service, user unit first. `Err` carries why each
+/// attempt did not bring the proxy up.
+#[cfg(not(target_os = "android"))]
+async fn start_service(socks: &str) -> Result<String, Vec<String>> {
+    let mut why = Vec::new();
+    for args in [&["--user", "start", "tor"][..], &["start", "tor"][..]] {
+        match service("systemctl", args).await {
+            Ok(()) => {
+                if reachable().await.is_ok() {
+                    return Ok(format!("started the tor service — socks {socks} is up"));
+                }
+                why.push(format!(
+                    "systemctl {} started, but nothing answered",
+                    args.join(" ")
+                ));
+            }
+            Err(e) => why.push(e),
+        }
+    }
+    Err(why)
+}
+
 /// Run a starter command to completion and keep its first error line, so a
 /// refused `systemctl` can be reported without the whole invocation.
+#[cfg(not(target_os = "android"))]
 async fn service(program: &str, args: &[&str]) -> Result<(), String> {
     let out = tokio::process::Command::new(program)
         .args(args)
@@ -386,12 +509,16 @@ fn local_port(addr: &str) -> Option<u16> {
 /// Where a Tor this app starts keeps its state, next to the other XDG data
 /// so a system Tor's `/var/lib/tor` is never touched.
 fn data_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let base = std::env::var("XDG_DATA_HOME")
-        .ok()
+    let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{home}/.local/share"));
-    PathBuf::from(base).join("xmrtui").join("tor")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".local")
+                .join("share")
+        });
+    base.join("xmrtui").join("tor")
 }
 
 /// How much of the log tail is read for a bootstrap line. Tor writes its
@@ -423,7 +550,10 @@ impl Bootstrap {
 /// A system Tor logs to the journal and a Tor Browser to its own files;
 /// neither is this app's to read out, so they stay at up/down.
 pub fn bootstrap() -> Option<Bootstrap> {
-    log_tail(&log_path())?.lines().rev().find_map(parse_bootstrap)
+    log_tail(&log_path())?
+        .lines()
+        .rev()
+        .find_map(parse_bootstrap)
 }
 
 fn parse_bootstrap(line: &str) -> Option<Bootstrap> {
@@ -501,7 +631,11 @@ fn log_path() -> PathBuf {
 }
 
 fn remembered_pid() -> Option<i32> {
-    std::fs::read_to_string(pid_path()).ok()?.trim().parse().ok()
+    std::fs::read_to_string(pid_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn remember_pid(pid: u32) {
@@ -773,7 +907,10 @@ mod tests {
         );
         let done = parse_bootstrap("Bootstrapped 100% (done): Done").expect("a reading");
         assert!(done.done());
-        assert_eq!(parse_bootstrap("Opened Socks listener on 127.0.0.1:9050"), None);
+        assert_eq!(
+            parse_bootstrap("Opened Socks listener on 127.0.0.1:9050"),
+            None
+        );
         assert_eq!(parse_bootstrap("Bootstrapped 150% (nonsense): ?"), None);
     }
 
@@ -958,5 +1095,71 @@ mod tests {
             .await
             .expect_err("no proxy");
         assert!(err.contains("tor socks"), "{err}");
+    }
+
+    const CERT_A: &str = "-----BEGIN CERTIFICATE-----
+MIIBZTCCAQygAwIBAgIUDttCAEP5LaLRbrP76jTlNEMox08wCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNeG1ydHVpLXRlc3QtYTAgFw0yNjEyMjIwMjI1NTNaGA8yMTI2
+MTEyODAyMjU1M1owGDEWMBQGA1UEAwwNeG1ydHVpLXRlc3QtYTBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABOQFtkLI8VeY76Z3GsUahLid/74lUTReU6CaMiQMOFQa
+yp0FbKZJk4qAQ6M5X5yBf4kdDIFx3yDGtLhEQM/DgbajMjAwMB0GA1UdDgQWBBQW
+CWJ3DKYdpp2rPW0mB5trtLlB8zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMC
+A0cAMEQCIGN+Rvfeq9zP4X2gZFU8bJWLWq+4cuiYPD4pyEknw4YoAiBmMt1YDaUy
+jtNrXlxNA+IcZl5DX7WkbotjKgyboQKd/A==
+-----END CERTIFICATE-----
+";
+
+    const CERT_B: &str = "-----BEGIN CERTIFICATE-----
+MIIBZjCCAQygAwIBAgIURSxGKI0IpNiLkak8UW+NLr92EpYwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNeG1ydHVpLXRlc3QtYjAgFw0yNjEyMjIwMjI1NTNaGA8yMTI2
+MTEyODAyMjU1M1owGDEWMBQGA1UEAwwNeG1ydHVpLXRlc3QtYjBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABCEeOwPcwFyDBc5JcjF3WsVrYlS3T40told5eprEgC6j
+k8asC50n9UPgDM7Eg24jePVKmqayOX02JCCOCqTIzOWjMjAwMB0GA1UdDgQWBBQK
+PmLFKF3Fh+Wyt1CuVu2UgOfn7DAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMC
+A0gAMEUCIQCtvlvdxmkTLB50iKd9MKAVM7bSOiRYXUe5K/BS7r5ZmwIgdAfQsRYi
+/2grCX4qX756WtIoy8pFdZj4mpMHSz0TsQ8=
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn pem_bundle_files_yield_every_certificate() {
+        let dir = tmp("pem-bundle");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("cert.pem");
+        std::fs::write(&bundle, format!("{CERT_A}{CERT_B}")).unwrap();
+        let missing = dir.join("missing.pem");
+        let certs = load_pem_certs_from_paths(&[missing, bundle], &[]);
+        assert_eq!(certs.len(), 2);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn cert_dirs_are_scanned_and_text_headers_skipped() {
+        let dir = tmp("pem-dir");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        // Android's system store puts `openssl x509 -text` output above
+        // the PEM block in each file.
+        std::fs::write(
+            dir.join("1a2b3c4d.0"),
+            format!("Certificate:\n    Data:\n        Version: 3 (0x2)\n{CERT_A}"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("5e6f7a8b.0"), CERT_B).unwrap();
+        std::fs::write(
+            dir.join("broken.0"),
+            "-----BEGIN CERTIFICATE-----\n!!not base64!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nested").join("skipped.0"), CERT_A).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.join("nested").join("linked.pem");
+            std::fs::write(&target, CERT_A).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("linked.0")).unwrap();
+        }
+        let certs = load_pem_certs_from_paths(&[], &[dir.join("absent"), dir.clone()]);
+        let expected = if cfg!(unix) { 3 } else { 2 };
+        assert_eq!(certs.len(), expected);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

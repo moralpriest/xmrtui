@@ -1,3 +1,6 @@
 target/
 *.xmrw
 .env
+
+monero-mcp-audit.jsonl
+monero-wallet-cli.log

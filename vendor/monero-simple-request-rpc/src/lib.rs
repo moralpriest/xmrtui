@@ -34,6 +34,11 @@ enum Authentication {
     #[expect(clippy::type_complexity)]
     connection: Arc<Mutex<(Option<(WwwAuthenticateHeader, u64)>, TokioClient)>>,
   },
+  // A reverse proxy in front of the node usually asks with Basic instead.
+  Basic {
+    authorization: HeaderValue,
+    client: TokioClient,
+  },
 }
 
 impl core::fmt::Debug for Authentication {
@@ -46,6 +51,10 @@ impl core::fmt::Debug for Authentication {
         .debug_struct("Authenticated")
         .field("username", username)
         .field("connection", connection)
+        .finish_non_exhaustive(),
+      Authentication::Basic { client, .. } => fmt
+        .debug_struct("Basic")
+        .field("client", client)
         .finish_non_exhaustive(),
     }
   }
@@ -143,6 +152,93 @@ impl SimpleRequestTransport {
       Authentication::Unauthenticated(TokioClient::without_connection_pool(&url).map_err(|e| {
         InterfaceError::InternalError(format!("couldn't create client with connection pool: {e:?}"))
       })?)
+    };
+
+    MoneroDaemon::new(SimpleRequestTransport {
+      read_response_before_next_request: Arc::new(Mutex::new(())),
+      authentication,
+      request_timeout,
+    })
+    .await
+  }
+
+  /// Create a new HTTP(S) RPC connection with an explicit username and
+  /// password, for a node started with `--rpc-login user:pass`.
+  ///
+  /// One unauthenticated probe asks the node which scheme it wants: a
+  /// `monerod` with `--rpc-login` answers a Digest challenge, and a reverse
+  /// proxy in front of it usually answers Basic. The pair is never put in
+  /// the URL, so it stays out of logs and error messages.
+  pub async fn new_with_auth(
+    url: String,
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+  ) -> Result<MoneroDaemon<SimpleRequestTransport>, InterfaceError> {
+    Self::with_custom_timeout_and_auth(url, username, password, DEFAULT_TIMEOUT).await
+  }
+
+  /// [`SimpleRequestTransport::new_with_auth`] with a custom timeout.
+  pub async fn with_custom_timeout_and_auth(
+    url: String,
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+    request_timeout: Duration,
+  ) -> Result<MoneroDaemon<SimpleRequestTransport>, InterfaceError> {
+    let client = TokioClient::without_connection_pool(&url)
+      .map_err(|_| InterfaceError::InterfaceError("invalid URL".to_owned()))?;
+    let probe = Request::post(url.clone())
+      .body(vec![].into())
+      .map_err(|e| InterfaceError::InterfaceError(format!("couldn't make request: {e:?}")))?;
+    let response = tokio::time::timeout(request_timeout, client.request(probe))
+      .await
+      .map_err(|e| InterfaceError::InterfaceError(format!("timeout reached: {e:?}")))?
+      .map_err(|e| InterfaceError::InterfaceError(format!("{e:?}")))?;
+    let challenge = response
+      .headers()
+      .get("www-authenticate")
+      .and_then(|value| value.to_str().ok())
+      .map(|value| value.to_owned());
+
+    let authentication = if let Some(header) = challenge {
+      if header.trim_start().to_ascii_lowercase().starts_with("basic") {
+        let userpass =
+          Zeroizing::new(format!("{}:{}", username.as_str(), password.as_str()));
+        let token = base64::Engine::encode(
+          &base64::engine::general_purpose::STANDARD,
+          userpass.as_bytes(),
+        );
+        let authorization = HeaderValue::from_str(&format!("Basic {token}")).map_err(|_| {
+          InterfaceError::InternalError(
+            "basic-auth header wasn't a valid string for an HTTP header".to_owned(),
+          )
+        })?;
+        Authentication::Basic {
+          authorization,
+          client,
+        }
+      } else {
+        Authentication::Authenticated {
+          username,
+          password,
+          connection: Arc::new(Mutex::new((
+            Some((
+              digest_auth::parse(&header).map_err(|_| {
+                InterfaceError::InvalidInterface("invalid digest-auth response".to_owned())
+              })?,
+              0,
+            )),
+            client,
+          ))),
+        }
+      }
+    } else {
+      // The node asked for nothing: keep the pair so a later 401 can still
+      // be answered, without spending another request up front.
+      Authentication::Authenticated {
+        username,
+        password,
+        connection: Arc::new(Mutex::new((None, client))),
+      }
     };
 
     MoneroDaemon::new(SimpleRequestTransport {
@@ -256,6 +352,19 @@ impl SimpleRequestTransport {
           body_from_response(
             client
               .request(apply_response_size_limit(request_fn("/".to_owned() + route)?))
+              .await
+              .map_err(|e| InterfaceError::InterfaceError(format!("{e:?}")))?,
+          )
+          .await?
+        }
+        Authentication::Basic { authorization, client } => {
+          let mut request = request_fn("/".to_owned() + route)?;
+          request
+            .headers_mut()
+            .insert("Authorization", authorization.clone());
+          body_from_response(
+            client
+              .request(apply_response_size_limit(request))
               .await
               .map_err(|e| InterfaceError::InterfaceError(format!("{e:?}")))?,
           )

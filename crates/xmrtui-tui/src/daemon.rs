@@ -3,7 +3,7 @@
 //! The actual RPC client is `wallet::Daemon` (`MoneroDaemon`), shared with
 //! the background worker in main.rs.
 
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ConnStatus {
     /// No URL has been dialled yet.
     #[default]

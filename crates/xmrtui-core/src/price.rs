@@ -5,7 +5,13 @@
 //! why the poll is silent on failure — a wallet that cannot reach a price
 //! API is a wallet that works.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    path::PathBuf,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use crate::wallet::PICO;
 
@@ -16,6 +22,30 @@ pub const STALE_AFTER: u64 = 15 * 60;
 /// Seconds between polls. CoinGecko's free tier is rate-limited, and a
 /// price that moves once a minute is more than a terminal needs.
 pub const POLL_SECS: u64 = 5 * 60;
+
+/// How long an in-process quote is reused before another network request.
+/// Matches the poll interval so the title fetch and a fiat send/swap lookup
+/// for the same pair share one API call instead of spending another.
+const CACHE_TTL: Duration = Duration::from_secs(POLL_SECS);
+
+/// Cooldown after a failed CoinGecko call, especially HTTP 429. A rate
+/// limit is per API key/IP, not per currency, so one failure pauses every
+/// CoinGecko lookup until the window passes; Kraken fallback still answers
+/// USD/EUR without touching CoinGecko again.
+const GECKO_COOLDOWN: Duration = Duration::from_secs(60);
+const GECKO_MAX_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+/// Price requests run in the background and no longer build a client per
+/// call, so a slow Tor circuit can finish instead of failing at 10s and
+/// waiting for the next poll.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Public CoinGecko history is limited to the past 365 days. Leave a
+/// little room for clock skew between this process and the API.
+pub const HISTORY_MAX_AGE_DAYS: u64 = 364;
+
+/// Cap for the on-disk quote cache; the currency table is smaller.
+const MAX_CACHED_QUOTES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Price {
@@ -34,7 +64,7 @@ impl Price {
         let mut s = format!("1 XMR ≈ {}{:.2}", symbol(&self.currency), self.per_xmr);
         let age = now.saturating_sub(self.at);
         if age >= STALE_AFTER {
-            s.push_str(&format!(" ({})", age_text(age)));
+            let _ = write!(s, " ({})", age_text(age));
         }
         s
     }
@@ -48,7 +78,7 @@ impl Price {
         let mut s = format!("≈ {}{}", symbol(&self.currency), money(self.per_xmr * xmr));
         let age = now.saturating_sub(self.at);
         if age >= STALE_AFTER {
-            s.push_str(&format!(" ({})", age_text(age)));
+            let _ = write!(s, " ({})", age_text(age));
         }
         s
     }
@@ -68,6 +98,151 @@ impl Price {
     pub fn xmr_value(&self, xmr: f64) -> String {
         format!("{}{}", symbol(&self.currency), money(self.per_xmr * xmr))
     }
+
+    /// Parse a typed amount that may be fiat rather than XMR.
+    ///
+    /// Plain numbers are XMR, exactly as [`crate::wallet::parse_xmr`]
+    /// reads them. A fiat amount is marked by this quote's own symbol
+    /// or its currency code, in either position — `$50`, `€ 50`,
+    /// `CA$50`, `50 USD`, `50usd` — and converts at this rate. A bare
+    /// `$` with no rate behind it, a foreign symbol, or anything that
+    /// is neither, is refused rather than guessed: silently treating
+    /// `$50` as 50 XMR would be a very expensive typo.
+    ///
+    /// Returns the amount in piconero.
+    ///
+    /// # Errors
+    /// The text is neither a valid XMR amount nor a fiat amount in
+    /// this quote's currency, or it converts to zero.
+    pub fn parse_amount(&self, text: &str) -> Result<u64, String> {
+        let text = text.trim();
+        // A fiat marker is this currency's symbol, or its code. The
+        // code is matched case-insensitively and may hug the number.
+        let sym = symbol(&self.currency);
+        let body = if let Some(rest) = strip_prefix_ci(text, sym) {
+            rest.trim()
+        } else if let Some(rest) = strip_suffix_ci(text, &self.currency) {
+            rest.trim()
+        } else if let Some(rest) = strip_prefix_ci(text, &self.currency) {
+            rest.trim()
+        } else if self.currency.eq_ignore_ascii_case("usd") {
+            if let Some(rest) = strip_suffix_ci(text, "us") {
+                rest.trim()
+            } else if let Some(rest) = strip_prefix_ci(text, "us") {
+                rest.trim()
+            } else {
+                return crate::wallet::parse_xmr(text);
+            }
+        } else {
+            // No marker in this currency: plain XMR, if it parses.
+            return crate::wallet::parse_xmr(text);
+        };
+        // A marker that belongs to a *different* currency than the
+        // quote (`$50` while quoting EUR) lands here: `body` still
+        // carries the foreign sign, and the number parse refuses it.
+        let fiat: f64 = body
+            .trim_matches(',')
+            .replace(',', "")
+            .parse()
+            .map_err(|_| format!("not an amount in {}", self.currency.to_uppercase()))?;
+        if !fiat.is_finite() || fiat <= 0.0 {
+            return Err("amount must be positive".to_string());
+        }
+        let pico = (fiat / self.per_xmr * PICO as f64).round();
+        if !(1.0..=(u64::MAX as f64)).contains(&pico) {
+            return Err("amount converts to nothing (or overflows)".to_string());
+        }
+        Ok(pico as u64)
+    }
+
+    /// Parse a typed amount in `self.currency` (e.g. `$10`, `10 USD`) and
+    /// convert it to coin units using `self.per_xmr` (fiat per 1 coin).
+    /// Plain numbers without a fiat marker parse directly as coin units.
+    pub fn parse_coin_amount(&self, text: &str) -> Result<f64, String> {
+        let text = text.trim();
+        let sym = symbol(&self.currency);
+        let body = if let Some(rest) = strip_prefix_ci(text, sym) {
+            rest.trim()
+        } else if let Some(rest) = strip_suffix_ci(text, &self.currency) {
+            rest.trim()
+        } else if let Some(rest) = strip_prefix_ci(text, &self.currency) {
+            rest.trim()
+        } else if self.currency.eq_ignore_ascii_case("usd") {
+            if let Some(rest) = strip_suffix_ci(text, "us") {
+                rest.trim()
+            } else if let Some(rest) = strip_prefix_ci(text, "us") {
+                rest.trim()
+            } else {
+                return text.parse::<f64>().map_err(|_| "not a number".to_string());
+            }
+        } else {
+            return text.parse::<f64>().map_err(|_| "not a number".to_string());
+        };
+        let fiat: f64 = body
+            .trim_matches(',')
+            .replace(',', "")
+            .parse()
+            .map_err(|_| format!("not an amount in {}", self.currency.to_uppercase()))?;
+        if !fiat.is_finite() || fiat <= 0.0 {
+            return Err("amount must be positive".to_string());
+        }
+        if !self.per_xmr.is_finite() || self.per_xmr <= 0.0 {
+            return Err("invalid quote rate".to_string());
+        }
+        let units = fiat / self.per_xmr;
+        if !units.is_finite() || units <= 0.0 {
+            return Err("amount converts to nothing".to_string());
+        }
+        Ok(units)
+    }
+
+    /// Whether `text` is written as fiat rather than XMR — it carries
+    /// a currency symbol or code at either end. Used to tell the user
+    /// *why* an amount needs a quote when none is loaded, instead of
+    /// leaving `50 USD` as an unexplained `not a number`.
+    pub fn looks_fiat(text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        // A leading sign of money: `$`, `€`, `£`, `¥`, `₹`, `₩`, `₱`,
+        // `฿`, `₫`, `₦`, `₽`, `₺`, or a letter-led code prefix.
+        let first = text.chars().next().unwrap();
+        if !first.is_ascii_digit() && first != '.' {
+            return true;
+        }
+        // Trailing code: `50 usd`, `50usd`, `50 CHF`.
+        let tail: String = text
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        !tail.is_empty() && currency(&tail).is_some()
+    }
+}
+
+/// Strip a prefix, case-insensitively for letters (`usd50`), exactly
+/// otherwise (`$50` has no case to fold). Symbols are not ASCII, so
+/// the fold is byte-wise on the lowered prefix length.
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() || text.len() < prefix.len() {
+        return None;
+    }
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix) || head == prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+fn strip_suffix_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    if suffix.is_empty() || text.len() < suffix.len() {
+        return None;
+    }
+    text.get(text.len() - suffix.len()..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix) || tail == suffix)
+        .then(|| &text[..text.len() - suffix.len()])
 }
 
 /// Two decimals, grouped by thousands. `{:.2}` alone turns a five-figure
@@ -177,6 +352,9 @@ pub fn name(currency: &str) -> &'static str {
 /// we do not quote.
 pub fn currency(wanted: &str) -> Option<&'static str> {
     let wanted = wanted.trim();
+    if wanted.eq_ignore_ascii_case("us") {
+        return Some("usd");
+    }
     CURRENCIES
         .iter()
         .find(|(code, _, name)| {
@@ -185,48 +363,645 @@ pub fn currency(wanted: &str) -> Option<&'static str> {
         .map(|(code, _, _)| *code)
 }
 
-/// Quote one currency from CoinGecko. Ten seconds is long enough for a
-/// slow mobile connection and short enough that the poll cannot pile up.
-pub async fn rate(currency: &str) -> Result<f64, String> {
-    let url = format!(
-        "https://api.coingecko.com/api/v3/simple/price?ids=monero&vs_currencies={currency}"
-    );
-    // A price poll reveals what the wallet is looking at; with Tor on it
-    // takes the same route as the daemon (and fails closed in `only`).
-    let client = crate::tor::proxy_builder(
-        reqwest::Client::builder()
-            // CoinGecko answers 403 to a request that carries no
-            // User-Agent, and reqwest sends none by default. Without this
-            // the poll fails silently on every round, which looks exactly
-            // like a dead API.
-            .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(10)),
+/// Detect a supported fiat currency code from a typed amount like `20 cad`,
+/// `10 us`, `€50`, `CA$20`, `50 EUR`, or `$10`. Longer prefixes (e.g. `CA$`) are
+/// checked before single-character symbols (e.g. `$`) so `CA$20` resolves to `cad`.
+pub fn detect_currency(text: &str) -> Option<&'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Check explicit currency codes at either end first (`20 cad`, `CAD 20`).
+    for &(code, _, _) in CURRENCIES {
+        if strip_suffix_ci(text, code).is_some() || strip_prefix_ci(text, code).is_some() {
+            return Some(code);
+        }
+    }
+    // Common shorthand: `10 us`, `10us`, `us 10` -> `usd`.
+    if strip_suffix_ci(text, "us").is_some() || strip_prefix_ci(text, "us").is_some() {
+        return Some("usd");
+    }
+    // Check multi-char symbols (e.g. `CA$`, `A$`, `CN¥`) before single-char symbols (`$`, `¥`).
+    for &(code, sym, _) in CURRENCIES {
+        let s = sym.trim();
+        if s.chars().count() > 1 && strip_prefix_ci(text, s).is_some() {
+            return Some(code);
+        }
+    }
+    for &(code, sym, _) in CURRENCIES {
+        let s = sym.trim();
+        if s.chars().count() == 1 && strip_prefix_ci(text, s).is_some() {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Whether a swap ticker is a 1:1 USD stablecoin.
+pub fn is_usd_stablecoin(ticker: &str) -> bool {
+    matches!(
+        ticker.trim().to_ascii_lowercase().as_str(),
+        "usdt" | "usdc" | "dai" | "busd" | "tusd" | "usdp" | "fdusd" | "pyusd"
     )
-    .build()
-    .map_err(|e| format!("price client: {e}"))?;
-    let body = client
-        .get(&url)
+}
+
+/// CoinGecko asset id for common swap tickers.
+pub fn coingecko_id(ticker: &str) -> Option<&'static str> {
+    match ticker.trim().to_ascii_lowercase().as_str() {
+        "xmr" => Some("monero"),
+        "btc" => Some("bitcoin"),
+        "eth" => Some("ethereum"),
+        "ltc" => Some("litecoin"),
+        "sol" => Some("solana"),
+        "usdt" => Some("tether"),
+        "usdc" => Some("usd-coin"),
+        "dai" => Some("dai"),
+        "bch" => Some("bitcoin-cash"),
+        "doge" => Some("dogecoin"),
+        "trx" => Some("tron"),
+        "bnb" => Some("binancecoin"),
+        "matic" | "pol" => Some("matic-network"),
+        "avax" => Some("avalanche-2"),
+        "ada" => Some("cardano"),
+        "dot" => Some("polkadot"),
+        "xrp" => Some("ripple"),
+        "zec" => Some("zcash"),
+        "dash" => Some("dash"),
+        "ton" => Some("the-open-network"),
+        "sui" => Some("sui"),
+        "arb" => Some("arbitrum"),
+        "op" => Some("optimism"),
+        "link" => Some("chainlink"),
+        _ => None,
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct CachedRate {
+    price: Price,
+    fetched: Instant,
+}
+
+#[derive(Default)]
+struct RateCache {
+    entries: HashMap<(String, String), CachedRate>,
+}
+
+impl RateCache {
+    fn get(&self, ticker: &str, currency: &str, now: Instant) -> Option<Price> {
+        let entry = self
+            .entries
+            .get(&(ticker.to_string(), currency.to_string()))?;
+        (now.saturating_duration_since(entry.fetched) < CACHE_TTL).then(|| entry.price.clone())
+    }
+
+    fn put(&mut self, ticker: &str, currency: &str, price: Price, now: Instant) {
+        self.entries.insert(
+            (ticker.to_string(), currency.to_string()),
+            CachedRate {
+                price,
+                fetched: now,
+            },
+        );
+    }
+}
+
+static RATE_CACHE: OnceLock<Mutex<RateCache>> = OnceLock::new();
+static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, reqwest::Client>>> = OnceLock::new();
+static GECKO_COOLDOWN_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+/// One HTTP client per proxy configuration, reused across requests so
+/// repeated polls share DNS answers, TLS sessions and connections instead
+/// of paying a cold handshake every time.
+fn http_client() -> Result<reqwest::Client, String> {
+    let proxy = crate::tor::proxy_url();
+    let mut clients = CLIENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = clients.get(&proxy) {
+        return Ok(client.clone());
+    }
+    let builder = crate::tor::proxy_builder_result(
+        crate::tor::client_builder()
+            .user_agent(concat!("xmrtui/", env!("CARGO_PKG_VERSION")))
+            .timeout(REQUEST_TIMEOUT),
+    )?;
+    let client = builder.build().map_err(|e| format!("price client: {e}"))?;
+    clients.insert(proxy, client.clone());
+    Ok(client)
+}
+
+struct FetchError {
+    msg: String,
+    retry_after: Option<Duration>,
+}
+
+impl FetchError {
+    fn plain(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            retry_after: None,
+        }
+    }
+}
+
+/// Seconds from a `Retry-After` header. The public API usually sends an
+/// integer number of seconds; an unparseable or zero value falls back to
+/// the caller's default rather than causing an instant retry.
+fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    value?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+}
+
+async fn get_text_checked(url: &str) -> Result<String, FetchError> {
+    let client = http_client().map_err(FetchError::plain)?;
+    let resp = client
+        .get(url)
         .send()
         .await
-        .map_err(|e| format!("price: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("price: {e}"))?
-        .text()
+        .map_err(|e| FetchError::plain(format!("price: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_retry_after(Some(v)));
+        return Err(FetchError {
+            msg: format!("price: {status}"),
+            retry_after,
+        });
+    }
+    resp.text()
         .await
-        .map_err(|e| format!("price: {e}"))?;
-    parse(&body, currency)
+        .map_err(|e| FetchError::plain(format!("price: {e}")))
+}
+
+async fn get_text(url: &str) -> Result<String, String> {
+    get_text_checked(url).await.map_err(|e| e.msg)
+}
+
+fn coingecko_cooldown_remaining(now: Instant) -> Option<Duration> {
+    let guard = GECKO_COOLDOWN_UNTIL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .and_then(|until| until.checked_duration_since(now))
+        .filter(|d| !d.is_zero())
+}
+
+fn set_coingecko_cooldown(wait: Duration) {
+    let wait = wait.min(GECKO_MAX_COOLDOWN);
+    let until = Instant::now() + wait;
+    let mut guard = GECKO_COOLDOWN_UNTIL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_none_or(|cur| until > cur) {
+        *guard = Some(until);
+    }
+}
+
+/// Kraken's public ticker pair for an XMR/fiat fallback quote. Kraken is
+/// the backup when CoinGecko is rate-limited or unreachable; it quotes XMR
+/// directly in USD and EUR.
+fn kraken_pair(ticker: &str, currency: &str) -> Option<&'static str> {
+    match (
+        ticker.trim().to_ascii_lowercase().as_str(),
+        currency.trim().to_ascii_lowercase().as_str(),
+    ) {
+        ("xmr", "usd") => Some("XMRUSD"),
+        ("xmr", "eur") => Some("XMREUR"),
+        _ => None,
+    }
+}
+
+async fn fetch_coingecko_quote(id: &str, currency: &str) -> Result<f64, FetchError> {
+    let url =
+        format!("https://api.coingecko.com/api/v3/simple/price?ids={id}&vs_currencies={currency}");
+    let body = get_text_checked(&url).await?;
+    parse_id(&body, id, currency).map_err(FetchError::plain)
+}
+
+async fn fetch_kraken_quote(pair: &str) -> Result<f64, String> {
+    let url = format!("https://api.kraken.com/0/public/Ticker?pair={pair}");
+    let body = get_text(&url).await?;
+    parse_kraken_ticker(&body)
+}
+
+/// Quote one coin in `currency` from CoinGecko (or 1.0 immediately for USD
+/// stablecoins quoted in USD). XMR/USD and XMR/EUR fall back to Kraken when
+/// CoinGecko fails, so a rate limit or outage does not blank the title.
+///
+/// Successful network quotes are cached in-process for a minute, so the
+/// title poll, a send-form conversion and a swap lookup for the same pair
+/// do not each spend a request. An expired entry is refreshed; a failed
+/// refresh returns an error rather than silently pretending an old rate is
+/// new, which lets the caller keep its own aged quote and back off.
+pub async fn quote(ticker: &str, currency: &str) -> Result<Price, String> {
+    let ticker = ticker.trim().to_ascii_lowercase();
+    let currency = self::currency(currency)
+        .ok_or_else(|| format!("unsupported currency: {}", currency.trim()))?
+        .to_string();
+    if is_usd_stablecoin(&ticker) && currency == "usd" {
+        return Ok(Price {
+            currency,
+            per_xmr: 1.0,
+            at: now_unix(),
+        });
+    }
+    let id = coingecko_id(&ticker)
+        .ok_or_else(|| format!("no fiat price feed for {}", ticker.to_uppercase()))?;
+    let cache = RATE_CACHE.get_or_init(|| Mutex::new(RateCache::default()));
+    let now = Instant::now();
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&ticker, &currency, now)
+    {
+        return Ok(hit);
+    }
+    let cooling = coingecko_cooldown_remaining(now);
+    let gecko = if let Some(remaining) = cooling {
+        Err(FetchError::plain(format!(
+            "price: coingecko cooling down ({}s)",
+            remaining.as_secs().max(1)
+        )))
+    } else {
+        fetch_coingecko_quote(id, &currency).await
+    };
+    let rate = match gecko {
+        Ok(rate) => rate,
+        Err(gecko_err) => {
+            if cooling.is_none() {
+                set_coingecko_cooldown(gecko_err.retry_after.unwrap_or(GECKO_COOLDOWN));
+            }
+            match kraken_pair(&ticker, &currency) {
+                Some(pair) => fetch_kraken_quote(pair)
+                    .await
+                    .map_err(|kraken_err| format!("{}; fallback: {kraken_err}", gecko_err.msg))?,
+                None => return Err(gecko_err.msg),
+            }
+        }
+    };
+    let price = Price {
+        currency,
+        per_xmr: rate,
+        at: now_unix(),
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).put(
+        &ticker,
+        &price.currency,
+        price.clone(),
+        Instant::now(),
+    );
+    Ok(price)
+}
+
+/// [`quote`] reduced to the rate alone.
+pub async fn rate_for(ticker: &str, currency: &str) -> Result<f64, String> {
+    quote(ticker, currency).await.map(|p| p.per_xmr)
+}
+
+/// Quote one currency from CoinGecko.
+pub async fn rate(currency: &str) -> Result<f64, String> {
+    rate_for("xmr", currency).await
+}
+
+fn price_cache_path() -> PathBuf {
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("price-cache")
+}
+
+/// The last successful XMR quote for `currency` remembered on disk, if
+/// any. Used to paint the title immediately on the next launch or when
+/// switching back to a currency instead of leaving it blank until the
+/// first network answer arrives.
+pub fn cached_quote(code: &str) -> Option<Price> {
+    let cur = code.trim().to_ascii_lowercase();
+    currency(&cur)?;
+    let text = std::fs::read_to_string(price_cache_path()).ok()?;
+    parse_cached(&text)
+        .into_iter()
+        .find(|p| p.currency.eq_ignore_ascii_case(&cur))
+}
+
+/// Remember one successful XMR quote across launches. The file holds only
+/// public rates and times, not wallet data.
+pub fn remember_quote(quote: &Price) {
+    let Some(cur) = currency(&quote.currency) else {
+        return;
+    };
+    if !quote.per_xmr.is_finite() || quote.per_xmr <= 0.0 || quote.at == 0 {
+        return;
+    }
+    let path = price_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut rows = std::fs::read_to_string(&path)
+        .map(|text| parse_cached(&text))
+        .unwrap_or_default();
+    rows.retain(|p| !p.currency.eq_ignore_ascii_case(cur));
+    rows.push(Price {
+        currency: cur.to_string(),
+        per_xmr: quote.per_xmr,
+        at: quote.at,
+    });
+    rows.sort_by(|a, b| a.currency.cmp(&b.currency));
+    rows.truncate(MAX_CACHED_QUOTES);
+    let _ = std::fs::write(path, render_cached(&rows));
+}
+
+fn parse_cached(text: &str) -> Vec<Price> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut cols = line.split('\t');
+        let (Some(code), Some(rate), Some(at), None) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        let Some(cur) = currency(code) else {
+            continue;
+        };
+        let Ok(per_xmr) = rate.parse::<f64>() else {
+            continue;
+        };
+        let Ok(at) = at.parse::<u64>() else {
+            continue;
+        };
+        if per_xmr.is_finite() && per_xmr > 0.0 && at > 0 {
+            out.push(Price {
+                currency: cur.to_string(),
+                per_xmr,
+                at,
+            });
+        }
+    }
+    out
+}
+
+fn render_cached(rows: &[Price]) -> String {
+    let mut out = String::new();
+    for p in rows {
+        let _ = writeln!(out, "{}\t{}\t{}", p.currency, p.per_xmr, p.at);
+    }
+    out
+}
+
+/// A run of historical XMR/fiat prices, one fetch covering a whole
+/// wallet history. Timestamps are Unix seconds, sorted ascending.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HistSeries {
+    /// Currency the points are quoted in, lowercase (`usd`, `eur`).
+    pub currency: String,
+    /// The range the series was fetched for, Unix seconds.
+    pub from: u64,
+    pub to: u64,
+    /// `(Unix seconds, fiat units per 1 XMR)`.
+    pub points: Vec<(u64, f64)>,
+}
+
+impl HistSeries {
+    /// Whether this series is for `currency` and spans a wider range
+    /// than `from..=to`: a series that only covers half the list would
+    /// leave the oldest rows blank forever.
+    pub fn covers(&self, currency: &str, from: u64, to: u64) -> bool {
+        self.currency.eq_ignore_ascii_case(currency) && self.from <= from && self.to >= to
+    }
+
+    /// The rate at or nearest to `at`, never more than two days away.
+    /// `None` is an honest "no price for that block" — the screen must
+    /// render blank rather than zero or the nearest week-old rate.
+    pub fn rate_at(&self, at: u64) -> Option<f64> {
+        if at == 0 || self.points.is_empty() {
+            return None;
+        }
+        let i = self.points.partition_point(|(t, _)| *t <= at);
+        let before = i.checked_sub(1).and_then(|j| self.points.get(j));
+        let after = self.points.get(i);
+        let nearest = match (before, after) {
+            (Some(a), Some(b)) => {
+                if at - a.0 <= b.0 - at {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }?;
+        let gap = at.abs_diff(nearest.0);
+        (gap <= 2 * 86_400 && nearest.1.is_finite() && nearest.1 > 0.0).then_some(nearest.1)
+    }
+}
+
+/// Historical XMR price points in `code` (a currency code like `usd`)
+/// between `from` and `to` (Unix seconds), from CoinGecko's range endpoint.
+/// One request covers the whole activity list, so a wallet with years of
+/// history is not one API call per row. The public endpoint only serves
+/// the past 365 days; older ranges fall back to Kraken's daily OHLC for
+/// USD/EUR (and rows it cannot cover stay blank). If CoinGecko fails and
+/// Kraken has no pair, the error is returned so the caller can back off.
+pub async fn historical_series(code: &str, from: u64, to: u64) -> Result<Vec<(u64, f64)>, String> {
+    let cur = code.to_ascii_lowercase();
+    if currency(&cur).is_none() {
+        return Err(format!("price: unknown currency {cur}"));
+    }
+    let from = from.min(to);
+    let to = to.max(from);
+    let cutoff = now_unix().saturating_sub(HISTORY_MAX_AGE_DAYS * 86_400);
+    let gecko_from = from.max(cutoff);
+    let mut first_err = None;
+    let mut points = Vec::new();
+    if gecko_from <= to {
+        if let Some(remaining) = coingecko_cooldown_remaining(Instant::now()) {
+            first_err = Some(format!(
+                "price: coingecko cooling down ({}s)",
+                remaining.as_secs().max(1)
+            ));
+        } else {
+            let url = format!(
+                "https://api.coingecko.com/api/v3/coins/monero/market_chart/range?vs_currency={cur}&from={gecko_from}&to={to}"
+            );
+            match get_text_checked(&url).await {
+                Ok(body) => match parse_range(&body) {
+                    Ok(pts) => points = pts,
+                    Err(e) => first_err = Some(e),
+                },
+                Err(e) => {
+                    set_coingecko_cooldown(e.retry_after.unwrap_or(GECKO_COOLDOWN));
+                    first_err = Some(e.msg);
+                }
+            }
+        }
+    }
+    if points.is_empty() || from < cutoff {
+        if let Some(pair) = kraken_pair("xmr", &cur) {
+            match kraken_ohlc(pair, from, to).await {
+                Ok(mut older) => {
+                    points.append(&mut older);
+                    points.sort_by_key(|(t, _)| *t);
+                    points.dedup_by_key(|(t, _)| *t);
+                }
+                Err(e) => {
+                    if points.is_empty() && first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+    if points.is_empty() {
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        // Older history the public sources cannot serve: an empty answer
+        // is cached by the caller so rows stay blank without retries.
+        return Ok(Vec::new());
+    }
+    Ok(points)
+}
+
+async fn kraken_ohlc(pair: &str, from: u64, to: u64) -> Result<Vec<(u64, f64)>, String> {
+    let url =
+        format!("https://api.kraken.com/0/public/OHLC?pair={pair}&interval=1440&since={from}");
+    let body = get_text(&url).await?;
+    parse_kraken_ohlc(&body, from, to)
+}
+
+/// Read Kraken's public `Ticker` answer: `result.<pair>.c[0]` is the last
+/// trade price (a decimal string).
+pub fn parse_kraken_ticker(body: &str) -> Result<f64, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
+    if let Some(errs) = v.get("error").and_then(|e| e.as_array()) {
+        if let Some(first) = errs.first() {
+            return Err(format!("kraken: {first}"));
+        }
+    }
+    let result = v
+        .get("result")
+        .and_then(|r| r.as_object())
+        .ok_or_else(|| "price: no kraken result".to_string())?;
+    let close = result
+        .values()
+        .find_map(|t| {
+            t.get("c")
+                .and_then(|c| c.as_array())
+                .and_then(|c| c.first())
+        })
+        .and_then(|r| r.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .ok_or_else(|| "price: no kraken rate in the answer".to_string())?;
+    Ok(close)
+}
+
+/// Read Kraken's daily OHLC rows into `(unix, close)` points inside the
+/// requested range. Rows are `[time, open, high, low, close, vwap, …]`.
+pub fn parse_kraken_ohlc(body: &str, from: u64, to: u64) -> Result<Vec<(u64, f64)>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
+    if let Some(errs) = v.get("error").and_then(|e| e.as_array()) {
+        if let Some(first) = errs.first() {
+            return Err(format!("kraken: {first}"));
+        }
+    }
+    let result = v
+        .get("result")
+        .and_then(|r| r.as_object())
+        .ok_or_else(|| "price: no kraken history".to_string())?;
+    let mut out = Vec::new();
+    for rows in result.values().filter_map(|r| r.as_array()) {
+        for row in rows {
+            let Some(t) = row.get(0).and_then(|x| x.as_u64()) else {
+                continue;
+            };
+            if t < from || t > to {
+                continue;
+            }
+            let Some(rate) = row.get(4).and_then(|x| {
+                x.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| x.as_f64())
+            }) else {
+                continue;
+            };
+            if rate.is_finite() && rate > 0.0 {
+                out.push((t, rate));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("price: no kraken history in the answer".to_string());
+    }
+    out.sort_by_key(|(t, _)| *t);
+    out.dedup_by_key(|(t, _)| *t);
+    Ok(out)
+}
+
+/// Pull `{"prices":[[ms,rate],…]}` apart. Split out so the parsing can be
+/// tested without a network or an API key.
+pub fn parse_range(body: &str) -> Result<Vec<(u64, f64)>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
+    let mut out = Vec::new();
+    for p in v
+        .get("prices")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let (Some(ms), Some(rate)) = (
+            p.get(0).and_then(|x| x.as_f64()),
+            p.get(1).and_then(|x| x.as_f64()),
+        ) else {
+            continue;
+        };
+        if ms > 0.0 && rate.is_finite() && rate > 0.0 {
+            out.push(((ms / 1000.0) as u64, rate));
+        }
+    }
+    if out.is_empty() {
+        return Err("price: no history in the answer".to_string());
+    }
+    out.sort_by_key(|(t, _)| *t);
+    Ok(out)
+}
+
+/// Pull `{"<id>":{"<currency>":123.4}}` apart.
+pub fn parse_id(body: &str, id: &str, currency: &str) -> Result<f64, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
+    v.get(id)
+        .and_then(|m| m.get(currency))
+        .and_then(|r| r.as_f64())
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .ok_or_else(|| format!("price: no {currency} rate in the answer"))
 }
 
 /// Pull `{"monero":{"usd":123.4}}` apart. Split out so the parsing can be
 /// tested without a network or an API key.
 pub fn parse(body: &str, currency: &str) -> Result<f64, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
-    v.get("monero")
-        .and_then(|m| m.get(currency))
-        .and_then(|r| r.as_f64())
-        .filter(|r| r.is_finite() && *r > 0.0)
-        .ok_or_else(|| format!("price: no {currency} rate in the answer"))
+    parse_id(body, "monero", currency)
 }
 
 fn age_text(secs: u64) -> String {
@@ -240,6 +1015,24 @@ fn age_text(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_header_is_seconds_and_zero_is_ignored() {
+        assert_eq!(
+            parse_retry_after(Some("120")),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_retry_after(Some(" 45 ")),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(parse_retry_after(Some("0")), None);
+        assert_eq!(
+            parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            None
+        );
+        assert_eq!(parse_retry_after(None), None);
+    }
 
     #[test]
     fn a_quote_is_read_out_of_the_answer() {
@@ -330,6 +1123,133 @@ mod tests {
             .value(1_500_000_000_000),
             "CA$150.00"
         );
+        assert_eq!(money(0.0), "0.00");
+    }
+
+    /// A typed fiat amount converts at the quote; a plain number is
+    /// XMR untouched; anything ambiguous is refused rather than
+    /// guessed — `$50` read as 50 XMR is the expensive typo this
+    /// exists to prevent.
+    #[test]
+    fn a_fiat_amount_converts_at_the_quote() {
+        let p = Price {
+            currency: "usd".to_string(),
+            per_xmr: 100.0,
+            at: 1_000,
+        };
+        assert_eq!(p.parse_amount("0.5").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("$50").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("$ 50").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("50 USD").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("10 us").unwrap(), 100_000_000_000);
+        assert_eq!(p.parse_amount("10us").unwrap(), 100_000_000_000);
+        assert_eq!(detect_currency("10 us"), Some("usd"));
+        assert_eq!(detect_currency("10 cad"), Some("cad"));
+        assert!(Price::looks_fiat("10 us"));
+        assert_eq!(p.parse_amount("50usd").unwrap(), 500_000_000_000);
+        assert_eq!(p.parse_amount("$1,250.50").unwrap(), 12_505_000_000_000);
+        // A foreign symbol against a USD quote is not a USD amount.
+        assert!(p.parse_amount("€50").is_err());
+        assert!(p.parse_amount("$0").is_err());
+        assert!(Price::looks_fiat("$50"));
+        assert!(Price::looks_fiat("50 EUR"));
+        assert!(!Price::looks_fiat("0.5"));
+        assert!(!Price::looks_fiat(""));
+        // The code-keyed prefix keeps its own space when printed.
+        let chf = Price {
+            currency: "chf".to_string(),
+            per_xmr: 110.0,
+            at: 0,
+        };
+        assert!(chf.parse_amount("CHF 110").is_ok());
+        assert!(chf.parse_amount("110 chf").is_ok());
+    }
+
+    #[test]
+    fn a_history_series_is_read_and_matched_to_a_time() {
+        let body =
+            r#"{"prices":[[1704067200000,120.5],[1704153600000,130.0],[1704240000000,125.0]]}"#;
+        let pts = parse_range(body).unwrap();
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[0], (1_704_067_200, 120.5));
+        let s = HistSeries {
+            currency: "usd".to_string(),
+            from: 1_704_000_000,
+            to: 1_704_300_000,
+            points: pts,
+        };
+        assert_eq!(s.rate_at(1_704_067_200 + 60), Some(120.5), "nearest point");
+        assert_eq!(s.rate_at(1_704_153_600), Some(130.0));
+        assert_eq!(s.rate_at(0), None, "no time, no price");
+        assert_eq!(s.rate_at(1_704_067_200 + 5 * 86_400), None, "too far away");
+        assert!(s.covers("usd", 1_704_100_000, 1_704_200_000));
+        assert!(
+            !s.covers("eur", 1_704_100_000, 1_704_200_000),
+            "other currency"
+        );
+        assert!(
+            !s.covers("usd", 1_703_000_000, 1_704_200_000),
+            "range not covered"
+        );
+        assert!(
+            parse_range(r#"{"prices":[]}"#).is_err(),
+            "empty is an error"
+        );
+        assert!(parse_range("not json").is_err());
+        let skipped = parse_range(r#"{"prices":[[1704067200000,0],[1704153600000,5]]}"#).unwrap();
+        assert_eq!(
+            skipped,
+            vec![(1_704_153_600, 5.0)],
+            "zero rates are dropped"
+        );
+    }
+
+    #[test]
+    fn kraken_fallback_answers_are_read_and_range_filtered() {
+        assert_eq!(kraken_pair("xmr", "USD"), Some("XMRUSD"));
+        assert_eq!(kraken_pair("xmr", "eur"), Some("XMREUR"));
+        assert_eq!(kraken_pair("xmr", "cad"), None);
+        assert_eq!(kraken_pair("btc", "usd"), None);
+
+        let ticker =
+            r#"{"error":[],"result":{"XXMRZUSD":{"a":["355","1","1"],"c":["354.62","0.013"]}}}"#;
+        assert_eq!(parse_kraken_ticker(ticker).unwrap(), 354.62);
+        assert!(
+            parse_kraken_ticker(r#"{"error":["EQuery:Unknown asset pair"],"result":{}}"#).is_err()
+        );
+
+        let ohlc = r#"{"error":[],"result":{"XXMRZUSD":[[1704153600,"1","1","1","130.0","1","1","1"],[1704067200,"1","1","1","120.0","1","1","1"],[1704240000,"1","1","1","140.0","1","1","1"]],"last":1704240000}}"#;
+        assert_eq!(
+            parse_kraken_ohlc(ohlc, 1_704_067_200, 1_704_153_600).unwrap(),
+            vec![(1_704_067_200, 120.0), (1_704_153_600, 130.0)]
+        );
+    }
+
+    #[test]
+    fn cached_quotes_round_trip_and_skip_bad_rows() {
+        let rows = vec![
+            Price {
+                currency: "usd".to_string(),
+                per_xmr: 354.61,
+                at: 1_700_000_000,
+            },
+            Price {
+                currency: "cad".to_string(),
+                per_xmr: 480.25,
+                at: 1_700_000_005,
+            },
+        ];
+        let text = render_cached(&rows);
+        let parsed = parse_cached(&text);
+        assert_eq!(parsed, rows);
+        let dirty =
+            format!("{text}eur\t110.2\tbad\nchf\t0\t12\nnot a row\ngbp\t-1\t12\njpy\tNaN\t12\n");
+        assert_eq!(parse_cached(&dirty), rows, "bad cache rows are skipped");
+        assert!(parse_cached("").is_empty());
+    }
+
+    #[test]
+    fn legacy_money_cases_still_hold() {
         assert_eq!(money(0.0), "0.00");
         // Grouping runs after rounding, so a carry across the boundary
         // still gets its comma.

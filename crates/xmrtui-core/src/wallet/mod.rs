@@ -3,14 +3,16 @@
 //! Keys, encrypted store, background scanning, sends. CLSAG only, so
 //! pre-RingCT outputs can't be spent. Payments to the wallet's
 //! subaddresses — account 0's and those of the other accounts a CLI
-//! wallet may have created — are scanned and count toward the balance;
-//! the address handed out for receiving and the change address are still
-//! the main one. The scanned range grows past the highest subaddress the
-//! chain has used, and [`OpenWallet::rescan_from`] re-reads from a height
-//! on demand.
+//! wallet may have created — are scanned and count toward the balance.
+//! Sends pick inputs from the whole wallet and return change to the main
+//! address by default; a [`SendSource::Address`] restricts both the
+//! spend and its change to that one address. The scanned range grows past
+//! the highest subaddress the chain has used, and
+//! [`OpenWallet::rescan_from`] re-reads from a height on demand.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fmt::Write as _,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,11 +21,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use argon2::Argon2;
-use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::{
+    aead::{Aead, Payload},
+    ChaCha20Poly1305, KeyInit, Nonce,
+};
 use curve25519_dalek::{EdwardsPoint, Scalar as DalekScalar};
 use monero_seed::{Language, Seed};
-use rand::{rngs::OsRng, RngCore};
+use rand_core::{OsRng, RngCore};
 use tokio::task::JoinSet;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -102,349 +107,28 @@ pub const FETCH_LANES: usize = 16;
 /// all-zero `prunable_hash` falls back to per-block JSON inside that
 /// same call; 250 stays under a typical response cap either way.
 pub const FETCH_CHUNK: u64 = 250;
-const MAGIC: &[u8; 8] = b"XMRWAL01";
+const MAGIC: &[u8; 8] = b"XMRWAL02";
+/// Header layout: 8B magic + 4B m_cost (KiB) + 4B t_cost + 4B p_cost + 16B salt + 12B nonce.
+const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 16 + 12;
+/// Production Argon2id KDF parameters: 64 MiB RAM, 3 passes, 1 lane.
+pub const ARGON2_M_COST_KIB: u32 = 65_536;
+pub const ARGON2_T_COST: u32 = 3;
+pub const ARGON2_P_COST: u32 = 1;
+/// Hard ceiling on header-declared Argon2 memory (1 GiB) to prevent OOM DoS
+/// from a maliciously crafted wallet file.
+const MAX_ARGON2_M_COST_KIB: u32 = 1_048_576;
+const MAX_ARGON2_T_COST: u32 = 64;
+const MAX_ARGON2_P_COST: u32 = 16;
 
-// --- keys ---------------------------------------------------------------
-
-#[derive(Clone)]
-pub struct Keys {
-    pub spend: Zeroizing<DalekScalar>,
-    pub view: Zeroizing<DalekScalar>,
-}
-
-/// Deterministic view derivation, wallet2-compatible:
-/// `view = Keccak256(spend) mod l`.
-fn derive_view(spend: &DalekScalar) -> DalekScalar {
-    Scalar::hash(spend.to_bytes()).into()
-}
-
-/// A uniformly random scalar, for wallets created here.
-fn random_spend() -> DalekScalar {
-    let mut rng = OsRng;
-    let mut wide = Zeroizing::new([0u8; 64]);
-    rng.fill_bytes(wide.as_mut());
-    DalekScalar::from_bytes_mod_order_wide(&wide)
-}
-
-/// wallet2's seed offset: `cn_slow_hash(passphrase)` variant 0, reduced
-/// mod l. Creation adds it to the spend key before encoding the words;
-/// restore subtracts it again.
-#[cfg(feature = "seed-passphrase")]
-fn passphrase_offset(passphrase: &str) -> Result<Zeroizing<DalekScalar>, String> {
-    let hash = cryptonight::cryptonight(passphrase.as_bytes(), passphrase.len(), 0);
-    let bytes: [u8; 32] = hash
-        .try_into()
-        .map_err(|_| "passphrase hash was not 32 bytes".to_string())?;
-    Ok(Zeroizing::new(DalekScalar::from_bytes_mod_order(bytes)))
-}
-
-/// Without the feature the hash cannot be computed. Deriving a different
-/// wallet from the same words would look exactly like a lost balance, so
-/// this is a refusal rather than a best effort.
-#[cfg(not(feature = "seed-passphrase"))]
-fn passphrase_offset(_passphrase: &str) -> Result<Zeroizing<DalekScalar>, String> {
-    Err(
-        "this build cannot use a seed passphrase — rebuild with --features seed-passphrase"
-            .to_string(),
-    )
-}
-
-/// Mnemonic languages, English first: the first list that parses wins.
-const SEED_LANGUAGES: [Language; 13] = [
-    Language::English,
-    Language::Chinese,
-    Language::Dutch,
-    Language::French,
-    Language::Spanish,
-    Language::German,
-    Language::Italian,
-    Language::Portuguese,
-    Language::Japanese,
-    Language::Russian,
-    Language::Esperanto,
-    Language::Lojban,
-    Language::DeprecatedEnglish,
-];
-
-/// Collapse runs of whitespace (a seed pasted out of a chat window wraps
-/// over several lines) and drop zero-width characters, which are invisible
-/// in a paste but not part of any word.
-fn normalize_seed(words: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(words.len()));
-    for word in words.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.extend(
-            word.chars()
-                .filter(|c| !matches!(c, '\u{feff}' | '\u{200b}')),
-        );
-    }
-    out
-}
-
-impl Keys {
-    /// Fresh wallet: random 25-word English mnemonic. Returns the keys plus
-    /// the words, shown once for backup.
-    pub fn generate_mnemonic() -> (Self, Zeroizing<String>) {
-        Self::generate_mnemonic_with_passphrase("").expect("an empty passphrase cannot fail")
-    }
-
-    /// Fresh wallet whose words only restore together with `passphrase`.
-    ///
-    /// wallet2 encodes `spend + cn_slow_hash(passphrase)` in the words and
-    /// keeps the unoffset spend key in memory, so the words on paper are
-    /// useless on their own. The empty passphrase is the plain seed.
-    pub fn generate_mnemonic_with_passphrase(
-        passphrase: &str,
-    ) -> Result<(Self, Zeroizing<String>), String> {
-        if passphrase.is_empty() {
-            let mut rng = OsRng;
-            let seed = Seed::new(&mut rng, Language::English);
-            let words = seed.to_string();
-            let keys = Self::from_seed_words(&words).expect("fresh seed parses");
-            return Ok((keys, words));
-        }
-        let spend = random_spend();
-        let encoded = Zeroizing::new(spend + *passphrase_offset(passphrase)?);
-        // The seed is only a container for 32 bytes; `from_entropy` is
-        // the only public way to name an arbitrary (canonical) scalar.
-        let seed = Seed::from_entropy(Language::English, Zeroizing::new(encoded.to_bytes()))
-            .expect("a sum of two scalars is canonical");
-        let words = seed.to_string();
-        Ok((
-            Self {
-                spend: Zeroizing::new(spend),
-                view: Zeroizing::new(derive_view(&spend)),
-            },
-            words,
-        ))
-    }
-
-    /// Restore from 25 (or 24) mnemonic words.
-    ///
-    /// The language is detected from the words: Monero's word lists are
-    /// disjoint enough that a checksum-bearing seed only parses under its
-    /// own, and a 24-word seed only matches a list containing all of them.
-    /// English is tried first because it is by far the common case.
-    pub fn from_seed_words(words: &str) -> Result<Self, String> {
-        Self::from_seed_words_with_passphrase(words, "")
-    }
-
-    /// Restore a seed that was set up with a passphrase.
-    ///
-    /// The words encode the offset spend key, so the offset has to come
-    /// back off before anything is derived from it. An empty passphrase
-    /// is the plain seed, exactly as wallet2 treats it.
-    pub fn from_seed_words_with_passphrase(words: &str, passphrase: &str) -> Result<Self, String> {
-        let keys = Self::parse_seed_words(words)?;
-        if passphrase.is_empty() {
-            return Ok(keys);
-        }
-        let offset = passphrase_offset(passphrase)?;
-        let spend = *keys.spend - *offset;
-        Ok(Self {
-            spend: Zeroizing::new(spend),
-            view: Zeroizing::new(derive_view(&spend)),
-        })
-    }
-
-    fn parse_seed_words(words: &str) -> Result<Self, String> {
-        let words = normalize_seed(words);
-        // Count first: the parser panics (not Err) on any other length,
-        // and a truncated paste must be a message, not a crash.
-        let n = words.split_whitespace().count();
-        if n != 24 && n != 25 {
-            return Err(format!("expected 24 or 25 words, got {n}"));
-        }
-        // Try the words as pasted, then lowercased: most lists are
-        // lowercase (so an up-cased copy still restores) while German's
-        // nouns are capitalised (so lowering it must not be the only try).
-        if let Some(keys) = Self::from_normalized_seed(&words) {
-            return Ok(keys);
-        }
-        let lowered = Zeroizing::new(words.to_lowercase());
-        if *lowered != *words {
-            if let Some(keys) = Self::from_normalized_seed(&lowered) {
-                return Ok(keys);
-            }
-        }
-        Err("invalid seed — check the word count, spelling, order and checksum word".to_string())
-    }
-
-    fn from_normalized_seed(words: &str) -> Option<Self> {
-        SEED_LANGUAGES.iter().find_map(|&language| {
-            let seed = Seed::from_string(language, Zeroizing::new(words.to_string())).ok()?;
-            let entropy = seed.entropy();
-            let spend = Option::from(DalekScalar::from_canonical_bytes(*entropy))?;
-            Some(Self {
-                spend: Zeroizing::new(spend),
-                view: Zeroizing::new(derive_view(&spend)),
-            })
-        })
-    }
-
-    /// Restore from `spendhex:viewhex`.
-    pub fn from_pair_hex(s: &str) -> Result<Self, String> {
-        let (spend_h, view_h) = s
-            .trim()
-            .split_once(':')
-            .ok_or_else(|| "expected SPENDHEX:VIEWHEX".to_string())?;
-        let parse = |h: &str, what: &str| {
-            let b = hex::decode(h.trim()).map_err(|_| format!("invalid {what} hex"))?;
-            if b.len() != 32 {
-                return Err(format!("{what} must be 32 bytes"));
-            }
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&b);
-            Option::from(DalekScalar::from_canonical_bytes(arr))
-                .ok_or_else(|| format!("{what} out of range"))
-        };
-        Ok(Self {
-            spend: Zeroizing::new(parse(spend_h, "spend key")?),
-            view: Zeroizing::new(parse(view_h, "view key")?),
-        })
-    }
-
-    pub fn view_pair(&self) -> ViewPair {
-        let spend_pub = EdwardsPoint::mul_base(&self.spend);
-        ViewPair::new(
-            Point::from(spend_pub),
-            Zeroizing::new(Scalar::from(*self.view)),
-        )
-        .expect("keypair built from valid scalars")
-    }
-
-    pub fn main_address(&self, network: Network) -> String {
-        self.view_pair().legacy_address(network).to_string()
-    }
-
-    /// The 25 English words these keys restore from.
-    ///
-    /// A wallet file holds scalars, not words, so this encodes the spend
-    /// key again. What comes back always restores *this* wallet without a
-    /// passphrase, which is not necessarily the phrase written down at
-    /// creation: a wallet made with an offset has words that encode
-    /// `spend + offset` and only work alongside that passphrase.
-    pub fn mnemonic(&self) -> Result<Zeroizing<String>, String> {
-        let seed = Seed::from_entropy(Language::English, Zeroizing::new(self.spend.to_bytes()))
-            .ok_or("these keys have no seed form — back up the key pair instead")?;
-        Ok(seed.to_string())
-    }
-}
-
-/// Register the subaddresses in `0..accounts` × `0..=minors` that are
-/// not registered yet, and report whether the range grew.
-///
-/// Registration derives one spend key per subaddress and then costs
-/// nothing per block: the scan is a map lookup of each output's key, not
-/// a loop over the lookahead. Index (0, 0) is the main address, which
-/// the scanner always knows; registering it would add the wrong key
-/// offset to main-address outputs.
-fn register_subaddresses(
-    scanner: &mut Scanner,
-    registered: (u32, u32),
-    accounts: u32,
-    minors: u32,
-) -> bool {
-    if accounts <= registered.0 && minors <= registered.1 {
-        return false;
-    }
-    let accounts = accounts.max(registered.0);
-    let minors = minors.max(registered.1);
-    for account in 0..accounts {
-        // A new account starts at its own main address (index 0); the
-        // ones already covered only gain the minors above what they had.
-        let from = if account < registered.0 {
-            registered.1 + 1
-        } else {
-            0
-        };
-        for address in from..=minors {
-            let Some(index) = SubaddressIndex::new(account, address) else {
-                continue; // (0, 0) is the main address
-            };
-            scanner.register_subaddress(index);
-        }
-    }
-    true
-}
-
-/// How far the scanned range has to grow to keep [`SUBADDRESS_LOOKAHEAD`]
-/// clear of the highest index the chain has used, or `None` while it
-/// already does.
-///
-/// wallet2 expands its lookahead the same way, from the last index seen.
-/// Growing means blocks already scanned were read without those keys, so
-/// a caller must rewind and read them again; the reward is that a wallet
-/// handed out hundreds of deposit addresses does not go blind at 200.
-fn widened_range(
-    used_account: u32,
-    used_minor: u32,
-    accounts: u32,
-    minors: u32,
-) -> Option<(u32, u32)> {
-    let at_minor_edge = used_minor.saturating_add(1) >= minors;
-    let at_account_edge = used_account.saturating_add(1) >= accounts;
-    if !at_minor_edge && !at_account_edge {
-        return None;
-    }
-    Some((
-        if at_account_edge {
-            used_account
-                .saturating_add(1)
-                .saturating_add(SUBADDRESS_ACCOUNTS)
-        } else {
-            accounts
-        },
-        if at_minor_edge {
-            used_minor
-                .saturating_add(1)
-                .saturating_add(SUBADDRESS_LOOKAHEAD)
-        } else {
-            minors
-        },
-    ))
-}
-
-/// Group `(subaddress, amount, seen_height, spent)` rows by address and
-/// sort them. Pure, so the ordering and the spend-lock split can be
-/// tested without a chain to scan.
-fn fold_balances(
-    rows: impl Iterator<Item = (Option<(u32, u32)>, u64, bool)>,
-) -> Vec<AddressBalance> {
-    let mut by_addr: BTreeMap<Option<(u32, u32)>, AddressBalance> = BTreeMap::new();
-    by_addr.insert(
-        None,
-        AddressBalance {
-            subaddress: None,
-            amount: 0,
-        },
-    );
-    for (subaddress, amount, spent) in rows {
-        if spent {
-            continue;
-        }
-        let entry = by_addr.entry(subaddress).or_insert(AddressBalance {
-            subaddress,
-            amount: 0,
-        });
-        entry.amount += amount;
-    }
-    let mut out: Vec<AddressBalance> = by_addr.into_values().collect();
-    // Ties keep the index order the map already has, so the list does not
-    // reshuffle between frames.
-    out.sort_by_key(|a| std::cmp::Reverse(a.amount));
-    out
-}
-
-/// Key image for one of our outputs (marks spends when seen on-chain).
-pub fn key_image(keys: &Keys, output: &WalletOutput) -> [u8; 32] {
-    let offset: DalekScalar = output.key_offset().into();
-    let priv_key = *keys.spend + offset;
-    let hp: EdwardsPoint = Point::biased_hash(output.key().compress().to_bytes()).into();
-    (priv_key * hp).compress().to_bytes()
-}
+mod key_images;
+mod keys;
+pub use key_images::{
+    apply_key_images, decode_key_images, export_key_images, fetch_key_images_status,
+    KeyImageImport, KeyImageRecord,
+};
+pub use keys::seed_language_from_code;
+use keys::{fold_balances, register_subaddresses, widened_range};
+pub use keys::{key_image, Keys};
 
 // --- restore height -----------------------------------------------------
 //
@@ -541,13 +225,14 @@ fn remember_restore_height_in(path: &Path, address: &str, height: u64) -> std::i
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let body: String = index
-        .iter()
-        .map(|(k, v)| format!("{k:016x} {v}\n"))
-        .collect();
+    let mut body = String::with_capacity(index.len() * 24);
+    for (k, v) in &index {
+        let _ = writeln!(body, "{k:016x} {v}");
+    }
     // Write then rename: a crash mid-write must not leave a torn index.
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body)?;
+    chmod_600(&tmp);
     std::fs::rename(&tmp, path)
 }
 
@@ -636,32 +321,34 @@ pub fn date_to_unix(s: &str) -> Option<u64> {
     u64::try_from(days).ok().map(|d| d * 86_400)
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("http: {e}"))
+/// Owner-only mode for a file this app creates. A wallet file is
+/// ciphertext but still broadcasts that it is a wallet; contacts and
+/// the restore index are plaintext and say even more. Set perms
+/// immediately after creation — best effort, never a reason to fail.
+fn chmod_600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 /// One block header's timestamp over plain JSON-RPC. The typed client's
 /// `block_by_number` downloads the whole block, ~100x the bytes for the
 /// single field this search needs.
-async fn block_timestamp(client: &reqwest::Client, url: &str, height: u64) -> Result<u64, String> {
+async fn block_timestamp(ep: &crate::node_auth::Endpoint, height: u64) -> Result<u64, String> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": "0",
         "method": "get_block_header_by_height",
         "params": { "height": height },
     });
-    let res: serde_json::Value = client
-        .post(url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("header {height}: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("header {height}: {e}"))?
-        .json()
+    let res = ep
+        .post_json("json_rpc", &body)
         .await
         .map_err(|e| format!("header {height}: {e}"))?;
     if let Some(e) = res.get("error") {
@@ -680,14 +367,12 @@ pub async fn height_for_timestamp(daemon_url: &str, tip: u64, ts: u64) -> Result
     if tip == 0 {
         return Err("no tip yet".to_string());
     }
-    // An onion daemon is only reachable through the loopback bridge.
-    let daemon_url = crate::tor::dial(daemon_url).await?;
-    let url = format!("{}/json_rpc", daemon_url.trim_end_matches('/'));
-    let client = http_client()?;
+    // An onion daemon is reachable through the loopback bridge only; the
+    // endpoint carries the login that belongs to the original address.
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
     search_height(tip, ts, |h| {
-        let client = client.clone();
-        let url = url.clone();
-        async move { block_timestamp(&client, &url, h).await }
+        let ep = ep.clone();
+        async move { block_timestamp(&ep, h).await }
     })
     .await
 }
@@ -729,22 +414,13 @@ pub async fn height_of_transaction(daemon_url: &str, txid: &str) -> Result<u64, 
 /// not have it" (`Ok(None)`) from "the question could not be answered"
 /// (`Err`). Reconciliation must not drop a live row because a node hiccuped.
 async fn transaction_chain_height(daemon_url: &str, txid: &str) -> Result<Option<u64>, String> {
-    let daemon_url = crate::tor::dial(daemon_url).await?;
-    let url = format!("{}/get_transactions", daemon_url.trim_end_matches('/'));
     let hash = txid.trim().to_lowercase();
     let body = serde_json::json!({
         "txs_hashes": [hash],
     });
-    let client = http_client()?;
-    let res: serde_json::Value = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("get_transactions: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("get_transactions: {e}"))?
-        .json()
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
+    let res = ep
+        .post_json("get_transactions", &body)
         .await
         .map_err(|e| format!("get_transactions: {e}"))?;
     if let Some(e) = res.get("error") {
@@ -774,8 +450,9 @@ async fn transaction_chain_height(daemon_url: &str, txid: &str) -> Result<Option
         .filter(|h| *h > 0))
 }
 
-/// Wall-clock seconds since the epoch, used to date a pending broadcast.
-fn now_unix() -> u64 {
+/// Wall-clock seconds since the epoch, used to date a pending
+/// broadcast and to date the spend-cap window by front ends.
+pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -800,7 +477,7 @@ pub async fn resolve_restore_start(daemon_url: &str, hint: &str, tip: u64) -> Re
 
 // --- history / outputs --------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EntryKind {
     In,
     Out,
@@ -888,6 +565,90 @@ pub fn sub_label_named(subaddress: Option<(u32, u32)>, name: Option<&str>) -> St
     }
 }
 
+/// Which address a send spends from.
+///
+/// `Aggregate` is the original wallet-wide behaviour: every unlocked
+/// output is eligible and change comes back to the main address. An
+/// `Address` restricts automatic selection (and explicit picks) to that
+/// one address and returns change there, so a spend out of a subaddress
+/// does not leak its remainder into the main address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SendSource {
+    #[default]
+    Aggregate,
+    /// `(account, minor)`; `(0, 0)` is the main address.
+    Address(u32, u32),
+}
+
+impl SendSource {
+    /// Parse a source written on the command line or in the send form:
+    /// empty/`auto`/`all` is the aggregate wallet, `main`/`0`/`0/0` is
+    /// the main address, `3` is account 0 subaddress 3, and `1/12` is
+    /// account 1 subaddress 12. `sub 3` is accepted too.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        let s = trimmed
+            .strip_prefix("sub ")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if s.is_empty() || s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("all") {
+            return Ok(Self::Aggregate);
+        }
+        if s.eq_ignore_ascii_case("main") {
+            return Ok(Self::Address(0, 0));
+        }
+        if let Some((account, minor)) = s.split_once('/') {
+            let account = account
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("bad send source {spec:?}: expected account/minor"))?;
+            let minor = minor
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("bad send source {spec:?}: expected account/minor"))?;
+            return Ok(Self::Address(account, minor));
+        }
+        let minor = s
+            .parse::<u32>()
+            .map_err(|_| format!("bad send source {spec:?}: expected main, N or account/minor"))?;
+        Ok(Self::Address(0, minor))
+    }
+
+    /// The address as every screen names it: `all`, `main`, `sub 3`, or
+    /// `1/12`.
+    pub fn label(self) -> String {
+        match self {
+            Self::Aggregate => "all".to_string(),
+            Self::Address(account, minor) => sub_label(Some((account, minor))),
+        }
+    }
+
+    /// The chosen `(account, minor)`, or `None` for the aggregate wallet.
+    pub fn address(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Aggregate => None,
+            Self::Address(account, minor) => Some((account, minor)),
+        }
+    }
+
+    /// Whether an output on `tag` belongs to this source.
+    pub fn matches_tag(self, tag: Option<(u32, u32)>) -> bool {
+        match self {
+            Self::Aggregate => true,
+            Self::Address(0, 0) => tag.is_none() || tag == Some((0, 0)),
+            Self::Address(account, minor) => tag == Some((account, minor)),
+        }
+    }
+
+    /// The change output's subaddress index; `None` is the main address.
+    fn change_index(self) -> Option<SubaddressIndex> {
+        match self {
+            Self::Aggregate | Self::Address(0, 0) => None,
+            Self::Address(account, minor) => SubaddressIndex::new(account, minor),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct StoredOutput {
     pub output: WalletOutput,
@@ -961,6 +722,8 @@ pub struct OpenWallet {
     /// chain with subaddresses.
     pub subaddress_lookahead: u32,
     pub subaddress_accounts: u32,
+    /// Currently selected account index (0 = primary account).
+    pub active_account: u32,
     /// Next subaddress minor index to hand out on account 0. Issued in
     /// order and kept in the file, so a payer given `0/3` is never given
     /// it again, even after a restart. 1 or 0 both mean "none issued
@@ -1002,6 +765,10 @@ pub struct OpenWallet {
     /// wallet built has one: it is what turns "I paid you" into a proof
     /// someone else can check without seeing the wallet.
     pub tx_keys: HashMap<[u8; 32], [u8; 32]>,
+    /// Account indices hidden by the user via `/account delete`.
+    /// Account 0 (primary) is never deleted. Switching back to an account
+    /// index un-deletes it.
+    pub deleted_accounts: HashSet<u32>,
     pub file: PathBuf,
     pub password: Zeroizing<String>,
     /// Exclusive lock on `<file>.lock`, held by [`open_locked`] for as
@@ -1011,7 +778,26 @@ pub struct OpenWallet {
     lock: Option<std::fs::File>,
 }
 
+impl Drop for OpenWallet {
+    fn drop(&mut self) {
+        for key in self.tx_keys.values_mut() {
+            key.zeroize();
+        }
+    }
+}
+
 impl OpenWallet {
+    /// Anchor a new or restored wallet at `height`, clearing any pending
+    /// start-at-tip flag, restore hint, or two-phase fast-scan state so the
+    /// scan invariant stays consistent across all callers.
+    pub fn apply_start_height(&mut self, height: u64) {
+        self.restore_height = height;
+        self.scanned = height;
+        self.fast = None;
+        self.start_at_tip = false;
+        self.start_hint.clear();
+    }
+
     pub fn new(keys: Keys, network: Network, restore_height: u64) -> Self {
         let scanner = Scanner::new(keys.view_pair());
         Self {
@@ -1024,6 +810,7 @@ impl OpenWallet {
             start_at_tip: false,
             subaddress_lookahead: SUBADDRESS_LOOKAHEAD,
             subaddress_accounts: SUBADDRESS_ACCOUNTS,
+            active_account: 0,
             subaddress_cursor: 1,
             epoch: 0,
             registered: (0, 0),
@@ -1036,6 +823,7 @@ impl OpenWallet {
             frozen: HashSet::new(),
             output_labels: HashMap::new(),
             tx_keys: HashMap::new(),
+            deleted_accounts: HashSet::new(),
             file: PathBuf::new(),
             password: Zeroizing::new(String::new()),
             lock: None,
@@ -1063,6 +851,124 @@ impl OpenWallet {
 
     pub fn address(&self) -> String {
         self.keys.main_address(self.network)
+    }
+
+    /// Base address for `account` (account 0 is the primary address; account N > 0
+    /// is subaddress `(N, 0)`).
+    pub fn account_address(&self, account: u32) -> String {
+        if account == 0 {
+            self.address()
+        } else {
+            self.address_for(Some((account, 0)))
+                .unwrap_or_else(|| self.address())
+        }
+    }
+
+    /// Optional user label for `account`, stored under `(account, 0)` in `labels`.
+    pub fn account_label(&self, account: u32) -> Option<&str> {
+        self.labels.get(&(account, 0)).map(String::as_str)
+    }
+
+    /// Set or clear the label for `account`.
+    pub fn set_account_label(&mut self, account: u32, label: &str) {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            self.labels.remove(&(account, 0));
+        } else {
+            self.labels.insert((account, 0), trimmed.to_string());
+        }
+    }
+
+    /// Highest account index currently known (active, labeled, or seen on chain).
+    pub fn max_account(&self) -> u32 {
+        let labeled = self.labels.keys().map(|(a, _)| *a).max().unwrap_or(0);
+        let used = self
+            .outputs
+            .iter()
+            .filter_map(|o| o.output.subaddress().map(|s| s.account()))
+            .max()
+            .unwrap_or(0);
+        self.active_account.max(labeled).max(used)
+    }
+
+    /// Switch to `account`, widening scanner coverage if needed.
+    pub fn switch_account(&mut self, account: u32) {
+        self.deleted_accounts.remove(&account);
+        self.active_account = account;
+        if account + 1 > self.subaddress_accounts {
+            self.subaddress_accounts = account + 1;
+            if register_subaddresses(
+                &mut self.scanner,
+                self.registered,
+                self.subaddress_accounts,
+                self.subaddress_lookahead,
+            ) {
+                self.registered = (self.subaddress_accounts, self.subaddress_lookahead);
+            }
+        }
+    }
+
+    /// Visible account indices in ascending order (always includes `#0`).
+    pub fn accounts(&self) -> Vec<u32> {
+        (0..=self.max_account())
+            .filter(|a| *a == 0 || !self.deleted_accounts.contains(a))
+            .collect()
+    }
+
+    /// Delete (hide and clear labels for) `account`.
+    ///
+    /// Primary account `#0` and accounts with an unspent balance cannot be
+    /// deleted. If `account` is currently active, switches back to `#0`.
+    pub fn delete_account(&mut self, account: u32) -> Result<(), String> {
+        if account == 0 {
+            return Err("cannot delete primary account #0".to_string());
+        }
+        if self.account_balance(account) > 0 {
+            return Err(format!(
+                "account #{account} still has a balance — sweep or move funds first"
+            ));
+        }
+        self.labels.retain(|&(a, _), _| a != account);
+        self.deleted_accounts.insert(account);
+        if self.active_account == account {
+            self.active_account = 0;
+        }
+        Ok(())
+    }
+
+    /// Create a new account at `max_account() + 1`, optionally label it, and
+    /// switch `active_account` to it.
+    pub fn create_account(&mut self, label: Option<&str>) -> u32 {
+        let next = self.max_account().saturating_add(1);
+        self.switch_account(next);
+        if let Some(l) = label {
+            self.set_account_label(next, l);
+        }
+        next
+    }
+
+    /// Unspent balance belonging to `account` (piconero).
+    pub fn account_balance(&self, account: u32) -> u64 {
+        self.outputs
+            .iter()
+            .filter(|o| {
+                !o.spent && o.output.subaddress().map(|s| s.account()).unwrap_or(0) == account
+            })
+            .map(|o| o.amount)
+            .sum()
+    }
+
+    /// Unlocked unspent balance belonging to `account` at `tip` (piconero).
+    pub fn account_unlocked(&self, account: u32, tip: u64) -> u64 {
+        self.outputs
+            .iter()
+            .filter(|o| {
+                !o.spent
+                    && o.output.subaddress().map(|s| s.account()).unwrap_or(0) == account
+                    && tip.saturating_sub(o.seen_height) >= 10
+            })
+            .map(|o| o.amount)
+            .sum()
     }
 
     /// The address a `(account, minor)` index names, or `None` when it is
@@ -1114,6 +1020,29 @@ impl OpenWallet {
     pub fn known_subaddresses(&self) -> u32 {
         self.issued_subaddresses()
             .max(self.highest_used_subaddress())
+    }
+
+    /// Refuse a send source the scan does not cover: spending from an
+    /// unscanned subaddress would silently ignore its outputs.
+    pub fn validate_send_source(&self, source: SendSource) -> Result<(), String> {
+        let SendSource::Address(account, minor) = source else {
+            return Ok(());
+        };
+        if (account, minor) == (0, 0) {
+            return Ok(());
+        }
+        if SubaddressIndex::new(account, minor).is_none() {
+            return Err(format!("{} is not a spendable address", source.label()));
+        }
+        if account >= self.subaddress_accounts || minor > self.subaddress_lookahead {
+            return Err(format!(
+                "{} is outside the scanned range (accounts 0..{}, subaddresses up to {})",
+                source.label(),
+                self.subaddress_accounts,
+                self.subaddress_lookahead
+            ));
+        }
+        Ok(())
     }
 
     /// The name this wallet has for an address, if any.
@@ -1755,9 +1684,10 @@ impl OpenWallet {
         // Snapshot the ownership facts before history is borrowed mutably:
         // each key image says which of our outputs it spends and what that
         // output was funded by.
-        let mut by_image: HashMap<[u8; 32], (u64, [u8; 32])> = HashMap::new();
-        let mut change: HashMap<[u8; 32], u64> = HashMap::new();
-        let mut funding: HashMap<[u8; 32], u64> = HashMap::new();
+        let mut by_image: HashMap<[u8; 32], (u64, [u8; 32])> =
+            HashMap::with_capacity(self.outputs.len());
+        let mut change: HashMap<[u8; 32], u64> = HashMap::with_capacity(self.outputs.len());
+        let mut funding: HashMap<[u8; 32], u64> = HashMap::with_capacity(self.outputs.len());
         for o in &self.outputs {
             let funded_by = o.output.transaction();
             by_image.insert(o.key_image, (o.amount, funded_by));
@@ -1998,21 +1928,9 @@ fn tx_key_images(hex_str: &str) -> Result<Vec<[u8; 32]>, String> {
 
 /// Hashes a node currently holds in its transaction pool.
 async fn pool_hashes(daemon_url: &str) -> Result<HashSet<[u8; 32]>, String> {
-    let daemon_url = crate::tor::dial(daemon_url).await?;
-    let url = format!(
-        "{}/get_transaction_pool_hashes",
-        daemon_url.trim_end_matches('/')
-    );
-    let client = http_client()?;
-    let res: serde_json::Value = client
-        .post(&url)
-        .json(&serde_json::json!({}))
-        .send()
-        .await
-        .map_err(|e| format!("transaction pool: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("transaction pool: {e}"))?
-        .json()
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
+    let res = ep
+        .post_json("get_transaction_pool_hashes", &serde_json::json!({}))
         .await
         .map_err(|e| format!("transaction pool: {e}"))?;
     if let Some(e) = res.get("error") {
@@ -2036,21 +1954,12 @@ async fn pool_hashes(daemon_url: &str) -> Result<HashSet<[u8; 32]>, String> {
 /// 0 = unspent, 1 = spent in a block, 2 = spent in the pool, for each
 /// key image, in order.
 async fn key_image_status(daemon_url: &str, images: &[[u8; 32]]) -> Result<Vec<u64>, String> {
-    let daemon_url = crate::tor::dial(daemon_url).await?;
-    let url = format!("{}/is_key_image_spent", daemon_url.trim_end_matches('/'));
     let body = serde_json::json!({
         "key_images": images.iter().map(hex::encode).collect::<Vec<_>>(),
     });
-    let client = http_client()?;
-    let res: serde_json::Value = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("key images: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("key images: {e}"))?
-        .json()
+    let ep = crate::node_auth::endpoint(daemon_url).await?;
+    let res = ep
+        .post_json("is_key_image_spent", &body)
         .await
         .map_err(|e| format!("key images: {e}"))?;
     if let Some(e) = res.get("error") {
@@ -2186,8 +2095,9 @@ pub struct FetchLanes {
 const LANE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 async fn open_lane(url: &str) -> Result<Daemon, String> {
-    let dial = crate::tor::dial(url).await?;
-    SimpleRequestTransport::with_custom_timeout(dial, LANE_TIMEOUT)
+    // `connect_with_timeout` dials the original address itself, so an
+    // `.onion` lane still finds the login filed under its onion host.
+    crate::session::Session::connect_with_timeout(url, LANE_TIMEOUT)
         .await
         .map_err(|e| format!("lane: {e}"))
 }
@@ -2855,29 +2765,25 @@ fn scan_block(
     block: ScannableBlock,
     height: u64,
 ) -> Result<(usize, u64), String> {
-    // Key images per transaction, so a spend is recorded against the
-    // transaction that spent the coins, not the one that funded them.
-    // Miner transactions only create coins, so only the others can spend.
-    let images_by_tx: Vec<Vec<[u8; 32]>> = block
-        .transactions
-        .iter()
-        .map(|tx| {
-            let mut images = vec![];
-            for input in tx.prefix().inputs.iter() {
-                if let Input::ToKey { key_image, .. } = input {
-                    images.push(key_image.to_bytes());
-                }
+    // Everything the scan must not lose is read in one pass before
+    // `scan` takes ownership of the block; the fee is part of the
+    // transaction, not of the payment, so a scanned spend has to
+    // report it the way a send recorded at broadcast does.
+    let time = block.block.header.timestamp; // only the header carries one
+    let mut images_by_tx: Vec<Vec<[u8; 32]>> = Vec::with_capacity(block.transactions.len());
+    let mut fees: Vec<u64> = Vec::with_capacity(block.transactions.len());
+    for tx in &block.transactions {
+        // Key images per transaction, so a spend is recorded against the
+        // transaction that spent the coins, not the one that funded them.
+        // Miner transactions only create coins, so only the others spend.
+        let mut images = Vec::new();
+        for input in tx.prefix().inputs.iter() {
+            if let Input::ToKey { key_image, .. } = input {
+                images.push(key_image.to_bytes());
             }
-            images
-        })
-        .collect();
-    // The fee is part of the transaction, not of the payment: a scanned
-    // spend has to report it the way a send recorded at broadcast does.
-    // Read before `scan` takes ownership of the block.
-    let fees: Vec<u64> = block
-        .transactions
-        .iter()
-        .map(|tx| match tx {
+        }
+        images_by_tx.push(images);
+        fees.push(match tx {
             Transaction::V2 {
                 proofs: Some(proofs),
                 ..
@@ -2885,14 +2791,15 @@ fn scan_block(
             // A v1 transaction predates RingCT and carries no fee field;
             // it also cannot spend this wallet's CLSAG outputs.
             _ => 0,
-        })
-        .collect();
-    // The block header is the only place a timestamp exists: outputs and
-    // transactions carry none, so this is the moment to keep it.
-    let time = block.block.header.timestamp;
+        });
+    }
     // The hashes come from the block itself, which is the only place they
     // are stated; the transactions are aligned with them by position.
-    let hashes: Vec<[u8; 32]> = block.block.transactions.to_vec();
+    // This is a clone, not a move: `Scanner::scan` refuses a block whose
+    // hash list was emptied, because its count must match the
+    // transactions (`scan.rs`: "more/less transactions than it should
+    // have"); a coinbase-only block is the only one that survived a move.
+    let hashes: Vec<[u8; 32]> = block.block.transactions.clone();
     // Scanning first lets a spend be netted against its own change: our
     // outputs of the same transaction are what came back, not what left.
     let found: Vec<(WalletOutput, u64)> = wallet
@@ -2903,7 +2810,7 @@ fn scan_block(
         .into_iter()
         .map(|o| (o, height))
         .collect();
-    let mut change: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut change: HashMap<[u8; 32], u64> = HashMap::with_capacity(found.len());
     for (output, _) in &found {
         *change.entry(output.transaction()).or_default() += output.commitment().amount;
     }
@@ -2973,8 +2880,7 @@ impl FeeLevel {
         }
     }
 
-    /// The next level, wrapping. `/fee` with no argument steps through
-    /// them in this order.
+    /// The next level, wrapping.
     pub fn next(self) -> Self {
         match self {
             FeeLevel::Low => FeeLevel::Normal,
@@ -3049,6 +2955,160 @@ fn check_payments(payments: &[(MoneroAddress, u64)]) -> Result<(), String> {
     Ok(())
 }
 
+/// A rolling day, in seconds, for the daily spend cap.
+pub const SPEND_WINDOW_SECS: u64 = 86_400;
+
+/// Owner-only escape hatch name. The MCP server refuses every send
+/// unless at least one cap is set, unless the owner deliberately sets
+/// this to `1` — an agent that can read tool output should never find
+/// the wallet uncapped merely because nobody configured caps.
+pub const ALLOW_UNCAPPED_SEND_ENV: &str = "XMRTUI_ALLOW_UNCAPPED_SEND";
+
+/// Limits on what one front end may send, set by the wallet's owner and
+/// never by the caller. `None` for a field is unlimited there; the MCP
+/// server reads these from `XMRTUI_MAX_SEND` / `XMRTUI_DAILY_CAP` (XMR
+/// decimals) so an agent that holds the server cannot drain the wallet
+/// in one call or one afternoon. A cap of `0` refuses every send. The
+/// MCP server treats "neither cap set" as refuse-all unless
+/// [`ALLOW_UNCAPPED_SEND_ENV`] is `1` (see `from_env`).
+///
+/// The check is pure and lives here, next to [`check_payments`], so the
+/// TUI inherits the same policy if it ever chooses to read the env.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpendCaps {
+    pub per_send: Option<u64>,
+    pub daily: Option<u64>,
+}
+
+/// True only when the owner deliberately opted into uncapped MCP
+/// sends (`XMRTUI_ALLOW_UNCAPPED_SEND=1`).
+pub fn uncapped_allowed() -> bool {
+    std::env::var(ALLOW_UNCAPPED_SEND_ENV).ok().as_deref() == Some("1")
+}
+
+impl SpendCaps {
+    /// Pure decision behind [`Self::from_env`]'s fail-closed branch so
+    /// it can be tested without touching the process environment.
+    pub fn resolve(
+        per_send: Result<Option<u64>, String>,
+        daily: Result<Option<u64>, String>,
+        allow_uncapped: bool,
+    ) -> Result<Self, String> {
+        let caps = Self {
+            per_send: per_send?,
+            daily: daily?,
+        };
+        if caps.fully_unset() && !allow_uncapped {
+            return Ok(Self {
+                per_send: Some(0),
+                daily: None,
+            });
+        }
+        Ok(caps)
+    }
+
+    /// Parse one cap variable. Empty/unset is unlimited (subject to
+    /// `from_env`'s fail-closed rule); a value that is not an XMR
+    /// amount (or overflows) is an error the caller surfaces, never
+    /// a silent zero.
+    fn parse_var(name: &str) -> Result<Option<u64>, String> {
+        match std::env::var(name) {
+            Err(_) => Ok(None),
+            Ok(raw) => {
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    Ok(None)
+                } else {
+                    parse_xmr(raw).map(Some).map_err(|e| format!("{name}: {e}"))
+                }
+            }
+        }
+    }
+
+    pub fn fully_unset(&self) -> bool {
+        self.per_send.is_none() && self.daily.is_none()
+    }
+
+    /// Both caps from the environment: `XMRTUI_MAX_SEND` (per send) and
+    /// `XMRTUI_DAILY_CAP` (rolling 24 hours, broadcast sends only).
+    ///
+    /// Fail-closed for the MCP server: with neither variable set, the
+    /// caps are returned as a refusal (`per_send: Some(0)`) unless the
+    /// owner opted in with `XMRTUI_ALLOW_UNCAPPED_SEND=1`. A malformed
+    /// value is still a hard error, which the server turns into a
+    /// refusal of every spend.
+    ///
+    /// # Errors
+    /// Either variable is set but is not a valid XMR amount.
+    pub fn from_env() -> Result<Self, String> {
+        let caps = Self {
+            per_send: Self::parse_var("XMRTUI_MAX_SEND")?,
+            daily: Self::parse_var("XMRTUI_DAILY_CAP")?,
+        };
+        if caps.fully_unset() && !uncapped_allowed() {
+            // Refuse-all sentinel; `check` names XMRTUI_MAX_SEND.
+            return Ok(Self {
+                per_send: Some(0),
+                daily: None,
+            });
+        }
+        Ok(caps)
+    }
+
+    /// What `history` says was sent in the window ending at `now`
+    /// (Unix seconds). Only rows that are still in history count:
+    /// pending sends keep their broadcast time, mined rows are dated
+    /// by the block-time repair, and a send the network dropped is
+    /// removed from history — so refused, failed and dropped attempts
+    /// never consume the allowance. Duplicate rows for one transaction
+    /// (a rescan can rebuild one beside the recorded send) count once.
+    pub fn sent_in_window(&self, history: &[HistoryEntry], now: u64) -> u64 {
+        let floor = now.saturating_sub(SPEND_WINDOW_SECS);
+        let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        let mut total: u64 = 0;
+        for h in history {
+            if h.kind != EntryKind::Out || h.time == 0 || h.time < floor || h.time > now {
+                continue;
+            }
+            if seen.insert(h.tx_hash) {
+                total = total.saturating_add(h.amount.saturating_add(h.fee.unwrap_or(0)));
+            }
+        }
+        total
+    }
+
+    /// Refuse `amount` if it breaks either cap. `history` + `now` are
+    /// only consulted when a daily cap is set. Refusals name the cap
+    /// (and its variable) so the caller can report exactly why.
+    ///
+    /// # Errors
+    /// The amount exceeds the per-send cap, or would push the rolling
+    /// daily total over the daily cap.
+    pub fn check(&self, amount: u64, history: &[HistoryEntry], now: u64) -> Result<(), String> {
+        if let Some(cap) = self.per_send {
+            if amount > cap {
+                return Err(format!(
+                    "{} XMR exceeds the per-send cap of {} XMR (XMRTUI_MAX_SEND)",
+                    format_xmr_short(amount),
+                    format_xmr_short(cap)
+                ));
+            }
+        }
+        if let Some(cap) = self.daily {
+            let spent = self.sent_in_window(history, now);
+            if amount.checked_add(spent).is_none_or(|t| t > cap) {
+                return Err(format!(
+                    "daily cap reached: {} XMR sent in the last 24h + {} XMR would exceed the {} XMR daily cap (XMRTUI_DAILY_CAP)",
+                    format_xmr_short(spent),
+                    format_xmr_short(amount),
+                    format_xmr_short(cap)
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whether one output is available to a sweep: unspent, past the
 /// 10-block lock, not frozen, and — when a bound is set — no larger
 /// than it.
@@ -3068,19 +3128,66 @@ pub fn sweep_takes(
 /// to spend. Frozen outputs stay behind: freezing is how a person keeps
 /// a coin out of every automatic spend, a sweep included.
 pub fn sweep_candidates(wallet: &OpenWallet, tip: u64, below: Option<u64>) -> Vec<usize> {
+    sweep_candidates_from(wallet, tip, below, SendSource::Aggregate)
+}
+
+/// The same candidate list narrowed to outputs on `source`.
+pub fn sweep_candidates_from(
+    wallet: &OpenWallet,
+    tip: u64,
+    below: Option<u64>,
+    source: SendSource,
+) -> Vec<usize> {
     let mut idxs: Vec<usize> = wallet
         .outputs
         .iter()
         .enumerate()
         .filter(|(_, o)| {
-            sweep_takes(
-                o.amount,
-                o.seen_height,
-                o.spent,
-                wallet.is_frozen(&o.key_image),
-                tip,
-                below,
-            )
+            source.matches_tag(o.subaddress_tag())
+                && sweep_takes(
+                    o.amount,
+                    o.seen_height,
+                    o.spent,
+                    wallet.is_frozen(&o.key_image),
+                    tip,
+                    below,
+                )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    idxs.sort_by_key(|&i| wallet.outputs[i].seen_height);
+    idxs
+}
+
+/// The outputs a one-transaction sweep may draw on: unspent, unlocked,
+/// not frozen, and created by `tx_hash`. All outputs of that transaction
+/// go together — a payment split across outputs is still one payment.
+pub fn sweep_tx_candidates(wallet: &OpenWallet, tx_hash: &[u8; 32], tip: u64) -> Vec<usize> {
+    sweep_tx_candidates_from(wallet, tx_hash, tip, SendSource::Aggregate)
+}
+
+/// The one-transaction sweep narrowed to outputs on `source`.
+pub fn sweep_tx_candidates_from(
+    wallet: &OpenWallet,
+    tx_hash: &[u8; 32],
+    tip: u64,
+    source: SendSource,
+) -> Vec<usize> {
+    let mut idxs: Vec<usize> = wallet
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            source.matches_tag(o.subaddress_tag())
+                && o.output.transaction() == *tx_hash
+                && sweep_takes(
+                    o.amount,
+                    o.seen_height,
+                    o.spent,
+                    wallet.is_frozen(&o.key_image),
+                    tip,
+                    None,
+                )
         })
         .map(|(i, _)| i)
         .collect();
@@ -3176,6 +3283,10 @@ async fn build_with(
 /// one [`build_and_send`] would pick under the same tip, so the fee this
 /// reports is the fee that will be paid — the size of a transaction does
 /// not depend on which decoys were drawn.
+fn source_change(wallet: &OpenWallet, source: SendSource) -> Change {
+    Change::new(wallet.keys.view_pair(), source.change_index())
+}
+
 async fn signable_for(
     daemon: &Daemon,
     wallet: &OpenWallet,
@@ -3183,17 +3294,31 @@ async fn signable_for(
     tip: u64,
     priority: FeePriority,
     picked: Option<&[[u8; 32]]>,
+    source: SendSource,
 ) -> Result<(SignableTransaction, Vec<usize>), String> {
     let unlocked = wallet
         .outputs
         .iter()
-        .filter(|o| !o.spent && o.seen_height + UNLOCK_WINDOW <= tip)
+        .filter(|o| {
+            !o.spent
+                && source.matches_tag(o.subaddress_tag())
+                && o.seen_height + UNLOCK_WINDOW <= tip
+        })
         .count();
     let mut candidates: Vec<usize> = match picked {
         // An explicit pick is the whole input set: adding another output
         // would be the coin control the user just turned down.
         Some(keys) => {
             let idxs = picked_indexes(wallet, keys, tip)?;
+            if idxs
+                .iter()
+                .any(|&i| !source.matches_tag(wallet.outputs[i].subaddress_tag()))
+            {
+                return Err(format!(
+                    "a picked output is not on {} — pick coins on that address or clear the source",
+                    source.label()
+                ));
+            }
             let fee_rate = daemon
                 .fee_rate(priority)
                 .await
@@ -3203,7 +3328,7 @@ async fn signable_for(
                 wallet,
                 &idxs,
                 payments,
-                Change::new(wallet.keys.view_pair(), None),
+                source_change(wallet, source),
                 tip,
                 fee_rate,
             )
@@ -3216,7 +3341,10 @@ async fn signable_for(
             .iter()
             .enumerate()
             .filter(|(_, o)| {
-                !o.spent && !wallet.is_frozen(&o.key_image) && o.seen_height + UNLOCK_WINDOW <= tip
+                !o.spent
+                    && source.matches_tag(o.subaddress_tag())
+                    && !wallet.is_frozen(&o.key_image)
+                    && o.seen_height + UNLOCK_WINDOW <= tip
             })
             .map(|(i, _)| i)
             .collect(),
@@ -3225,8 +3353,13 @@ async fn signable_for(
     if candidates.is_empty() {
         return Err(if unlocked > 0 {
             format!("all {unlocked} unlocked outputs are frozen — press f on /outputs to thaw one")
-        } else {
+        } else if source == SendSource::Aggregate {
             "no unlocked outputs (wait 10 blocks after receiving)".to_string()
+        } else {
+            format!(
+                "no unlocked outputs on {} (wait 10 blocks after receiving)",
+                source.label()
+            )
         });
     }
 
@@ -3235,7 +3368,7 @@ async fn signable_for(
         .await
         .map_err(|e| format!("fee rate: {e}"))?;
 
-    let change = Change::new(wallet.keys.view_pair(), None);
+    let change = source_change(wallet, source);
     let mut n = 2.min(candidates.len());
     loop {
         let idxs = &candidates[..n];
@@ -3282,11 +3415,36 @@ pub async fn draft_send(
     priority: FeePriority,
     picked: Option<&[[u8; 32]]>,
 ) -> Result<SendDraft, String> {
+    draft_send_from(
+        daemon,
+        wallet,
+        payments,
+        tip,
+        priority,
+        picked,
+        SendSource::Aggregate,
+    )
+    .await
+}
+
+/// [`draft_send`] from a chosen address: only outputs on `source` fund
+/// the transaction and change returns to that same address.
+pub async fn draft_send_from(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    payments: &[(MoneroAddress, u64)],
+    tip: u64,
+    priority: FeePriority,
+    picked: Option<&[[u8; 32]]>,
+    source: SendSource,
+) -> Result<SendDraft, String> {
     if wallet.is_partial() {
         return Err("wallet is still backfilling history — wait for it to finish".to_string());
     }
+    wallet.validate_send_source(source)?;
     check_payments(payments)?;
-    let (signable, idxs) = signable_for(daemon, wallet, payments, tip, priority, picked).await?;
+    let (signable, idxs) =
+        signable_for(daemon, wallet, payments, tip, priority, picked, source).await?;
     let fee = signable.necessary_fee();
     let total = payment_total(payments);
     let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
@@ -3314,6 +3472,29 @@ pub async fn draft_sweep(
     priority: FeePriority,
     below: Option<u64>,
 ) -> Result<SendDraft, String> {
+    draft_sweep_from(
+        daemon,
+        wallet,
+        dest,
+        tip,
+        priority,
+        below,
+        SendSource::Aggregate,
+    )
+    .await
+}
+
+/// [`draft_sweep`] from a chosen address: only that address's outputs
+/// are swept and the zero-amount change output stays on it.
+pub async fn draft_sweep_from(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    dest: MoneroAddress,
+    tip: u64,
+    priority: FeePriority,
+    below: Option<u64>,
+    source: SendSource,
+) -> Result<SendDraft, String> {
     if wallet.is_partial() {
         // An output the backfill has not reached yet would not be in the
         // input set, and a sweep that misses one either fails on the
@@ -3323,15 +3504,112 @@ pub async fn draft_sweep(
                 .to_string(),
         );
     }
-    let idxs = sweep_candidates(wallet, tip, below);
+    wallet.validate_send_source(source)?;
+    let idxs = sweep_candidates_from(wallet, tip, below, source);
     if idxs.is_empty() {
         let frozen = wallet.frozen_balance();
+        let on = if source == SendSource::Aggregate {
+            String::new()
+        } else {
+            format!(" on {}", source.label())
+        };
         return Err(match (below, frozen > 0) {
-            (Some(b), _) => format!("nothing unlocked at or below {}", format_xmr(b)),
-            (None, true) => format!("no outputs to sweep — {} XMR is frozen", format_xmr(frozen)),
-            (None, false) => "no unlocked outputs to sweep (10-block lock)".to_string(),
+            (Some(b), _) => format!("nothing unlocked at or below {}{on}", format_xmr(b)),
+            (None, true) if source == SendSource::Aggregate => {
+                format!("no outputs to sweep — {} XMR is frozen", format_xmr(frozen))
+            }
+            (None, true) => format!(
+                "no outputs to sweep{on} — {} XMR is frozen",
+                format_xmr(frozen)
+            ),
+            (None, false) => format!("no unlocked outputs to sweep{on} (10-block lock)"),
         });
     }
+    draft_sweep_idxs(daemon, wallet, dest, tip, priority, idxs, source).await
+}
+
+/// Sweep only the outputs created by one transaction to `dest`, with no
+/// change. The same solver as [`draft_sweep`], with the input set chosen
+/// by the payment that funded it instead of the whole wallet.
+pub async fn draft_sweep_tx(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    dest: MoneroAddress,
+    tx_hash: &[u8; 32],
+    tip: u64,
+    priority: FeePriority,
+) -> Result<SendDraft, String> {
+    draft_sweep_tx_from(
+        daemon,
+        wallet,
+        dest,
+        tx_hash,
+        tip,
+        priority,
+        SendSource::Aggregate,
+    )
+    .await
+}
+
+/// [`draft_sweep_tx`] from a chosen address.
+pub async fn draft_sweep_tx_from(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    dest: MoneroAddress,
+    tx_hash: &[u8; 32],
+    tip: u64,
+    priority: FeePriority,
+    source: SendSource,
+) -> Result<SendDraft, String> {
+    if wallet.is_partial() {
+        return Err(
+            "wallet is still backfilling history — a sweep now could miss an old output"
+                .to_string(),
+        );
+    }
+    wallet.validate_send_source(source)?;
+    let idxs = sweep_tx_candidates_from(wallet, tx_hash, tip, source);
+    if idxs.is_empty() {
+        let mine: Vec<&StoredOutput> = wallet
+            .outputs
+            .iter()
+            .filter(|o| {
+                o.output.transaction() == *tx_hash && source.matches_tag(o.subaddress_tag())
+            })
+            .collect();
+        let on = if source == SendSource::Aggregate {
+            String::new()
+        } else {
+            format!(" on {}", source.label())
+        };
+        let msg = if mine.is_empty() {
+            format!("no output from that transaction is in this wallet{on}")
+        } else if mine.iter().all(|o| o.spent) {
+            format!("the output from that transaction{on} is already spent")
+        } else if mine.iter().any(|o| wallet.is_frozen(&o.key_image)) {
+            format!(
+                "the output from that transaction{on} is frozen — press f on /outputs to thaw it"
+            )
+        } else {
+            format!("the output from that transaction{on} is still locked (10-block lock)")
+        };
+        return Err(msg);
+    }
+    draft_sweep_idxs(daemon, wallet, dest, tip, priority, idxs, source).await
+}
+
+/// Solve a sweep for a fixed input set: price the set with a build that
+/// has change, then pay `inputs − fee` and rebuild until nothing is left
+/// over. Shared by the whole-wallet and single-transaction sweeps.
+async fn draft_sweep_idxs(
+    daemon: &Daemon,
+    wallet: &OpenWallet,
+    dest: MoneroAddress,
+    tip: u64,
+    priority: FeePriority,
+    idxs: Vec<usize>,
+    source: SendSource,
+) -> Result<SendDraft, String> {
     let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
     let fee_rate = daemon
         .fee_rate(priority)
@@ -3345,7 +3623,7 @@ pub async fn draft_sweep(
         wallet,
         &idxs,
         &[(dest, inputs_sum / 2)],
-        Change::new(wallet.keys.view_pair(), None),
+        source_change(wallet, source),
         tip,
         fee_rate,
     )
@@ -3365,7 +3643,7 @@ pub async fn draft_sweep(
             wallet,
             &idxs,
             &[(dest, amount)],
-            Change::new(wallet.keys.view_pair(), None),
+            source_change(wallet, source),
             tip,
             fee_rate,
         )
@@ -3419,7 +3697,27 @@ pub async fn build_and_send(
     tip: u64,
     priority: FeePriority,
 ) -> Result<SendResult, String> {
-    let draft = draft_send(daemon, wallet, payments, tip, priority, None).await?;
+    build_and_send_from(
+        daemon,
+        wallet,
+        payments,
+        tip,
+        priority,
+        SendSource::Aggregate,
+    )
+    .await
+}
+
+/// [`build_and_send`] from a chosen address.
+pub async fn build_and_send_from(
+    daemon: &Daemon,
+    wallet: &mut OpenWallet,
+    payments: &[(MoneroAddress, u64)],
+    tip: u64,
+    priority: FeePriority,
+    source: SendSource,
+) -> Result<SendResult, String> {
+    let draft = draft_send_from(daemon, wallet, payments, tip, priority, None, source).await?;
     send_draft(daemon, wallet, draft, payments).await
 }
 
@@ -3725,17 +4023,53 @@ fn network_from_byte(b: u8) -> Result<Network, String> {
     }
 }
 
-fn argon_key(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], String> {
+fn default_kdf_params() -> (u32, u32, u32) {
+    #[cfg(test)]
+    {
+        (256, 1, 1)
+    }
+    #[cfg(not(test))]
+    {
+        (ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)
+    }
+}
+
+fn argon_key(
+    password: &str,
+    salt: &[u8; 16],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<[u8; 32], String> {
+    if m_cost == 0
+        || m_cost > MAX_ARGON2_M_COST_KIB
+        || t_cost == 0
+        || t_cost > MAX_ARGON2_T_COST
+        || p_cost == 0
+        || p_cost > MAX_ARGON2_P_COST
+    {
+        return Err("unsupported argon2 parameters in wallet header".to_string());
+    }
+    let params =
+        Params::new(m_cost, t_cost, p_cost, Some(32)).map_err(|e| format!("argon2 params: {e}"))?;
     let mut key = [0u8; 32];
-    Argon2::default()
+    crate::mlock_slice(&key);
+    let res = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(password.as_bytes(), salt, &mut key)
-        .map_err(|e| format!("argon2: {e}"))?;
+        .map_err(|e| format!("argon2: {e}"));
+    if let Err(e) = res {
+        key.zeroize();
+        crate::munlock_slice(&key);
+        return Err(e);
+    }
     Ok(key)
 }
 
 fn default_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".xmrtui").join("wallets")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("wallets")
 }
 
 pub fn default_file(name: &str) -> PathBuf {
@@ -3779,7 +4113,7 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     if wallet.file.as_os_str().is_empty() {
         return Err("no wallet file set".to_string());
     }
-    let mut p = Vec::new();
+    let mut p = Zeroizing::new(Vec::new());
     p.push(network_byte(wallet.network));
     put_u64(&mut p, wallet.restore_height);
     put_u64(&mut p, wallet.scanned);
@@ -3911,32 +4245,87 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
         .collect();
     tx_keys.sort_by_key(|&(txid, _)| txid);
     put_u64(&mut p, tx_keys.len() as u64);
-    for (txid, key) in tx_keys {
+    for (txid, mut key) in tx_keys {
         p.extend_from_slice(&txid);
         p.extend_from_slice(&key);
+        key.zeroize();
+    }
+    // Deleted account indices, sorted for reproducible files. Older files
+    // end at tx_keys and open with no deleted accounts.
+    let mut deleted_accounts: Vec<u32> = wallet.deleted_accounts.iter().copied().collect();
+    deleted_accounts.sort_unstable();
+    put_u64(&mut p, deleted_accounts.len() as u64);
+    for acct in deleted_accounts {
+        put_u64(&mut p, u64::from(acct));
     }
 
     let mut rng = OsRng;
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
-    use rand::RngCore as _;
+    use rand_core::RngCore as _;
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce);
-    let mut key = argon_key(&wallet.password, &salt)?;
+    let (m_cost, t_cost, p_cost) = default_kdf_params();
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(MAGIC);
+    header.extend_from_slice(&m_cost.to_le_bytes());
+    header.extend_from_slice(&t_cost.to_le_bytes());
+    header.extend_from_slice(&p_cost.to_le_bytes());
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce);
+
+    let mut key = argon_key(&wallet.password, &salt, m_cost, t_cost, p_cost)?;
     let ct = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|e| format!("cipher: {e}"))?
-        .encrypt(Nonce::from_slice(&nonce), p.as_slice())
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: p.as_slice(),
+                aad: &header,
+            },
+        )
         .map_err(|e| format!("encrypt: {e}"))?;
     key.zeroize();
+    crate::munlock_slice(&key);
+    drop(p);
 
-    let mut file = MAGIC.to_vec();
-    file.extend_from_slice(&salt);
-    file.extend_from_slice(&nonce);
+    let mut file = header;
     file.extend_from_slice(&ct);
     if let Some(parent) = wallet.file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    std::fs::write(&wallet.file, file).map_err(|e| format!("write: {e}"))?;
+    let mut suffix = [0u8; 8];
+    rng.fill_bytes(&mut suffix);
+    let mut tmp_name = wallet.file.as_os_str().to_os_string();
+    tmp_name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
+    let tmp = PathBuf::from(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let write_res: Result<(), String> = (|| {
+        use std::io::Write as _;
+        let mut f = opts.open(&tmp).map_err(|e| format!("write: {e}"))?;
+        f.write_all(&file).map_err(|e| format!("write: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &wallet.file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename: {e}"));
+    }
+    chmod_600(&wallet.file);
     Ok(())
 }
 
@@ -3945,21 +4334,33 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
 /// Shared by [`open`] and [`change_password`]: both need to know whether
 /// a password opens the file, and the magic/salt/nonce handling should
 /// only be written once.
-fn decrypt_file(path: &Path, password: &str) -> Result<Vec<u8>, String> {
+fn decrypt_file(path: &Path, password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let raw = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
-    if raw.len() < 8 + 16 + 12 || &raw[..8] != MAGIC {
+    if raw.len() < HEADER_LEN || &raw[..8] != MAGIC {
         return Err("not an xmrtui wallet file".to_string());
     }
+    let m_cost = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
+    let t_cost = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
+    let p_cost = u32::from_le_bytes(raw[16..20].try_into().expect("4 bytes"));
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
-    salt.copy_from_slice(&raw[8..24]);
-    nonce.copy_from_slice(&raw[24..36]);
-    let mut key = argon_key(password, &salt)?;
+    salt.copy_from_slice(&raw[20..36]);
+    nonce.copy_from_slice(&raw[36..48]);
+    let header = &raw[..HEADER_LEN];
+    let mut key = argon_key(password, &salt, m_cost, t_cost, p_cost)?;
     let pt = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|e| format!("cipher: {e}"))?
-        .decrypt(Nonce::from_slice(&nonce), &raw[36..])
+        .decrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: &raw[HEADER_LEN..],
+                aad: header,
+            },
+        )
+        .map(Zeroizing::new)
         .map_err(|_| "wrong password or corrupt file".to_string());
     key.zeroize();
+    crate::munlock_slice(&key);
     pt
 }
 
@@ -3969,8 +4370,12 @@ fn decrypt_file(path: &Path, password: &str) -> Result<Vec<u8>, String> {
 /// memory: the file is what a backup has to be opened with, and a handle
 /// that outlived a re-encryption elsewhere should not vouch for a password
 /// the file no longer accepts.
+pub fn check_password_path(file: &Path, password: &str) -> Result<(), String> {
+    decrypt_file(file, password).map(|_| ())
+}
+
 pub fn check_password(wallet: &OpenWallet, password: &str) -> Result<(), String> {
-    decrypt_file(&wallet.file, password).map(|_| ())
+    check_password_path(&wallet.file, password)
 }
 
 /// Re-encrypt the wallet file under a new password.
@@ -4006,7 +4411,10 @@ pub fn open(
     let pt = decrypt_file(path, password)?;
 
     let mut pos = 0;
-    let network = network_from_byte(pt[pos])?;
+    let net_byte = *pt
+        .get(pos)
+        .ok_or_else(|| "wallet file truncated".to_string())?;
+    let network = network_from_byte(net_byte)?;
     pos += 1;
     if let Some(want) = address_check {
         if want != network {
@@ -4039,13 +4447,15 @@ pub fn open(
     let n_out = get_u64(&pt, &mut pos)?;
     let mut outputs = Vec::new();
     for _ in 0..n_out {
-        let len = get_u64(&pt, &mut pos)? as usize;
-        if pos + len > pt.len() {
-            return Err("wallet file truncated".to_string());
-        }
+        let len = usize::try_from(get_u64(&pt, &mut pos)?)
+            .map_err(|_| "wallet file truncated".to_string())?;
+        let end = pos
+            .checked_add(len)
+            .filter(|&e| e <= pt.len())
+            .ok_or_else(|| "wallet file truncated".to_string())?;
         let output =
-            WalletOutput::read(&mut &pt[pos..pos + len]).map_err(|_| "bad output".to_string())?;
-        pos += len;
+            WalletOutput::read(&mut &pt[pos..end]).map_err(|_| "bad output".to_string())?;
+        pos = end;
         let amount = get_u64(&pt, &mut pos)?;
         let seen_height = get_u64(&pt, &mut pos)?;
         if pos + 1 + 32 > pt.len() {
@@ -4092,12 +4502,14 @@ pub fn open(
         let mut tx_hash = [0u8; 32];
         tx_hash.copy_from_slice(&pt[pos..pos + 32]);
         pos += 32;
-        let llen = get_u64(&pt, &mut pos)? as usize;
-        if pos + llen > pt.len() {
-            return Err("wallet file truncated".to_string());
-        }
-        let label = String::from_utf8_lossy(&pt[pos..pos + llen]).into_owned();
-        pos += llen;
+        let llen = usize::try_from(get_u64(&pt, &mut pos)?)
+            .map_err(|_| "wallet file truncated".to_string())?;
+        let end = pos
+            .checked_add(llen)
+            .filter(|&e| e <= pt.len())
+            .ok_or_else(|| "wallet file truncated".to_string())?;
+        let label = String::from_utf8_lossy(&pt[pos..end]).into_owned();
+        pos = end;
         history.push(HistoryEntry {
             kind,
             height,
@@ -4114,12 +4526,15 @@ pub fn open(
     let mut start_hint = String::new();
     let mut start_at_tip = false;
     if pos < pt.len() {
-        let hlen = get_u64(&pt, &mut pos)? as usize;
-        if pos + hlen <= pt.len() {
-            start_hint = String::from_utf8_lossy(&pt[pos..pos + hlen]).into_owned();
-            pos += hlen;
-            start_at_tip = pos < pt.len() && pt[pos] != 0;
-            pos += 1;
+        let hlen = usize::try_from(get_u64(&pt, &mut pos)?)
+            .map_err(|_| "wallet file truncated".to_string())?;
+        if let Some(end) = pos.checked_add(hlen).filter(|&e| e <= pt.len()) {
+            start_hint = String::from_utf8_lossy(&pt[pos..end]).into_owned();
+            pos = end;
+            if pos < pt.len() {
+                start_at_tip = pt[pos] != 0;
+                pos += 1;
+            }
         }
     }
     let fast = if pos + 16 <= pt.len() {
@@ -4171,15 +4586,17 @@ pub fn open(
             if fee > 0 {
                 h.fee = Some(fee);
             }
-            let len = get_u64(&pt, &mut sent_at).unwrap_or(0) as usize;
+            let Ok(len) = usize::try_from(get_u64(&pt, &mut sent_at).unwrap_or(0)) else {
+                break;
+            };
             if len == 0 {
                 continue;
             }
-            if sent_at + len > pt.len() {
+            let Some(end) = sent_at.checked_add(len).filter(|&e| e <= pt.len()) else {
                 break;
-            }
-            h.hex = Some(String::from_utf8_lossy(&pt[sent_at..sent_at + len]).into_owned());
-            sent_at += len;
+            };
+            h.hex = Some(String::from_utf8_lossy(&pt[sent_at..end]).into_owned());
+            sent_at = end;
         }
     }
     // Notes ride after the fees section, keyed by transaction hash. A file
@@ -4201,13 +4618,16 @@ pub fn open(
             let mut hash = [0u8; 32];
             hash.copy_from_slice(&pt[notes_at..notes_at + 32]);
             notes_at += 32;
-            let len = get_u64(&pt, &mut notes_at).unwrap_or(0) as usize;
-            if notes_at + len > pt.len() {
+            let Ok(len) = usize::try_from(get_u64(&pt, &mut notes_at).unwrap_or(0)) else {
                 tail_ok = false;
                 break;
-            }
-            let note = String::from_utf8_lossy(&pt[notes_at..notes_at + len]).into_owned();
-            notes_at += len;
+            };
+            let Some(end) = notes_at.checked_add(len).filter(|&e| e <= pt.len()) else {
+                tail_ok = false;
+                break;
+            };
+            let note = String::from_utf8_lossy(&pt[notes_at..end]).into_owned();
+            notes_at = end;
             if let Some(h) = history.iter_mut().find(|h| h.tx_hash == hash) {
                 h.note = Some(note);
             }
@@ -4217,7 +4637,7 @@ pub fn open(
     // other tail: a file that ends before them has no names, and a name
     // whose index the scan never saw is kept anyway — the label belongs
     // to the address, not to the payment that revealed it.
-    let mut labels = HashMap::new();
+    let mut labels = HashMap::with_capacity(16);
     let mut labels_at = notes_at;
     if tail_ok && labels_at + 8 <= pt.len() {
         let n = get_u64(&pt, &mut labels_at).unwrap_or(0) as usize;
@@ -4260,7 +4680,7 @@ pub fn open(
     // before them opens with every coin unnamed, the same rule every
     // optional tail follows. A name whose coin the scan has not seen yet
     // is kept: it belongs to the key image, not to the current list.
-    let mut output_labels = HashMap::new();
+    let mut output_labels = HashMap::with_capacity(16);
     let mut coin_at = frozen_at;
     if tail_ok && coin_at + 8 <= pt.len() {
         let n = get_u64(&pt, &mut coin_at).unwrap_or(0) as usize;
@@ -4285,7 +4705,7 @@ pub fn open(
     // Proof keys ride last: `txid, tx key`. Same rule again — a file that
     // ends before them opens with nothing to prove, and a key whose
     // transaction the scan has not re-found is kept anyway.
-    let mut tx_keys = HashMap::new();
+    let mut tx_keys = HashMap::with_capacity(16);
     let mut proof_at = coin_at;
     if tail_ok && proof_at + 8 <= pt.len() {
         let n = get_u64(&pt, &mut proof_at).unwrap_or(0) as usize;
@@ -4300,6 +4720,28 @@ pub fn open(
             proof_at += 64;
             tx_keys.insert(txid, key);
         }
+    }
+    let mut deleted_accounts = HashSet::new();
+    let mut del_at = proof_at;
+    if tail_ok && del_at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut del_at).unwrap_or(0) as usize;
+        for _ in 0..n {
+            let Ok(acct) = get_u64(&pt, &mut del_at) else {
+                break;
+            };
+            if let Ok(a) = u32::try_from(acct) {
+                if a != 0 {
+                    deleted_accounts.insert(a);
+                }
+            }
+        }
+    }
+
+    if del_at < pt.len() {
+        return Err(
+            "wallet file was written by a newer version of xmrtui; upgrade before opening"
+                .to_string(),
+        );
     }
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
@@ -4316,6 +4758,7 @@ pub fn open(
     wallet.frozen = frozen;
     wallet.output_labels = output_labels;
     wallet.tx_keys = tx_keys;
+    wallet.deleted_accounts = deleted_accounts;
     wallet.start_hint = start_hint;
     wallet.start_at_tip = start_at_tip;
     wallet.fast = fast;
@@ -4408,6 +4851,7 @@ fn lock_wallet(path: &Path) -> Result<std::fs::File, String> {
     })?;
     // Best effort, for the message above on the next launch.
     let _ = std::fs::write(&lock_path, std::process::id().to_string());
+    chmod_600(&lock_path);
     Ok(file)
 }
 
@@ -4463,8 +4907,20 @@ pub fn format_xmr_short(pico: u64) -> String {
     if pico == 0 {
         return "0".to_string();
     }
-    let s = format_xmr(pico);
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    // One allocation: build the full string once, then truncate the
+    // trailing zeros (and a now-bare `.`) in place instead of copying
+    // the trimmed form into a second `String`.
+    let mut s = format_xmr(pico);
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'0' {
+        end -= 1;
+    }
+    if end > 0 && bytes[end - 1] == b'.' {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
 }
 
 /// The `monero:` URI a payer's wallet scans, with the amount baked in
@@ -4569,6 +5025,161 @@ mod tests {
         // Another account needs the prefix: that is the one thing that
         // tells it apart from an account-0 address with the same index.
         assert_eq!(sub_label(Some((1, 3))), "1/3");
+    }
+
+    #[test]
+    fn a_send_source_names_one_address_or_the_whole_wallet() {
+        for spec in ["", "  ", "auto", "all", "ALL"] {
+            let s = SendSource::parse(spec).unwrap();
+            assert_eq!(s, SendSource::Aggregate);
+            assert_eq!(s.label(), "all");
+            assert_eq!(s.address(), None);
+            assert!(s.matches_tag(None));
+            assert!(s.matches_tag(Some((0, 3))));
+            assert_eq!(s.change_index(), None);
+        }
+        for spec in ["main", "0", "0/0", "MAIN"] {
+            let s = SendSource::parse(spec).unwrap();
+            assert_eq!(s, SendSource::Address(0, 0));
+            assert_eq!(s.label(), "main");
+            assert_eq!(s.address(), Some((0, 0)));
+            assert!(s.matches_tag(None));
+            assert!(s.matches_tag(Some((0, 0))));
+            assert!(!s.matches_tag(Some((0, 3))));
+            assert_eq!(s.change_index(), None);
+        }
+        for spec in ["3", "sub 3", "sub   3"] {
+            let s = SendSource::parse(spec).unwrap();
+            assert_eq!(s, SendSource::Address(0, 3));
+            assert_eq!(s.label(), "sub 3");
+            assert_eq!(s.address(), Some((0, 3)));
+            assert!(!s.matches_tag(None));
+            assert!(!s.matches_tag(Some((0, 2))));
+            assert!(s.matches_tag(Some((0, 3))));
+            let index = s.change_index().expect("subaddress change");
+            assert_eq!((index.account(), index.address()), (0, 3));
+        }
+        let account = SendSource::parse("1/12").unwrap();
+        assert_eq!(account, SendSource::Address(1, 12));
+        assert_eq!(account.label(), "1/12");
+        assert!(account.matches_tag(Some((1, 12))));
+        assert!(!account.matches_tag(Some((0, 12))));
+        let index = account.change_index().expect("subaddress change");
+        assert_eq!((index.account(), index.address()), (1, 12));
+
+        for bad in ["x", "1/", "/2", "sub", "sub x", "1/2/3"] {
+            assert!(SendSource::parse(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_send_source_must_be_within_the_scanned_range() {
+        let w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            1_000,
+        );
+        assert!(w.validate_send_source(SendSource::Aggregate).is_ok());
+        assert!(w.validate_send_source(SendSource::Address(0, 0)).is_ok());
+        assert!(w.validate_send_source(SendSource::Address(0, 1)).is_ok());
+        assert!(w.validate_send_source(SendSource::Address(1, 0)).is_ok());
+        let past = w
+            .validate_send_source(SendSource::Address(0, SUBADDRESS_LOOKAHEAD + 1))
+            .unwrap_err();
+        assert!(past.contains("outside the scanned range"), "{past}");
+        let account = w
+            .validate_send_source(SendSource::Address(SUBADDRESS_ACCOUNTS, 1))
+            .unwrap_err();
+        assert!(account.contains("outside the scanned range"), "{account}");
+    }
+
+    /// Build a stored output with no chain scan: `WalletOutput` is only
+    /// constructible through its serialized form, so encode the minimal
+    /// valid record and read it back.
+    fn test_output(
+        tx: [u8; 32],
+        subaddress: Option<(u32, u32)>,
+        amount: u64,
+        seen_height: u64,
+        spent: bool,
+        key_image: [u8; 32],
+    ) -> StoredOutput {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&tx);
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // index in transaction
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // index on chain
+                                                      // Identity point and zero scalar are canonical output data.
+        bytes.extend_from_slice(&{
+            let mut p = [0u8; 32];
+            p[0] = 1;
+            p
+        });
+        bytes.extend_from_slice(&[0u8; 32]);
+        // Commitment mask = 1, amount = 0.
+        bytes.extend_from_slice(&{
+            let mut s = [0u8; 32];
+            s[0] = 1;
+            s
+        });
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(0); // no extra timelock
+        match subaddress {
+            Some((account, minor)) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&account.to_le_bytes());
+                bytes.extend_from_slice(&minor.to_le_bytes());
+            }
+            None => bytes.push(0),
+        }
+        bytes.push(0); // no payment id
+        bytes.push(0); // no arbitrary data
+        let output = WalletOutput::read(&mut &bytes[..]).expect("synthetic output");
+        StoredOutput {
+            output,
+            amount,
+            seen_height,
+            spent,
+            key_image,
+        }
+    }
+
+    #[test]
+    fn a_tx_sweep_takes_only_that_transactions_spendable_coins() {
+        let keys = Keys::from_seed_words(VECTOR_WORDS).unwrap();
+        let mut w = OpenWallet::new(keys, Network::Stagenet, 1_000);
+        let tx = [7u8; 32];
+        let other = [8u8; 32];
+        let ki = |n: u8| [n; 32];
+        w.outputs = vec![
+            // Eligible on main.
+            test_output(tx, None, 1_000, 100, false, ki(1)),
+            // Eligible on sub 3, and younger than the higher-sorted one.
+            test_output(tx, Some((0, 3)), 2_000, 110, false, ki(2)),
+            // Still inside the 10-block lock.
+            test_output(tx, None, 3_000, 115, false, ki(3)),
+            // Already spent.
+            test_output(tx, None, 4_000, 100, true, ki(4)),
+            // Frozen: stays out of every sweep.
+            test_output(tx, None, 5_000, 100, false, ki(5)),
+            // A different transaction.
+            test_output(other, None, 6_000, 100, false, ki(6)),
+        ];
+        w.frozen.insert([5u8; 32]);
+
+        let tip = 120;
+        assert_eq!(sweep_tx_candidates(&w, &tx, tip), vec![0, 1]);
+        assert_eq!(
+            sweep_tx_candidates_from(&w, &tx, tip, SendSource::Address(0, 0)),
+            vec![0]
+        );
+        assert_eq!(
+            sweep_tx_candidates_from(&w, &tx, tip, SendSource::Address(0, 3)),
+            vec![1]
+        );
+        assert!(sweep_tx_candidates_from(&w, &tx, tip, SendSource::Address(1, 2)).is_empty());
+        assert_eq!(sweep_tx_candidates(&w, &other, tip), vec![5]);
+        // An unknown txid finds nothing.
+        assert!(sweep_tx_candidates(&w, &[9u8; 32], tip).is_empty());
     }
 
     #[test]
@@ -5315,6 +5926,84 @@ mod tests {
             check_payments(&dup).unwrap_err(),
             "two rows pay the same address"
         );
+    }
+
+    /// The caps an agent lives under: a per-send ceiling, a rolling
+    /// daily total over broadcast sends only, and zero meaning refuse
+    /// everything. Unset is unlimited — the pre-cap behaviour.
+    #[test]
+    fn spend_caps_refuse_over_the_limit_and_count_only_broadcasts() {
+        let hist_row = |kind: EntryKind, amount: u64, hash: u8, time: u64| HistoryEntry {
+            kind,
+            height: 0,
+            amount,
+            tx_hash: [hash; 32],
+            label: "spent".to_string(),
+            subaddress: None,
+            time,
+            fee: Some(1),
+            hex: None,
+            note: None,
+        };
+        const NOW: u64 = 1_800_000_000;
+        // 2 XMR broadcast an hour ago, 1 XMR just outside the window,
+        // a receipt inside it, and a duplicate row for the 2 XMR tx
+        // (a rescan rebuilding the recorded send) which counts once.
+        let history = vec![
+            hist_row(EntryKind::Out, 2 * PICO, 1, NOW - 3_600),
+            hist_row(EntryKind::Out, 2 * PICO, 1, NOW - 3_600),
+            hist_row(EntryKind::Out, PICO, 2, NOW - SPEND_WINDOW_SECS - 1),
+            hist_row(EntryKind::In, 5 * PICO, 3, NOW - 60),
+            hist_row(EntryKind::Out, 7 * PICO, 4, 0),
+        ];
+
+        let none = SpendCaps::default();
+        assert!(none.check(9_999 * PICO, &history, NOW).is_ok());
+        // 2 XMR + 1 piconero fee from `hist_row`
+        assert_eq!(none.sent_in_window(&history, NOW), 2 * PICO + 1);
+
+        // The MCP fail-closed rule: with neither cap set and no explicit
+        // uncapped opt-in, env resolution refuses everything. This is
+        // the default a freshly spawned server now sees.
+        let resolved = SpendCaps::resolve(Ok(None), Ok(None), false).unwrap();
+        assert_eq!(resolved.per_send, Some(0));
+        assert!(resolved.check(1, &history, NOW).is_err());
+        let uncapped = SpendCaps::resolve(Ok(None), Ok(None), true).unwrap();
+        assert!(uncapped.fully_unset());
+        // A single cap set is honored as-is, no sentinel injected.
+        let one = SpendCaps::resolve(Ok(Some(PICO)), Ok(None), false).unwrap();
+        assert_eq!(one.per_send, Some(PICO));
+        assert!(one.check(PICO, &history, NOW).is_ok());
+
+        // A cap of zero refuses everything, including dust.
+        let zero = SpendCaps {
+            per_send: Some(0),
+            daily: None,
+        };
+        assert!(zero.check(1, &history, NOW).is_err());
+        assert!(zero.check(0, &history, NOW).is_ok());
+
+        // Per-send: at the cap passes, one piconero over refuses and
+        // the refusal names the variable.
+        let per = SpendCaps {
+            per_send: Some(PICO),
+            daily: None,
+        };
+        assert!(per.check(PICO, &history, NOW).is_ok());
+        let refused = per.check(PICO + 1, &history, NOW).unwrap_err();
+        assert!(refused.contains("XMRTUI_MAX_SEND"), "{refused}");
+
+        // Daily: 2 XMR + 1 piconero fee already sent leaves room for
+        // PICO - 1 under a 3 XMR cap; a refused send adds nothing to
+        // history, so it cannot eat the allowance either.
+        let daily = SpendCaps {
+            per_send: None,
+            daily: Some(3 * PICO),
+        };
+        assert!(daily.check(PICO - 1, &history, NOW).is_ok());
+        assert!(daily.check(PICO, &history, NOW).is_err());
+        let refused = daily.check(2 * PICO, &history, NOW).unwrap_err();
+        assert!(refused.contains("XMRTUI_DAILY_CAP"), "{refused}");
     }
 
     /// A sweep has to pay out exactly what the inputs leave after the
@@ -6435,6 +7124,59 @@ mod tests {
         assert!(Keys::from_seed_words(&words.join(" ")).is_err());
     }
 
+    /// A block with a non-miner transaction must scan. Regression: the
+    /// hash list was moved out of the block before `Scanner::scan`, which
+    /// refuses a block whose hash count disagrees with its transactions
+    /// ("more/less transactions than it should have"); only coinbase-only
+    /// blocks survived that. A v1 non-miner transaction is the cheapest
+    /// real repro: the scanner skips v1 payloads wholesale, so nothing
+    /// else about the transaction matters.
+    #[test]
+    fn a_block_with_a_non_miner_transaction_scans() {
+        use monero_oxide::{
+            block::{Block, BlockHeader},
+            transaction::{NotPruned, Timelock},
+        };
+        let prefix = |inputs| TransactionPrefix {
+            additional_timelock: Timelock::None,
+            inputs,
+            outputs: vec![],
+            extra: vec![],
+        };
+        let miner_tx = Transaction::<NotPruned>::V1 {
+            prefix: prefix(vec![Input::Gen(3_824_468)]),
+            signatures: vec![],
+        };
+        let other_tx = Transaction::<NotPruned>::V1 {
+            prefix: prefix(vec![]),
+            signatures: vec![],
+        };
+        let other_hash = other_tx.hash();
+        let block = Block::new(
+            BlockHeader {
+                hardfork_version: 16,
+                hardfork_signal: 0,
+                timestamp: 1_700_000_000,
+                previous: [0; 32],
+                nonce: 0,
+            },
+            miner_tx,
+            vec![other_hash],
+        )
+        .expect("coinbase input names the block");
+        let scannable = ScannableBlock {
+            block,
+            transactions: vec![Transaction::from(other_tx)],
+            output_index_for_first_ringct_output: Some(0),
+        };
+        let mut w = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Stagenet,
+            3_824_468,
+        );
+        assert_eq!(scan_block(&mut w, scannable, 3_824_468), Ok((0, 0)));
+    }
+
     /// Rows written before fees were kept carry the fee inside `amount`.
     /// Once the chain says what the fee was, the repair subtracts it and
     /// leaves rows that are already right — or not mined yet — alone.
@@ -6623,5 +7365,87 @@ mod tests {
         let fields: Vec<&str> = row.split(',').collect();
         assert_eq!(fields[3], "", "no height");
         assert_eq!(fields[4], "", "no block time");
+    }
+
+    /// `get_outs.bin` and `get_output_distribution.bin` must encode the
+    /// `amount`/`amounts` fields as `u64`: monerod tolerates the old
+    /// `u8` tag but Cuprate's strict epee parser answers 500, which broke
+    /// every send quote against the node this app can run itself.
+    #[test]
+    fn decoy_requests_encode_amounts_as_u64() {
+        use std::future::Future;
+        use std::sync::{Arc, Mutex};
+
+        use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
+        use monero_wallet::interface::{
+            EvaluateUnlocked, InterfaceError, ProvidesUnvalidatedDecoys,
+        };
+
+        type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+        #[derive(Clone, Default)]
+        struct Capture(Requests);
+
+        impl HttpTransport for Capture {
+            fn post(
+                &self,
+                route: &str,
+                body: Vec<u8>,
+                _response_size_limit: Option<usize>,
+            ) -> impl Send + Future<Output = Result<Vec<u8>, InterfaceError>> {
+                async move {
+                    self.0.lock().unwrap().push((route.to_string(), body));
+                    if route == "json_rpc" {
+                        Ok(b"{}".to_vec())
+                    } else {
+                        Err(InterfaceError::InternalError("captured".to_string()))
+                    }
+                }
+            }
+        }
+
+        let capture = Capture::default();
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        rt.block_on(async {
+            let daemon = MoneroDaemon::new(capture.clone()).await.expect("daemon");
+            let _ =
+                <MoneroDaemon<Capture> as ProvidesUnvalidatedDecoys>::ringct_output_distribution(
+                    &daemon,
+                    0..=1,
+                )
+                .await;
+            let _ = <MoneroDaemon<Capture> as ProvidesUnvalidatedDecoys>::unlocked_ringct_outputs(
+                &daemon,
+                &[7],
+                EvaluateUnlocked::Normal,
+            )
+            .await;
+        });
+
+        let requests = capture.0.lock().unwrap();
+        let body = |route: &str| {
+            requests
+                .iter()
+                .find(|(r, _)| r == route)
+                .map(|(_, b)| b.clone())
+                .unwrap_or_else(|| panic!("no {route} request"))
+        };
+
+        let dist = body("get_output_distribution.bin");
+        let pos = dist
+            .windows(7)
+            .position(|w| w == b"amounts")
+            .expect("amounts key");
+        assert_eq!(dist[pos + 7], 5 | 0x80, "amounts must be a u64 array");
+        assert_eq!(dist[pos + 8], 1 << 2, "one amount requested");
+        assert_eq!(&dist[pos + 9..pos + 17], &[0u8; 8], "amount 0 as u64");
+
+        let outs = body("get_outs.bin");
+        let pos = outs
+            .windows(6)
+            .position(|w| w == b"amount")
+            .expect("amount key");
+        assert_eq!(outs[pos + 6], 5, "amount must be a u64");
+        assert_eq!(&outs[pos + 7..pos + 15], &[0u8; 8], "amount 0 as u64");
     }
 }

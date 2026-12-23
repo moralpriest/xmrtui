@@ -1,0 +1,25 @@
+# Advisories that no change in this repository can clear.
+#
+# Each one sits in a dependency of cuprated, monero-oxide or arti, and the
+# fixed release is a breaking bump those upstreams have not made yet. The
+# entry names the crate and where it comes from, so a reader can check it
+# and drop the line once the upstream release lands. Do not add an entry
+# for a crate this workspace pins itself: upgrade it instead.
+
+[advisories]
+ignore = [
+  # crypto-bigint 0.5.5 comes from monero-ed25519 (monero-oxide 0.1/0.2).
+  # The patched line is 0.7.6, a breaking bump upstream has not taken.
+  "RUSTSEC-2026-0387",
+  # curve25519-dalek 4.1.3 comes from cuprated and monero-oxide; the fix
+  # is 5.1.0, a new major version.
+  "RUSTSEC-2026-0620",
+  # libsqlite3-sys 0.37 rides in on tor-dirmgr's rusqlite 0.39; only
+  # rusqlite 0.41+ takes the fixed 0.39 line.
+  "RUSTSEC-2026-0459",
+  # rsa 0.9 rides in on arti's tor-llcrypto; the fix is 0.10.0.
+  "RUSTSEC-2023-0071",
+  # rustc-serialize 0.3.25 has no fixed release at all. It reaches the
+  # lockfile through an old transitive dependency, not through this code.
+  "RUSTSEC-2022-0004",
+]
