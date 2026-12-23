@@ -9,7 +9,9 @@ mod tui;
 // The wallet, daemon transport, curated node list and swap client are
 // UI-free and live in `xmrtui-core`, so the MCP server shares them
 // rather than a second copy.
-use xmrtui_core::{contacts, local, miner, node_auth, nodes, price, swap, tor, wallet, watch};
+use xmrtui_core::{
+    contacts, local, miner, node_auth, nodes, price, swap, tor, update, wallet, watch,
+};
 
 use crossterm::{
     event::{
@@ -536,11 +538,12 @@ const USAGE: &str = "\
 xmrtui — terminal UI for the xmrtui Monero wallet
 
 USAGE:
-    xmrtui [--local-node | --no-local-node]
+    xmrtui [--local-node | --no-local-node] [--no-auto-update]
 
 OPTIONS:
     --local-node       Start the local Monero node once a wallet is open
     --no-local-node    Do not start the local node this run
+    --no-auto-update   Skip automatic update check on launch this run
     -h, --help         Print this help
     -V, --version      Print the version";
 
@@ -572,6 +575,7 @@ fn main() -> io::Result<()> {
     }
     let local_on_open = std::env::args_os().skip(1).any(|a| a == "--local-node");
     let local_off = std::env::args_os().skip(1).any(|a| a == "--no-local-node");
+    let no_auto_update = std::env::args_os().skip(1).any(|a| a == "--no-auto-update");
     // Before the runtime: scanning allocates a batch inside whichever
     // worker thread fetched it, and an uncapped glibc keeps that memory in
     // a per-thread arena forever.
@@ -671,6 +675,9 @@ fn main() -> io::Result<()> {
     spawn_price_poll(&ctx);
     spawn_tor_poll(&ctx);
     spawn_local_service_poll(&ctx);
+    if !no_auto_update && update::auto_update_enabled() {
+        spawn_auto_update(&ctx, false);
+    }
     // A saved Tor mode is a standing choice, so the proxy it needs is
     // brought up at launch rather than on the first onion dial that fails.
     // One that already answers is left alone, quietly.
@@ -3468,6 +3475,7 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             cmd::UnlockModeCmd::Create => open_unlock_form(app, tui::UnlockMode::Create),
             cmd::UnlockModeCmd::Restore => open_unlock_form(app, tui::UnlockMode::Restore),
         },
+        cmd::Parsed::Update { action } => run_update_cmd(ctx, action.as_deref()),
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Check {
             txid,
@@ -3612,11 +3620,71 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             }
             _ => toast_err(ctx, "usage: /set swap-save on|off"),
         },
+        "auto-update" => set_auto_update(ctx, value),
         _ => toast_err(
             ctx,
-            "usage: /set theme|fiat|lock|sound|tor|local|swap|swap-save|failover <value>",
+            "usage: /set theme|fiat|lock|sound|tor|local|swap|swap-save|failover|auto-update <value>",
         ),
     }
+}
+
+fn set_auto_update(ctx: &Ctx, value: &str) {
+    match value.trim() {
+        "on" => match update::set_auto_update(true) {
+            Ok(()) => toast(ctx, "auto-update on — checks for new releases on launch"),
+            Err(e) => toast_err(ctx, format!("auto-update: {e}")),
+        },
+        "off" => match update::set_auto_update(false) {
+            Ok(()) => toast(ctx, "auto-update off — run /update to check manually"),
+            Err(e) => toast_err(ctx, format!("auto-update: {e}")),
+        },
+        _ => toast_err(ctx, "usage: /set auto-update on|off"),
+    }
+}
+
+fn run_update_cmd(ctx: &Ctx, action: Option<&str>) {
+    match action {
+        Some("on") => set_auto_update(ctx, "on"),
+        Some("off") => set_auto_update(ctx, "off"),
+        None => {
+            toast(ctx, "checking for updates…");
+            spawn_auto_update(ctx, true);
+        }
+        Some(_) => toast_err(ctx, "usage: /update [on|off]"),
+    }
+}
+
+fn spawn_auto_update(ctx: &Ctx, manual: bool) {
+    let shared = ctx.shared.clone();
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    ctx.rt.spawn(async move {
+        let res = update::check_and_update(&current).await;
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        match res {
+            Ok(update::UpdateOutcome::Updated { to, .. }) => {
+                sh.say(
+                    Severity::Ok,
+                    format!("updated to {to} — restart xmrtui to use the new version"),
+                );
+            }
+            Ok(update::UpdateOutcome::Available { latest, reason }) => {
+                sh.say(
+                    Severity::Info,
+                    format!("xmrtui {latest} available ({reason})"),
+                );
+            }
+            Ok(update::UpdateOutcome::UpToDate { current, .. }) => {
+                if manual {
+                    sh.say(Severity::Ok, format!("xmrtui v{current} is up to date"));
+                }
+            }
+            Err(e) => {
+                if manual {
+                    sh.say(Severity::Err, format!("update failed: {e}"));
+                }
+            }
+        }
+    });
 }
 
 /// `/set swap cyphergoat|ghostswap`: which service new quotes are asked
@@ -4297,6 +4365,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::WalletDelete { .. } | cmd::Parsed::WalletRename { .. } => {
             toast_err(ctx, "lock the wallet first — /lock")
         }
+        cmd::Parsed::Update { action } => run_update_cmd(ctx, action.as_deref()),
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Quit => return true,
     }

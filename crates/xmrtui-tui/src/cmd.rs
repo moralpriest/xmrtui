@@ -144,7 +144,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "set",
-        desc: "settings — /set theme|fiat|lock|sound|tor|local|swap|failover <value>",
+        desc: "settings — /set theme|fiat|lock|sound|tor|local|swap|failover|auto-update <value>",
         locked_ok: false,
     },
     MenuItem {
@@ -258,6 +258,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "update",
+        desc: "check for and install a newer release — /update [on|off]",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "debug",
         desc: "event log — /debug [clear]",
         locked_ok: true,
@@ -301,6 +306,10 @@ pub enum Parsed {
     },
     /// `/local`: the Cuprate node this binary can run, on its own screen.
     Local,
+    /// `/update [on|off]`: check for a newer release or toggle auto-update on launch.
+    Update {
+        action: Option<String>,
+    },
     /// `/service [install|remove|status]`: the same child, under the user's
     /// systemd instead of this process. Bare reports what is installed.
     Service {
@@ -695,6 +704,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
             from: arg(0),
             to: arg(1),
         }),
+        "update" => Some(Parsed::Update { action: arg(0) }),
         "debug" => Some(Parsed::Debug {
             clear: arg(0).as_deref() == Some("clear"),
         }),

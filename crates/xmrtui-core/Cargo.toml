@@ -16,6 +16,7 @@ toml_edit = "0.25"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "socks", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 hex = "0.4"
+sha2 = "0.10"
 # Node RPC logins: monerod answers a Digest challenge, and a reverse proxy
 # in front of one usually answers Basic. Both are one header to build.
 digest_auth = "0.4"
@@ -49,6 +50,14 @@ randomx-rs = { git = "https://github.com/Cuprate/randomx-rs", rev = "76c2385" }
 # find, so HTTPS daemon RPCs fall back to the bundled Mozilla roots.
 [target.'cfg(target_os = "android")'.dependencies]
 monero-simple-request-rpc = { version = "0.1", features = ["webpki-roots"] }
+
+# Release archives are `.tar.gz` on Unix/macOS/Android and `.zip` on Windows.
+[target.'cfg(not(windows))'.dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [features]
 default = []

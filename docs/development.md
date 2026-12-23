@@ -42,6 +42,7 @@ cargo audit --file relay/Cargo.lock
 | `-V`, `--version` | Public | Print `xmrtui <version>` and exit `0`. |
 | `--local-node` | Public | Force local Cuprate node startup on first wallet unlock. |
 | `--no-local-node` | Public | Suppress automatic local node startup for this run. |
+| `--no-auto-update` | Public | Skip automatic update check on launch for this run. |
 | `--xmrtui-cuprate-node <network> <config>` | Internal | Re-exec child mode: runs embedded `cuprated` with `umask 0027` and exits with node exit code. |
 | `--watch-sync` | Internal | Headless one-shot watch-only sync and desktop notification pass invoked by the OS watch timer. |
 
@@ -112,7 +113,8 @@ Note: `swap::load_key_from_dotenv()` is a no-op (ADR-0004). Supply swap keys thr
 | `BROWSER` | — | `xmrtui-tui` | Preferred browser binary for opening block explorer links (`o`). |
 | `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_STATE_HOME` | `~/.config`, `~/.local/share`, `~/.local/state` | `local`, `tor`, `os_unit` | Base XDG directories for Cuprate config/logs, private Tor data, and systemd user units. |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR`, `PREFIX` | — | `tor` (Android) | Termux/Android TLS root certificate discovery. |
-| `XMRTUI_INSTALL_DIR`, `XMRTUI_VERSION`, `XMRTUI_REPO`, `GITHUB_TOKEN` | `~/.local/bin` (`$PREFIX/bin` on Termux), `latest`, `moralpriest/xmrtui` | `install.sh` | Release binary installer overrides. |
+| `XMRTUI_INSTALL_DIR`, `XMRTUI_VERSION`, `XMRTUI_REPO`, `GITHUB_TOKEN` | `~/.local/bin` (`$PREFIX/bin` on Termux), `latest`, `moralpriest/xmrtui` | `install.sh`, `update` | Release binary installer and auto-updater overrides. |
+| `XMRTUI_NO_AUTO_UPDATE` | `false` | `update` | `1`/`true`/`yes`/`on` disables automatic update checks on launch. |
 | `MINER_TEST_DAEMON` | `http://127.0.0.1:18081` | `miner` tests | Override daemon URL for ignored live mining tests. |
 
 ## Files on disk
@@ -126,7 +128,7 @@ Note: `swap::load_key_from_dotenv()` is a no-op (ADR-0004). Supply swap keys thr
 | `~/.xmrtui/node-auth` | `node_auth` | `0600` | JSON map `host:port -> [user, pass]` for Digest/Basic daemon auth. |
 | `~/.xmrtui/tor` | `tor` | `0600` | Persisted Tor mode (`off`, `on`, `only`). |
 | `~/.xmrtui/tor.pid`, `~/.xmrtui/tor.log` | `tor` | default | PID and log of app-spawned private `tor` process. |
-| `~/.xmrtui/theme`, `fee`, `fiat`, `fiat-favorites`, `lang`, `local` | `xmrtui-tui` | default | Saved UI preferences (theme, fee level, fiat quote + pinned codes, UI language, local-node auto-start). |
+| `~/.xmrtui/theme`, `fee`, `fiat`, `fiat-favorites`, `lang`, `local`, `auto-update` | `xmrtui-tui`, `update` | default | Saved UI preferences (theme, fee level, fiat quote + pinned codes, UI language, local-node auto-start, auto-update on/off). |
 | `~/.xmrtui/price-cache` | `price` | default | TSV (`code\trate\tunix`, max 64 entries) last successful fiat rates. |
 | `~/.xmrtui/swaps`, `~/.xmrtui/swap-save` | `swap` | `0600` / default | Saved swap order metadata (max 20 rows, no addresses) and opt-out flag. |
 | `~/.xmrtui/exports/` | `xmrtui-tui` | `0600` files | Default output dir for CSV exports, `.xmrw` backups, and `.keyimages` exports. |

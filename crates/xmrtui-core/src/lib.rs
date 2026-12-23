@@ -18,6 +18,7 @@ pub mod session;
 pub mod swap;
 pub mod time;
 pub mod tor;
+pub mod update;
 pub mod wallet;
 pub mod watch;
 
