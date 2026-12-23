@@ -4,6 +4,11 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.1](https://github.com/moralpriest/xmrtui/compare/v0.1.0...v0.1.1) - 2026-12-23
+
+### Bug Fixes
+- **ci**: Install actionlint from pinned release and handle --help headlessly ([671511b](https://github.com/moralpriest/xmrtui/commit/671511b53f6912c408bb0442cade7891c201fc81))
+
 ## [0.1.0](https://github.com/moralpriest/xmrtui/commits/v0.1.0) - 2026-12-22
 
 ### Features
