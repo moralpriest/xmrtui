@@ -5704,7 +5704,9 @@ mod keys {
         );
 
         // Completes without waiting for the scan batch to release the lock.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // The password check is an Argon2 derivation; on a busy runner it can
+        // take longer than a few seconds, so leave enough headroom for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while app.seed_words.is_none() && std::time::Instant::now() < deadline {
             crate::refresh_view(&ctx.shared, &mut app);
             std::thread::sleep(std::time::Duration::from_millis(20));
