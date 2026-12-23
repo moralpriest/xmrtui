@@ -29,8 +29,10 @@ pub struct Contact {
 }
 
 pub fn path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".xmrtui").join("contacts")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("contacts")
 }
 
 pub fn network_name(network: Network) -> &'static str {

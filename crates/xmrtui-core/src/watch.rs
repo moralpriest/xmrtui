@@ -101,7 +101,23 @@ pub fn notify_desktop(title: &str, body: &str) {
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    // Termux: needs the `termux-api` package and app; without them the
+    // spawn fails and the notification is skipped.
+    #[cfg(target_os = "android")]
+    {
+        let _ = Command::new("termux-notification")
+            .args(["--title", title, "--content", body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         let _ = (title, body);
     }
@@ -306,6 +322,7 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn service_unit(
     network: &str,
     exe: &Path,
@@ -336,6 +353,7 @@ ExecStart={} {WATCH_FLAG}\n",
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn timer_unit(network: &str, interval_mins: u32) -> String {
     let mins = interval_mins.max(1);
     format!(
@@ -353,11 +371,15 @@ WantedBy=timers.target\n",
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
+use crate::os_unit::exec_arg;
 #[cfg(target_os = "macos")]
 use crate::os_unit::launchctl;
 #[cfg(target_os = "windows")]
 use crate::os_unit::schtasks;
-use crate::os_unit::{exec_arg, systemctl, systemd_user_dir, xml_escape};
+#[cfg(target_os = "linux")]
+use crate::os_unit::systemctl;
+use crate::os_unit::{systemd_user_dir, xml_escape};
 
 // --- macOS launchd helpers --------------------------------------------------
 
@@ -476,6 +498,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
     )
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn cleanup_managed_files(network: &str) {
     let _ = std::fs::remove_file(managed_password_path(network));
     let managed_w = managed_wallet_path(network);

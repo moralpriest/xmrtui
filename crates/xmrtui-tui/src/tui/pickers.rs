@@ -153,6 +153,91 @@ impl App {
         f.render_widget(Paragraph::new(lines), inner);
     }
 
+    pub(super) fn draw_fee_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.fee_picker else {
+            return;
+        };
+        let levels = wallet::FeeLevel::ALL;
+        let w = 48u16.min(area.width);
+        let h = (levels.len() as u16 + 4).min(area.height);
+        if area.height < 5 || area.width < 24 {
+            return;
+        }
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+        let inner = card(f, rect, crate::i18n::t("card.fee"));
+        let mut form = Form::new(inner);
+        for (i, &level) in levels.iter().enumerate() {
+            let selected = i == picker.sel;
+            let row_y = inner.y + form.lines.len() as u16;
+            if row_y < inner.bottom() {
+                self.hit(Rect::new(inner.x, row_y, inner.width, 1), Hit::Fee(i));
+            }
+            let marker = if selected { "● " } else { "  " };
+            let line = format!("{marker}{}", level.name());
+            if selected {
+                form.lines.push(Line::from(Span::styled(
+                    format!(" {line:<w$}", w = inner.width.saturating_sub(1) as usize),
+                    theme::accent_bold().bg(theme::palette().surface),
+                )));
+            } else {
+                form.lines
+                    .push(Line::from(Span::styled(format!(" {line}"), theme::text())));
+            }
+        }
+        form.blank();
+        form.dim(crate::i18n::tr("↑↓ preview · enter apply · esc cancel"));
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    pub(super) fn draw_network_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(picker) = self.network_picker else {
+            return;
+        };
+        let w = 48u16.min(area.width);
+        let h = 7u16.min(area.height);
+        if area.height < 5 || area.width < 24 {
+            return;
+        }
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, rect);
+        let inner = card(f, rect, crate::i18n::t("card.network"));
+        let mut form = Form::new(inner);
+        for i in 0..3 {
+            let selected = i == picker.sel;
+            let row_y = inner.y + form.lines.len() as u16;
+            if row_y < inner.bottom() {
+                self.hit(Rect::new(inner.x, row_y, inner.width, 1), Hit::Network(i));
+            }
+            let marker = if selected { "● " } else { "  " };
+            let line = format!("{marker}{}", nodes::name(i));
+            if selected {
+                form.lines.push(Line::from(Span::styled(
+                    format!(" {line:<w$}", w = inner.width.saturating_sub(1) as usize),
+                    theme::accent_bold().bg(theme::palette().surface),
+                )));
+            } else {
+                form.lines
+                    .push(Line::from(Span::styled(format!(" {line}"), theme::text())));
+            }
+        }
+        form.blank();
+        form.dim(crate::i18n::tr("↑↓ preview · enter apply · esc cancel"));
+        let (lines, _) = form.finish();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     pub(super) fn draw_theme_picker(&self, f: &mut Frame, area: Rect) {
         let Some(picker) = self.theme_picker else {
             return;

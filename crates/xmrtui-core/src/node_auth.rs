@@ -205,8 +205,8 @@ pub fn login_from_env() -> Option<Credentials> {
 }
 
 fn store_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".xmrtui").join("node-auth"))
+    let home = crate::home_dir()?;
+    Some(home.join(".xmrtui").join("node-auth"))
 }
 
 type Store = BTreeMap<String, (String, String)>;

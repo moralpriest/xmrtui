@@ -682,8 +682,10 @@ pub async fn rate(currency: &str) -> Result<f64, String> {
 }
 
 fn price_cache_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".xmrtui").join("price-cache")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("price-cache")
 }
 
 /// The last successful XMR quote for `currency` remembered on disk, if

@@ -690,11 +690,15 @@ pub fn service_state(network: &str) -> ServiceState {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+use crate::os_unit::exec_arg;
 #[cfg(target_os = "macos")]
 use crate::os_unit::launchctl;
 #[cfg(target_os = "windows")]
 use crate::os_unit::schtasks;
-use crate::os_unit::{exec_arg, systemctl, xml_escape};
+#[cfg(target_os = "linux")]
+use crate::os_unit::systemctl;
+use crate::os_unit::xml_escape;
 
 /// Write, enable and start the user service for `network`
 /// (systemd user unit on Linux, launchd agent on macOS, logon task on Windows).
@@ -918,6 +922,7 @@ fn port_answers(url: &str) -> bool {
 
 /// The unit text. `ExecStart` is this binary in child mode, on the same
 /// network and config a manual start would use.
+#[cfg(any(target_os = "linux", test))]
 fn service_unit(network: &str, exe: &Path, config: &Path) -> String {
     format!(
         "[Unit]\n\
@@ -1081,9 +1086,10 @@ pub async fn launch(network: &str) -> Result<LocalNode, String> {
         .stderr(Stdio::from(log_err));
     // The node must not outlive the UI. Without this a `kill -9` on the TUI
     // leaves a full node syncing in the background with no way to reach it.
-    // `PR_SET_PDEATHSIG` is Linux-only; elsewhere the drop path handles the
-    // normal exit and a hard kill may leave the child running.
-    #[cfg(target_os = "linux")]
+    // `PR_SET_PDEATHSIG` is a Linux kernel feature (Android included);
+    // elsewhere the drop path handles the normal exit and a hard kill may
+    // leave the child running.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: `pre_exec` runs in the forked child before `exec`; `prctl`
