@@ -18,7 +18,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 hex = "0.4"
 # Node RPC logins: monerod answers a Digest challenge, and a reverse proxy
 # in front of one usually answers Basic. Both are one header to build.
-digest_auth = "0.3"
+digest_auth = "0.4"
 base64 = "0.23"
 # The monero crates take `rand_core` 0.6 RNGs, so this is the version
 # that interoperates with them; no separate `rand` crate is needed.
