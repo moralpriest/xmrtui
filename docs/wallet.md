@@ -14,7 +14,7 @@ the activity list, pricing, swaps, daemons. It describes the code in
 | --- | --- | --- |
 | `xmrtui-core` | — | keys, encrypted store, scanning, sends, swaps, daemon transport, curated nodes, headless `Session` |
 | `xmrtui-tui` | `xmrtui` | ratatui chrome, panes, key routing, forms |
-| `xmrtui-mcp` | `xmrtui-mcp` | MCP over stdio: `get_balance`, `get_address`, `list_addresses`, `new_subaddress`, `list_transactions`, `get_keys`, `get_tx_key`, `check_tx_key`, `quote_swap`, `create_swap`, `swap_status`, `send` |
+| `xmrtui-mcp` | `xmrtui-mcp` | MCP over stdio: `get_balance`, `get_address`, `list_addresses`, `new_subaddress`, `list_transactions`, `get_keys`, `get_tx_key`, `check_tx_key`, `validate_address`, `quote_swap`, `create_swap`, `swap_status`, `send` |
 
 Nothing that needs a screen lives in the core. The MCP server and the TUI
 therefore cannot disagree about what a balance or a fee means: both call
@@ -1266,8 +1266,10 @@ why it cannot work.
 | `get_keys` | — | address, network, view key, spend key (`null` on a watch-only wallet), `view_only`, warning; no sync or network |
 | `get_tx_key` | `txid` (64 hex) | a send this wallet built: tx hash, tx key, usage note and its history row when present; no sync; incoming payments return an error |
 | `check_tx_key` | `txid`, `tx_key`, `address` (all 64-hex keys plus address) | verify a payment proof against the chain: amount in XMR, height (null while pending), confirmations, `pending`, address, network; needs a connected daemon |
+| `validate_address` | `address`, optional `network` | read-only, no sync/network: validates base58 checksum, network, and address type (`standard`/`subaddress`/`integrated`); works even when `XMRTUI_MCP_READS` is off |
 | `quote_swap` | `from`, `to` (default `xmr`), `amount` | best rate plus the provider list with each provider's KYC level and risk note |
 | `create_swap` | `from`, `to`, `amount`, `payout_address` (default: this wallet), `provider` | deposit address and exact amount to send |
+| `swap_status` | optional `order_id`, optional `rail` | with `order_id`, live status from the rail; without `order_id`, saved TUI order metadata (no addresses) |
 | `send` | `address`, `amount`, optional `from` (`all`, `main`, `N`, `account/minor`) | tx hash, inputs count and total, change plus fee, `source` label |
 
 `get_balance`, `list_addresses`, `new_subaddress`,
@@ -1369,7 +1371,7 @@ The first line is the prebuilt Linux x86_64 release, fetched by
 `xmrtui-mcp` into `~/.local/bin` (or `XMRTUI_INSTALL_DIR`) and pins a
 tag with `XMRTUI_VERSION`; `GITHUB_TOKEN` is only needed for a private fork.
 Every other platform uses the Cargo lines, from a checkout or with
-`cargo install --git … --locked -p xmrtui-tui`. The release workflow
+`cargo install --git … --locked xmrtui-tui`. The release workflow
 (.github/workflows/release.yml) runs on `main` and bumps the version, changelog
 and tag itself when release-worthy conventional commits land; manual runs can
 force a patch, minor or major bump. It does not run a cold cuprated build on
