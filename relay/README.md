@@ -38,7 +38,7 @@ shipped client points at nothing.
 | Variable                   | Default                     | Meaning                                      |
 | -------------------------- | --------------------------- | -------------------------------------------- |
 | `CYPHERGOAT_API_KEY`       | — (required)                | Aggregator key, sent as `Authorization: Bearer`. |
-| `RELAY_BIND`               | `0.0.0.0:8099`              | Listen address.                              |
+| `RELAY_BIND`               | `127.0.0.1:8099`            | Listen address (`X-Forwarded-For` trusted only from loopback peers). |
 | `RELAY_UPSTREAM`           | `https://api.cyphergoat.com`| Aggregator base URL.                         |
 | `RELAY_AFFILIATE`          | `CGE4907244`                | Affiliate code set on `/swap`.               |
 | `RELAY_SOURCE`             | `xmrtui`                    | `source` set on `/swap`.                     |

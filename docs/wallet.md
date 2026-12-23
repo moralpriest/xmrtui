@@ -172,17 +172,24 @@ Wallet files and exports are created `0600` on Unix.
 
 | Path | Contents |
 | --- | --- |
-| `wallets/<name>.xmrw` | encrypted wallet |
-| `restore-index` | plain text `fingerprint -> earliest receive height`, so restoring a seed this machine has scanned starts near its funds instead of block 0 |
+| `wallets/<name>.xmrw` (+ `.lock`) | encrypted wallet (`0600`) and lock file |
+| `restore-index` | plain text `fingerprint -> earliest receive height`, so restoring a seed this machine has scanned starts near its funds instead of block 0 (`0600`) |
 | `node` | daemon that last answered, one `<network> <url>` row per network; never holds a login |
 | `node-auth` | daemon logins, JSON `host:port -> [user, pass]`, `0600` (plain text: Digest needs the original password) |
 | `tor` | `off`, `on` or `only` — whether daemons go through Tor, `0600` |
+| `tor.pid`, `tor.log` | PID and stdout/stderr log of an app-spawned private `tor` process |
 | `fee` | chosen fee priority (a preference of the person, not of the wallet) |
-| `fiat` | chosen quote currency, or `off` |
+| `fiat`, `fiat-favorites` | chosen quote currency (`off` disables) and pinned fiat codes |
+| `price-cache` | cached last successful fiat quotes (`code\trate\tunix`, max 64 rows) |
 | `theme` | chosen palette |
+| `lang` | chosen UI language code (`en`, `es`, `fr`, `de`, `pt`, `ru`, `zh`, `ja`) |
+| `local` | local Cuprate node auto-start preference (`on`/`off`) |
+| `swaps`, `swap-save` | saved swap order metadata (`0600`, max 20 rows, no addresses) and opt-out flag |
 | `contacts` | address book, one `<network>\t<name>\t<address>` row per contact, `0600` |
-| `exports/` | CSV exports |
-| `cuprate/` | local Cuprate node data (configuration is in `~/.config/xmrtui/cuprate.toml`) |
+| `watch-<net>.xmrw`, `watch-<net>.pass` | auto-provisioned watch-only wallet copy and random password (`0600`) for `/watch` |
+| `exports/` | CSV exports, encrypted `.xmrw` backups, and sealed `.keyimages` exports (`0600`) |
+| `crash.log` | append-only panic log |
+| `cuprate/` | local Cuprate node data (config is in `~/.config/xmrtui/cuprate.toml`, ban list in `~/.config/xmrtui/ban_list.txt`, child log in `~/.local/state/xmrtui/`) |
 
 ## Creating, restoring, opening
 
@@ -1141,9 +1148,8 @@ The interface speaks eight languages: English, Spanish, French, German,
 Portuguese, Russian, Chinese and Japanese. `/lang` opens a live picker
 and `/lang <code>` sets one (for example `/lang de`). The panes, the tab
 row, the pickers, the help card and the common messages change. A wrong
-code gets the list of codes in the error. The choice lasts for this
-session only: it is not written to a file, so a new launch starts in
-English.
+code gets the list of codes in the error. The choice is saved to
+`~/.xmrtui/lang` and loaded on the next launch.
 
 The debug pane (`/debug`, `/debug clear`) is an event log for this
 session only: locking clears it, because every line may name an address.
@@ -1159,7 +1165,7 @@ session only: locking clears it, because every line may name an address.
 | `/send [amount] [address] [from <source>]` | one payment; `/send +` for several |
 | `/sweep <address> [below <xmr>] [tx <txid>] [from <source>]` | empty the wallet or one source, small outputs, or one transaction's outputs |
 | `/outputs` | coins: name one, freeze one, pick the ones a send spends (alias `/coins`) |
-| `/account [N\|new <label>\|name <label>]` | accounts: switch, create or label (aliases `/acct`, `/accounts`) |
+| `/account [N\|new <label>\|name <label>\|delete [N]]` | accounts: switch, create, label, or delete (aliases `/acct`, `/accounts`) |
 | `/check <txid> <tx key> <address>` | verify a payment proof against the chain |
 | `/receive [new\|main\|N]` | show or mint an address |
 | `/request [amount]` | request card: amount + address + QR (`a`; empty clears) |
@@ -1167,9 +1173,9 @@ session only: locking clears it, because every line may name an address.
 | `/donate [amount]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
 | `/connect [label\|url\|local]` | pick a daemon (aliases `/node`, `/nodes`); `user:pass@` in the URL logs in |
 | `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths (alias `/cuprate`) |
-| `/service [install\|remove\|status]` | run the local node under systemd (alias `/svc`) |
+| `/service [install\|remove\|status]` | run the local node as a background user service (Linux systemd, macOS launchd, Windows Task Scheduler; alias `/svc`) |
 | `/watch [status\|enable [mins]\|disable]` | one-command watch-only background sync & desktop payment notifications (Linux/macOS/Windows) |
-| `/miner [threads]` | solo-mine to the primary address: enter starts/stops (alias `/mine`) |
+| `/miner [threads\|pool [addr]\|solo]` | solo-mine or Stratum pool-mine to the primary address: enter starts/stops (alias `/mine`) |
 | `/network [mainnet\|stagenet\|testnet]` | network; bare opens the picker |
 | `/theme [name]` | pick or set the palette (alias `/themes`) |
 | `/fee [low\|normal\|elevated\|priority]` | next send's priority; bare opens the picker |
@@ -1183,7 +1189,7 @@ session only: locking clears it, because every line may name an address.
 | `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive; alias `/contacts`) |
 | `/fiat [code\|off]` | quote currency (bare opens the list; type to filter, `^s` sorts, `^p` pins) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
-| `/set theme\|fiat\|lock\|sound\|tor\|local\|failover <value>` | settings (see below) |
+| `/set theme\|fiat\|lock\|sound\|tor\|local\|swap\|swap-save\|failover <value>` | settings (see below) |
 | `/sound` | play a payment cue now (`/sound send` for the send tick) |
 | `/keys` | export private view and spend key hex (aliases `/viewkey`, `/spendkey`) |
 | `/seed` | show the 25 words again (asks for the file password) |
@@ -1198,11 +1204,14 @@ session only: locking clears it, because every line may name an address.
 
 `/set` keys: `theme`, `fiat` (any quoted code, or `off`), `lock` (seconds
 idle, 0 = off), `sound` (`on`/`off`, the cues that ring when a payment
-lands or a send leaves), `tor` (`off`, `on` or `only`; see Daemons), `swap` (`cyphergoat`
-or `ghostswap`; see Swaps), `failover` (`on`/`off`, session-only: whether
+lands or a send leaves), `tor` (`off`, `on` or `only`; see Daemons),
+`local` (`on`/`off`, whether to auto-start the local Cuprate node),
+`swap` (`cyphergoat` or `ghostswap`; see Swaps),
+`swap-save` (`on`/`off`, whether to save local swap order metadata to `~/.xmrtui/swaps`),
+and `failover` (`on`/`off`, session-only: whether
 a node that dies mid-session is replaced by the next curated one; see
 Daemons). There is no `key`: the CypherGoat key comes
-from `CYPHERGOAT_API_KEY` or the `.env`, or from `XMRTUI_RELAY` pointing
+from `CYPHERGOAT_API_KEY` in the process environment, or from `XMRTUI_RELAY` pointing
 at a relay (see Swaps), and `/set key` explains that instead of accepting
 one.
 
@@ -1245,11 +1254,15 @@ sees a command line anyone typed.
 | `XMRTUI_DAEMON_LOGIN` | `user:pass` when the node wants a login |
 | `XMRTUI_TOR_SOCKS` | SOCKS5 endpoint for Tor, default `127.0.0.1:9050` |
 | `XMRTUI_MAX_SEND` | per-send cap in XMR for `send` (`0` = refuse all; neither cap set = refuse all, see below) |
-| `XMRTUI_DAILY_CAP` | rolling 24h cap in XMR over broadcast sends |
+| `XMRTUI_DAILY_CAP` | rolling 24h fee-inclusive cap in XMR over broadcast sends |
 | `XMRTUI_ALLOW_UNCAPPED_SEND` | `1` opts into sends with no caps at all (default: refuse-all when no caps are set) |
+| `XMRTUI_ALLOWLIST` | comma/whitespace-separated destination addresses permitted for `send` |
+| `XMRTUI_ALLOWLIST_FILE` | file with one permitted destination address per line (`#` comments ignored) |
+| `XMRTUI_SEND_COOLDOWN_SECS` | minimum seconds between broadcast sends |
+| `XMRTUI_AUDIT_LOG` | path to a JSONL file recording `send` calls and refusals |
 | `XMRTUI_MCP_READS` | `1` enables the wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`, `get_keys`, `get_tx_key`, `check_tx_key`); default off |
-| `CYPHERGOAT_API_KEY` | CypherGoat key; a `.env` in the launch directory wins |
-| `GHOSTSWAP_PUBLIC_KEY` | GhostSwap partner public key (ghostswap rail; a `.env` wins too) |
+| `CYPHERGOAT_API_KEY` | CypherGoat key (process environment; `.env` loading is disabled per ADR-0004) |
+| `GHOSTSWAP_PUBLIC_KEY` | GhostSwap partner public key (ghostswap rail, process environment) |
 | `GHOSTSWAP_SECRET` | GhostSwap partner secret; both halves are required |
 | `XMRTUI_RELAY` | relay base URL instead of a key (see Swaps); `direct` turns one off |
 
@@ -1337,9 +1350,11 @@ What is protected, and how:
 
 What it does not protect against:
 
-- No hardware wallet, no multisig, no air gap. Keys are in process memory
-  while unlocked, and the OS can swap them; nothing here calls
-  `mlock`/`mlockall`.
+- No hardware wallet, no multisig, no air gap. While Argon2id-derived key
+  buffers use best-effort `mlock`/`VirtualLock` during encryption and
+  decryption, unlocked wallet scalars remain in process memory and can still
+  be swapped by the OS when locked memory limits are exhausted or outside the
+  KDF window.
 - Wallet, contacts, lock and restore-index files are created `0600`.
   The wallet's contents are encrypted regardless; the filename and
   timing are still visible to anyone who can list the directory.
@@ -1366,12 +1381,13 @@ cargo test --workspace                   # unit + render + key-routing tests
 cargo test -p xmrtui-tui shot -- --nocapture --ignored   # every screen as text
 ```
 
-The first line is the prebuilt Linux x86_64 release, fetched by
-`install.sh`: it checks the published SHA-256, installs `xmrtui` and
-`xmrtui-mcp` into `~/.local/bin` (or `XMRTUI_INSTALL_DIR`) and pins a
-tag with `XMRTUI_VERSION`; `GITHUB_TOKEN` is only needed for a private fork.
-Every other platform uses the Cargo lines, from a checkout or with
-`cargo install --git … --locked xmrtui-tui`. The release workflow
+The first line fetches the prebuilt release for Linux x86_64, macOS arm64,
+or Android arm64 (Termux) via `install.sh`: it checks the published SHA-256,
+installs `xmrtui` and `xmrtui-mcp` into `~/.local/bin` (or `$PREFIX/bin` on
+Termux, or `XMRTUI_INSTALL_DIR`) and pins a tag with `XMRTUI_VERSION`;
+`GITHUB_TOKEN` is only needed for a private fork or to avoid API rate limits.
+Windows x86_64 binaries are also published on GitHub Releases. Every other
+platform uses the Cargo lines, from a checkout or with `cargo install --git … --locked xmrtui-tui`. The release workflow
 (.github/workflows/release.yml) runs on `main` and bumps the version, changelog
 and tag itself when release-worthy conventional commits land; manual runs can
 force a patch, minor or major bump. It does not run a cold cuprated build on
@@ -1396,16 +1412,14 @@ needed fails as a test instead of as a mistyped address.
 
 ## Known limits
 
-- Only account 0 subaddresses can be created from the UI; other accounts
-  a CLI wallet created are scanned and can be used as send sources
-  (`account/minor`).
-- Issuing an address past the lookahead re-reads from the restore height;
+- Issuing an address past the lookahead (`200`) re-reads from the restore height;
   inside the range it is free.
 - A scan that looks short is redone by hand with `/rescan <height>` or
   `/rescan <date>`; nothing notices on its own that a payment should have
   appeared unless it lands on the edge of the scanned range.
-- No swap status polling, so a trade's completion is checked at the
-  provider.
-- No confirmation step for agent tools, and no per-transaction spend
-  limit.
+- No human confirmation step for MCP `create_swap` and `send` (spend bounds
+  are enforced by `XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`, `XMRTUI_ALLOWLIST`,
+  and `XMRTUI_SEND_COOLDOWN_SECS`).
 - Pre-RingCT outputs cannot be spent.
+- For open security and hardening items from the full code review, see
+  [`docs/review-report.md`](review-report.md).

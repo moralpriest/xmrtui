@@ -17,17 +17,23 @@ mnemonic seeds never leave your machine.
   via `zeroize` on clear and on `Drop`.
 - **Clipboard hygiene:** Copying a 25-word mnemonic seed via OSC52 schedules an
   automatic 30-second clipboard clear.
-- **Node & RPC isolation:** The embedded Cuprate node (`--local-node`) enforces
-  loopback-only unrestricted RPC binding (`127.0.0.1` / `::1`) so it cannot be
-  accidentally exposed to the LAN or internet.
+- **Node & RPC isolation:** The embedded Cuprate node (opt-in via
+  `--local-node`, `/local`, or `/service`, spawned internally with
+  `--xmrtui-cuprate-node`) enforces loopback-only unrestricted RPC binding
+  (`127.0.0.1` / `::1`) both in `/local` setting edits (including inline TOML
+  tables) and at launch inside `run_child` and `launch`.
 - **Node credentials:** A daemon login (`user:pass@` in the URL or
   `XMRTUI_DAEMON_LOGIN`) is stripped from the URL before it is displayed,
-  logged or written to `~/.xmrtui/node`, and is zeroized in memory. It is
-  stored only in `~/.xmrtui/node-auth` (mode `0600`). That file is plain
-  text because Digest auth needs the original password to answer each
-  challenge, so treat it like a saved password.
-- **Tor routing:** Built-in Tor support (`--tor` / `/tor`) routes daemon, price,
-  and swap traffic over SOCKS5h and fails closed in `only` mode.
+  logged, written to `~/.xmrtui/node`, or embedded in `/watch` OS units, and
+  is zeroized in memory. It is stored only in `~/.xmrtui/node-auth` (mode
+  `0600`). That file is plain text because Digest auth needs the original
+  password to answer each challenge, so treat it like a saved password.
+- **Tor routing:** Built-in Tor support (`/tor` and `/set tor`, persisted in
+  `~/.xmrtui/tor`; there is no `--tor` CLI flag) routes `.onion` daemons,
+  price feeds, swaps (dynamically across runtime mode switches), and Stratum
+  pool mining over SOCKS5h. In `only` mode, non-loopback clearnet daemons,
+  clearnet failover candidates, explorer launches, and unproxied embedded
+  Cuprate clearnet P2P fail closed.
 
 ## Transparency & Fees
 - **Swaps (`/swap`) & Relay:** Default CypherGoat swap quotes and order

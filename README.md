@@ -17,8 +17,12 @@ wallet file layout, locking, scanning, sends and sweeps, activity notes
 and export, swaps, the command and key tables, the MCP tools, and the
 security model — is in [`docs/wallet.md`](docs/wallet.md). Security
 guarantees and fee disclosures are summarized in [`SECURITY.md`](SECURITY.md).
-What is still missing beside `monero-wallet-cli` and Cake Wallet, and the plan
-for it, is in [`docs/missing-features.md`](docs/missing-features.md).
+Architecture, subsystem maps, and storage formats are in [`docs/architecture.md`](docs/architecture.md),
+the complete developer and operations reference (env vars, files, CLI flags, commands) is in
+[`docs/development.md`](docs/development.md), canonical terms are in [`GLOSSARY.md`](GLOSSARY.md),
+the latest full code review is in [`docs/review-report.md`](docs/review-report.md), and
+what is still missing beside `monero-wallet-cli` and Cake Wallet is in
+[`docs/missing-features.md`](docs/missing-features.md).
 
 ## Install
 
@@ -100,7 +104,8 @@ the welcome screen even with no wallet and no node yet.
 The top row has eight numbered tabs: Wallet, Send, Receive, Swap, Outputs,
 Node, Local and Miner. Press a number to open its pane. The row hides itself
 when the window is too narrow for every tab, so no tab is cut off. The
-interface speaks eight languages; `/lang` picks one for the session. See
+interface speaks eight languages; `/lang` picks one and saves it to
+`~/.xmrtui/lang`. See
 [docs/wallet.md](docs/wallet.md#terminal-ui) for the keys and the panes.
 
 ## Layout
@@ -113,6 +118,10 @@ crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
 crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, thirteen tools
 vendor/monero-simple-request-rpc   the 0.1.0 daemon transport, patched
                      for Cuprate's JSON-RPC quirks (`[patch.crates-io]`)
+vendor/monero-daemon-rpc           0.2.0 daemon RPC types, patched to encode
+                     `get_outs.bin` and `get_output_distribution.bin` amounts as `u64`
+vendor/cuprate-address-book        Cuprate peer store, patched to load
+                     `monerod`-format `ban_list.txt` (`CUPRATE_BAN_LIST`)
 relay/               xmrtui-relay — standalone swap relay, built and
                      deployed separately from the client workspace
 ```
@@ -299,8 +308,8 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
 | `XMRTUI_SEND_COOLDOWN_SECS` | minimum seconds between broadcast sends |
 | `XMRTUI_AUDIT_LOG` | path to a JSONL file recording `send` calls (including refusals) |
 | `XMRTUI_MCP_READS` | `1` enables wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`, `get_keys`, `get_tx_key`, `check_tx_key`); default off |
-| `CYPHERGOAT_API_KEY` | CypherGoat swap key; a `.env` in the launch directory wins |
-| `GHOSTSWAP_PUBLIC_KEY` + `GHOSTSWAP_SECRET` | GhostSwap partner pair for the `ghostswap` rail (`/set swap ghostswap` or MCP `rail`); both required, `.env` wins |
+| `CYPHERGOAT_API_KEY` | CypherGoat swap key (process environment; `.env` loading is disabled per ADR-0004) |
+| `GHOSTSWAP_PUBLIC_KEY` + `GHOSTSWAP_SECRET` | GhostSwap partner pair for the `ghostswap` rail (`/set swap ghostswap` or MCP `rail`); both required in process environment |
 | `XMRTUI_RELAY` | swap relay base URL instead of a key; `direct` turns one off |
 
 A missing wallet is not fatal. The server still starts and every tool
@@ -389,25 +398,6 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
 
 ## Known gaps
 
-- **Subaddresses receive and can pay out, but only account 0 can be
-  created here.** The receive screen hands out one subaddress per payer
-  (`n`, or `/receive new`) and remembers which ones it gave away, so two
-  payers can be told apart; each payment is tagged with its `0/n` in the
-  activity list and counted on that address in the holdings list. `↑↓`
-  (or the wheel) walks main and every address that exists — including
-  ones a CLI wallet used before this app ever ran — and `c` copies the
-  one on screen, so an address with history can be handed out again
-  instead of a new one minted next to it. Each address can carry a name:
-  `r` on the receive pane opens an inline bar to type it (`/name rent`
-  also works), kept in front of its index so `sub 3 rent` still says
-  which one it is. `a` opens a request card — amount, address, and the
-  QR they produce — so the code carries a `monero:…?tx_amount=` link a
-  payer's wallet fills in rather than a bare address. Sends default to the
-  aggregate wallet and change to main; use the send form's `from` field,
-  `/send … from <source>` / `/sweep … from <source>`, or MCP `send`'s
-  optional `from` to spend only from `main`, `N` (account 0 subaddress N)
-  or `account/minor` and return change there. Other accounts a CLI wallet
-  created are scanned and spendable, but creating them is still CLI-only.
 - **A handed-out address past the lookahead costs a rescan.** Issuing
   index 201 on a wallet that has only scanned 200 deep widens the range
   and re-reads the chain from the restore height, because payments to
@@ -417,9 +407,12 @@ println!("{} XMR", wallet::format_xmr_short(s.unlocked_balance()));
   is redone by hand with `/rescan <height>` or `/rescan <date>`; nothing notices on its own
   that a payment should have appeared unless it lands on the edge of the
   scanned range.
-- **No swap status tool.** The flow is quote → create → send, with no way
-  to poll a trade to completion from an agent.
-- **No spend gate.** See the warning above.
+- **No human confirmation step on MCP writes.** `create_swap` and `send`
+  execute directly when allowed by `XMRTUI_MAX_SEND`, `XMRTUI_DAILY_CAP`,
+  `XMRTUI_ALLOWLIST`, and `XMRTUI_SEND_COOLDOWN_SECS` (or `XMRTUI_ALLOW_UNCAPPED_SEND=1`).
+- **Pre-RingCT outputs cannot be spent.**
+- See [`docs/missing-features.md`](docs/missing-features.md) for the full
+  feature matrix beside `monero-wallet-cli` and Cake Wallet.
 
 ## Donations
 
@@ -487,7 +480,7 @@ under it. It quotes USD
 by default; `/fiat off` makes no
 request at all, since a price API learns who is asking. The command
 works on the welcome screen too, before a wallet is open. Quotes are
-cached for a minute in memory and the last successful rate per currency
+cached for five minutes in memory (`POLL_SECS = 300`) and the last successful rate per currency
 in `~/.xmrtui/price-cache`, so a restart or currency switch shows the
 previous quote at once while one shared client refreshes it; failed
 refreshes retry from 15 seconds up to five minutes, and XMR/USD/EUR fall
