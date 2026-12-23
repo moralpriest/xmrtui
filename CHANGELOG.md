@@ -4,6 +4,28 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0](https://github.com/moralpriest/xmrtui/compare/v0.1.2...v0.2.0) - 2026-12-23
+
+### Features
+- Auto-update on launch with opt-out ([dc4e381](https://github.com/moralpriest/xmrtui/commit/dc4e381584c542d5be8b99ada24b3a5b4200be64))
+
+### Bug Fixes
+- **core**: Address wallet security review findings ([09ff2a2](https://github.com/moralpriest/xmrtui/commit/09ff2a2635fee81d5f0ab4a4b01894d046a1acaf))
+- **core**: Harden miner, Tor, Cuprate, watch, auth, swap, and price modules ([1cdbf45](https://github.com/moralpriest/xmrtui/commit/1cdbf45277a0b5a3a446121103867e0855c9c52c))
+- **tui**: Address critical, high, medium, and low code review findings ([0722bab](https://github.com/moralpriest/xmrtui/commit/0722bab2b4c0de9d1d612fcd963269fe80557fca))
+- **mcp,relay,rpc,install**: Harden spend ledger, validation, body caps, and installer ([cfbec8f](https://github.com/moralpriest/xmrtui/commit/cfbec8f937f291ec1c9e7af9cdc6cb9be6252a01))
+
+### Documentation
+- Add review report, architecture, glossary, ADRs, and reconcile drift ([a27f65f](https://github.com/moralpriest/xmrtui/commit/a27f65f7271db020006cbc066344c2807f2eda71))
+
+### Build & CI
+- Bump docker/metadata-action from 5.10.0 to 6.2.0 (#3) ([81d6936](https://github.com/moralpriest/xmrtui/commit/81d69369a1dc5220ccf5f65806349059a2425e50))
+- Set GH_REPO for release publish without a checkout ([076229d](https://github.com/moralpriest/xmrtui/commit/076229d74e6d7ce11d558119947035602a2bfd35))
+
+### Styling
+- **logo**: Switch XMRtui wordmark to Chamfer Mono terminal font ([47bbcb6](https://github.com/moralpriest/xmrtui/commit/47bbcb61a1686e4ac56e5a7804ab65821a916ef5))
+- **logo**: Switch XMRtui wordmark to Two-Tone Square-Grid Mono ([6e0ff71](https://github.com/moralpriest/xmrtui/commit/6e0ff71d45d10056feca8a427746f39a27f02d4c))
+
 ## [0.1.2](https://github.com/moralpriest/xmrtui/compare/v0.1.1...v0.1.2) - 2026-12-23
 
 ### Bug Fixes
