@@ -25,10 +25,13 @@ if [ -d /data/data/com.termux/files/usr ]; then
   is_android=1
 fi
 
+say() { printf 'xmrtui: %s\n' "$*"; }
+fail() { printf 'xmrtui: %s\n' "$*" >&2; exit 1; }
+
 if [ -n "${XMRTUI_INSTALL_DIR:-}" ]; then
   BIN_DIR="$XMRTUI_INSTALL_DIR"
 else
-  BIN_DIR="$HOME/.local/bin"
+  BIN_DIR=""
   case "${PREFIX:-}" in
     *com.termux*)
       if [ -d "$PREFIX/bin" ]; then
@@ -36,10 +39,13 @@ else
       fi
       ;;
   esac
+  if [ -z "$BIN_DIR" ]; then
+    if [ -z "${HOME:-}" ]; then
+      fail "neither XMRTUI_INSTALL_DIR nor HOME is set; set XMRTUI_INSTALL_DIR to choose an install directory"
+    fi
+    BIN_DIR="$HOME/.local/bin"
+  fi
 fi
-
-say() { printf 'xmrtui: %s\n' "$*"; }
-fail() { printf 'xmrtui: %s\n' "$*" >&2; exit 1; }
 
 source_build_hint() {
   printf '  cargo install --git https://github.com/%s.git --locked xmrtui-tui\n  cargo install --git https://github.com/%s.git --locked xmrtui-mcp' "$REPO" "$REPO"

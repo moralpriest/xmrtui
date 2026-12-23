@@ -31,10 +31,12 @@
 //! A missing wallet is *not* fatal: the server starts and every tool says
 //! why it cannot work, which an agent can read and act on.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use monero_address::{AddressType, MoneroAddress, Network};
 
@@ -45,7 +47,7 @@ use rmcp::{
     transport::stdio,
     ErrorData as McpError, ServerHandler, ServiceExt,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use xmrtui_core::{
     session::{self, Session},
@@ -150,8 +152,47 @@ fn load_audit_log_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Append a single JSONL audit record. Best-effort: never crashes a tool call
-/// or writes to stdout (which is the MCP stdio channel).
+/// Open (or create) the audit log file and enforce `0600` permissions on
+/// Unix — tightening already-existing files as well as newly created ones.
+fn open_audit_log(path: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("{AUDIT_LOG_ENV} ({}): {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                format!(
+                    "{AUDIT_LOG_ENV} ({}): could not set 0600 permissions: {e}",
+                    path.display()
+                )
+            })?;
+    }
+    Ok(file)
+}
+
+/// Fail-closed preflight for `XMRTUI_AUDIT_LOG`: when configured, verify
+/// the audit log can be opened for append and tightened to `0600` before
+/// any send proceeds.
+fn verify_audit_log(path: Option<&Path>) -> Result<(), String> {
+    if let Some(path) = path {
+        let mut f = open_audit_log(path)?;
+        f.flush()
+            .map_err(|e| format!("{AUDIT_LOG_ENV} ({}): {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Append a single JSONL audit record. Never writes to stdout (which is the
+/// MCP stdio channel).
 fn write_audit(
     path: Option<&Path>,
     tool: &str,
@@ -182,14 +223,7 @@ fn write_audit(
     if let Some(err) = error {
         record["error"] = serde_json::Value::String(err);
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    match opts.open(path) {
+    match open_audit_log(path) {
         Ok(mut f) => {
             if let Err(e) = writeln!(f, "{record}") {
                 eprintln!(
@@ -199,20 +233,367 @@ fn write_audit(
             }
         }
         Err(e) => {
-            eprintln!(
-                "xmrtui-mcp: audit log open failed ({}): {e}",
-                path.display()
-            );
+            eprintln!("xmrtui-mcp: audit log open failed: {e}");
         }
     }
 }
 
-/// Check the send cooldown against both in-memory `last_send_unix` and the
-/// wallet's broadcast history. Returns `Ok(())` or a refusal message.
+static RESERVATION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum LedgerStatus {
+    Pending,
+    Committed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct LedgerEntry {
+    id: String,
+    status: LedgerStatus,
+    ts: u64,
+    amount: u64,
+    #[serde(default)]
+    fee: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tx_hash: Option<String>,
+}
+
+/// Wallet-scoped cross-process spend ledger (`<wallet>.mcp-spend.jsonl`)
+/// guarded by an OS advisory lock (`<wallet>.mcp-spend.lock`).
+///
+/// Serializes daily-cap and cooldown checks across multiple MCP server
+/// processes sharing the same wallet file so concurrent processes cannot
+/// outrace `XMRTUI_DAILY_CAP` or bypass `XMRTUI_SEND_COOLDOWN_SECS`.
+struct SpendLedger {
+    lock_path: PathBuf,
+    ledger_path: PathBuf,
+}
+
+impl SpendLedger {
+    fn for_wallet(wallet_path: &Path) -> Result<Self, String> {
+        if wallet_path.as_os_str().is_empty() {
+            return Err("wallet path is empty; cannot enforce spend ledger".to_string());
+        }
+        Ok(Self {
+            lock_path: append_path_suffix(wallet_path, ".mcp-spend.lock"),
+            ledger_path: append_path_suffix(wallet_path, ".mcp-spend.jsonl"),
+        })
+    }
+
+    fn lock_exclusive(&self) -> Result<std::fs::File, String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&self.lock_path).map_err(|e| {
+            format!(
+                "could not open spend lock ({}): {e}",
+                self.lock_path.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    format!(
+                        "could not set 0600 on spend lock ({}): {e}",
+                        self.lock_path.display()
+                    )
+                })?;
+        }
+        file.lock().map_err(|e| {
+            format!(
+                "could not acquire spend lock ({}): {e}",
+                self.lock_path.display()
+            )
+        })?;
+        Ok(file)
+    }
+
+    fn load_entries(&self) -> Result<Vec<LedgerEntry>, String> {
+        if !self.ledger_path.exists() {
+            return Ok(Vec::new());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&self.ledger_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    format!(
+                        "could not set 0600 on spend ledger ({}): {e}",
+                        self.ledger_path.display()
+                    )
+                })?;
+        }
+        let content = std::fs::read_to_string(&self.ledger_path).map_err(|e| {
+            format!(
+                "could not read spend ledger ({}): {e}",
+                self.ledger_path.display()
+            )
+        })?;
+        let mut entries = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry: LedgerEntry = serde_json::from_str(trimmed).map_err(|e| {
+                format!(
+                    "corrupted spend ledger ({} line {}): {e}",
+                    self.ledger_path.display(),
+                    idx + 1
+                )
+            })?;
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    fn save_entries(&self, entries: &[LedgerEntry]) -> Result<(), String> {
+        let seq = RESERVATION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = append_path_suffix(
+            &self.ledger_path,
+            &format!(".tmp.{}.{seq}", std::process::id()),
+        );
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let write_result = (|| -> Result<(), String> {
+            let mut file = opts.open(&tmp_path).map_err(|e| {
+                format!(
+                    "could not create temp spend ledger ({}): {e}",
+                    tmp_path.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        format!(
+                            "could not set 0600 on temp spend ledger ({}): {e}",
+                            tmp_path.display()
+                        )
+                    })?;
+            }
+            for entry in entries {
+                let line = serde_json::to_string(entry)
+                    .map_err(|e| format!("could not serialize spend ledger entry: {e}"))?;
+                writeln!(file, "{line}").map_err(|e| {
+                    format!(
+                        "could not write temp spend ledger ({}): {e}",
+                        tmp_path.display()
+                    )
+                })?;
+            }
+            file.sync_all().map_err(|e| {
+                format!(
+                    "could not sync temp spend ledger ({}): {e}",
+                    tmp_path.display()
+                )
+            })?;
+            drop(file);
+            std::fs::rename(&tmp_path, &self.ledger_path).map_err(|e| {
+                format!(
+                    "could not replace spend ledger ({}): {e}",
+                    self.ledger_path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
+
+    /// Acquire the cross-process lock, verify cooldown + spend caps against
+    /// the combined wallet history and durable ledger, and atomically record
+    /// a pending reservation before broadcast.
+    fn reserve(
+        &self,
+        caps: wallet::SpendCaps,
+        cooldown_secs: Option<u64>,
+        last_send_unix: Option<u64>,
+        history: &[wallet::HistoryEntry],
+        amount: u64,
+        now: u64,
+    ) -> Result<String, String> {
+        let _lock = self.lock_exclusive()?;
+        let retain_secs = wallet::SPEND_WINDOW_SECS.max(cooldown_secs.unwrap_or(0));
+        let mut entries = prune_ledger_entries(self.load_entries()?, now, retain_secs);
+
+        if let Some(secs) = cooldown_secs {
+            check_cooldown(secs, last_send_unix, history, &entries, now)?;
+        }
+        if let Some(cap) = caps.per_send {
+            if amount > cap {
+                return Err(format!(
+                    "{} XMR exceeds the per-send cap of {} XMR (XMRTUI_MAX_SEND)",
+                    wallet::format_xmr_short(amount),
+                    wallet::format_xmr_short(cap)
+                ));
+            }
+        }
+        if let Some(cap) = caps.daily {
+            let spent = combined_spent_in_window(history, &entries, now);
+            if amount.checked_add(spent).is_none_or(|t| t > cap) {
+                return Err(format!(
+                    "daily cap reached: {} XMR sent in the last 24h + {} XMR would exceed the {} XMR daily cap (XMRTUI_DAILY_CAP)",
+                    wallet::format_xmr_short(spent),
+                    wallet::format_xmr_short(amount),
+                    wallet::format_xmr_short(cap)
+                ));
+            }
+        }
+
+        let id = next_reservation_id();
+        entries.push(LedgerEntry {
+            id: id.clone(),
+            status: LedgerStatus::Pending,
+            ts: now,
+            amount,
+            fee: 0,
+            tx_hash: None,
+        });
+        self.save_entries(&entries)?;
+        Ok(id)
+    }
+
+    /// Promote a pending reservation to a committed broadcast record with
+    /// its transaction hash and actual fee.
+    fn commit(
+        &self,
+        id: &str,
+        tx_hash: [u8; 32],
+        amount: u64,
+        fee: u64,
+        now: u64,
+        retain_secs: u64,
+    ) -> Result<(), String> {
+        let _lock = self.lock_exclusive()?;
+        let mut entries = prune_ledger_entries(self.load_entries()?, now, retain_secs);
+        let tx_hex = hex::encode(tx_hash);
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            entry.status = LedgerStatus::Committed;
+            entry.ts = now;
+            entry.amount = amount;
+            entry.fee = fee;
+            entry.tx_hash = Some(tx_hex);
+        } else {
+            entries.push(LedgerEntry {
+                id: id.to_string(),
+                status: LedgerStatus::Committed,
+                ts: now,
+                amount,
+                fee,
+                tx_hash: Some(tx_hex),
+            });
+        }
+        self.save_entries(&entries)
+    }
+
+    /// Release a pending reservation when broadcast never occurred.
+    fn release(&self, id: &str, now: u64, retain_secs: u64) -> Result<(), String> {
+        let _lock = self.lock_exclusive()?;
+        let mut entries = prune_ledger_entries(self.load_entries()?, now, retain_secs);
+        entries.retain(|e| !(e.id == id && e.status == LedgerStatus::Pending));
+        self.save_entries(&entries)
+    }
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn next_reservation_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = RESERVATION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
+fn prune_ledger_entries(entries: Vec<LedgerEntry>, now: u64, retain_secs: u64) -> Vec<LedgerEntry> {
+    let floor = now.saturating_sub(retain_secs);
+    entries
+        .into_iter()
+        .filter(|e| e.ts > 0 && e.ts >= floor)
+        .collect()
+}
+
+/// Rolling-24h fee-inclusive spend combining wallet history and durable
+/// ledger records (committed entries deduped against wallet history by
+/// transaction hash, plus any in-flight pending reservations).
+fn combined_spent_in_window(
+    history: &[wallet::HistoryEntry],
+    ledger: &[LedgerEntry],
+    now: u64,
+) -> u64 {
+    let floor = now.saturating_sub(wallet::SPEND_WINDOW_SECS);
+    let mut by_tx: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut extra: u64 = 0;
+
+    for h in history {
+        if h.kind != wallet::EntryKind::Out || h.time == 0 || h.time < floor || h.time > now {
+            continue;
+        }
+        let cost = h.amount.saturating_add(h.fee.unwrap_or(0));
+        by_tx
+            .entry(h.tx_hash)
+            .and_modify(|v| *v = (*v).max(cost))
+            .or_insert(cost);
+    }
+
+    for e in ledger {
+        if e.ts == 0 || e.ts < floor {
+            continue;
+        }
+        match e.status {
+            LedgerStatus::Pending => {
+                extra = extra.saturating_add(e.amount);
+            }
+            LedgerStatus::Committed => {
+                let cost = e.amount.saturating_add(e.fee);
+                let parsed_hash = e
+                    .tx_hash
+                    .as_deref()
+                    .and_then(|s| hex::decode(s).ok())
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok());
+                if let Some(hash) = parsed_hash {
+                    by_tx
+                        .entry(hash)
+                        .and_modify(|v| *v = (*v).max(cost))
+                        .or_insert(cost);
+                } else {
+                    extra = extra.saturating_add(cost);
+                }
+            }
+        }
+    }
+
+    by_tx.values().copied().fold(extra, u64::saturating_add)
+}
+
+/// Check the send cooldown against in-memory `last_send_unix`, the wallet's
+/// broadcast history, and the cross-process spend ledger (both pending and
+/// committed entries). Returns `Ok(())` or a refusal message.
 fn check_cooldown(
     cooldown_secs: u64,
     last_send_unix: Option<u64>,
     history: &[wallet::HistoryEntry],
+    ledger: &[LedgerEntry],
     now: u64,
 ) -> Result<(), String> {
     let latest_history = history
@@ -220,10 +601,11 @@ fn check_cooldown(
         .filter(|h| matches!(h.kind, wallet::EntryKind::Out) && h.time > 0)
         .map(|h| h.time)
         .max();
-    let latest = match (last_send_unix, latest_history) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
+    let latest_ledger = ledger.iter().filter(|e| e.ts > 0).map(|e| e.ts).max();
+    let latest = [last_send_unix, latest_history, latest_ledger]
+        .into_iter()
+        .flatten()
+        .max();
     if let Some(last) = latest {
         let elapsed = now.saturating_sub(last);
         if elapsed < cooldown_secs {
@@ -1239,14 +1621,31 @@ impl XmrForAgents {
                 Err(e) => return failed(format!("bad from: {e}")),
             },
         };
-        let dest = p.address.trim().to_string();
-        let dest_canonical = MoneroAddress::from_str_with_unchecked_network(&dest)
-            .map(|parsed| parsed.to_string())
-            .unwrap_or_else(|_| dest.clone());
+        let dest = p.address.trim();
+        let parsed_dest = match MoneroAddress::from_str_with_unchecked_network(dest) {
+            Ok(addr) => addr,
+            Err(e) => return failed(format!("bad destination address: {e}")),
+        };
+        let dest_canonical = parsed_dest.to_string();
 
         let mut st = self.state.lock().await;
         if let Err(e) = &st.session {
             return failed(format!("wallet unavailable: {e}"));
+        }
+        // Validate destination network against the open wallet before any
+        // policy checks or daemon work.
+        let wallet_net = st.session.as_ref().expect("checked just above").network;
+        if parsed_dest.network() != wallet_net {
+            return failed(format!(
+                "bad destination address: expected {} address, got {}",
+                session::network_name(wallet_net).to_lowercase(),
+                session::network_name(parsed_dest.network()).to_lowercase(),
+            ));
+        }
+        // Fail closed if XMRTUI_AUDIT_LOG is configured and cannot be
+        // opened/tightened to 0600 before any spend or sync proceeds.
+        if let Err(e) = verify_audit_log(st.audit_log.as_deref()) {
+            return failed(format!("send refused: {e}"));
         }
         // Check allowlist, cooldown, and spend caps before any sync:
         // a refusal costs no daemon work, and misconfiguration refuses
@@ -1270,19 +1669,25 @@ impl XmrForAgents {
         };
         let now = wallet::now_unix();
         let last_send = st.last_send_unix;
+        let retain_secs = wallet::SPEND_WINDOW_SECS.max(cooldown.unwrap_or(0));
         let s = st.session.as_mut().expect("checked just above");
-        if let Some(secs) = cooldown {
-            if let Err(e) = check_cooldown(secs, last_send, &s.wallet.history, now) {
-                return failed(format!("send refused: {e}"));
-            }
-        }
-        if let Err(e) = caps.check(amount, &s.wallet.history, now) {
-            return failed(format!("send refused: {e}"));
-        }
+        let ledger = match SpendLedger::for_wallet(&s.wallet.file) {
+            Ok(l) => l,
+            Err(e) => return failed(format!("send refused: {e}")),
+        };
+        let reservation_id =
+            match ledger.reserve(caps, cooldown, last_send, &s.wallet.history, amount, now) {
+                Ok(id) => id,
+                Err(e) => return failed(format!("send refused: {e}")),
+            };
 
         if let Err(e) = s.sync(SCAN_BATCH, SCAN_BATCHES).await {
+            if let Err(rel_err) = ledger.release(&reservation_id, wallet::now_unix(), retain_secs) {
+                eprintln!("xmrtui-mcp: failed to release spend reservation: {rel_err}");
+            }
             return failed(format!("sync before send failed: {e}"));
         }
+        let history_len_before = s.wallet.history.len();
         // Bounded like the sync that precedes it: the daemon calls in
         // a send are quick, and a hung one must not hold the state
         // lock (and every other tool) forever. A timeout here cannot
@@ -1290,19 +1695,61 @@ impl XmrForAgents {
         // last — so the agent can simply retry.
         let sent = tokio::time::timeout(
             std::time::Duration::from_secs(120),
-            s.send_from(&dest, amount, source),
+            s.send_from(&dest_canonical, amount, source),
         )
         .await;
         let res = match sent {
             Ok(Ok(r)) => r,
-            Ok(Err(e)) => return failed(format!("send failed: {e}")),
+            Ok(Err(e)) => {
+                // If send_draft broadcast and recorded a new outgoing row
+                // before wallet::save failed, commit that broadcast instead
+                // of releasing the reservation.
+                if let Some(new_out) = s.wallet.history[history_len_before..]
+                    .iter()
+                    .find(|h| h.kind == wallet::EntryKind::Out)
+                {
+                    let commit_ts = wallet::now_unix();
+                    if let Err(c_err) = ledger.commit(
+                        &reservation_id,
+                        new_out.tx_hash,
+                        new_out.amount,
+                        new_out.fee.unwrap_or(0),
+                        commit_ts,
+                        retain_secs,
+                    ) {
+                        eprintln!("xmrtui-mcp: failed to commit spend reservation: {c_err}");
+                    }
+                    st.last_send_unix = Some(commit_ts);
+                } else if let Err(rel_err) =
+                    ledger.release(&reservation_id, wallet::now_unix(), retain_secs)
+                {
+                    eprintln!("xmrtui-mcp: failed to release spend reservation: {rel_err}");
+                }
+                return failed(format!("send failed: {e}"));
+            }
             Err(_) => {
+                if let Err(rel_err) =
+                    ledger.release(&reservation_id, wallet::now_unix(), retain_secs)
+                {
+                    eprintln!("xmrtui-mcp: failed to release spend reservation: {rel_err}");
+                }
                 return failed(
                     "send timed out after 120s — nothing was broadcast; retry".to_string(),
-                )
+                );
             }
         };
-        st.last_send_unix = Some(wallet::now_unix());
+        let commit_ts = wallet::now_unix();
+        if let Err(c_err) = ledger.commit(
+            &reservation_id,
+            res.tx_hash,
+            amount,
+            res.fee,
+            commit_ts,
+            retain_secs,
+        ) {
+            eprintln!("xmrtui-mcp: failed to commit spend reservation: {c_err}");
+        }
+        st.last_send_unix = Some(commit_ts);
 
         json_result(serde_json::json!({
             "tx_hash": hex::encode(res.tx_hash),
@@ -1815,9 +2262,18 @@ mod tests {
     }
 
     async fn try_send(server: &XmrForAgents, amount: &str) -> String {
+        let valid_stagenet_dest = {
+            let st = server.state.lock().await;
+            st.session
+                .as_ref()
+                .unwrap()
+                .wallet
+                .address_for(Some((0, 1)))
+                .unwrap()
+        };
         let r = server
             .send(Parameters(SendParams {
-                address: "somewhere".to_string(),
+                address: valid_stagenet_dest,
                 amount: amount.to_string(),
                 from: None,
             }))
@@ -2106,6 +2562,266 @@ mod tests {
             .unwrap();
         assert!(r.is_error.unwrap_or(false));
         assert!(text(&r).contains("sync before send failed"), "{}", text(&r));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_validates_destination_address_and_network_up_front() {
+        let (server, dir) = agent().await;
+        // Configure caps that would normally refuse any send, so we prove
+        // invalid destinations are rejected BEFORE policy checks.
+        with_caps(
+            &server,
+            wallet::SpendCaps {
+                per_send: Some(0),
+                daily: Some(0),
+            },
+        )
+        .await;
+
+        // Syntactically invalid address is rejected immediately.
+        let r = server
+            .send(Parameters(SendParams {
+                address: "not-a-valid-address".to_string(),
+                amount: "1".to_string(),
+                from: None,
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        assert!(text(&r).contains("bad destination address"), "{}", text(&r));
+
+        // Valid mainnet address is rejected against the stagenet wallet
+        // before policy checks run.
+        let mainnet_addr = OpenWallet::new(
+            Keys::from_seed_words(VECTOR_WORDS).unwrap(),
+            Network::Mainnet,
+            0,
+        )
+        .address();
+        let r = server
+            .send(Parameters(SendParams {
+                address: mainnet_addr,
+                amount: "1".to_string(),
+                from: None,
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        let msg = text(&r);
+        assert!(msg.contains("bad destination address"), "{msg}");
+        assert!(msg.contains("stagenet"), "{msg}");
+        assert!(msg.contains("mainnet"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_log_tightens_permissions_and_fails_closed_on_send() {
+        let (server, dir) = agent().await;
+        let dest = {
+            let st = server.state.lock().await;
+            st.session
+                .as_ref()
+                .unwrap()
+                .wallet
+                .address_for(Some((0, 1)))
+                .unwrap()
+        };
+        with_caps(
+            &server,
+            wallet::SpendCaps {
+                per_send: Some(wallet::PICO),
+                daily: None,
+            },
+        )
+        .await;
+
+        // Pre-existing 0644 audit file is tightened to 0600 on send.
+        let audit_path = dir.join("preexisting-audit.jsonl");
+        std::fs::write(&audit_path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&audit_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        server.state.lock().await.audit_log = Some(audit_path.clone());
+
+        let r = server
+            .send(Parameters(SendParams {
+                address: dest.clone(),
+                amount: "0.1".to_string(),
+                from: None,
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        // Reached sync (audit log succeeded), not refused by audit log.
+        assert!(text(&r).contains("sync before send failed"), "{}", text(&r));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
+        }
+
+        // Unwritable audit log path (a directory, or nonexistent parent)
+        // refuses send before reaching sync or broadcast.
+        server.state.lock().await.audit_log = Some(dir.join("missing-dir").join("audit.jsonl"));
+        let r = server
+            .send(Parameters(SendParams {
+                address: dest,
+                amount: "0.1".to_string(),
+                from: None,
+            }))
+            .await
+            .unwrap();
+        assert!(r.is_error.unwrap_or(false));
+        let msg = text(&r);
+        assert!(msg.contains("XMRTUI_AUDIT_LOG"), "{msg}");
+        assert!(!msg.contains("sync before send failed"), "{msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spend_ledger_enforces_daily_cap_and_cooldown_concurrently_and_releases_failures() {
+        let dir = std::env::temp_dir().join(format!(
+            "xmrtui-mcp-ledger-{}-{}",
+            std::process::id(),
+            UNIQUE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("shared.xmrw");
+
+        let now = 1_700_000_000u64;
+        let caps = wallet::SpendCaps {
+            per_send: None,
+            daily: Some(100),
+        };
+
+        // Two concurrent contenders racing for 60 pico each against a 100
+        // pico daily cap: at most one reservation may succeed.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let wp = wallet_path.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let ledger = SpendLedger::for_wallet(&wp).unwrap();
+                    b.wait();
+                    ledger.reserve(caps, None, None, &[], 60, now)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let successes: Vec<&String> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let failures: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(successes.len(), 1, "results: {results:?}");
+        assert_eq!(failures.len(), 1, "results: {results:?}");
+        assert!(failures[0].contains("XMRTUI_DAILY_CAP"), "{failures:?}");
+
+        // Lock and ledger files must be created with 0600 permissions on Unix.
+        let ledger = SpendLedger::for_wallet(&wallet_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let lock_mode = std::fs::metadata(&ledger.lock_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let ledger_mode = std::fs::metadata(&ledger.ledger_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(lock_mode, 0o600);
+            assert_eq!(ledger_mode, 0o600);
+        }
+
+        // Releasing a failed pre-broadcast reservation restores the allowance.
+        ledger
+            .release(successes[0], now, wallet::SPEND_WINDOW_SECS)
+            .unwrap();
+        let id_after_release = ledger.reserve(caps, None, None, &[], 80, now).unwrap();
+
+        // Committing records tx_hash + actual fee, and dedupes against wallet
+        // history by txid (fee-inclusive: 80 + 15 = 95).
+        let tx_hash = [0xab; 32];
+        ledger
+            .commit(
+                &id_after_release,
+                tx_hash,
+                80,
+                15,
+                now,
+                wallet::SPEND_WINDOW_SECS,
+            )
+            .unwrap();
+        let history = vec![entry(EntryKind::Out, 0, 80, 0xab, None, now, Some(15))];
+        // 95 + 6 = 101 > 100 -> refused.
+        let err = ledger
+            .reserve(caps, None, None, &history, 6, now)
+            .unwrap_err();
+        assert!(err.contains("XMRTUI_DAILY_CAP"), "{err}");
+        // 95 + 5 = 100 -> allowed (proves txid was deduped, not double-counted).
+        let id_exact = ledger.reserve(caps, None, None, &history, 5, now).unwrap();
+        ledger
+            .release(&id_exact, now, wallet::SPEND_WINDOW_SECS)
+            .unwrap();
+
+        // Two concurrent contenders racing against cooldown: at most one
+        // reservation may pass within the cooldown window.
+        let cd_wallet = dir.join("cooldown.xmrw");
+        let uncapped = wallet::SpendCaps {
+            per_send: Some(wallet::PICO),
+            daily: None,
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let wp = cd_wallet.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let ledger = SpendLedger::for_wallet(&wp).unwrap();
+                    b.wait();
+                    ledger.reserve(uncapped, Some(60), None, &[], 10, now)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        let errs: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(ok_count, 1, "results: {results:?}");
+        assert_eq!(errs.len(), 1, "results: {results:?}");
+        assert!(errs[0].contains("XMRTUI_SEND_COOLDOWN_SECS"), "{errs:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_pre_broadcast_send_releases_ledger_reservation() {
+        let (server, dir) = agent().await;
+        with_caps(
+            &server,
+            wallet::SpendCaps {
+                per_send: None,
+                daily: Some(wallet::PICO),
+            },
+        )
+        .await;
+
+        // First send passes the daily cap, reserves 0.8 XMR, then fails at
+        // sync before broadcast and must release its reservation.
+        let msg = try_send(&server, "0.8").await;
+        assert!(msg.contains("sync before send failed"), "{msg}");
+
+        // Second send of 0.8 XMR would exceed 1.0 XMR if the first
+        // reservation had leaked; it must still reach sync instead.
+        let msg = try_send(&server, "0.8").await;
+        assert!(msg.contains("sync before send failed"), "{msg}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

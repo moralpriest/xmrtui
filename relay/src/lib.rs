@@ -36,14 +36,21 @@ pub const DEFAULT_SOURCE: &str = "xmrtui";
 /// Where requests are forwarded unless `RELAY_UPSTREAM` says otherwise.
 pub const DEFAULT_UPSTREAM: &str = "https://api.cyphergoat.com";
 
+/// Default listen address: loopback only, unless `RELAY_BIND` overrides it.
+pub const DEFAULT_BIND: &str = "127.0.0.1:8099";
+
 /// Requests one client may make per minute before a 429.
 pub const DEFAULT_RATE_LIMIT_PER_MIN: u32 = 120;
+
+/// Maximum upstream response body size forwarded by the relay (2 MiB).
+pub const MAX_UPSTREAM_BYTES: usize = 2 * 1024 * 1024;
 
 /// Everything the relay needs to run, read once at startup.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Address to listen on. The container binds all interfaces; Caddy is
-    /// the only thing that reaches it.
+    /// Address to listen on. Defaults to loopback (`127.0.0.1:8099`); set
+    /// `RELAY_BIND` explicitly when binding another interface (e.g. in a
+    /// container behind Caddy).
     pub bind: String,
     /// CypherGoat base URL, without a trailing slash.
     pub upstream: String,
@@ -76,7 +83,7 @@ impl Config {
             Err(_) => DEFAULT_RATE_LIMIT_PER_MIN,
         };
         Ok(Self {
-            bind: env_or("RELAY_BIND", "0.0.0.0:8099"),
+            bind: env_or("RELAY_BIND", DEFAULT_BIND),
             upstream: env_or("RELAY_UPSTREAM", DEFAULT_UPSTREAM)
                 .trim_end_matches('/')
                 .to_string(),
@@ -101,7 +108,12 @@ fn env_or(name: &str, fallback: &str) -> String {
 pub struct RateLimiter {
     limit: u32,
     window: Duration,
-    buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    buckets: Mutex<BucketTable>,
+}
+
+struct BucketTable {
+    entries: HashMap<IpAddr, Bucket>,
+    last_pruned: Instant,
 }
 
 struct Bucket {
@@ -111,34 +123,49 @@ struct Bucket {
 
 impl RateLimiter {
     pub fn new(limit: u32) -> Self {
+        Self::with_window(limit, Duration::from_secs(60))
+    }
+
+    fn with_window(limit: u32, window: Duration) -> Self {
         Self {
             limit,
-            window: Duration::from_secs(60),
-            buckets: Mutex::new(HashMap::new()),
+            window,
+            buckets: Mutex::new(BucketTable {
+                entries: HashMap::new(),
+                last_pruned: Instant::now(),
+            }),
         }
     }
 
     /// `true` when the request may proceed. A poisoned lock still serves
     /// requests rather than failing the relay: the counter is advisory.
     pub fn check(&self, ip: IpAddr) -> bool {
+        self.check_at(ip, Instant::now())
+    }
+
+    fn check_at(&self, ip: IpAddr, now: Instant) -> bool {
         if self.limit == 0 {
             return true;
         }
-        let now = Instant::now();
-        let mut buckets = self
+        let mut table = self
             .buckets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Expired windows are dropped only when the map grows, so a normal
-        // minute of traffic never walks it.
-        if buckets.len() > 4096 {
-            buckets.retain(|_, b| now.duration_since(b.start) < self.window);
+        // Prune expired windows once per window interval, or early if the
+        // table grows beyond 4096 entries.
+        if now.saturating_duration_since(table.last_pruned) >= self.window
+            || table.entries.len() > 4096
+        {
+            table
+                .entries
+                .retain(|_, b| now.saturating_duration_since(b.start) < self.window);
+            table.last_pruned = now;
         }
-        let bucket = buckets.entry(ip).or_insert(Bucket {
+        let bucket = table.entries.entry(ip).or_insert(Bucket {
             start: now,
             count: 0,
         });
-        if now.duration_since(bucket.start) >= self.window {
+        if now.saturating_duration_since(bucket.start) >= self.window {
             bucket.start = now;
             bucket.count = 0;
         }
@@ -148,18 +175,33 @@ impl RateLimiter {
         bucket.count += 1;
         true
     }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .len()
+    }
 }
 
-/// The caller's address: the first `X-Forwarded-For` entry when Caddy put
-/// one there, else the socket peer. The port is loopback-only, so the
-/// header cannot be reached from outside without going through Caddy.
+/// The caller's address: the first `X-Forwarded-For` entry only when the
+/// direct socket peer is a loopback address (a local reverse proxy such as
+/// Caddy), else the socket peer itself. Direct non-loopback peers cannot
+/// spoof `X-Forwarded-For` to evade rate limiting.
 pub fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .and_then(|v| v.trim().parse().ok())
-        .or(peer)
+    if peer.is_some_and(|ip| ip.is_loopback()) {
+        if let Some(forwarded) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse().ok())
+        {
+            return Some(forwarded);
+        }
+    }
+    peer
 }
 
 /// The query for `/swap`, with any client-supplied `affiliate` or `source`
@@ -296,7 +338,7 @@ async fn forward(
         .send()
         .await;
 
-    let upstream = match sent {
+    let mut upstream = match sent {
         Ok(response) => response,
         // The URL never reaches the client: it carries the query, and the
         // query carries a payout address.
@@ -309,10 +351,29 @@ async fn forward(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
-    let body = match upstream.bytes().await {
-        Ok(body) => body,
-        Err(_) => return bad_gateway(),
-    };
+    if upstream
+        .content_length()
+        .is_some_and(|len| len > MAX_UPSTREAM_BYTES as u64)
+    {
+        return bad_gateway();
+    }
+    let initial_cap = upstream
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(64 * 1024));
+    let mut body = Vec::with_capacity(initial_cap);
+    loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > MAX_UPSTREAM_BYTES {
+                    return bad_gateway();
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return bad_gateway(),
+        }
+    }
 
     let mut out = HeaderMap::new();
     out.insert(
@@ -387,22 +448,151 @@ mod tests {
     }
 
     #[test]
-    fn the_forwarded_address_wins_over_the_peer() {
+    fn forwarded_address_is_trusted_only_from_loopback() {
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-forwarded-for",
             HeaderValue::from_static("198.51.100.7, 127.0.0.1"),
         );
-        let peer = Some("127.0.0.1".parse().unwrap());
+        // Loopback IPv4/IPv6 proxy: X-Forwarded-For is honored.
+        let v4_loopback = Some("127.0.0.1".parse().unwrap());
+        let v6_loopback = Some("::1".parse().unwrap());
         assert_eq!(
-            client_ip(&headers, peer),
+            client_ip(&headers, v4_loopback),
             Some("198.51.100.7".parse().unwrap())
         );
-        // No header: the socket peer is used.
         assert_eq!(
-            client_ip(&HeaderMap::new(), peer),
-            Some("127.0.0.1".parse().unwrap())
+            client_ip(&headers, v6_loopback),
+            Some("198.51.100.7".parse().unwrap())
         );
+        // No header from loopback: the socket peer is used.
+        assert_eq!(client_ip(&HeaderMap::new(), v4_loopback), v4_loopback);
+
+        // Non-loopback direct peer: spoofed X-Forwarded-For is ignored.
+        let direct_peer = Some("203.0.113.42".parse().unwrap());
+        assert_eq!(client_ip(&headers, direct_peer), direct_peer);
+
+        // Missing peer: X-Forwarded-For is never trusted blindly.
+        assert_eq!(client_ip(&headers, None), None);
+    }
+
+    #[test]
+    fn default_bind_is_loopback() {
+        assert_eq!(DEFAULT_BIND, "127.0.0.1:8099");
+        let addr: SocketAddr = DEFAULT_BIND.parse().unwrap();
+        assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn expired_rate_limit_buckets_are_pruned_periodically() {
+        let window = Duration::from_secs(60);
+        let limiter = RateLimiter::with_window(5, window);
+        let start = Instant::now();
+        assert!(limiter.check_at("203.0.113.1".parse().unwrap(), start));
+        assert!(limiter.check_at("203.0.113.2".parse().unwrap(), start));
+        assert_eq!(limiter.len(), 2);
+
+        // After one window elapses, checking a new IP prunes expired entries
+        // even though the table never approached 4096 entries.
+        let after_window = start + window + Duration::from_secs(1);
+        assert!(limiter.check_at("203.0.113.3".parse().unwrap(), after_window));
+        assert_eq!(limiter.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oversized_upstream_responses_return_bad_gateway() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Case 1: upstream declares Content-Length > MAX_UPSTREAM_BYTES.
+        let oversize_len_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oversize_len_addr = oversize_len_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = oversize_len_listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_UPSTREAM_BYTES + 1
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let config = Config {
+            bind: "127.0.0.1:0".to_string(),
+            upstream: format!("http://{oversize_len_addr}"),
+            api_key: "k".to_string(),
+            affiliate: DEFAULT_AFFILIATE.to_string(),
+            source: DEFAULT_SOURCE.to_string(),
+            rate_limit_per_min: 100,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app(config).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let resp = reqwest::get(format!("http://{addr}/estimate?coin1=xmr"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+
+        // Case 2: chunked upstream response (no Content-Length) exceeds MAX_UPSTREAM_BYTES.
+        let chunked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunked_addr = chunked_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = chunked_listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'a'; 64 * 1024];
+            let chunk_hdr = format!("{:x}\r\n", chunk.len());
+            // Send enough chunks to exceed MAX_UPSTREAM_BYTES (33 * 64 KiB > 2 MiB).
+            for _ in 0..33 {
+                if sock.write_all(chunk_hdr.as_bytes()).await.is_err() {
+                    break;
+                }
+                if sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                if sock.write_all(b"\r\n").await.is_err() {
+                    break;
+                }
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+            let _ = sock.shutdown().await;
+        });
+
+        let config = Config {
+            bind: "127.0.0.1:0".to_string(),
+            upstream: format!("http://{chunked_addr}"),
+            api_key: "k".to_string(),
+            affiliate: DEFAULT_AFFILIATE.to_string(),
+            source: DEFAULT_SOURCE.to_string(),
+            rate_limit_per_min: 100,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app(config).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let resp = reqwest::get(format!("http://{addr}/estimate?coin1=xmr"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
 
     /// A full round trip: the relay calls a stand-in aggregator and the

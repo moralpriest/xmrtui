@@ -20,6 +20,24 @@ pub use monero_daemon_rpc::prelude;
 use monero_daemon_rpc::{prelude::InterfaceError, HttpTransport, MoneroDaemon};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard cap on any buffered daemon HTTP response body (32 MiB).
+///
+/// Ample for bulk block batches while preventing an adversarial or
+/// misbehaving daemon from causing unbounded memory allocation.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+fn effective_response_limit(requested: Option<usize>) -> usize {
+  requested.map_or(MAX_RESPONSE_BYTES, |limit| limit.min(MAX_RESPONSE_BYTES))
+}
+
+fn with_response_size_limit<R: Into<simple_request::Request>>(
+  request: R,
+  limit: usize,
+) -> simple_request::Request {
+  let mut req = request.into();
+  req.set_response_size_limit(Some(limit));
+  req
+}
 
 #[derive(Clone)]
 enum Authentication {
@@ -131,17 +149,17 @@ impl SimpleRequestTransport {
       let client = TokioClient::without_connection_pool(&url)
         .map_err(|_| InterfaceError::InterfaceError("invalid URL".to_owned()))?;
       // Obtain the initial challenge, which also somewhat validates this connection
-      // TODO: We don't enforce any response size limit here yet should
+      let probe = with_response_size_limit(
+        Request::post(url.clone()).body(vec![].into()).map_err(|e| {
+          InterfaceError::InterfaceError(format!("couldn't make request: {e:?}"))
+        })?,
+        MAX_RESPONSE_BYTES,
+      );
       let challenge = Self::digest_auth_challenge(
-        &tokio::time::timeout(
-          request_timeout,
-          client.request(Request::post(url.clone()).body(vec![].into()).map_err(|e| {
-            InterfaceError::InterfaceError(format!("couldn't make request: {e:?}"))
-          })?),
-        )
-        .await
-        .map_err(|e| InterfaceError::InterfaceError(format!("timeout reached: {e:?}")))?
-        .map_err(|e| InterfaceError::InterfaceError(format!("{e:?}")))?,
+        &tokio::time::timeout(request_timeout, client.request(probe))
+          .await
+          .map_err(|e| InterfaceError::InterfaceError(format!("timeout reached: {e:?}")))?
+          .map_err(|e| InterfaceError::InterfaceError(format!("{e:?}")))?,
       )?;
       Authentication::Authenticated {
         username: Zeroizing::new(split_userpass[0].to_owned()),
@@ -186,9 +204,12 @@ impl SimpleRequestTransport {
   ) -> Result<MoneroDaemon<SimpleRequestTransport>, InterfaceError> {
     let client = TokioClient::without_connection_pool(&url)
       .map_err(|_| InterfaceError::InterfaceError("invalid URL".to_owned()))?;
-    let probe = Request::post(url.clone())
-      .body(vec![].into())
-      .map_err(|e| InterfaceError::InterfaceError(format!("couldn't make request: {e:?}")))?;
+    let probe = with_response_size_limit(
+      Request::post(url.clone())
+        .body(vec![].into())
+        .map_err(|e| InterfaceError::InterfaceError(format!("couldn't make request: {e:?}")))?,
+      MAX_RESPONSE_BYTES,
+    );
     let response = tokio::time::timeout(request_timeout, client.request(probe))
       .await
       .map_err(|e| InterfaceError::InterfaceError(format!("timeout reached: {e:?}")))?
@@ -327,15 +348,32 @@ impl SimpleRequestTransport {
       Ok::<_, InterfaceError>(request)
     };
 
+    let effective_limit = effective_response_limit(response_size_limit);
     let apply_response_size_limit = |request: Request<_>| -> simple_request::Request {
       let mut request = simple_request::Request::from(request);
-      request.set_response_size_limit(response_size_limit);
+      request.set_response_size_limit(Some(effective_limit));
       request
     };
 
     async fn body_from_response(
       response: Response<'_, TokioExecutor>,
+      limit: usize,
     ) -> Result<Vec<u8>, InterfaceError> {
+      if let Some(raw_len) = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+      {
+        let exceeds = raw_len
+          .trim()
+          .parse::<usize>()
+          .map_or(true, |len| len > limit);
+        if exceeds {
+          return Err(InterfaceError::InterfaceError(
+            "response exceeded size limit".to_owned(),
+          ));
+        }
+      }
       let mut res = Vec::with_capacity(128);
       response
         .body()
@@ -343,6 +381,11 @@ impl SimpleRequestTransport {
         .map_err(|e| InterfaceError::InterfaceError(format!("{e:?}")))?
         .read_to_end(&mut res)
         .map_err(|e| InterfaceError::InterfaceError(format!("{e:?}")))?;
+      if res.len() > limit {
+        return Err(InterfaceError::InterfaceError(
+          "response exceeded size limit".to_owned(),
+        ));
+      }
       Ok(res)
     }
 
@@ -354,6 +397,7 @@ impl SimpleRequestTransport {
               .request(apply_response_size_limit(request_fn("/".to_owned() + route)?))
               .await
               .map_err(|e| InterfaceError::InterfaceError(format!("{e:?}")))?,
+            effective_limit,
           )
           .await?
         }
@@ -367,6 +411,7 @@ impl SimpleRequestTransport {
               .request(apply_response_size_limit(request))
               .await
               .map_err(|e| InterfaceError::InterfaceError(format!("{e:?}")))?,
+            effective_limit,
           )
           .await?
         }
@@ -470,7 +515,11 @@ impl SimpleRequestTransport {
               ))?
             }
           } else {
-            body_from_response(response.expect("no response yet also no error?")).await?
+            body_from_response(
+              response.expect("no response yet also no error?"),
+              effective_limit,
+            )
+            .await?
           }
         }
       });
@@ -492,5 +541,54 @@ impl HttpTransport for SimpleRequestTransport {
         .await
         .map_err(|e| InterfaceError::InterfaceError(format!("timeout reached: {e:?}")))?
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn response_size_limit_is_always_bounded() {
+    assert_eq!(effective_response_limit(None), MAX_RESPONSE_BYTES);
+    assert_eq!(effective_response_limit(Some(1024)), 1024);
+    assert_eq!(
+      effective_response_limit(Some(MAX_RESPONSE_BYTES + 1)),
+      MAX_RESPONSE_BYTES
+    );
+  }
+
+  #[tokio::test]
+  async fn post_enforces_default_response_size_limit_when_none() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+      if let Ok((mut stream, _)) = listener.accept() {
+        let mut req = [0u8; 4096];
+        let _ = stream.read(&mut req);
+        let header = format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+          MAX_RESPONSE_BYTES + 1
+        );
+        let _ = stream.write_all(header.as_bytes());
+      }
+    });
+
+    let url = format!("http://{addr}");
+    let client = TokioClient::without_connection_pool(&url).unwrap();
+    let transport = SimpleRequestTransport {
+      read_response_before_next_request: Arc::new(Mutex::new(())),
+      authentication: Authentication::Unauthenticated(client),
+      request_timeout: Duration::from_secs(5),
+    };
+    let err = transport.post("get_height", vec![], None).await.unwrap_err();
+    assert!(
+      format!("{err:?}").contains("size limit"),
+      "expected size limit error, got {err:?}"
+    );
+    let _ = server.join();
   }
 }
