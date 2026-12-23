@@ -103,6 +103,9 @@ pub async fn resolve(input: &str) -> Result<OpenAliasRecord, String> {
     let v: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("openalias json: {e}"))?;
     let dnssec_verified = v["AD"].as_bool().unwrap_or(false);
+    if !dnssec_verified {
+        return Err(format!("DNSSEC verification failed for {domain}"));
+    }
     let answers = v["Answer"]
         .as_array()
         .ok_or_else(|| format!("no TXT records for {domain}"))?;

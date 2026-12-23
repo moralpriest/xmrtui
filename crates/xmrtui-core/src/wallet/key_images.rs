@@ -11,7 +11,8 @@ use super::*;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
-const MAGIC: &[u8; 8] = b"XMRKI001";
+const MAGIC: &[u8; 8] = b"XMRKI002";
+const LEGACY_MAGIC: &[u8; 8] = b"XMRKI001";
 const FORMAT: &str = "xmrtui-key-images";
 const VERSION: u32 = 1;
 
@@ -111,8 +112,17 @@ pub fn export_key_images(wallet: &OpenWallet) -> Result<Vec<u8>, String> {
     key.zeroize();
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
+    let mut aad = Vec::with_capacity(MAGIC.len() + nonce.len());
+    aad.extend_from_slice(MAGIC);
+    aad.extend_from_slice(&nonce);
     let ciphertext = cipher
-        .encrypt(&Nonce::from(nonce), plaintext.as_slice())
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: plaintext.as_slice(),
+                aad: &aad,
+            },
+        )
         .map_err(|e| format!("key images encrypt: {e}"))?;
     plaintext.zeroize();
 
@@ -128,17 +138,36 @@ pub fn export_key_images(wallet: &OpenWallet) -> Result<Vec<u8>, String> {
 /// records before it can ask the daemon which images are spent.
 pub fn decode_key_images(wallet: &OpenWallet, data: &[u8]) -> Result<Vec<KeyImageRecord>, String> {
     let header = MAGIC.len() + 12;
-    if data.len() < header + 16 || &data[..MAGIC.len()] != MAGIC {
+    if data.len() < header + 16 {
+        return Err("not a key image export file".to_string());
+    }
+    let magic = &data[..MAGIC.len()];
+    let with_aad = magic == MAGIC;
+    if !with_aad && magic != LEGACY_MAGIC {
         return Err("not a key image export file".to_string());
     }
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&data[MAGIC.len()..header]);
     let mut key = wallet.keys.view.to_bytes();
-    let plaintext = ChaCha20Poly1305::new_from_slice(&key)
-        .map_err(|e| format!("key images cipher: {e}"))?
-        .decrypt(&Nonce::from(nonce), &data[header..])
-        .map_err(|_| "cannot decrypt the key image file with this wallet's view key".to_string())?;
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(&key).map_err(|e| format!("key images cipher: {e}"))?;
     key.zeroize();
+    let plaintext = cipher
+        .decrypt(
+            &Nonce::from(nonce),
+            if with_aad {
+                Payload {
+                    msg: &data[header..],
+                    aad: &data[..header],
+                }
+            } else {
+                Payload {
+                    msg: &data[header..],
+                    aad: &[],
+                }
+            },
+        )
+        .map_err(|_| "cannot decrypt the key image file with this wallet's view key".to_string())?;
 
     let file: FileJson =
         serde_json::from_slice(&plaintext).map_err(|e| format!("bad key image file: {e}"))?;
@@ -324,6 +353,37 @@ mod tests {
     fn an_export_round_trips_and_updates_a_watch_only_wallet() {
         let spender = wallet_with_outputs();
         let data = export_key_images(&spender).expect("export");
+        assert_eq!(&data[..8], b"XMRKI002");
+        let mut tampered = data.clone();
+        tampered[0] ^= 1;
+        assert!(decode_key_images(&spender, &tampered).is_err());
+
+        let nonce = Nonce::from(<[u8; 12]>::try_from(&data[8..20]).expect("nonce"));
+        let key = spender.keys.view.to_bytes();
+        let plain = ChaCha20Poly1305::new_from_slice(&key)
+            .expect("view key length")
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &data[20..],
+                    aad: &data[..20],
+                },
+            )
+            .expect("new export decrypts");
+        let legacy_nonce = [0x5a; 12];
+        let legacy_cipher = ChaCha20Poly1305::new_from_slice(&key).expect("view key length");
+        let legacy_ct = legacy_cipher
+            .encrypt(&Nonce::from(legacy_nonce), plain.as_slice())
+            .expect("legacy encrypt");
+        let mut legacy = b"XMRKI001".to_vec();
+        legacy.extend_from_slice(&legacy_nonce);
+        legacy.extend_from_slice(&legacy_ct);
+        assert_eq!(
+            decode_key_images(&spender, &legacy)
+                .expect("legacy export decodes")
+                .len(),
+            2
+        );
 
         // The importer has the same view key but no spend key, and its
         // placeholder images are wrong (as they would be in a watch-only).

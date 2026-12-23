@@ -895,8 +895,11 @@ impl OpenWallet {
     pub fn switch_account(&mut self, account: u32) {
         self.deleted_accounts.remove(&account);
         self.active_account = account;
-        if account + 1 > self.subaddress_accounts {
-            self.subaddress_accounts = account + 1;
+        if let Some(next_account) = account
+            .checked_add(1)
+            .filter(|n| *n > self.subaddress_accounts)
+        {
+            self.subaddress_accounts = next_account;
             if register_subaddresses(
                 &mut self.scanner,
                 self.registered,
@@ -955,7 +958,7 @@ impl OpenWallet {
                 !o.spent && o.output.subaddress().map(|s| s.account()).unwrap_or(0) == account
             })
             .map(|o| o.amount)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Unlocked unspent balance belonging to `account` at `tip` (piconero).
@@ -968,7 +971,7 @@ impl OpenWallet {
                     && tip.saturating_sub(o.seen_height) >= 10
             })
             .map(|o| o.amount)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     /// The address a `(account, minor)` index names, or `None` when it is
@@ -1109,7 +1112,7 @@ impl OpenWallet {
             .iter()
             .filter(|o| !o.spent && self.is_frozen(&o.key_image))
             .map(|o| o.amount)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Name a subaddress, or clear its name with an empty string.
@@ -1170,7 +1173,7 @@ impl OpenWallet {
             .iter()
             .filter(|o| !o.spent)
             .map(|o| o.amount)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     pub fn unlocked_balance(&self, tip: u64) -> u64 {
@@ -1178,7 +1181,7 @@ impl OpenWallet {
             .iter()
             .filter(|o| !o.spent && o.seen_height + UNLOCK_WINDOW <= tip)
             .map(|o| o.amount)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Unspent balance per address, biggest holding first, main address
@@ -1720,7 +1723,7 @@ impl OpenWallet {
                     .images
                     .iter()
                     .filter_map(|img| by_image.get(img).map(|(amount, _)| *amount))
-                    .sum();
+                    .fold(0u64, u64::saturating_add);
                 let back = change.get(&tx.hash).copied().unwrap_or(0);
                 let amount = spent.saturating_sub(back).saturating_sub(tx.fee);
                 entry.tx_hash = tx.hash;
@@ -2972,7 +2975,7 @@ pub const ALLOW_UNCAPPED_SEND_ENV: &str = "XMRTUI_ALLOW_UNCAPPED_SEND";
 /// MCP server treats "neither cap set" as refuse-all unless
 /// [`ALLOW_UNCAPPED_SEND_ENV`] is `1` (see `from_env`).
 ///
-/// The check is pure and lives here, next to [`check_payments`], so the
+/// The check is pure and lives here, next to the payment validation logic, so the
 /// TUI inherits the same policy if it ever chooses to read the env.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpendCaps {
@@ -3447,7 +3450,10 @@ pub async fn draft_send_from(
         signable_for(daemon, wallet, payments, tip, priority, picked, source).await?;
     let fee = signable.necessary_fee();
     let total = payment_total(payments);
-    let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
+    let inputs_sum: u64 = idxs
+        .iter()
+        .map(|&i| wallet.outputs[i].amount)
+        .fold(0u64, u64::saturating_add);
     Ok(SendDraft {
         estimate: fee_estimate(fee, total, inputs_sum, idxs.len()),
         idxs,
@@ -3610,7 +3616,10 @@ async fn draft_sweep_idxs(
     idxs: Vec<usize>,
     source: SendSource,
 ) -> Result<SendDraft, String> {
-    let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
+    let inputs_sum: u64 = idxs
+        .iter()
+        .map(|&i| wallet.outputs[i].amount)
+        .fold(0u64, u64::saturating_add);
     let fee_rate = daemon
         .fee_rate(priority)
         .await
@@ -3953,7 +3962,10 @@ async fn sign_and_publish(
         .publish_transaction(&tx)
         .await
         .map_err(|e| format!("publish: {e}"))?;
-    let inputs_sum: u64 = idxs.iter().map(|&i| wallet.outputs[i].amount).sum();
+    let inputs_sum: u64 = idxs
+        .iter()
+        .map(|&i| wallet.outputs[i].amount)
+        .fold(0u64, u64::saturating_add);
     for &i in &idxs {
         wallet.outputs[i].spent = true;
     }
@@ -4324,6 +4336,12 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     if let Err(e) = std::fs::rename(&tmp, &wallet.file) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("rename: {e}"));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = wallet.file.parent() {
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("directory sync: {e}"))?;
     }
     chmod_600(&wallet.file);
     Ok(())

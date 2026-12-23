@@ -144,7 +144,7 @@ impl Keys {
             let mut rng = OsRng;
             let seed = Seed::new(&mut rng, language);
             let words = seed.to_string();
-            let keys = Self::from_seed_words(&words).expect("fresh seed parses");
+            let keys = Self::from_seed_words(&words)?;
             return Ok((keys, words));
         }
         let spend = random_spend();
@@ -222,8 +222,8 @@ impl Keys {
     fn from_normalized_seed(words: &str) -> Option<Self> {
         SEED_LANGUAGES.iter().find_map(|&language| {
             let seed = Seed::from_string(language, Zeroizing::new(words.to_string())).ok()?;
-            let entropy = seed.entropy();
-            let spend = Option::from(DalekScalar::from_canonical_bytes(*entropy))?;
+            let entropy = Zeroizing::new(seed.entropy());
+            let spend = Option::from(DalekScalar::from_canonical_bytes(**entropy))?;
             Some(Self {
                 spend: Zeroizing::new(spend),
                 view: Zeroizing::new(derive_view(&spend)),

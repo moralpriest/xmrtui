@@ -67,8 +67,9 @@ pub fn password_from_env() -> Result<zeroize::Zeroizing<String>, String> {
     if let Ok(path) = std::env::var("XMRTUI_PASSWORD_FILE") {
         let path = path.trim();
         if !path.is_empty() {
-            let raw =
-                std::fs::read_to_string(path).map_err(|e| format!("XMRTUI_PASSWORD_FILE: {e}"))?;
+            let raw = zeroize::Zeroizing::new(
+                std::fs::read_to_string(path).map_err(|e| format!("XMRTUI_PASSWORD_FILE: {e}"))?,
+            );
             // Trailing newline from `echo`/editors is not part of it.
             let pass = raw.trim_end_matches(['\n', '\r']).to_string();
             if pass.is_empty() {

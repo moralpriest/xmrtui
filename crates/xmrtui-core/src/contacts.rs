@@ -195,13 +195,41 @@ fn save_all(path: &Path, rows: &[(Network, Contact)]) -> Result<(), String> {
         text.push_str(&contact.address);
         text.push('\n');
     }
-    std::fs::write(path, text).map_err(|e| format!("contacts: {e}"))?;
-    // A contact list says who you pay. It is as private as a note.
+    let mut suffix = [0u8; 8];
+    use rand_core::RngCore as _;
+    rand_core::OsRng.fill_bytes(&mut suffix);
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        hex::encode(suffix)
+    ));
+    let tmp = PathBuf::from(name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
     }
+    let result = (|| -> Result<(), String> {
+        use std::io::Write as _;
+        let mut file = opts.open(&tmp).map_err(|e| format!("contacts: {e}"))?;
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("contacts: {e}"))?;
+        file.sync_all().map_err(|e| format!("contacts sync: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("contacts rename: {e}"))?;
+        if let Some(dir) = path.parent() {
+            std::fs::File::open(dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("contacts directory sync: {e}"))?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
     Ok(())
 }
 
