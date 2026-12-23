@@ -170,6 +170,36 @@ fn chrome_shows_identity_network_and_every_pane() {
     assert!(!out.contains("2 Send"), "send stays behind /:\n{out}");
 }
 
+/// The lock card names the running version in the top-right corner of its
+/// border, opposite the `xmrtui` title on the same line. The unlocked
+/// dashboard has no launch card.
+#[test]
+fn launch_page_shows_the_version_in_the_top_right_corner() {
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let app = App::new();
+    for (w, h) in [(100, 24), (48, 24)] {
+        let out = draw(&app, w, h);
+        let border = out
+            .lines()
+            .find(|l| l.contains('╭') && l.contains("xmrtui"))
+            .expect("launch card border");
+        assert!(
+            border.contains(&version),
+            "version on the card border ({w} cols): {border:?}"
+        );
+        let title_at = border.find("xmrtui").expect("title");
+        let version_at = border.find(&version).expect("version");
+        assert!(
+            version_at > title_at,
+            "version sits opposite the title: {border:?}"
+        );
+    }
+
+    let unlocked = unlocked();
+    let out = draw(&unlocked, 100, 24);
+    assert!(!out.contains(&version), "unlocked dashboard: {out}");
+}
+
 /// The unlocked chrome names the node next to the sync state, and the
 /// hero line names it too. The lock screen already has its own node row.
 #[test]
@@ -3091,6 +3121,35 @@ fn lock_clears_secrets_and_asks_for_the_password() {
     assert!(!out.contains("14.4831 XMR"), "no balance:\n{out}");
 }
 
+/// Closing returns to the wallet list, not the same wallet's password
+/// form: the secrets are scrubbed like a lock, but the shelf is what is
+/// left on screen.
+#[test]
+fn close_returns_to_the_wallet_list() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Send);
+    app.focus = Some(Focus::SAddr);
+    app.s_addr = "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY".into();
+    app.prompt = "/cl".into();
+
+    app.close_wallet(Some("zed".to_string()));
+
+    assert!(!app.unlocked);
+    assert!(!app.form_open, "the shelf, not the unlock form");
+    assert!(app.focus.is_none());
+    assert!(app.lock_pane.is_none());
+    assert!(app.u_name.is_empty(), "no wallet prefilled");
+    assert!(app.prompt.is_empty());
+    assert!(app.view.history.is_empty());
+    assert!(app.view.address.is_empty());
+    assert!(app.s_addr.is_empty());
+    let out = draw(&app, 100, 30);
+    assert!(out.contains("your keys, your coins"), "welcome:\n{out}");
+    assert!(!out.contains("open wallet"), "no unlock form:\n{out}");
+    assert!(!out.contains("password"), "no password field:\n{out}");
+    assert!(!out.contains("4AdUndXh"), "no address:\n{out}");
+}
+
 /// The `/password` card is the one place a file password is typed after
 /// unlock, so it must paint asterisks rather than the words, and esc
 /// must throw them away.
@@ -3927,6 +3986,38 @@ mod keys {
         assert_eq!(app.u_name, "ghost");
     }
 
+    #[test]
+    fn open_switches_from_an_open_wallet() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.view.address =
+            "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9xY".to_string();
+        app.pane = Pane::Send;
+        app.focus = Some(Focus::SAddr);
+        app.prompt = "/op".to_string();
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!app.unlocked, "the open wallet is released first");
+        assert!(app.form_open, "the picker replaces it");
+        assert_eq!(app.unlock_mode, UnlockMode::Open);
+        assert!(matches!(
+            app.focus,
+            Some(Focus::UName) | Some(Focus::UPassword)
+        ));
+        assert!(app.view.address.is_empty(), "secrets scrubbed");
+
+        let mut app = unlocked();
+        type_str(&ctx, &mut app, "/open savings");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!app.unlocked);
+        assert!(app.form_open);
+        assert_eq!(app.unlock_mode, UnlockMode::Open);
+        assert_eq!(app.u_name, "savings", "explicit name wins");
+        assert!(matches!(
+            app.focus,
+            Some(Focus::UName) | Some(Focus::UPassword)
+        ));
+    }
+
     /// `esc` closes the unlock form, so `/` on an empty field is the
     /// only way to reach `/nodes` from the card. A field that already
     /// holds text keeps the character: a password may contain a slash.
@@ -4114,19 +4205,169 @@ mod keys {
         assert!(!app.form_open, "help owns the keys");
         app.show_help = false;
 
-        // The highlight is the argument, so only the new name is typed.
+        // The highlight is the argument, so only the new name is typed,
+        // then the password card confirms the rename.
         press(&ctx, &mut app, KeyCode::Char('r'));
         assert_eq!(app.prompt, "/rename old ");
         type_str(&ctx, &mut app, "savings");
         press(&ctx, &mut app, KeyCode::Enter);
         assert!(app.prompt.is_empty(), "the command ran");
+        let card = app
+            .wallet_file_card
+            .as_ref()
+            .expect("the rename card opens");
+        assert_eq!(card.name, "old");
+        assert!(
+            matches!(&card.action, crate::tui::WalletFileAction::Rename { to } if to == "savings")
+        );
+        assert_eq!(app.focus, Some(Focus::WalletFilePassword));
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.wallet_file_card.is_none(), "esc cancels the rename");
 
-        // Delete points at the file and asks once; nothing is removed
-        // until the key (or `/rm`) is used a second time.
+        // Delete points at the file and opens the password card; nothing
+        // is removed without that wallet's file password.
         press(&ctx, &mut app, KeyCode::Char('d'));
-        assert_eq!(app.rm_pending.as_deref(), Some("old"));
-        let (_, note) = app.note_get().expect("a note asks for the second press");
-        assert!(note.contains("again"), "{note}");
+        let card = app
+            .wallet_file_card
+            .as_ref()
+            .expect("the delete card opens");
+        assert_eq!(card.name, "old");
+        assert!(matches!(card.action, crate::tui::WalletFileAction::Delete));
+        assert_eq!(app.focus, Some(Focus::WalletFilePassword));
+    }
+
+    #[test]
+    fn rm_asks_for_the_file_password_before_deleting() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let ctx = ctx();
+        let mut app = App::new();
+        let name = format!(
+            "xmrtui-rm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
+        let mut ow =
+            xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0);
+        let file = xmrtui_core::wallet::default_file(&name);
+        ow.file = file.clone();
+        ow.password = zeroize::Zeroizing::new("secret-pw".to_string());
+        xmrtui_core::wallet::save(&ow).expect("save temp wallet");
+        let _cleanup = Cleanup(file.clone());
+        app.wallet_files = vec![name.clone()];
+
+        type_str(&ctx, &mut app, &format!("/rm {name}"));
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.wallet_file_card.is_some(),
+            "the card asks for the password"
+        );
+        assert!(file.exists(), "/rm alone does not delete the file");
+
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(file.exists(), "an empty password does not delete");
+        assert!(app.wallet_file_card.is_some(), "the card stays open");
+
+        type_str(&ctx, &mut app, "wrong-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(file.exists(), "a wrong password does not delete");
+        assert!(app.wallet_file_card.is_some(), "the card stays open");
+        let (_, note) = app.note_get().expect("a note says why");
+        assert!(note.contains("password"), "{note}");
+
+        for _ in 0.."wrong-pw".len() {
+            press(&ctx, &mut app, KeyCode::Backspace);
+        }
+        type_str(&ctx, &mut app, "secret-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!file.exists(), "the file password deletes the file");
+        assert!(
+            app.wallet_file_card.is_none(),
+            "the card closes after deletion"
+        );
+    }
+
+    #[test]
+    fn rename_asks_for_the_file_password_before_moving() {
+        struct Cleanup(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(&self.1);
+            }
+        }
+
+        let ctx = ctx();
+        let mut app = App::new();
+        let stamp = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let from = format!("xmrtui-rename-from-{stamp}");
+        let to = format!("xmrtui-rename-to-{stamp}");
+        let (keys, _) = xmrtui_core::wallet::Keys::generate_mnemonic();
+        let mut ow =
+            xmrtui_core::wallet::OpenWallet::new(keys, monero_address::Network::Mainnet, 0);
+        let from_file = xmrtui_core::wallet::default_file(&from);
+        let to_file = xmrtui_core::wallet::default_file(&to);
+        ow.file = from_file.clone();
+        ow.password = zeroize::Zeroizing::new("secret-pw".to_string());
+        xmrtui_core::wallet::save(&ow).expect("save temp wallet");
+        let _cleanup = Cleanup(from_file.clone(), to_file.clone());
+        app.wallet_files = vec![from.clone()];
+
+        type_str(&ctx, &mut app, &format!("/rename {from} {to}"));
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.wallet_file_card.is_some(),
+            "the card asks for the password"
+        );
+        assert_eq!(app.focus, Some(Focus::WalletFilePassword));
+        assert!(
+            from_file.exists() && !to_file.exists(),
+            "/rename alone does not move the file"
+        );
+
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            from_file.exists() && !to_file.exists(),
+            "an empty password does not rename"
+        );
+
+        type_str(&ctx, &mut app, "wrong-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            from_file.exists() && !to_file.exists(),
+            "a wrong password does not rename"
+        );
+        assert!(app.wallet_file_card.is_some(), "the card stays open");
+
+        for _ in 0.."wrong-pw".len() {
+            press(&ctx, &mut app, KeyCode::Backspace);
+        }
+        type_str(&ctx, &mut app, "secret-pw");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!from_file.exists(), "the old name is gone");
+        assert!(to_file.exists(), "the new name holds the file");
+        assert!(
+            app.wallet_file_card.is_none(),
+            "the card closes after the rename"
+        );
+        assert!(app.wallet_files.contains(&to));
+        assert!(!app.wallet_files.contains(&from));
     }
 
     #[test]
@@ -4215,6 +4456,41 @@ mod keys {
     }
 
     #[test]
+    fn quit_is_listed_in_the_palette() {
+        let ctx = ctx();
+        let mut app = App::new();
+        type_str(&ctx, &mut app, "/quit");
+        assert!(
+            app.menu_matches().iter().any(|m| m.name == "exit"),
+            "typed /quit finds /exit"
+        );
+        let out = super::draw(&app, 120, 30);
+        assert!(out.contains("/quit"), "alias shown in palette:\n{out}");
+    }
+
+    #[test]
+    fn esc_backs_out_of_the_wallet_to_the_wallet_list() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        // From a pane the first esc returns to the balance and the wallet
+        // stays open.
+        app.set_pane(Pane::Send);
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::Balance);
+        assert!(app.unlocked, "the first esc only leaves the pane");
+        // With nothing left to unwind, esc closes the wallet to the shelf
+        // instead of doing nothing.
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(!app.unlocked, "esc closes the wallet");
+        assert!(
+            !app.form_open,
+            "back on the wallet list, not the unlock form"
+        );
+        assert_eq!(app.unlock_mode, UnlockMode::Create);
+    }
+
+    #[test]
     fn help_toggles_and_escape_falls_back_to_balance() {
         let ctx = ctx();
         let mut app = unlocked();
@@ -4237,6 +4513,27 @@ mod keys {
         assert_eq!(app.prompt, "", "keystrokes are swallowed");
         press(&ctx, &mut app, KeyCode::Enter);
         assert!(app.pending_backup.is_none(), "enter acknowledges");
+    }
+
+    #[test]
+    fn backup_gate_copies_the_words_with_c() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        app.pending_backup = Some("one two three".to_string());
+        let out = draw(&app, 120, 30);
+        assert!(out.contains("c copies"), "says how to copy them:\n{out}");
+        press(&ctx, &mut app, KeyCode::Char('c'));
+        {
+            let sh = ctx.shared.lock().unwrap();
+            assert!(
+                sh.notice.contains("copied") && sh.notice.contains("clear the clipboard"),
+                "copy confirmed: {:?}",
+                sh.notice
+            );
+        }
+        assert!(app.pending_backup.is_some(), "a copy keeps the gate up");
+        assert_eq!(app.prompt, "", "and does not type into the prompt");
     }
 
     #[test]
@@ -5005,6 +5302,57 @@ mod keys {
     }
 
     #[test]
+    fn close_command_and_ctrl_w_return_to_the_wallet_list() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.view.address =
+            "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQ2rS4tU6vW9xY".to_string();
+        app.pane = Pane::Send;
+        app.focus = Some(Focus::SAddr);
+        assert!(!crate::handle_key(
+            &ctx,
+            &mut app,
+            KeyCode::Char('w'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(!app.unlocked && !app.form_open && app.focus.is_none());
+        assert!(app.view.address.is_empty(), "secrets scrubbed");
+        let note = ctx.shared.lock().unwrap().notice.clone();
+        assert!(note.contains("wallet closed"), "{note}");
+
+        // Plain `w` is the everyday key on an idle pane, and the footer
+        // names it on the dashboard.
+        let mut app = unlocked();
+        let out = super::draw(&app, 120, 30);
+        let footer = out.lines().last().unwrap_or_default();
+        assert!(
+            footer.contains("w/esc close"),
+            "footer names w and esc:\n{footer}"
+        );
+        assert!(!press(&ctx, &mut app, KeyCode::Char('w')));
+        assert!(!app.unlocked && !app.form_open && app.focus.is_none());
+        assert!(app.view.address.is_empty(), "secrets scrubbed");
+
+        // `/close` is the command spelling of the same action.
+        let mut app = unlocked();
+        type_str(&ctx, &mut app, "/close");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!app.unlocked);
+        assert!(!app.form_open);
+        assert!(app.focus.is_none());
+        let out = super::draw(&app, 100, 30);
+        assert!(out.contains("your keys, your coins"), "shelf:\n{out}");
+        assert!(!out.contains("password"), "not the unlock form:\n{out}");
+
+        // Typed while already locked it says there is nothing to close.
+        let mut app = App::new();
+        type_str(&ctx, &mut app, "/close");
+        press(&ctx, &mut app, KeyCode::Enter);
+        let (_, note) = app.note_get().expect("nothing-to-close note");
+        assert!(note.contains("nothing to close"), "{note}");
+    }
+
+    #[test]
     fn ctrl_c_quits() {
         let ctx = ctx();
         let mut app = App::new();
@@ -5512,6 +5860,104 @@ mod keys {
         assert_eq!(crate::local_pref(""), None);
         assert_eq!(crate::local_pref("maybe"), None);
     }
+
+    #[test]
+    fn fee_command_opens_a_picker_with_all_four_levels() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.fee_level = xmrtui_core::wallet::FeeLevel::Elevated;
+        type_str(&ctx, &mut app, "/fee");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.fee_picker.is_some(),
+            "bare /fee opens the picker instead of cycling"
+        );
+        assert!(app.prompt.is_empty(), "the command leaves the prompt");
+        let text = draw(&app, 100, 30);
+        for level in ["low", "normal", "elevated", "priority"] {
+            assert!(
+                text.contains(level),
+                "{level} missing from the picker:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("● elevated"),
+            "the cursor starts on the priority in force:\n{text}"
+        );
+        assert!(
+            text.contains("preview · enter apply · esc cancel"),
+            "the card names its keys:\n{text}"
+        );
+
+        // Arrows preview without saving; Esc restores the original priority.
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(
+            app.fee_level,
+            xmrtui_core::wallet::FeeLevel::Priority,
+            "walking previews the highlighted level"
+        );
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.fee_picker.is_none());
+        assert_eq!(app.fee_level, xmrtui_core::wallet::FeeLevel::Elevated);
+
+        // Choosing closes the picker and returns the level to keep.
+        app.open_fee_picker();
+        app.fee_picker_move(-1);
+        assert_eq!(
+            app.take_fee_picker(),
+            Some(xmrtui_core::wallet::FeeLevel::Normal)
+        );
+        assert!(app.fee_picker.is_none());
+    }
+
+    #[test]
+    fn network_command_opens_a_picker_with_all_three_networks() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.network_idx = 1;
+        type_str(&ctx, &mut app, "/network");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.network_picker.is_some(),
+            "bare /network opens the picker"
+        );
+        assert!(app.prompt.is_empty(), "the command leaves the prompt");
+        let text = draw(&app, 100, 30);
+        for net in ["mainnet", "stagenet", "testnet"] {
+            assert!(text.contains(net), "{net} missing from the picker:\n{text}");
+        }
+        assert!(
+            text.contains("● stagenet"),
+            "the cursor starts on the network in force:\n{text}"
+        );
+        assert!(
+            text.contains("preview · enter apply · esc cancel"),
+            "the card names its keys:\n{text}"
+        );
+
+        // Walking previews the choice; Esc restores the original network.
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(
+            app.network_idx, 2,
+            "walking previews the highlighted network"
+        );
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.network_picker.is_none());
+        assert_eq!(app.network_idx, 1);
+
+        // Choosing closes the picker and returns the level to keep.
+        app.open_network_picker();
+        app.network_picker_move(-1);
+        assert_eq!(app.take_network_picker(), Some((0, 1)));
+        assert!(app.network_picker.is_none());
+        assert_eq!(app.network_idx, 0);
+
+        // A named network still switches directly.
+        type_str(&ctx, &mut app, "/network testnet");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.network_picker.is_none());
+        assert_eq!(app.network_idx, 2);
+    }
 }
 
 /// Live: the ETA on screen has to come from the call chain the app
@@ -5749,6 +6195,63 @@ fn every_palette_paints_every_glyph() {
     crate::theme::set(was);
 }
 
+fn halfblocks_fixture(w: u16, h: u16) -> crate::tui::Halfblocks {
+    crate::tui::Halfblocks {
+        width: w,
+        height: h,
+        cells: vec![([0xF2, 0x68, 0x22], [0x1A, 0x1B, 0x1E]); usize::from(w) * usize::from(h)],
+    }
+}
+
+#[test]
+fn halfblocks_paint_top_and_bottom_pixels_clipped_to_the_area() {
+    let mark = crate::tui::Halfblocks {
+        width: 3,
+        height: 2,
+        cells: (0u8..6).map(|i| ([i, 0, 0], [0, i, 0])).collect(),
+    };
+    let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 4, 4));
+    ratatui::widgets::Widget::render(&mark, ratatui::layout::Rect::new(1, 1, 2, 3), &mut buf);
+    assert_eq!(buf[(1, 1)].symbol(), "▀");
+    assert_eq!(buf[(1, 1)].fg, Color::Rgb(0, 0, 0));
+    assert_eq!(buf[(2, 2)].fg, Color::Rgb(4, 0, 0));
+    assert_eq!(buf[(2, 2)].bg, Color::Rgb(0, 4, 0));
+    assert_eq!(buf[(3, 1)].symbol(), " ", "the third column is clipped");
+    assert_eq!(buf[(1, 3)].symbol(), " ", "nothing below the mark");
+}
+
+/// Termux on a phone in portrait opens around 42-48 columns by 24 rows.
+/// The lock screen, the form with its mark, and every pane must draw there.
+#[test]
+fn termux_phone_sizes_draw_the_unlock_screen_and_every_pane() {
+    let with_marks = |mut app: App| {
+        app.logo = Some(halfblocks_fixture(crate::tui::LOGO_W, crate::tui::LOGO_H));
+        app.logo_sm = Some(halfblocks_fixture(
+            crate::tui::LOGO_SM_W,
+            crate::tui::LOGO_SM_H,
+        ));
+        app
+    };
+    let mut states: Vec<(String, App)> = vec![("welcome".into(), with_marks(App::new()))];
+    let mut form = with_marks(App::new());
+    form.form_open = true;
+    states.push(("unlock form".into(), form));
+    for (_, _, pane) in crate::tui::tab_spec(crate::i18n::Lang::En) {
+        let mut app = with_marks(unlocked());
+        app.set_pane(pane);
+        states.push((format!("{pane:?}"), app));
+    }
+    let mut debug = with_marks(unlocked());
+    debug.set_pane(Pane::Debug);
+    states.push(("Debug".into(), debug));
+    for (w, h) in [(42, 24), (48, 24)] {
+        for (name, app) in &states {
+            let out = draw(app, w, h);
+            assert!(!out.trim().is_empty(), "{name} at {w}x{h} drew nothing");
+        }
+    }
+}
+
 /// Every pane, list and card at every terminal size, including windows far
 /// smaller than anything a person would use. A draw that computes a row
 /// past the buffer panics inside ratatui, and a resize does not wait for a
@@ -5895,6 +6398,12 @@ fn every_pane_and_card_draws_at_every_size() {
     let mut themes = unlocked();
     themes.open_theme_picker();
     states.push(("theme picker".into(), themes));
+    let mut fee = unlocked();
+    fee.open_fee_picker();
+    states.push(("fee picker".into(), fee));
+    let mut network_picker = App::new();
+    network_picker.open_network_picker();
+    states.push(("network picker".into(), network_picker));
     let mut fiat = unlocked();
     fiat.open_fiat_picker(Some("usd"));
     states.push(("fiat picker".into(), fiat));
