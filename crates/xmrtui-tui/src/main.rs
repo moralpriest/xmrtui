@@ -510,7 +510,35 @@ fn log_crash(info: &std::panic::PanicHookInfo<'_>) {
     }
 }
 
+const USAGE: &str = "\
+xmrtui — terminal UI for the xmrtui Monero wallet
+
+USAGE:
+    xmrtui [--local-node | --no-local-node]
+
+OPTIONS:
+    --local-node       Start the local Monero node once a wallet is open
+    --no-local-node    Do not start the local node this run
+    -h, --help         Print this help
+    -V, --version      Print the version";
+
 fn main() -> io::Result<()> {
+    // `--help` and `--version` must work with no terminal attached: the
+    // release smoke test pipes them from a runner with no /dev/tty.
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--help" || a == "-h")
+    {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--version" || a == "-V")
+    {
+        println!("xmrtui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // The node child is this same binary. Handle it before the terminal,
     // theme or wallet state are touched: it has no screen and must not take
     // the TUI's raw-mode path.
