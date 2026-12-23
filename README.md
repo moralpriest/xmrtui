@@ -58,8 +58,8 @@ dependencies current.
 Everywhere else, or from a checkout, build the same binary with Cargo:
 
 ```bash
-cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-tui
-cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-mcp
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked xmrtui-tui
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked xmrtui-mcp
 ```
 
 A release is automated by [`.github/workflows/release.yml`](.github/workflows/release.yml).
@@ -83,8 +83,8 @@ To build from source inside Termux instead, install the toolchain and run Cargo:
 
 ```bash
 pkg install rust clang cmake make
-cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-tui
-cargo install --git https://github.com/moralpriest/xmrtui.git --locked -p xmrtui-mcp
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked xmrtui-tui
+cargo install --git https://github.com/moralpriest/xmrtui.git --locked xmrtui-mcp
 ```
 
 Optional Termux packages enable device integration and Tor routing:
@@ -110,7 +110,7 @@ crates/xmrtui-core   keys, encrypted store, scanning, sends, daemon
                      transport, curated nodes, CypherGoat/GhostSwap swaps, headless
                      Session. No UI dependencies at all.
 crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
-crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, twelve tools
+crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, thirteen tools
 vendor/monero-simple-request-rpc   the 0.1.0 daemon transport, patched
                      for Cuprate's JSON-RPC quirks (`[patch.crates-io]`)
 relay/               xmrtui-relay — standalone swap relay, built and
@@ -340,6 +340,7 @@ Example client entry:
 | `validate_address` | read-only, no sync, no network. Validates base58 checksum, network, and address type (`standard`/`subaddress`/`integrated`); works even when `XMRTUI_MCP_READS` is off. |
 | `quote_swap` | read-only. Best rate plus the provider list with each provider's identity-verification level. |
 | `create_swap` | **creates an order** and returns the deposit address. Nothing moves until funds are sent there. |
+| `swap_status` | read-only. With `order_id`, asks the rail for live swap status; without `order_id`, lists saved TUI order metadata (no addresses). |
 | `send` | **moves real XMR.** Optional `from` picks one source address (`all`, `main`, `N`, `account/minor`) and returns change there. Checked against the caps, then syncs so the 10-block lock uses the current tip. Irreversible. |
 
 `create_swap` and `send` have no confirmation step. The owner-set
