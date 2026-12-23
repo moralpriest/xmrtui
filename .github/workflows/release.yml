@@ -69,6 +69,7 @@ jobs:
           set -eu
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # shellcheck disable=SC2016 # git expands $GH_TOKEN when it runs the helper
           git config --local credential.helper '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
           git add CHANGELOG.md crates/xmrtui-core/Cargo.toml crates/xmrtui-tui/Cargo.toml \
             crates/xmrtui-mcp/Cargo.toml relay/Cargo.toml Cargo.lock relay/Cargo.lock
