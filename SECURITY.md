@@ -4,11 +4,17 @@
 mnemonic seeds never leave your machine.
 
 ## Cryptographic & Memory Hygiene
-- **Encrypted at rest:** Wallet files are encrypted with ChaCha20-Poly1305 using
-  an Argon2id-derived key and written with `0600` permissions.
-- **Memory zeroization:** Spend/view scalars, wallet passwords, per-transaction
-  proof keys (`tx_keys`), serialized plaintext buffers, and TUI unlock/seed
-  input fields are zeroized in memory via `zeroize` on clear and on `Drop`.
+- **Encrypted at rest (`XMRWAL02`):** Wallet files (`.xmrw`) are encrypted with
+  ChaCha20-Poly1305 using an Argon2id-derived key (64 MiB, 3 passes, 1 lane,
+  parameters stored in the header and authenticated as AEAD Associated Data)
+  and written atomically with `0600` permissions.
+- **Process & memory hardening:** Core dumps are disabled (`RLIMIT_CORE=0`),
+  non-root `ptrace` attachment is disabled (`PR_SET_DUMPABLE=0` on
+  Linux/Android, `PT_DENY_ATTACH` on macOS release builds), derived keys are
+  best-effort locked into physical RAM (`mlock`/`VirtualLock`), and spend/view
+  scalars, wallet passwords, per-transaction proof keys (`tx_keys`), serialized
+  plaintext buffers, and TUI unlock/seed input fields are zeroized in memory
+  via `zeroize` on clear and on `Drop`.
 - **Clipboard hygiene:** Copying a 25-word mnemonic seed via OSC52 schedules an
   automatic 30-second clipboard clear.
 - **Node & RPC isolation:** The embedded Cuprate node (`--local-node`) enforces
@@ -24,9 +30,16 @@ mnemonic seeds never leave your machine.
   and swap traffic over SOCKS5h and fails closed in `only` mode.
 
 ## Transparency & Fees
-- **Swaps (`/swap`):** Swap quotes are routed through third-party non-custodial
-  aggregators (CypherGoat / GhostSwap). Affiliate referrals fund `xmrtui`
-  development at no extra markup above the quoted rate.
+- **Swaps (`/swap`) & Relay:** Default CypherGoat swap quotes and order
+  creation route through the project's stateless, zero-log relay
+  (`https://swap.cypher-punks.com`, also available over Tor) so released
+  binaries do not embed API keys. Set `XMRTUI_RELAY=direct` with your own
+  `CYPHERGOAT_API_KEY` to bypass the relay, or use the GhostSwap rail directly.
+  Affiliate referrals fund `xmrtui` development at no extra markup above the
+  quoted rate.
+- **Remote nodes:** Curated clearnet remote nodes use plain HTTP when Tor is
+  `off`. For full network privacy, enable Tor (`/tor only`) or run the
+  embedded local Cuprate node (`/local` or `/service install`).
 - **Miner (`/miner`):** Solo and Stratum pool mining on Mainnet includes a
   transparent **1% dev fee** (1 in every 100 rounds mines to the project's
   donation address). Stagenet and Testnet always mine 100% to your wallet.

@@ -21,8 +21,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use argon2::Argon2;
-use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::{
+    aead::{Aead, Payload},
+    ChaCha20Poly1305, KeyInit, Nonce,
+};
 use curve25519_dalek::{EdwardsPoint, Scalar as DalekScalar};
 use monero_seed::{Language, Seed};
 use rand_core::{OsRng, RngCore};
@@ -104,7 +107,18 @@ pub const FETCH_LANES: usize = 16;
 /// all-zero `prunable_hash` falls back to per-block JSON inside that
 /// same call; 250 stays under a typical response cap either way.
 pub const FETCH_CHUNK: u64 = 250;
-const MAGIC: &[u8; 8] = b"XMRWAL01";
+const MAGIC: &[u8; 8] = b"XMRWAL02";
+/// Header layout: 8B magic + 4B m_cost (KiB) + 4B t_cost + 4B p_cost + 16B salt + 12B nonce.
+const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 16 + 12;
+/// Production Argon2id KDF parameters: 64 MiB RAM, 3 passes, 1 lane.
+pub const ARGON2_M_COST_KIB: u32 = 65_536;
+pub const ARGON2_T_COST: u32 = 3;
+pub const ARGON2_P_COST: u32 = 1;
+/// Hard ceiling on header-declared Argon2 memory (1 GiB) to prevent OOM DoS
+/// from a maliciously crafted wallet file.
+const MAX_ARGON2_M_COST_KIB: u32 = 1_048_576;
+const MAX_ARGON2_T_COST: u32 = 64;
+const MAX_ARGON2_P_COST: u32 = 16;
 
 mod key_images;
 mod keys;
@@ -2866,8 +2880,7 @@ impl FeeLevel {
         }
     }
 
-    /// The next level, wrapping. `/fee` with no argument steps through
-    /// them in this order.
+    /// The next level, wrapping.
     pub fn next(self) -> Self {
         match self {
             FeeLevel::Low => FeeLevel::Normal,
@@ -3058,7 +3071,7 @@ impl SpendCaps {
                 continue;
             }
             if seen.insert(h.tx_hash) {
-                total = total.saturating_add(h.amount);
+                total = total.saturating_add(h.amount.saturating_add(h.fee.unwrap_or(0)));
             }
         }
         total
@@ -4010,17 +4023,53 @@ fn network_from_byte(b: u8) -> Result<Network, String> {
     }
 }
 
-fn argon_key(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], String> {
+fn default_kdf_params() -> (u32, u32, u32) {
+    #[cfg(test)]
+    {
+        (256, 1, 1)
+    }
+    #[cfg(not(test))]
+    {
+        (ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)
+    }
+}
+
+fn argon_key(
+    password: &str,
+    salt: &[u8; 16],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<[u8; 32], String> {
+    if m_cost == 0
+        || m_cost > MAX_ARGON2_M_COST_KIB
+        || t_cost == 0
+        || t_cost > MAX_ARGON2_T_COST
+        || p_cost == 0
+        || p_cost > MAX_ARGON2_P_COST
+    {
+        return Err("unsupported argon2 parameters in wallet header".to_string());
+    }
+    let params =
+        Params::new(m_cost, t_cost, p_cost, Some(32)).map_err(|e| format!("argon2 params: {e}"))?;
     let mut key = [0u8; 32];
-    Argon2::default()
+    crate::mlock_slice(&key);
+    let res = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(password.as_bytes(), salt, &mut key)
-        .map_err(|e| format!("argon2: {e}"))?;
+        .map_err(|e| format!("argon2: {e}"));
+    if let Err(e) = res {
+        key.zeroize();
+        crate::munlock_slice(&key);
+        return Err(e);
+    }
     Ok(key)
 }
 
 fn default_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".xmrtui").join("wallets")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("wallets")
 }
 
 pub fn default_file(name: &str) -> PathBuf {
@@ -4216,17 +4265,31 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     use rand_core::RngCore as _;
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce);
-    let mut key = argon_key(&wallet.password, &salt)?;
+    let (m_cost, t_cost, p_cost) = default_kdf_params();
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(MAGIC);
+    header.extend_from_slice(&m_cost.to_le_bytes());
+    header.extend_from_slice(&t_cost.to_le_bytes());
+    header.extend_from_slice(&p_cost.to_le_bytes());
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce);
+
+    let mut key = argon_key(&wallet.password, &salt, m_cost, t_cost, p_cost)?;
     let ct = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|e| format!("cipher: {e}"))?
-        .encrypt(&Nonce::from(nonce), p.as_slice())
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: p.as_slice(),
+                aad: &header,
+            },
+        )
         .map_err(|e| format!("encrypt: {e}"))?;
     key.zeroize();
+    crate::munlock_slice(&key);
     drop(p);
 
-    let mut file = MAGIC.to_vec();
-    file.extend_from_slice(&salt);
-    file.extend_from_slice(&nonce);
+    let mut file = header;
     file.extend_from_slice(&ct);
     if let Some(parent) = wallet.file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
@@ -4273,20 +4336,31 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
 /// only be written once.
 fn decrypt_file(path: &Path, password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let raw = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
-    if raw.len() < 8 + 16 + 12 || &raw[..8] != MAGIC {
+    if raw.len() < HEADER_LEN || &raw[..8] != MAGIC {
         return Err("not an xmrtui wallet file".to_string());
     }
+    let m_cost = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
+    let t_cost = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
+    let p_cost = u32::from_le_bytes(raw[16..20].try_into().expect("4 bytes"));
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
-    salt.copy_from_slice(&raw[8..24]);
-    nonce.copy_from_slice(&raw[24..36]);
-    let mut key = argon_key(password, &salt)?;
+    salt.copy_from_slice(&raw[20..36]);
+    nonce.copy_from_slice(&raw[36..48]);
+    let header = &raw[..HEADER_LEN];
+    let mut key = argon_key(password, &salt, m_cost, t_cost, p_cost)?;
     let pt = ChaCha20Poly1305::new_from_slice(&key)
         .map_err(|e| format!("cipher: {e}"))?
-        .decrypt(&Nonce::from(nonce), &raw[36..])
+        .decrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: &raw[HEADER_LEN..],
+                aad: header,
+            },
+        )
         .map(Zeroizing::new)
         .map_err(|_| "wrong password or corrupt file".to_string());
     key.zeroize();
+    crate::munlock_slice(&key);
     pt
 }
 
@@ -4661,6 +4735,13 @@ pub fn open(
                 }
             }
         }
+    }
+
+    if del_at < pt.len() {
+        return Err(
+            "wallet file was written by a newer version of xmrtui; upgrade before opening"
+                .to_string(),
+        );
     }
 
     let mut wallet = OpenWallet::new(keys, network, restore_height);
@@ -5878,7 +5959,8 @@ mod tests {
 
         let none = SpendCaps::default();
         assert!(none.check(9_999 * PICO, &history, NOW).is_ok());
-        assert_eq!(none.sent_in_window(&history, NOW), 2 * PICO);
+        // 2 XMR + 1 piconero fee from `hist_row`
+        assert_eq!(none.sent_in_window(&history, NOW), 2 * PICO + 1);
 
         // The MCP fail-closed rule: with neither cap set and no explicit
         // uncapped opt-in, env resolution refuses everything. This is
@@ -5911,15 +5993,15 @@ mod tests {
         let refused = per.check(PICO + 1, &history, NOW).unwrap_err();
         assert!(refused.contains("XMRTUI_MAX_SEND"), "{refused}");
 
-        // Daily: 2 XMR already sent leaves room for exactly 1 more
-        // under a 3 XMR cap; a refused send adds nothing to history,
-        // so it cannot eat the allowance either.
+        // Daily: 2 XMR + 1 piconero fee already sent leaves room for
+        // PICO - 1 under a 3 XMR cap; a refused send adds nothing to
+        // history, so it cannot eat the allowance either.
         let daily = SpendCaps {
             per_send: None,
             daily: Some(3 * PICO),
         };
-        assert!(daily.check(PICO, &history, NOW).is_ok());
-        assert!(daily.check(PICO + 1, &history, NOW).is_err());
+        assert!(daily.check(PICO - 1, &history, NOW).is_ok());
+        assert!(daily.check(PICO, &history, NOW).is_err());
         let refused = daily.check(2 * PICO, &history, NOW).unwrap_err();
         assert!(refused.contains("XMRTUI_DAILY_CAP"), "{refused}");
     }

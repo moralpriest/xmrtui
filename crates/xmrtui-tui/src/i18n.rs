@@ -82,8 +82,8 @@ pub fn set(lang: Lang) {
 }
 
 fn lang_file() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::PathBuf::from(home).join(".xmrtui").join("lang"))
+    let home = xmrtui_core::home_dir()?;
+    Some(home.join(".xmrtui").join("lang"))
 }
 
 /// Load the saved UI language from `~/.xmrtui/lang` if present.
@@ -290,6 +290,24 @@ pub(crate) fn t_for(lang: Lang, key: &str) -> &'static str {
         (Lang::Ru, "card.themes") => "темы",
         (Lang::Zh, "card.themes") => "主题",
         (Lang::Ja, "card.themes") => "テーマ",
+
+        (Lang::En, "card.fee") => "fee",
+        (Lang::Es, "card.fee") => "comisión",
+        (Lang::Fr, "card.fee") => "frais",
+        (Lang::De, "card.fee") => "Gebühr",
+        (Lang::Pt, "card.fee") => "taxa",
+        (Lang::Ru, "card.fee") => "комиссия",
+        (Lang::Zh, "card.fee") => "手续费",
+        (Lang::Ja, "card.fee") => "手数料",
+
+        (Lang::En, "card.network") => "network",
+        (Lang::Es, "card.network") => "red",
+        (Lang::Fr, "card.network") => "réseau",
+        (Lang::De, "card.network") => "Netz",
+        (Lang::Pt, "card.network") => "rede",
+        (Lang::Ru, "card.network") => "сеть",
+        (Lang::Zh, "card.network") => "网络",
+        (Lang::Ja, "card.network") => "ネットワーク",
 
         // Hero & status
         (Lang::En, "hero.available") => "Available balance",
@@ -714,9 +732,10 @@ const STRINGS: &[(&str, [&str; 7])] = &[
     ("type the file password  enter reveals  esc cancels", ["escribe la contraseña del archivo  enter revela  esc cancela", "tapez le mot de passe  entrée révèle  esc annule", "Dateipasswort tippen  enter zeigt  esc bricht ab", "digite a senha do arquivo  enter revela  esc cancela", "пароль файла  enter покажет  esc отмена", "输入文件密码  enter 显示  esc 取消", "ファイルのパスワード  enter 表示  esc 取消"]),
     ("tab field  enter change  esc cancel", ["tab campo  enter cambiar  esc cancelar", "tab champ  entrée changer  esc annuler", "tab Feld  enter ändern  esc abbrechen", "tab campo  enter mudar  esc cancelar", "tab поле  enter сменить  esc отмена", "tab 字段  enter 更改  esc 取消", "tab 項目  enter 変更  esc 取消"]),
     ("tab field  enter connect  esc cancel", ["tab campo  enter conectar  esc cancelar", "tab champ  entrée connecter  esc annuler", "tab Feld  enter verbinden  esc abbrechen", "tab campo  enter conectar  esc cancelar", "tab поле  enter подключить  esc отмена", "tab 字段  enter 连接  esc 取消", "tab 項目  enter 接続  esc 取消"]),
-    ("type /  ·  s stealth off  ·  q quit", ["escribe /  ·  s privacidad off  ·  q salir", "tapez /  ·  s discret off  ·  q quitter", "tippe /  ·  s Stealth aus  ·  q beenden", "digite /  ·  s sigilo off  ·  q sair", "введите /  ·  s скрытность выкл  ·  q выход", "输入 /  ·  s 隐身 关闭  ·  q 退出", "/  ·  s ステルス オフ  ·  q 終了"]),
-    ("type /  ·  f fiat on  ·  s stealth  ·  q quit", ["escribe /  ·  f fiat on  ·  s privacidad  ·  q salir", "tapez /  ·  f fiat on  ·  s discret  ·  q quitter", "tippe /  ·  f Fiat an  ·  s Stealth  ·  q beenden", "digite /  ·  f fiat on  ·  s sigilo  ·  q sair", "введите /  ·  f фиат вкл  ·  s скрытность  ·  q выход", "输入 /  ·  f 法币 开  ·  s 隐身  ·  q 退出", "/  ·  f 法定通貨 オン  ·  s ステルス  ·  q 終了"]),
-    ("type /  ·  f fiat off  ·  s stealth  ·  q quit", ["escribe /  ·  f fiat off  ·  s privacidad  ·  q salir", "tapez /  ·  f fiat off  ·  s discret  ·  q quitter", "tippe /  ·  f Fiat aus  ·  s Stealth  ·  q beenden", "digite /  ·  f fiat off  ·  s sigilo  ·  q sair", "введите /  ·  f фиат выкл  ·  s скрытность  ·  q выход", "输入 /  ·  f 法币 关  ·  s 隐身  ·  q 退出", "/  ·  f 法定通貨 オフ  ·  s ステルス  ·  q 終了"]),
+    ("type /  ·  s stealth off  ·  w/esc close  ·  q quit", ["escribe /  ·  s privacidad off  ·  w/esc cerrar  ·  q salir", "tapez /  ·  s discret off  ·  w/esc fermer  ·  q quitter", "tippe /  ·  s Stealth aus  ·  w/esc schließen  ·  q beenden", "digite /  ·  s sigilo off  ·  w/esc fechar  ·  q sai", "введите /  ·  s скрытность выкл  ·  w/esc закрыть  ·  q выход", "输入 /  ·  s 隐身 关闭  ·  w/esc 关闭钱包  ·  q 退出", "/  ·  s ステルス オフ  ·  w/esc 閉じる  ·  q 終了"]),
+    ("type /  ·  f fiat on  ·  s stealth  ·  w/esc close  ·  q quit", ["escribe /  ·  f fiat on  ·  s privacidad  ·  w/esc cerrar  ·  q salir", "tapez /  ·  f fiat on  ·  s discret  ·  w/esc fermer  ·  q quitter", "tippe /  ·  f Fiat an  ·  s Stealth  ·  w/esc schließen  ·  q beenden", "digite /  ·  f fiat on  ·  s sigilo  ·  w/esc fechar  ·  q sair", "введите /  ·  f фиат вкл  ·  s скрытность  ·  w/esc закрыть  ·  q выход", "输入 /  ·  f 法币 开  ·  s 隐身  ·  w/esc 关闭钱包  ·  q 退出", "/  ·  f 法定通貨 オン  ·  s ステルス  ·  w/esc 閉じる  ·  q 終了"]),
+    ("type /  ·  f fiat off  ·  s stealth  ·  w/esc close  ·  q quit", ["escribe /  ·  f fiat off  ·  s privacidad  ·  w/esc cerrar  ·  q salir", "tapez /  ·  f fiat off  ·  s discret  ·  w/esc fermer  ·  q quitter", "tippe /  ·  f Fiat aus  ·  s Stealth  ·  w/esc schließen  ·  q beenden", "digite /  ·  f fiat off  ·  s sigilo  ·  w/esc fechar  ·  q sair", "введите /  ·  f фиат выкл  ·  s скрытность  ·  w/esc закрыть  ·  q выход", "输入 /  ·  f 法币 关  ·  s 隐身  ·  w/esc 关闭钱包  ·  q 退出", "/  ·  f 法定通貨 オフ  ·  s ステルス  ·  w/esc 閉じる  ·  q 終了"]),
+    ("c copy  ·  o explorer  ·  w close  ·  enter / esc back", ["c copiar  ·  o explorador  ·  w cerrar  ·  enter / esc volver", "c copier  ·  o explorateur  ·  w fermer  ·  entrée / esc retour", "c kopieren  ·  o Explorer  ·  w schließen  ·  enter / esc zurück", "c copiar  ·  o explorador  ·  w fechar  ·  enter / esc voltar", "c копировать  ·  o обозреватель  ·  w закрыть  ·  enter / esc назад", "c 复制  ·  o 浏览器  ·  w 关闭钱包  ·  enter / esc 返回", "c コピー  ·  o エクスプローラー  ·  w 閉じる  ·  enter / esc 戻る"]),
     ("↑↓ pick  enter unlock  ·  c create  r rename  d delete  ·  q quit", ["↑↓ elegir  enter abrir  ·  c crear  r renombrar  d borrar  ·  q salir", "↑↓ choisir  entrée ouvrir  ·  c créer  r renommer  d supprimer  ·  q quitter", "↑↓ wählen  enter öffnen  ·  c erstellen  r umbenennen  d löschen  ·  q beenden", "↑↓ escolher  enter abrir  ·  c criar  r renomear  d excluir  ·  q sair", "↑↓ выбрать  enter открыть  ·  c создать  r переименовать  d удалить  ·  q выход", "↑↓ 选择  enter 打开  ·  c 创建  r 重命名  d 删除  ·  q 退出", "↑↓ 選択  enter 開く  ·  c 作成  r 名前変更  d 削除  ·  q 終了"]),
     ("Clear", ["Limpiar", "Effacer", "Leeren", "Limpar", "Очистить", "清除", "クリア"]),
     ("QR", ["QR", "QR", "QR", "QR", "QR", "QR", "QR"]),
@@ -835,14 +854,15 @@ const STRINGS: &[(&str, [&str; 7])] = &[
     ("re-test nodes", ["reprobar nodos", "retester les nœuds", "Knoten erneut testen", "retestar nós", "перепроверить узлы", "重测节点", "ノード再テスト"]),
     ("connect to the highlight", ["conectar al resaltado", "connecter à la ligne", "mit Markierung verbinden", "conectar ao destaque", "подключиться к выбранному", "连接到所选", "選択行に接続"]),
     ("lock now", ["bloquear ahora", "verrouiller", "jetzt sperren", "trancar agora", "заблокировать", "立即锁定", "今すぐロック"]),
+    ("close to wallet list", ["cerrar a la lista de carteras", "fermer vers la liste des portefeuilles", "zur Wallet-Liste schließen", "fechar para a lista de carteiras", "закрыть к списку кошельков", "关闭到钱包列表", "ウォレット一覧へ閉じる"]),
     ("idle limit, 0 = off", ["límite inactivo, 0 = no", "limite d'inactivité, 0 = non", "Inaktivitätslimit, 0 = aus", "limite inativo, 0 = não", "лимит простоя, 0 = выкл", "空闲上限，0 = 关闭", "アイドル制限、0 = オフ"]),
     ("empty the wallet", ["vaciar la cartera", "vider le portefeuille", "Wallet leeren", "esvaziar a carteira", "опустошить кошелёк", "清空钱包", "ウォレットを空に"]),
     ("only small outputs", ["solo salidas pequeñas", "seulement petites sorties", "nur kleine Outputs", "só saídas pequenas", "только мелкие выходы", "仅小额输出", "小口の出力のみ"]),
     ("find a fiat currency", ["buscar una moneda fiat", "chercher une devise fiat", "Fiat-Währung suchen", "buscar uma moeda fiat", "найти фиат", "查找法币", "法定通貨を検索"]),
     ("pin / sort the match", ["fijar / ordenar el resultado", "épingler / trier", "Treffer pinnen / sortieren", "fixar / ordenar", "закрепить / сортировать", "固定 / 排序结果", "固定 / 並替"]),
     ("create a wallet", ["crear una cartera", "créer un portefeuille", "Wallet erstellen", "criar uma carteira", "создать кошелёк", "创建钱包", "ウォレットを作成"]),
-    ("rename the highlight", ["renombrar el resaltado", "renommer la ligne", "Markierung umbenennen", "renomear o destaque", "переименовать выбранное", "重命名所选项", "選択を名前変更"]),
-    ("delete — asks twice", ["borrar — pregunta dos veces", "supprimer — demande deux fois", "löschen — fragt zweimal", "excluir — pergunta duas vezes", "удалить — спросит дважды", "删除 — 询问两次", "削除 — 2回確認"]),
+    ("rename — needs password", ["renombrar — pide contraseña", "renommer — mot de passe", "umbenennen — Passwort nötig", "renomear — pede senha", "переименовать — пароль", "重命名 — 需要密码", "名前変更 — パスワード必要"]),
+    ("delete — needs password", ["borrar — pide contraseña", "supprimer — mot de passe", "löschen — Passwort nötig", "excluir — pede senha", "удалить — нужен пароль", "删除 — 需要密码", "削除 — パスワード必要"]),
     ("a name not listed", ["un nombre no listado", "un nom non listé", "ein Name nicht gelistet", "um nome não listado", "имя не в списке", "未列出的名称", "一覧にない名前"]),
     ("recover from seed", ["recuperar desde semilla", "récupérer depuis la graine", "aus Seed wiederherstellen", "recuperar da semente", "восстановить из сида", "从种子恢复", "シードから復元"]),
     ("pick a daemon", ["elegir un nodo", "choisir un nœud", "Daemon wählen", "escolher um nó", "выбрать узел", "选择节点", "デーモンを選ぶ"]),
@@ -855,8 +875,8 @@ const STRINGS: &[(&str, [&str; 7])] = &[
     ("new wallet", ["nueva cartera", "nouveau portefeuille", "neue Wallet", "nova carteira", "новый кошелёк", "新钱包", "新規ウォレット"]),
     ("restore from seed", ["restaurar desde semilla", "restaurer depuis la graine", "aus Seed wiederherstellen", "restaurar da semente", "восстановить из сида", "从种子恢复", "シードから復元"]),
     ("open wallet file — /open [name]", ["abrir archivo — /open [nombre]", "ouvrir un fichier — /open [nom]", "Wallet-Datei öffnen — /open [Name]", "abrir arquivo — /open [nome]", "открыть файл — /open [имя]", "打开钱包文件 — /open [名称]", "ウォレットを開く — /open [名前]"]),
-    ("delete a wallet file — /rm <name> (typed twice)", ["borrar archivo — /rm <nombre> (dos veces)", "supprimer un fichier — /rm <nom> (deux fois)", "Wallet-Datei löschen — /rm <Name> (zweimal)", "excluir arquivo — /rm <nome> (duas vezes)", "удалить файл — /rm <имя> (дважды)", "删除钱包文件 — /rm <名称>（输入两次）", "ファイル削除 — /rm <名前>（2回）"]),
-    ("rename a wallet file — /rename <old> <new>", ["renombrar archivo — /rename <viejo> <nuevo>", "renommer un fichier — /rename <ancien> <nouveau>", "Wallet-Datei umbenennen — /rename <alt> <neu>", "renomear arquivo — /rename <antigo> <novo>", "переименовать файл — /rename <старое> <новое>", "重命名钱包 — /rename <旧> <新>", "ファイル名変更 — /rename <旧> <新>"]),
+    ("delete a wallet file — /rm <name> (asks for the password)", ["borrar archivo — /rm <nombre> (pide la contraseña)", "supprimer un fichier — /rm <nom> (demande le mot de passe)", "Wallet-Datei löschen — /rm <Name> (fragt nach dem Passwort)", "excluir arquivo — /rm <nome> (pede a senha)", "удалить файл — /rm <имя> (спросит пароль)", "删除钱包文件 — /rm <名称>（要求输入密码）", "ファイル削除 — /rm <名前>（パスワードを確認）"]),
+    ("rename a wallet file — /rename <old> <new> (asks for the password)", ["renombrar archivo — /rename <viejo> <nuevo> (pide la contraseña)", "renommer un fichier — /rename <ancien> <nouveau> (demande le mot de passe)", "Wallet-Datei umbenennen — /rename <alt> <neu> (fragt nach dem Passwort)", "renomear arquivo — /rename <antigo> <novo> (pede a senha)", "переименовать файл — /rename <старое> <новое> (спросит пароль)", "重命名钱包 — /rename <旧> <新>（要求输入密码）", "ファイル名変更 — /rename <旧> <新>（パスワードを確認）"]),
     ("pay someone — /send [amount] [address] [from <subaddress>], /send + for several", ["pagar — /send [importe] [dirección] [from <subdirección>], /send + para varios", "payer — /send [montant] [adresse] [from <sous-adresse>], /send + pour plusieurs", "zahlen — /send [Betrag] [Adresse] [from <Subadresse>], /send + für mehrere", "pagar — /send [valor] [endereço] [from <subendereço>], /send + para vários", "оплатить — /send [сумма] [адрес] [from <субадрес>], /send + для нескольких", "付款 — /send [金额] [地址] [from <子地址>]，/send + 多笔", "支払 — /send [金額] [アドレス] [from <サブアドレス>]、/send + で複数"]),
     ("empty an address to one address — /sweep <address> [below <xmr>] [tx <txid>] [from <subaddress>]", ["vaciar a una dirección — /sweep <dirección> [below <xmr>] [tx <txid>] [from <subdirección>]", "vider vers une adresse — /sweep <adresse> [below <xmr>] [tx <txid>] [from <sous-adresse>]", "Wallet an eine Adresse leeren — /sweep <Adresse> [below <xmr>] [tx <txid>] [from <Subadresse>]", "esvaziar para um endereço — /sweep <endereço> [below <xmr>] [tx <txid>] [from <subendereço>]", "вывести на адрес — /sweep <адрес> [below <xmr>] [tx <txid>] [from <субадрес>]", "清空到一个地址 — /sweep <地址> [below <xmr>] [tx <txid>] [from <子地址>]", "1つのアドレスへ全額送金 — /sweep <アドレス> [below <xmr>] [tx <txid>] [from <サブアドレス>]"]),
     ("coins: freeze one, pick the ones a send spends — /outputs", ["monedas: congelar, elegir para enviar — /outputs", "pièces : geler, choisir pour l'envoi — /outputs", "Coins: einfrieren, zum Senden wählen — /outputs", "moedas: congelar, escolher para envio — /outputs", "монеты: заморозить, выбрать для отправки — /outputs", "币：冻结、选择发送 — /outputs", "コイン: 凍結・送金に選択 — /outputs"]),
@@ -879,6 +899,7 @@ const STRINGS: &[(&str, [&str; 7])] = &[
     ("show the 25-word seed again — /seed (asks for the password)", ["ver la semilla de 25 palabras — /seed (pide la contraseña)", "revoir la graine de 25 mots — /seed (demande le mot de passe)", "25-Wörter-Seed erneut zeigen — /seed (fragt nach Passwort)", "ver a semente de 25 palavras — /seed (pede a senha)", "показать сид из 25 слов — /seed (спросит пароль)", "再次查看 25 词种子 — /seed（需密码）", "25単語のシードを再表示 — /seed（パスワード要求）"]),
     ("re-encrypt the wallet file — /password", ["recifrar el archivo — /password", "rechiffrer le fichier — /password", "Wallet-Datei neu verschlüsseln — /password", "recifrar o arquivo — /password", "перешифровать файл — /password", "重新加密钱包文件 — /password", "ファイルを再暗号化 — /password"]),
     ("drop the keys, keep the wallet file — ⌃L", ["soltar las llaves, conservar el archivo — ⌃L", "lâcher les clés, garder le fichier — ⌃L", "Schlüssel löschen, Datei behalten — ⌃L", "soltar as chaves, manter o arquivo — ⌃L", "сбросить ключи, файл оставить — ⌃L", "丢弃密钥，保留文件 — ⌃L", "鍵を破棄しファイルは保持 — ⌃L"]),
+    ("close the wallet to the wallet list — w / ⌃W", ["cerrar la cartera a la lista — w / ⌃W", "fermer le portefeuille vers la liste — w / ⌃W", "Wallet schließen zur Liste — w / ⌃W", "fechar a carteira para a lista — w / ⌃W", "закрыть кошелёк к списку — w / ⌃W", "关闭钱包回到列表 — w / ⌃W", "ウォレットを閉じて一覧へ — w / ⌃W"]),
     ("activity order — /sort [date|amount|fiat|address|direction] [asc|desc]", ["orden de actividad — /sort [date|amount|fiat|address|direction] [asc|desc]", "ordre de l'activité — /sort [date|amount|fiat|address|direction] [asc|desc]", "Aktivitätsreihenfolge — /sort [date|amount|fiat|address|direction] [asc|desc]", "ordem da atividade — /sort [date|amount|fiat|address|direction] [asc|desc]", "порядок операций — /sort [date|amount|fiat|address|direction] [asc|desc]", "活动排序 — /sort [date|amount|fiat|address|direction] [asc|desc]", "履歴の並び — /sort [date|amount|fiat|address|direction] [asc|desc]"]),
     ("fee priority — /fee [low|normal|elevated|priority]", ["prioridad de comisión — /fee [low|normal|elevated|priority]", "priorité des frais — /fee [low|normal|elevated|priority]", "Gebührenpriorität — /fee [low|normal|elevated|priority]", "prioridade da taxa — /fee [low|normal|elevated|priority]", "приоритет комиссии — /fee [low|normal|elevated|priority]", "手续费优先级 — /fee [low|normal|elevated|priority]", "手数料の優先度 — /fee [low|normal|elevated|priority]"]),
     ("check a tx key — /check <txid> <tx key> <address>", ["verificar una clave tx — /check <txid> <clave tx> <dirección>", "vérifier une clé tx — /check <txid> <clé tx> <adresse>", "TX-Schlüssel prüfen — /check <txid> <tx key> <Adresse>", "verificar uma chave tx — /check <txid> <chave tx> <endereço>", "проверить ключ tx — /check <txid> <ключ tx> <адрес>", "校验交易密钥 — /check <txid> <交易密钥> <地址>", "tx キーを確認 — /check <txid> <tx キー> <アドレス>"]),
@@ -973,6 +994,8 @@ mod tests {
             "card.miner",
             "card.language",
             "card.themes",
+            "card.fee",
+            "card.network",
             "hero.available",
             "hero.unlocked",
             "status.up_to_date",

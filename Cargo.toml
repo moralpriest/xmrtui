@@ -47,7 +47,7 @@ cuprate-address-book = { path = "vendor/cuprate-address-book" }
 #   cargo run -p xmrtui-tui -- --local-node
 
 [profile.release]
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 opt-level = "z"
 strip = "symbols"

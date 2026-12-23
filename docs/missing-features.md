@@ -59,8 +59,8 @@ Notes:
   it is not the phrase written down at creation. No file-format change.
 - ~~**Multiple wallets**~~ — shipped: the lock screen is the shelf
   (`list_wallets()`, ↑↓ + enter unlocks the highlighted file), `/open`
-  still works, and `/rm <name>` (typed twice) and `/rename <old> <new>`
-  manage the files while no wallet is open.
+  still works, and `/rm <name>` and `/rename <old> <new>` (both ask for the
+  source file password) manage the files while no wallet is open.
 - ~~**Watch-only**~~ — shipped: restore accepts `viewonly:<view key
   hex>`, the wallet has no spend key (`Keys::is_view_only()`), and send
   and sweep refuse with `watch-only wallet — cannot spend`. Scanning,
@@ -431,8 +431,8 @@ have to undo earlier file-format decisions.
    removes it, and an unlabelled address still renders as `sub 3`.
 4. ~~**Wallet list on the welcome screen**~~ — shipped: the lock card
    lists the files with ↑↓ and enter opening the highlighted one, `/open`
-   stays for typing a name, and `/rm`/`/rename` work while locked. `/rm`
-   only deletes when the same name is typed a second time.
+   stays for typing a name, and `/rm`/`/rename` work while locked. Both
+   open a card and only act after the file password is entered.
 5. ~~**Pending sends visible**~~ — shipped: a broadcast send is stored at
    height 0, renders as `pending`, and is completed by the scan that finds
    its hash in a block. A row that is never mined keeps saying pending.
