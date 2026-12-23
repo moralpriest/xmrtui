@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use base64::Engine as _;
+use rand_core::{OsRng, RngCore as _};
 use serde_json::Value;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Shown whenever a node refuses a request without a login.
 pub const HINT: &str = "node wants a login — /connect http://user:pass@host:port";
@@ -81,23 +82,20 @@ impl Credentials {
     /// The `Authorization` value for one request, when a challenge is known.
     ///
     /// Basic is answered from the stored pair. Digest is recomputed for
-    /// every request: the URI and the nonce count are part of the hash.
-    fn authorization(&self, path: &str) -> Option<String> {
+    /// every request with a fresh OS-random `cnonce`.
+    fn authorization(&self, path: &str) -> Option<Zeroizing<String>> {
         let mut guard = challenges();
         let (header, count) = guard.as_mut()?.get_mut(&self.host)?;
         *count = count.wrapping_add(1);
-        let count = *count;
         if header
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("basic")
         {
-            let token = base64::engine::general_purpose::STANDARD.encode(format!(
-                "{}:{}",
-                self.user.as_str(),
-                self.pass.as_str()
-            ));
-            return Some(format!("Basic {token}"));
+            let pair = Zeroizing::new(format!("{}:{}", self.user.as_str(), self.pass.as_str()));
+            let token =
+                Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
+            return Some(Zeroizing::new(format!("Basic {}", token.as_str())));
         }
         let mut challenge = digest_auth::parse(header).ok()?;
         let mut context = digest_auth::AuthContext::new_post::<_, _, _, &[u8]>(
@@ -106,11 +104,13 @@ impl Credentials {
             path.to_string(),
             None,
         );
-        context.set_custom_cnonce(hex::encode(count.to_le_bytes()));
+        let mut cnonce_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut cnonce_bytes);
+        context.set_custom_cnonce(hex::encode(cnonce_bytes));
         challenge
             .respond(&context)
             .ok()
-            .map(|answer| answer.to_header_string())
+            .map(|answer| Zeroizing::new(answer.to_header_string()))
     }
 }
 
@@ -119,19 +119,7 @@ impl Credentials {
 /// Used as the key for the credential store and the challenge cache, so it
 /// must not change between the typed URL and the saved one.
 pub fn host_port(url: &str) -> Option<String> {
-    let url = url.trim();
-    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let authority = rest.split('/').next()?;
-    let host = authority
-        .rsplit_once('@')
-        .map(|(_, host)| host)
-        .unwrap_or(authority);
-    let host = host.trim();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_ascii_lowercase())
-    }
+    crate::tor::parse_authority(url).map(|host| host.to_ascii_lowercase())
 }
 
 /// Split `user:pass@` out of a daemon URL.
@@ -143,7 +131,7 @@ pub fn split(url: &str) -> (String, Option<Credentials>) {
     let url = url.trim();
     let start = url.find("://").map(|i| i + 3).unwrap_or(0);
     let end = url[start..]
-        .find('/')
+        .find(['/', '?', '#'])
         .map(|i| start + i)
         .unwrap_or(url.len());
     let authority = &url[start..end];
@@ -158,13 +146,18 @@ pub fn split(url: &str) -> (String, Option<Credentials>) {
         // login, but whatever followed the `@` must not stay in it.
         return (clean, None);
     }
-    let creds = Credentials::new(host.to_ascii_lowercase(), user, percent_decode(pass));
+    let decoded_pass = percent_decode(pass);
+    let creds = Credentials {
+        host: host.to_ascii_lowercase(),
+        user,
+        pass: decoded_pass,
+    };
     (clean, Some(creds))
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> Zeroizing<String> {
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
@@ -177,7 +170,7 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Zeroizing::new(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -191,9 +184,9 @@ fn hex_val(b: u8) -> Option<u8> {
 
 /// `XMRTUI_DAEMON_LOGIN=user:pass`, the headless way in.
 pub fn login_from_env() -> Option<Credentials> {
-    let raw = std::env::var("XMRTUI_DAEMON_LOGIN").ok()?;
-    let raw = raw.trim();
-    let (user, pass) = raw.split_once(':')?;
+    let raw = Zeroizing::new(std::env::var("XMRTUI_DAEMON_LOGIN").ok()?);
+    let trimmed = raw.trim();
+    let (user, pass) = trimmed.split_once(':')?;
     if user.is_empty() {
         return None;
     }
@@ -209,49 +202,38 @@ fn store_path() -> Option<PathBuf> {
     Some(home.join(".xmrtui").join("node-auth"))
 }
 
-type Store = BTreeMap<String, (String, String)>;
+struct SecretStore(BTreeMap<String, (String, String)>);
 
-fn read_at(path: &Path) -> Store {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+impl SecretStore {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self(BTreeMap::new())
+    }
 }
 
-fn write_at(path: &Path, store: &Store) {
-    use std::io::Write as _;
-
-    let Some(dir) = path.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
+impl Drop for SecretStore {
+    fn drop(&mut self) {
+        for (user, pass) in self.0.values_mut() {
+            user.zeroize();
+            pass.zeroize();
+        }
     }
-    let Ok(text) = serde_json::to_string_pretty(store) else {
+}
+
+fn read_at(path: &Path) -> SecretStore {
+    let map = std::fs::read_to_string(path)
+        .ok()
+        .map(Zeroizing::new)
+        .and_then(|text| serde_json::from_str::<BTreeMap<String, (String, String)>>(&text).ok())
+        .unwrap_or_default();
+    SecretStore(map)
+}
+
+fn write_at(path: &Path, store: &SecretStore) {
+    let Ok(text) = serde_json::to_string_pretty(&store.0).map(Zeroizing::new) else {
         return;
     };
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    // New files are created owner-only in the first place, so there is no
-    // window where another user could read a login.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    if let Ok(mut file) = options.open(path) {
-        let _ = file.write_all(text.as_bytes());
-    }
-    // Tighten a file that was already there with looser permissions.
-    chmod_600(path);
-}
-
-fn chmod_600(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+    let _ = crate::write_atomic(path, text.as_bytes(), true);
 }
 
 /// Persist a pair for `host:port`.
@@ -259,15 +241,19 @@ fn remember_to(path: &Path, creds: &Credentials) {
     if creds.host.is_empty() {
         return;
     }
+    let mut store = read_at(path);
+    if store
+        .0
+        .get(&creds.host)
+        .is_some_and(|(u, p)| u == creds.user.as_str() && p == creds.pass.as_str())
+    {
+        return;
+    }
     let pair = (
         creds.user.as_str().to_string(),
         creds.pass.as_str().to_string(),
     );
-    let mut store = read_at(path);
-    if store.get(&creds.host) == Some(&pair) {
-        return;
-    }
-    store.insert(creds.host.clone(), pair);
+    store.0.insert(creds.host.clone(), pair);
     write_at(path, &store);
 }
 
@@ -275,7 +261,7 @@ fn lookup_to(url: &str, store: Option<&Path>) -> Option<Credentials> {
     let host = host_port(url)?;
     let path = store?;
     let store = read_at(path);
-    let (user, pass) = store.get(&host)?;
+    let (user, pass) = store.0.get(&host)?;
     Some(Credentials::new(host, user.clone(), pass.clone()))
 }
 
@@ -357,7 +343,7 @@ pub async fn endpoint(url: &str) -> Result<Endpoint, String> {
     let base = adopt(url);
     let creds = lookup(&base);
     let dialed = crate::tor::dial(&base).await?;
-    let client = http_client()?;
+    let client = http_client_for(&base, crate::tor::mode())?;
     Ok(Endpoint {
         base,
         dialed,
@@ -400,7 +386,7 @@ impl Endpoint {
                 if let Some(header) =
                     creds.authorization(&format!("/{}", path.trim_start_matches('/')))
                 {
-                    request = request.header(reqwest::header::AUTHORIZATION, header);
+                    request = request.header(reqwest::header::AUTHORIZATION, header.as_str());
                 }
             }
             let response = request.send().await.map_err(|e| format!("{path}: {e}"))?;
@@ -425,16 +411,19 @@ impl Endpoint {
                 // (cuprated's bare HTTP 500) — keep the status and a
                 // snippet so the pane/debug line says what actually
                 // happened instead of a generic string.
-                let bytes = response.bytes().await.map_err(|e| format!("{path}: {e}"))?;
-                let snippet: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
-                let snippet = snippet.trim();
+                let bytes = crate::read_body_limited(response, crate::MAX_HTTP_BODY_RPC)
+                    .await
+                    .map_err(|e| format!("{path}: {e}"))?;
+                let snippet = crate::sanitize_error_snippet(&String::from_utf8_lossy(&bytes), 200);
                 return Err(if snippet.is_empty() {
                     format!("{path}: HTTP {status} (empty body)")
                 } else {
                     format!("{path}: HTTP {status}: {snippet}")
                 });
             }
-            let bytes = response.bytes().await.map_err(|e| format!("{path}: {e}"))?;
+            let bytes = crate::read_body_limited(response, crate::MAX_HTTP_BODY_RPC)
+                .await
+                .map_err(|e| format!("{path}: {e}"))?;
             return serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"));
         }
     }
@@ -459,16 +448,25 @@ pub async fn verify(url: &str) -> Result<(), String> {
     ep.post_json("json_rpc", &body).await.map(|_| ())
 }
 
-/// The one HTTP client the raw daemon calls share.
+/// Build the HTTP client for a daemon URL.
 ///
-/// The Tor proxy is fail-closed (`Only` refuses rather than silently
-/// falling back to clearnet) and loopback URLs stay direct via the proxy's
-/// no-proxy list, so this is a shield, not a detour.
-pub(crate) fn http_client() -> Result<reqwest::Client, String> {
-    let builder = crate::tor::proxy_builder_result(
-        crate::tor::client_builder().timeout(std::time::Duration::from_secs(20)),
-    )?;
+/// Only `.onion` targets or `Mode::Only` attach the Tor SOCKS proxy; in
+/// `Mode::On`, clearnet daemons talk directly so they do not fail when Tor is
+/// stopped. Loopback URLs always bypass the proxy via `no_proxy`.
+fn http_client_for(url: &str, mode: crate::tor::Mode) -> Result<reqwest::Client, String> {
+    let base = crate::tor::client_builder().timeout(std::time::Duration::from_secs(20));
+    let use_proxy = crate::tor::is_onion(url) || mode == crate::tor::Mode::Only;
+    let builder = if use_proxy {
+        crate::tor::proxy_builder_result(base)?
+    } else {
+        base
+    };
     builder.build().map_err(|e| format!("http: {e}"))
+}
+
+#[cfg(test)]
+pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+    http_client_for("http://127.0.0.1:18081", crate::tor::mode())
 }
 
 #[cfg(test)]
@@ -526,7 +524,48 @@ mod tests {
             host_port("http://Alice:pass@Node.Example:18081/json_rpc").unwrap(),
             "node.example:18081"
         );
+        assert_eq!(
+            host_port("http://Alice:pass@Node.Example:18081?foo=bar").unwrap(),
+            "node.example:18081"
+        );
+        assert_eq!(
+            host_port("http://Alice:pass@Node.Example:18081#frag").unwrap(),
+            "node.example:18081"
+        );
         assert_eq!(host_port("127.0.0.1:18081").unwrap(), "127.0.0.1:18081");
+    }
+
+    #[test]
+    fn digest_cnonce_is_random_per_request() {
+        let host = "cnonce-test.example:18081";
+        remember_challenge(
+            host,
+            r#"Digest realm="xmrtui", qop="auth", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", algorithm=MD5"#,
+        );
+        let creds = Credentials::new(host.to_string(), "alice".into(), "s3cret".into());
+        let h1 = creds.authorization("/json_rpc").unwrap();
+        let h2 = creds.authorization("/json_rpc").unwrap();
+        assert_ne!(h1.as_str(), h2.as_str(), "cnonce must vary across requests");
+        // Verify 16-byte (32 hex char) cnonce.
+        let extract_cnonce = |h: &str| {
+            h.split("cnonce=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .map(str::to_string)
+        };
+        let c1 = extract_cnonce(&h1).expect("cnonce present");
+        let c2 = extract_cnonce(&h2).expect("cnonce present");
+        assert_eq!(c1.len(), 32);
+        assert_eq!(c2.len(), 32);
+        assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn clearnet_client_in_mode_on_does_not_attach_tor_proxy() {
+        // Even if Tor is in Mode::On, clearnet daemons must get a direct client
+        // rather than failing when Tor is stopped or misconfigured.
+        let client = http_client_for("http://node.example:18081", crate::tor::Mode::On);
+        assert!(client.is_ok());
     }
 
     #[test]
@@ -542,7 +581,7 @@ mod tests {
         assert_eq!(clean, "http://Node.Example:18081");
         let store = read_at(&path);
         assert_eq!(
-            store.get("node.example:18081"),
+            store.0.get("node.example:18081"),
             Some(&("alice".to_string(), "s3cret".to_string()))
         );
 
@@ -551,7 +590,7 @@ mod tests {
         assert_eq!(clean, "http://other.example:18081");
         let store = read_at(&path);
         assert_eq!(
-            store.get("other.example:18081"),
+            store.0.get("other.example:18081"),
             Some(&("bob".to_string(), "pw".to_string()))
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -561,15 +600,15 @@ mod tests {
     fn store_roundtrip_is_owner_only() {
         let dir = std::env::temp_dir().join(format!("xmrtui-auth-{}", std::process::id()));
         let path = dir.join("node-auth");
-        let mut store = Store::new();
-        store.insert(
+        let mut store = SecretStore::new();
+        store.0.insert(
             "127.0.0.1:18081".to_string(),
             ("alice".to_string(), "s3cret".to_string()),
         );
         write_at(&path, &store);
         let back = read_at(&path);
         assert_eq!(
-            back.get("127.0.0.1:18081"),
+            back.0.get("127.0.0.1:18081"),
             Some(&("alice".to_string(), "s3cret".to_string()))
         );
         #[cfg(unix)]

@@ -11,9 +11,10 @@
 //! The wallet talks to the node over its own localhost RPC, so the exact same
 //! `Daemon` client is used for remote and local nodes.
 //!
-//! The same child can also run under the user's systemd (see
-//! [`install_service`]): that node outlives the TUI and starts at login, and
-//! the child code is unchanged because the unit is this binary with
+//! The same child can also run as a background user service (see
+//! [`install_service`]) under systemd on Linux, launchd on macOS, or Task
+//! Scheduler on Windows: that node outlives the TUI and starts at login, and
+//! the child code is unchanged because the service runs this binary with
 //! [`CHILD_FLAG`].
 
 use std::{
@@ -35,22 +36,18 @@ const START_WAIT: Duration = Duration::from_secs(180);
 /// Gap between RPC port probes while the child starts.
 const START_POLL: Duration = Duration::from_millis(400);
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-/// `$XDG_*` if set, else the usual dotdir under `$HOME`.
+/// `$XDG_*` if set, else the usual dotdir under the user's home directory.
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     match std::env::var_os(var) {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => home().join(fallback),
+        _ => crate::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(fallback),
     }
 }
 
 /// The user-editable node settings. One file for every network: the network
-/// and data directories are applied in [`run_child`] at launch, so switching
+/// and data directories are applied in `run_child` at launch, so switching
 /// networks never rewrites anything the user edited.
 pub fn config_path() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config")
@@ -80,10 +77,7 @@ pub fn write_ban_list_if_missing() -> Result<PathBuf, String> {
     if path.exists() {
         return Ok(path);
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    }
-    std::fs::write(&path, BUNDLED_BAN_LIST)
+    crate::write_atomic(&path, BUNDLED_BAN_LIST.as_bytes(), false)
         .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -134,8 +128,7 @@ pub async fn refresh_ban_list() -> Result<usize, String> {
     if !resp.status().is_success() {
         return Err(format!("fetch ban list: HTTP {}", resp.status()));
     }
-    let body = resp
-        .text()
+    let body = crate::read_text_limited(resp, crate::MAX_HTTP_BODY_JSON)
         .await
         .map_err(|e| format!("read ban list: {e}"))?;
     let count = count_ban_entries(&body);
@@ -143,10 +136,8 @@ pub async fn refresh_ban_list() -> Result<usize, String> {
         return Err("downloaded ban list contained no valid IP/CIDR entries".to_string());
     }
     let path = ban_list_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    }
-    std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+    crate::write_atomic(&path, body.as_bytes(), false)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(count)
 }
 
@@ -163,7 +154,10 @@ fn state_log_path(network: &str) -> PathBuf {
 /// root, stagenet/testnet get a subdirectory), so this keeps the old
 /// `~/.xmrtui/cuprate` location without a migration.
 fn data_root() -> PathBuf {
-    home().join(".xmrtui").join("cuprate")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("cuprate")
 }
 
 /// Where the chain is kept, for the pane that reports the child.
@@ -188,13 +182,11 @@ fn write_config_if_missing() -> Result<PathBuf, String> {
         upgrade_legacy_config(&path)?;
         return Ok(path);
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    }
     // cuprated generates its own documented config; the two values xmrtui
     // overrides at launch get a note here so editing them is not a mystery.
     let toml = format!("{}{}", config_header(), Config::documented_config());
-    std::fs::write(&path, toml).map_err(|e| format!("write {}: {e}", path.display()))?;
+    crate::write_atomic(&path, toml.as_bytes(), false)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -235,7 +227,8 @@ fn upgrade_legacy_config(path: &Path) -> Result<(), String> {
         }
     }
     let toml = format!("{}{doc}", config_header());
-    std::fs::write(path, toml).map_err(|e| format!("write {}: {e}", path.display()))?;
+    crate::write_atomic(path, toml.as_bytes(), false)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -339,33 +332,33 @@ pub fn set_setting(key: &str, raw: &str) -> Result<(), String> {
     set_setting_at(&config_path(), key, raw)
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_matches(['[', ']']);
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    trimmed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
-}
-
 fn set_setting_at(path: &Path, key: &str, raw: &str) -> Result<(), String> {
     if is_overridden(key) {
         return Err(format!("{key} is set by xmrtui from the open wallet"));
     }
     let value = value_item(raw)?;
-    if key == "rpc.unrestricted.address" {
-        if let Some(host) = value.as_value().and_then(|v| v.as_str()) {
-            if !is_loopback_host(host) {
+    let mut doc = read_doc_at(path)?;
+    put(&mut doc, key, value)?;
+    // Inspect the resulting document after applying any edit (including
+    // inline tables like `rpc.unrestricted = { address = "0.0.0.0" }`).
+    if let Some(addr_item) = lookup(&doc, &["rpc", "unrestricted", "address"]) {
+        match addr_item.as_value().and_then(|v| v.as_str()) {
+            Some(host) if crate::tor::is_loopback_host(host) => {}
+            Some(host) => {
                 return Err(format!(
                     "refusing to bind unrestricted RPC to non-loopback address {host:?}; use 127.0.0.1 or ::1"
                 ));
             }
+            None => {
+                return Err(
+                    "rpc.unrestricted.address must be a loopback address string (127.0.0.1 or ::1)"
+                        .to_string(),
+                );
+            }
         }
     }
-    let mut doc = read_doc_at(path)?;
-    put(&mut doc, key, value)?;
-    std::fs::write(path, doc.to_string()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    crate::write_atomic(path, doc.to_string().as_bytes(), false)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -423,16 +416,16 @@ fn url_from_doc(doc: Option<&toml_edit::DocumentMut>, network: &str) -> String {
     format!("http://{host}:{port}")
 }
 
-/// A dotted lookup that reports a missing key instead of panicking: a config
-/// file that never set one of these is the normal case.
+/// A dotted lookup that reports a missing key instead of panicking, handling
+/// both regular tables and inline tables (`rpc.unrestricted = { ... }`).
 fn lookup<'a>(doc: &'a toml_edit::DocumentMut, parts: &[&str]) -> Option<&'a toml_edit::Item> {
-    let mut table = doc.as_table();
+    let mut table: &dyn toml_edit::TableLike = doc.as_table();
     for (i, part) in parts.iter().enumerate() {
         let item = table.get(part)?;
         if i + 1 == parts.len() {
             return Some(item);
         }
-        table = item.as_table()?;
+        table = item.as_table_like()?;
     }
     None
 }
@@ -472,13 +465,13 @@ pub async fn info(url: &str) -> Result<LocalInfo, String> {
     let client = crate::tor::proxy_builder_result(crate::tor::client_builder())?
         .build()
         .map_err(|e| format!("get_info: {e}"))?;
-    let body = client
+    let resp = client
         .get(format!("{url}/get_info"))
         .timeout(Duration::from_secs(5))
         .send()
         .await
-        .map_err(|e| format!("get_info: {e}"))?
-        .text()
+        .map_err(|e| format!("get_info: {e}"))?;
+    let body = crate::read_text_limited(resp, crate::MAX_HTTP_BODY_RPC)
         .await
         .map_err(|e| format!("get_info: {e}"))?;
     parse_info(&body)
@@ -698,7 +691,7 @@ use crate::os_unit::launchctl;
 use crate::os_unit::schtasks;
 #[cfg(target_os = "linux")]
 use crate::os_unit::systemctl;
-use crate::os_unit::xml_escape;
+use crate::os_unit::{reject_control_chars, validate_cmd_arg, validate_network, xml_escape};
 
 /// Write, enable and start the user service for `network`
 /// (systemd user unit on Linux, launchd agent on macOS, logon task on Windows).
@@ -709,6 +702,7 @@ use crate::os_unit::xml_escape;
 /// cannot bind one RPC port, and a service that starts only to fail is worse
 /// than a refusal that says why.
 pub fn install_service(network: &str) -> Result<PathBuf, String> {
+    let network = validate_network(network)?;
     let config = write_config_if_missing()?;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let url = rpc_url(network);
@@ -721,10 +715,8 @@ pub fn install_service(network: &str) -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     {
         let path = service_unit_path(network);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        }
-        std::fs::write(&path, service_unit(network, &exe, &config))
+        let content = service_unit(network, &exe, &config)?;
+        crate::write_atomic(&path, content.as_bytes(), false)
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         systemctl(&["daemon-reload"])?;
         if let Err(e) = systemctl(&["enable", "--now", &service_name(network)]) {
@@ -740,12 +732,10 @@ pub fn install_service(network: &str) -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     {
         let path = launchd_plist_path(network);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        }
         let plist_str = path.display().to_string();
         let _ = launchctl(&["unload", &plist_str]);
-        std::fs::write(&path, launchd_plist(network, &exe, &config))
+        let content = launchd_plist(network, &exe, &config)?;
+        crate::write_atomic(&path, content.as_bytes(), false)
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         launchctl(&["load", "-w", &plist_str])?;
         Ok(path)
@@ -754,10 +744,8 @@ pub fn install_service(network: &str) -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
         let path = windows_cmd_path(network);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        }
-        std::fs::write(&path, windows_cmd_script(network, &exe, &config))
+        let content = windows_cmd_script(network, &exe, &config)?;
+        crate::write_atomic(&path, content.as_bytes(), false)
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         let task = windows_task_name(network);
         let tr = format!("\"{}\"", path.display());
@@ -776,6 +764,7 @@ pub fn install_service(network: &str) -> Result<PathBuf, String> {
 /// Stop, disable and delete the user service. The chain on disk is untouched,
 /// so a later child start or reinstall resumes from the same block.
 pub fn remove_service(network: &str) -> Result<PathBuf, String> {
+    let network = validate_network(network)?;
     #[cfg(target_os = "linux")]
     {
         let path = service_unit_path(network);
@@ -824,36 +813,27 @@ pub fn remove_service(network: &str) -> Result<PathBuf, String> {
 }
 
 #[allow(dead_code)]
-fn home_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home);
-        }
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.trim().is_empty() {
-            return PathBuf::from(profile);
-        }
-    }
-    PathBuf::from(".")
-}
-
-#[allow(dead_code)]
 pub fn launchd_label(network: &str) -> String {
     format!("io.xmrtui.cuprate.{}", network.to_lowercase())
 }
 
 #[allow(dead_code)]
 pub fn launchd_plist_path(network: &str) -> PathBuf {
-    home_dir()
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
         .join("Library")
         .join("LaunchAgents")
         .join(format!("{}.plist", launchd_label(network)))
 }
 
 #[allow(dead_code)]
-fn launchd_plist(network: &str, exe: &Path, config: &Path) -> String {
-    format!(
+fn launchd_plist(network: &str, exe: &Path, config: &Path) -> Result<String, String> {
+    let network = validate_network(network)?;
+    let exe_s = exe.display().to_string();
+    let cfg_s = config.display().to_string();
+    reject_control_chars("executable path", &exe_s)?;
+    reject_control_chars("config path", &cfg_s)?;
+    Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n\
@@ -877,10 +857,10 @@ fn launchd_plist(network: &str, exe: &Path, config: &Path) -> String {
 </dict>\n\
 </plist>\n",
         xml_escape(&launchd_label(network)),
-        xml_escape(&exe.display().to_string()),
+        xml_escape(&exe_s),
         xml_escape(network),
-        xml_escape(&config.display().to_string()),
-    )
+        xml_escape(&cfg_s),
+    ))
 }
 
 #[allow(dead_code)]
@@ -890,18 +870,22 @@ pub fn windows_task_name(network: &str) -> String {
 
 #[allow(dead_code)]
 pub fn windows_cmd_path(network: &str) -> PathBuf {
-    home_dir()
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
         .join(".xmrtui")
         .join(format!("cuprate-{}.cmd", network.to_lowercase()))
 }
 
 #[allow(dead_code)]
-fn windows_cmd_script(network: &str, exe: &Path, config: &Path) -> String {
-    format!(
-        "@echo off\r\n\"{}\" {CHILD_FLAG} {network} \"{}\"\r\n",
-        exe.display(),
-        config.display(),
-    )
+fn windows_cmd_script(network: &str, exe: &Path, config: &Path) -> Result<String, String> {
+    let network = validate_network(network)?;
+    let exe_s = exe.display().to_string();
+    let cfg_s = config.display().to_string();
+    validate_cmd_arg("executable path", &exe_s)?;
+    validate_cmd_arg("config path", &cfg_s)?;
+    Ok(format!(
+        "@echo off\r\n\"{exe_s}\" {CHILD_FLAG} {network} \"{cfg_s}\"\r\n",
+    ))
 }
 
 /// Whether something already answers on the node's RPC address — the cheap
@@ -911,20 +895,27 @@ pub fn rpc_answers(url: &str) -> bool {
 }
 
 fn port_answers(url: &str) -> bool {
-    let Ok(addr) = url
-        .trim_start_matches("http://")
-        .parse::<std::net::SocketAddr>()
-    else {
+    use std::net::ToSocketAddrs as _;
+    let Some((host, port)) = crate::tor::url_host_port(url) else {
         return false;
     };
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// The unit text. `ExecStart` is this binary in child mode, on the same
 /// network and config a manual start would use.
 #[cfg(any(target_os = "linux", test))]
-fn service_unit(network: &str, exe: &Path, config: &Path) -> String {
-    format!(
+fn service_unit(network: &str, exe: &Path, config: &Path) -> Result<String, String> {
+    let network = validate_network(network)?;
+    Ok(format!(
         "[Unit]\n\
 Description=xmrtui local Cuprate node ({network})\n\
 After=network-online.target\n\
@@ -938,9 +929,35 @@ RestartSec=5\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n",
-        exec_arg(&exe.display().to_string()),
-        exec_arg(&config.display().to_string()),
-    )
+        exec_arg(&exe.display().to_string())?,
+        exec_arg(&config.display().to_string())?,
+    ))
+}
+
+/// Validate a parsed Cuprate [`Config`] before launching:
+/// - `rpc.unrestricted.address` MUST be a loopback IP (never exposed on LAN/WAN).
+/// - In `tor only` mode, clearnet P2P MUST NOT run unproxied unless
+///   `p2p.clear_net.proxy` is configured.
+fn validate_child_config(cfg: &Config, tor_mode: crate::tor::Mode) -> Result<(), String> {
+    if !cfg.rpc.unrestricted.address.is_loopback() {
+        return Err(format!(
+            "refusing to bind unrestricted RPC to non-loopback address {}; use 127.0.0.1 or ::1",
+            cfg.rpc.unrestricted.address
+        ));
+    }
+    if tor_mode == crate::tor::Mode::Only {
+        let proxy = serde_json::to_value(&cfg.p2p.clear_net.proxy)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        if proxy.trim().is_empty() {
+            return Err(
+                "tor only: refusing to start embedded Cuprate node with clearnet P2P — configure p2p.clear_net.proxy = \"Tor\" (or a SOCKS5 proxy) in cuprate.toml, or /set tor on"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// If this process was started as the node child, run it and return the exit
@@ -976,6 +993,10 @@ fn run_child(network: &str, config_path: &Path) -> i32 {
             return 1;
         }
     };
+    if let Err(e) = validate_child_config(&cfg, crate::tor::mode()) {
+        eprintln!("cuprate config {}: {e}", config_path.display());
+        return 1;
+    }
     cfg.network = match network.parse() {
         Ok(net) => net,
         Err(_) => {
@@ -1056,11 +1077,44 @@ pub struct LocalNode {
     pub started: std::time::Instant,
 }
 
+impl LocalNode {
+    /// Gracefully stop the local node child process asynchronously, waiting
+    /// up to 10 seconds for it to flush and exit before force-killing.
+    pub async fn shutdown(mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        terminate(&mut child);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 /// Launch the local node as a child of this process. Returns once its RPC
 /// port answers; sync continues in the background. Stagenet is minutes;
 /// mainnet is a multi-day, ~200-300 GB sync.
 pub async fn launch(network: &str) -> Result<LocalNode, String> {
+    let network = validate_network(network)?;
     let config = write_config_if_missing()?;
+    let cfg = Config::read_from_path(&config)
+        .map_err(|e| format!("cuprate config {}: {e}", config.display()))?;
+    validate_child_config(&cfg, crate::tor::mode())?;
+
+    let url = rpc_url(network);
+    if port_answers(&url) {
+        return Err(format!(
+            "a node already answers on {url} — stop it first before launching a new local node"
+        ));
+    }
+
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let log_path = state_log_path(network);
     if let Some(dir) = log_path.parent() {
@@ -1105,14 +1159,11 @@ pub async fn launch(network: &str) -> Result<LocalNode, String> {
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn node: {e}"))?;
 
-    let url = rpc_url(network);
     // The probe has to use the address the child will bind, not the default:
     // a custom port in the config file would otherwise look like a start that
     // never came up.
-    let addr = url
-        .trim_start_matches("http://")
-        .parse::<std::net::SocketAddr>()
-        .unwrap_or_else(|_| (std::net::Ipv4Addr::LOCALHOST, rpc_port(network)).into());
+    let (probe_host, probe_port) = crate::tor::url_host_port(&url)
+        .unwrap_or_else(|| ("127.0.0.1".to_string(), rpc_port(network)));
     let deadline = tokio::time::Instant::now() + START_WAIT;
     loop {
         // A child that died (bad config, port taken, corrupt DB) must be
@@ -1125,7 +1176,7 @@ pub async fn launch(network: &str) -> Result<LocalNode, String> {
         }
         if tokio::time::timeout(
             Duration::from_millis(500),
-            tokio::net::TcpStream::connect(addr),
+            tokio::net::TcpStream::connect((probe_host.as_str(), probe_port)),
         )
         .await
         .is_ok_and(|r| r.is_ok())
@@ -1471,10 +1522,11 @@ mod tests {
             "Stagenet",
             Path::new("/opt/xmrtui"),
             Path::new("/home/me/.config/xmrtui/cuprate.toml"),
-        );
+        )
+        .unwrap();
         assert!(
             unit.contains(
-                "ExecStart=\"/opt/xmrtui\" --xmrtui-cuprate-node Stagenet \"/home/me/.config/xmrtui/cuprate.toml\""
+                "ExecStart=\"/opt/xmrtui\" --xmrtui-cuprate-node stagenet \"/home/me/.config/xmrtui/cuprate.toml\""
             ),
             "{unit}"
         );
@@ -1491,9 +1543,84 @@ mod tests {
             "Mainnet",
             Path::new("/home/a b/100%/xmrtui"),
             Path::new("/cfg/$HOME.toml"),
-        );
+        )
+        .unwrap();
         assert!(unit.contains("\"/home/a b/100%%/xmrtui\""), "{unit}");
         assert!(unit.contains("\"/cfg/$$HOME.toml\""), "{unit}");
+    }
+
+    #[test]
+    fn non_loopback_unrestricted_rpc_is_rejected_for_inline_tables_and_child() {
+        let path = scratch("rpc-guard", "[rpc.unrestricted]\naddress = \"127.0.0.1\"\n");
+        assert!(set_setting_at(&path, "rpc.unrestricted.address", "\"0.0.0.0\"").is_err());
+        assert!(set_setting_at(&path, "rpc.unrestricted.address", "\"127.attacker.com\"").is_err());
+        assert!(set_setting_at(
+            &path,
+            "rpc.unrestricted",
+            "{ address = \"0.0.0.0\", port = 18081 }"
+        )
+        .is_err());
+        assert!(set_setting_at(
+            &path,
+            "rpc",
+            "{ unrestricted = { address = \"192.168.1.5\" } }"
+        )
+        .is_err());
+        // Valid loopback inline table is accepted.
+        assert!(set_setting_at(
+            &path,
+            "rpc.unrestricted",
+            "{ address = \"::1\", port = 18081 }"
+        )
+        .is_ok());
+
+        // Child config validation also refuses non-loopback unrestricted RPC.
+        let mut cfg = Config::default();
+        cfg.rpc.unrestricted.address = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        assert!(validate_child_config(&cfg, crate::tor::Mode::Off).is_err());
+        cfg.rpc.unrestricted.address = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert!(validate_child_config(&cfg, crate::tor::Mode::Off).is_ok());
+    }
+
+    #[test]
+    fn tor_only_blocks_embedded_cuprate_clearnet_p2p() {
+        let cfg = Config::default();
+        let err = validate_child_config(&cfg, crate::tor::Mode::Only).unwrap_err();
+        assert!(err.contains("tor only"), "{err}");
+        assert!(err.contains("clearnet P2P"), "{err}");
+
+        // Configuring Tor P2P proxy in cuprate.toml unblocks Mode::Only.
+        let path = scratch("tor-p2p", "[p2p.clear_net]\nproxy = \"Tor\"\n");
+        let tor_cfg = Config::read_from_path(&path).unwrap();
+        assert!(validate_child_config(&tor_cfg, crate::tor::Mode::Only).is_ok());
+    }
+
+    #[test]
+    fn service_generators_reject_bad_networks_and_metacharacters() {
+        assert!(service_unit(
+            "mainnet\nExecStart=/bin/sh",
+            Path::new("/opt/xmrtui"),
+            Path::new("/tmp/c.toml")
+        )
+        .is_err());
+        assert!(launchd_plist(
+            "invalid",
+            Path::new("/opt/xmrtui"),
+            Path::new("/tmp/c.toml")
+        )
+        .is_err());
+        assert!(windows_cmd_script(
+            "mainnet",
+            Path::new(r"C:\xmrtui\xmrtui.exe"),
+            Path::new(r"C:\tmp\a&calc.toml")
+        )
+        .is_err());
+        assert!(windows_cmd_script(
+            "mainnet",
+            Path::new(r"C:\xmrtui\xmrtui.exe"),
+            Path::new("C:\\tmp\\a%PATH%.toml")
+        )
+        .is_err());
     }
 
     /// The start/connect path asks the port, not systemd, whether a node is
@@ -1503,6 +1630,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         assert!(rpc_answers(&format!("http://{addr}")));
+        assert!(rpc_answers(&format!("http://localhost:{}", addr.port())));
         drop(listener);
         assert!(!rpc_answers(&format!("http://{addr}")));
     }
@@ -1585,7 +1713,8 @@ mod tests {
             "mainnet",
             Path::new("/usr/local/bin/xmrtui"),
             Path::new("/Users/alice/.config/xmrtui/cuprated.toml"),
-        );
+        )
+        .unwrap();
         assert!(plist.contains("<string>io.xmrtui.cuprate.mainnet</string>"));
         assert!(plist.contains(&format!("<string>{CHILD_FLAG}</string>")));
         assert!(plist.contains("<key>SuccessfulExit</key>"));
@@ -1594,7 +1723,8 @@ mod tests {
             "mainnet",
             Path::new(r"C:\xmrtui\xmrtui.exe"),
             Path::new(r"C:\Users\alice\AppData\Roaming\xmrtui\cuprated.toml"),
-        );
+        )
+        .unwrap();
         assert!(cmd.contains("\"C:\\xmrtui\\xmrtui.exe\""));
         assert!(cmd.contains(CHILD_FLAG));
         assert!(cmd.contains("mainnet"));

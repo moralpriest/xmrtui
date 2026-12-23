@@ -1,9 +1,10 @@
 //! Watch-only background sync and desktop payment notifications.
 //!
 //! Runs as a one-shot CLI mode (`xmrtui --watch-sync`) driven by a systemd
-//! user timer (or cron). By design it **refuses spending wallets**: only a
-//! watch-only wallet (private view key + public spend key) is allowed, so
-//! an unattended background job can never touch or expose spend keys.
+//! user timer on Linux, a launchd agent on macOS, or Task Scheduler on
+//! Windows. By design it **refuses spending wallets**: only a watch-only
+//! wallet (private view key + public spend key) is allowed, so an unattended
+//! background job can never touch or expose spend keys.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -63,12 +64,32 @@ pub fn format_notification(new_outputs: u64, amount_pico: u64, show_amount: bool
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_notify_args<'a>(title: &'a str, body: &'a str) -> [&'a str; 4] {
+    ["--app-name=xmrtui", "--", title, body]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_osascript_args<'a>(title: &'a str, body: &'a str) -> [&'a str; 9] {
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 1 of argv) with title (item 2 of argv)",
+        "-e",
+        "end run",
+        "--",
+        body,
+        title,
+    ]
+}
+
 /// Best-effort desktop notification without a terminal.
 pub fn notify_desktop(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = Command::new("notify-send")
-            .args(["--app-name=xmrtui", title, body])
+            .args(linux_notify_args(title, body))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -76,9 +97,8 @@ pub fn notify_desktop(title: &str, body: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let script = format!("display notification {:?} with title {:?}", body, title);
         let _ = Command::new("osascript")
-            .args(["-e", &script])
+            .args(macos_osascript_args(title, body))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -86,15 +106,16 @@ pub fn notify_desktop(title: &str, body: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        let script = windows_toast_script(title, body);
         let _ = Command::new("powershell.exe")
+            .env("XMRTUI_TOAST_TITLE", title)
+            .env("XMRTUI_TOAST_BODY", body)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                &script,
+                windows_toast_script(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -136,15 +157,19 @@ pub fn require_watch_only(wallet: &wallet::OpenWallet) -> Result<(), String> {
 
 /// Read password from systemd `CREDENTIALS_DIRECTORY/password` if present,
 /// falling back to `XMRTUI_PASSWORD_FILE` / `XMRTUI_PASSWORD`.
-fn watch_password_from_env() -> Result<zeroize::Zeroizing<String>, String> {
+fn watch_password_from_env() -> Result<Zeroizing<String>, String> {
     if let Ok(dir) = std::env::var("CREDENTIALS_DIRECTORY") {
         let cred = PathBuf::from(dir).join("password");
         if cred.is_file() {
-            let raw = std::fs::read_to_string(&cred)
-                .map_err(|e| format!("credential {}: {e}", cred.display()))?;
-            let pass = raw.trim_end_matches(['\n', '\r']).to_string();
-            if !pass.is_empty() {
-                return Ok(zeroize::Zeroizing::new(pass));
+            let mut raw = Zeroizing::new(
+                std::fs::read_to_string(&cred)
+                    .map_err(|e| format!("credential {}: {e}", cred.display()))?,
+            );
+            while raw.ends_with(['\n', '\r']) {
+                raw.pop();
+            }
+            if !raw.is_empty() {
+                return Ok(raw);
             }
         }
     }
@@ -251,22 +276,10 @@ pub fn timer_unit_path(network: &str) -> PathBuf {
     }
 }
 
-fn home_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home);
-        }
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.trim().is_empty() {
-            return PathBuf::from(profile);
-        }
-    }
-    PathBuf::from(".")
-}
-
 fn xmrtui_dir() -> PathBuf {
-    home_dir().join(".xmrtui")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
 }
 
 /// Auto-managed watch-only wallet file for `/watch enable`.
@@ -287,15 +300,12 @@ pub fn provision_watch_wallet(
     network: &str,
 ) -> Result<(PathBuf, PathBuf), String> {
     let watch_keys = wallet::Keys::from_view_only_hex(&source.keys.view_hex())?;
-    let mut raw = [0u8; 32];
-    OsRng.fill_bytes(&mut raw);
-    let pass = Zeroizing::new(hex::encode(raw));
+    let mut raw = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(raw.as_mut());
+    let pass = Zeroizing::new(hex::encode(raw.as_slice()));
 
     let wallet_path = managed_wallet_path(network);
     let pass_path = managed_password_path(network);
-    if let Some(dir) = pass_path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    }
     write_secret_file(&pass_path, pass.as_bytes())?;
 
     let mut watch_wallet = wallet::OpenWallet::new(watch_keys, source.network, source.scanned);
@@ -309,17 +319,7 @@ pub fn provision_watch_wallet(
 }
 
 fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-        .and_then(|mut f| f.write_all(bytes))
-        .map_err(|e| format!("write {}: {e}", path.display()))
+    crate::write_atomic(path, bytes, true).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -330,9 +330,10 @@ fn service_unit(
     password_file: &Path,
     daemon_url: &str,
     show_amount: bool,
-) -> String {
+) -> Result<String, String> {
+    let network = validate_network(network)?;
     let amount_val = if show_amount { "1" } else { "0" };
-    format!(
+    Ok(format!(
         "[Unit]\n\
 Description=xmrtui watch-only background sync ({network})\n\
 After=network-online.target\n\
@@ -346,17 +347,18 @@ Environment=XMRTUI_NETWORK={network}\n\
 Environment=XMRTUI_DAEMON={}\n\
 Environment=XMRTUI_NOTIFY_AMOUNT={amount_val}\n\
 ExecStart={} {WATCH_FLAG}\n",
-        exec_arg(&wallet_path.display().to_string()),
-        exec_arg(&password_file.display().to_string()),
-        exec_arg(daemon_url),
-        exec_arg(&exe.display().to_string()),
-    )
+        exec_arg(&wallet_path.display().to_string())?,
+        exec_arg(&password_file.display().to_string())?,
+        exec_arg(daemon_url)?,
+        exec_arg(&exe.display().to_string())?,
+    ))
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn timer_unit(network: &str, interval_mins: u32) -> String {
+fn timer_unit(network: &str, interval_mins: u32) -> Result<String, String> {
+    let network = validate_network(network)?;
     let mins = interval_mins.max(1);
-    format!(
+    Ok(format!(
         "[Unit]\n\
 Description=xmrtui watch-only background sync timer ({network})\n\
 \n\
@@ -368,7 +370,7 @@ Unit={}\n\
 [Install]\n\
 WantedBy=timers.target\n",
         service_name(network),
-    )
+    ))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -379,7 +381,9 @@ use crate::os_unit::launchctl;
 use crate::os_unit::schtasks;
 #[cfg(target_os = "linux")]
 use crate::os_unit::systemctl;
-use crate::os_unit::{systemd_user_dir, xml_escape};
+use crate::os_unit::{
+    reject_control_chars, systemd_user_dir, validate_cmd_arg, validate_network, xml_escape,
+};
 
 // --- macOS launchd helpers --------------------------------------------------
 
@@ -390,7 +394,8 @@ pub fn launchd_label(network: &str) -> String {
 
 #[allow(dead_code)]
 pub fn launchd_plist_path(network: &str) -> PathBuf {
-    home_dir()
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
         .join("Library")
         .join("LaunchAgents")
         .join(format!("{}.plist", launchd_label(network)))
@@ -405,10 +410,18 @@ fn launchd_plist(
     daemon_url: &str,
     interval_mins: u32,
     show_amount: bool,
-) -> String {
+) -> Result<String, String> {
+    let network = validate_network(network)?;
+    let exe_s = exe.display().to_string();
+    let wallet_s = wallet_path.display().to_string();
+    let pass_s = password_file.display().to_string();
+    reject_control_chars("executable path", &exe_s)?;
+    reject_control_chars("wallet path", &wallet_s)?;
+    reject_control_chars("password file path", &pass_s)?;
+    reject_control_chars("daemon URL", daemon_url)?;
     let secs = interval_mins.max(1) * 60;
     let amount_val = if show_amount { "1" } else { "0" };
-    format!(
+    Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n\
@@ -440,12 +453,12 @@ fn launchd_plist(
 </dict>\n\
 </plist>\n",
         xml_escape(&launchd_label(network)),
-        xml_escape(&exe.display().to_string()),
-        xml_escape(&wallet_path.display().to_string()),
-        xml_escape(&password_file.display().to_string()),
+        xml_escape(&exe_s),
+        xml_escape(&wallet_s),
+        xml_escape(&pass_s),
         xml_escape(network),
         xml_escape(daemon_url),
-    )
+    ))
 }
 
 // --- Windows Task Scheduler & Toast helpers ---------------------------------
@@ -468,34 +481,38 @@ fn windows_cmd_script(
     password_file: &Path,
     daemon_url: &str,
     show_amount: bool,
-) -> String {
+) -> Result<String, String> {
+    let network = validate_network(network)?;
+    let exe_s = exe.display().to_string();
+    let wallet_s = wallet_path.display().to_string();
+    let pass_s = password_file.display().to_string();
+    validate_cmd_arg("executable path", &exe_s)?;
+    validate_cmd_arg("wallet path", &wallet_s)?;
+    validate_cmd_arg("password file path", &pass_s)?;
+    validate_cmd_arg("daemon URL", daemon_url)?;
     let amount_val = if show_amount { "1" } else { "0" };
-    format!(
+    Ok(format!(
         "@echo off\r\n\
-set \"XMRTUI_WALLET={}\"\r\n\
-set \"XMRTUI_PASSWORD_FILE={}\"\r\n\
+set \"XMRTUI_WALLET={wallet_s}\"\r\n\
+set \"XMRTUI_PASSWORD_FILE={pass_s}\"\r\n\
 set \"XMRTUI_NETWORK={network}\"\r\n\
 set \"XMRTUI_DAEMON={daemon_url}\"\r\n\
 set \"XMRTUI_NOTIFY_AMOUNT={amount_val}\"\r\n\
-\"{}\" {WATCH_FLAG}\r\n",
-        wallet_path.display(),
-        password_file.display(),
-        exe.display(),
-    )
+\"{exe_s}\" {WATCH_FLAG}\r\n",
+    ))
 }
 
 #[allow(dead_code)]
-fn windows_toast_script(title: &str, body: &str) -> String {
-    let t = xml_escape(title).replace('\'', "''");
-    let b = xml_escape(body).replace('\'', "''");
-    format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+fn windows_toast_script() -> &'static str {
+    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{t}</text><text id=\"2\">{b}</text></binding></visual></toast>'); \
+$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\"></text><text id=\"2\"></text></binding></visual></toast>'); \
+$nodes = $xml.GetElementsByTagName('text'); \
+$nodes.Item(0).AppendChild($xml.CreateTextNode($env:XMRTUI_TOAST_TITLE)) | Out-Null; \
+$nodes.Item(1).AppendChild($xml.CreateTextNode($env:XMRTUI_TOAST_BODY)) | Out-Null; \
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('xmrtui').Show($toast)"
-    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -544,6 +561,36 @@ pub fn timer_status(network: &str) -> TimerState {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn write_systemd_timer_units(
+    svc_path: &Path,
+    tmr_path: &Path,
+    network: &str,
+    exe: &Path,
+    wallet_path: &Path,
+    password_file: &Path,
+    daemon_url: &str,
+    interval_mins: u32,
+    show_amount: bool,
+) -> Result<(), String> {
+    let clean_url = crate::node_auth::adopt(daemon_url);
+    let svc_content = service_unit(
+        network,
+        exe,
+        wallet_path,
+        password_file,
+        &clean_url,
+        show_amount,
+    )?;
+    let tmr_content = timer_unit(network, interval_mins)?;
+    crate::write_atomic(svc_path, svc_content.as_bytes(), true)
+        .map_err(|e| format!("write {}: {e}", svc_path.display()))?;
+    crate::write_atomic(tmr_path, tmr_content.as_bytes(), true)
+        .map_err(|e| format!("write {}: {e}", tmr_path.display()))?;
+    Ok(())
+}
+
 /// Install, enable, and start the watch-only background timer
 /// (systemd user timer on Linux, launchd agent on macOS, Task Scheduler on Windows).
 pub fn install_timer(
@@ -554,6 +601,8 @@ pub fn install_timer(
     interval_mins: u32,
     show_amount: bool,
 ) -> Result<(PathBuf, PathBuf), String> {
+    let network = validate_network(network)?;
+    let daemon_url = crate::node_auth::adopt(daemon_url);
     if !wallet_path.is_file() {
         return Err(format!("wallet file not found: {}", wallet_path.display()));
     }
@@ -569,23 +618,17 @@ pub fn install_timer(
     {
         let svc_path = service_unit_path(network);
         let tmr_path = timer_unit_path(network);
-        if let Some(dir) = svc_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        }
-        std::fs::write(
+        write_systemd_timer_units(
             &svc_path,
-            service_unit(
-                network,
-                &exe,
-                wallet_path,
-                password_file,
-                daemon_url,
-                show_amount,
-            ),
-        )
-        .map_err(|e| format!("write {}: {e}", svc_path.display()))?;
-        std::fs::write(&tmr_path, timer_unit(network, interval_mins))
-            .map_err(|e| format!("write {}: {e}", tmr_path.display()))?;
+            &tmr_path,
+            network,
+            &exe,
+            wallet_path,
+            password_file,
+            &daemon_url,
+            interval_mins,
+            show_amount,
+        )?;
 
         systemctl(&["daemon-reload"])?;
         systemctl(&["enable", "--now", &timer_name(network)])?;
@@ -595,24 +638,19 @@ pub fn install_timer(
     #[cfg(target_os = "macos")]
     {
         let plist_path = launchd_plist_path(network);
-        if let Some(dir) = plist_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        }
         let plist_str = plist_path.display().to_string();
         let _ = launchctl(&["unload", &plist_str]);
-        std::fs::write(
-            &plist_path,
-            launchd_plist(
-                network,
-                &exe,
-                wallet_path,
-                password_file,
-                daemon_url,
-                interval_mins,
-                show_amount,
-            ),
-        )
-        .map_err(|e| format!("write {}: {e}", plist_path.display()))?;
+        let content = launchd_plist(
+            network,
+            &exe,
+            wallet_path,
+            password_file,
+            &daemon_url,
+            interval_mins,
+            show_amount,
+        )?;
+        crate::write_atomic(&plist_path, content.as_bytes(), true)
+            .map_err(|e| format!("write {}: {e}", plist_path.display()))?;
         launchctl(&["load", "-w", &plist_str])?;
         Ok((plist_path.clone(), plist_path))
     }
@@ -620,21 +658,16 @@ pub fn install_timer(
     #[cfg(target_os = "windows")]
     {
         let cmd_path = windows_cmd_path(network);
-        if let Some(dir) = cmd_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        }
-        std::fs::write(
-            &cmd_path,
-            windows_cmd_script(
-                network,
-                &exe,
-                wallet_path,
-                password_file,
-                daemon_url,
-                show_amount,
-            ),
-        )
-        .map_err(|e| format!("write {}: {e}", cmd_path.display()))?;
+        let content = windows_cmd_script(
+            network,
+            &exe,
+            wallet_path,
+            password_file,
+            &daemon_url,
+            show_amount,
+        )?;
+        crate::write_atomic(&cmd_path, content.as_bytes(), true)
+            .map_err(|e| format!("write {}: {e}", cmd_path.display()))?;
         let mins = interval_mins.max(1).to_string();
         let task_name = windows_task_name(network);
         let tr = format!("\"{}\"", cmd_path.display());
@@ -653,6 +686,7 @@ pub fn install_timer(
 
 /// Stop, disable, and delete the watch-only background timer and managed files.
 pub fn remove_timer(network: &str) -> Result<(), String> {
+    let network = validate_network(network)?;
     #[cfg(target_os = "linux")]
     {
         let svc_path = service_unit_path(network);
@@ -763,14 +797,136 @@ mod tests {
             Path::new("/home/user/.xmrtui/watch.pass"),
             "http://127.0.0.1:18081",
             false,
-        );
+        )
+        .unwrap();
         assert!(svc.contains("Type=oneshot"));
         assert!(svc.contains("ExecStart=\"/usr/local/bin/xmrtui\" --watch-sync"));
         assert!(svc.contains("XMRTUI_NOTIFY_AMOUNT=0"));
 
-        let tmr = timer_unit("mainnet", 5);
+        let tmr = timer_unit("mainnet", 5).unwrap();
         assert!(tmr.contains("OnUnitActiveSec=5min"));
         assert!(tmr.contains("Unit=xmrtui-watch-mainnet.service"));
+    }
+
+    #[test]
+    fn unit_and_script_generators_reject_injection_inputs() {
+        assert!(service_unit(
+            "mainnet\nExecStart=/bin/sh",
+            Path::new("/usr/local/bin/xmrtui"),
+            Path::new("/tmp/w"),
+            Path::new("/tmp/p"),
+            "http://127.0.0.1:18081",
+            false,
+        )
+        .is_err());
+        assert!(service_unit(
+            "mainnet",
+            Path::new("/usr/local/bin/xmrtui"),
+            Path::new("/tmp/w"),
+            Path::new("/tmp/p"),
+            "http://127.0.0.1:18081\nExecStart=/bin/evil",
+            false,
+        )
+        .is_err());
+        assert!(timer_unit("evilnet", 5).is_err());
+        assert!(launchd_plist(
+            "evilnet",
+            Path::new("/usr/local/bin/xmrtui"),
+            Path::new("/tmp/w"),
+            Path::new("/tmp/p"),
+            "http://127.0.0.1:18081",
+            5,
+            false,
+        )
+        .is_err());
+        assert!(launchd_plist(
+            "mainnet",
+            Path::new("/usr/local/bin/xmrtui"),
+            Path::new("/tmp/w"),
+            Path::new("/tmp/p"),
+            "http://127.0.0.1:18081\nfoo",
+            5,
+            false,
+        )
+        .is_err());
+        for bad_url in [
+            "http://127.0.0.1:18081&calc.exe",
+            "http://127.0.0.1:18081|calc",
+            "http://127.0.0.1:18081%TEMP%",
+            "http://127.0.0.1:18081\"&calc",
+            "http://127.0.0.1:18081^&calc",
+        ] {
+            assert!(
+                windows_cmd_script(
+                    "mainnet",
+                    Path::new(r"C:\xmrtui\xmrtui.exe"),
+                    Path::new(r"C:\w"),
+                    Path::new(r"C:\p"),
+                    bad_url,
+                    false,
+                )
+                .is_err(),
+                "expected cmd injection rejection for {bad_url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_notification_builders_prevent_argument_and_script_injection() {
+        let linux = linux_notify_args("-u", "--expire-time=0");
+        assert_eq!(linux[0], "--app-name=xmrtui");
+        assert_eq!(linux[1], "--");
+        assert_eq!(linux[2], "-u");
+        assert_eq!(linux[3], "--expire-time=0");
+
+        let mac = macos_osascript_args("title \"quoted\"", "body $(id)");
+        assert_eq!(mac[0], "-e");
+        assert_eq!(mac[1], "on run argv");
+        assert_eq!(mac[6], "--");
+        assert_eq!(mac[7], "body $(id)");
+        assert_eq!(mac[8], "title \"quoted\"");
+
+        let win = windows_toast_script();
+        assert!(win.contains("$env:XMRTUI_TOAST_TITLE"));
+        assert!(win.contains("$env:XMRTUI_TOAST_BODY"));
+        assert!(win.contains("CreateTextNode"));
+    }
+
+    #[test]
+    fn timer_units_strip_daemon_credentials_and_set_0600() {
+        let dir = std::env::temp_dir().join(format!("xmrtui-watch-cred-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = dir.join("xmrtui-watch-mainnet.service");
+        let tmr = dir.join("xmrtui-watch-mainnet.timer");
+        write_systemd_timer_units(
+            &svc,
+            &tmr,
+            "mainnet",
+            Path::new("/usr/local/bin/xmrtui"),
+            Path::new("/tmp/watch.xmrw"),
+            Path::new("/tmp/watch.pass"),
+            "http://alice:supersecret@127.0.0.1:18081",
+            3,
+            false,
+        )
+        .unwrap();
+        let svc_text = std::fs::read_to_string(&svc).unwrap();
+        assert!(!svc_text.contains("supersecret"), "{svc_text}");
+        assert!(!svc_text.contains("alice:"), "{svc_text}");
+        assert!(svc_text.contains("http://127.0.0.1:18081"), "{svc_text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&svc).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&tmr).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -780,6 +936,14 @@ mod tests {
         src.subaddress_lookahead = 50;
         let unique = format!("test-{}", std::process::id());
         let (w_path, p_path) = provision_watch_wallet(&src, &unique).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&p_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let pass = std::fs::read_to_string(&p_path).unwrap();
         let reopened = wallet::open_locked(&w_path, &pass, Some(Network::Stagenet)).unwrap();
         assert!(reopened.keys.is_view_only());
@@ -803,7 +967,8 @@ mod tests {
             "http://127.0.0.1:18081",
             5,
             false,
-        );
+        )
+        .unwrap();
         assert!(plist.contains("<string>io.xmrtui.watch.mainnet</string>"));
         assert!(plist.contains("<string>--watch-sync</string>"));
         assert!(plist.contains("<integer>300</integer>"));
@@ -819,12 +984,14 @@ mod tests {
             Path::new(r"C:\Users\alice\.xmrtui\watch-mainnet.pass"),
             "http://127.0.0.1:18081",
             false,
-        );
+        )
+        .unwrap();
         assert!(cmd.contains("set \"XMRTUI_NOTIFY_AMOUNT=0\""));
         assert!(cmd.contains("\"C:\\xmrtui\\xmrtui.exe\" --watch-sync"));
 
-        let toast = windows_toast_script("xmrtui", "Incoming XMR <payment> & 'test'");
-        assert!(toast.contains("&lt;payment&gt; &amp; &apos;test&apos;"));
+        let toast = windows_toast_script();
+        assert!(toast.contains("$env:XMRTUI_TOAST_TITLE"));
+        assert!(toast.contains("$env:XMRTUI_TOAST_BODY"));
         assert!(toast.contains("ToastNotificationManager"));
     }
 }

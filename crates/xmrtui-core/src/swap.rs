@@ -7,10 +7,10 @@
 //! code (see [`AFFILIATE`]), which is how a referral earns its share
 //! without changing the rate the user is shown.
 //!
-//! The key is a credential, so it is read from the environment at run
-//! time rather than baked into the binary. The repo's `.env` is picked
-//! up at startup (see [`load_key_from_dotenv`]) so `cargo run` works
-//! without exporting anything by hand.
+//! The key is a credential, so it is read from the process environment at run
+//! time (`CYPHERGOAT_API_KEY`, `GHOSTSWAP_PUBLIC_KEY`, `GHOSTSWAP_SECRET`)
+//! rather than baked into the binary or loaded from an untrusted `./.env`.
+//! [`load_key_from_dotenv`] is kept as a backward-compatible no-op.
 //!
 //! A build can instead point at a relay (see [`RELAY_ENV`]): the relay holds
 //! the key and sets the referral, so the client sends neither. The choice is
@@ -23,8 +23,11 @@
 //! status refresh always asks the service that created the trade.
 
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// Where swaps are quoted and created. Shared by the TUI and the MCP
 /// server so the two can never disagree about the aggregator.
@@ -178,30 +181,22 @@ fn affiliate_choice(env: Option<&str>) -> String {
 
 pub fn api_key() -> String {
     for name in [KEY_ENV, KEY_ENV_ALT] {
-        if let Ok(v) = std::env::var(name) {
-            let v = v.trim().to_string();
-            if !v.is_empty() {
-                return v;
+        if let Ok(raw) = std::env::var(name) {
+            let raw = Zeroizing::new(raw);
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
             }
         }
     }
     String::new()
 }
 
-/// Read the swap credentials out of `./.env`.
-///
-/// Only the swap credential variables are read: a `.env` is a file in
-/// whatever directory the binary was launched from, and handing it the
-/// power to redefine the whole environment would be a way to redirect a
-/// swap. A missing file or a missing line leaves the environment alone.
-///
-/// The file wins over a variable that is already set, unlike the usual
-/// dotenv rule: this file is the credential a checkout is configured
-/// with, and a placeholder left in the environment should not shadow it.
-/// No-op: mutating process environment from an arbitrary working-directory
-/// `.env` file via `std::env::set_var` is unsound in multi-threaded Rust
-/// (and a CWD-hijack hazard). Set `CYPHERGOAT_API_KEY`, `GHOSTSWAP_PUBLIC_KEY`,
-/// and `GHOSTSWAP_SECRET` in the process environment instead.
+/// No-op kept for API compatibility: mutating the process environment from an
+/// arbitrary working-directory `.env` file via `std::env::set_var` is unsound
+/// in multi-threaded Rust (and a CWD-hijack hazard). Set `CYPHERGOAT_API_KEY`,
+/// `GHOSTSWAP_PUBLIC_KEY`, and `GHOSTSWAP_SECRET` in the process environment
+/// instead.
 pub fn load_key_from_dotenv() {}
 
 /// Network name CypherGoat expects: the lowercase chain id. Coins with a
@@ -274,11 +269,47 @@ fn uri_amount(amount: f64) -> String {
 }
 
 /// Ethereum's amount is wei, an integer, not a decimal coin amount.
+/// Scaled in decimal strings rather than `amount * 1e18` to avoid IEEE-754
+/// binary float drift (e.g. `1.15 * 1e18 == 1149999999999999872`).
 fn wei(amount: f64) -> String {
     if !amount.is_finite() || amount <= 0.0 {
         return "0".to_string();
     }
-    format!("{:.0}", amount * 1e18)
+    let s = format!("{amount}");
+    let (int_part, frac_part) = s.split_once('.').unwrap_or((&s, ""));
+    let mut digits = String::with_capacity(int_part.len() + 18);
+    digits.push_str(int_part);
+    let mut frac_chars = frac_part.chars();
+    for _ in 0..18 {
+        digits.push(frac_chars.next().unwrap_or('0'));
+    }
+    // Round half-up if there is a 19th fractional digit >= '5'.
+    let round_up = frac_chars.next().is_some_and(|c| c >= '5');
+    let mut bytes = digits.into_bytes();
+    if round_up {
+        let mut carry = true;
+        for b in bytes.iter_mut().rev() {
+            if !carry {
+                break;
+            }
+            if *b == b'9' {
+                *b = b'0';
+            } else {
+                *b += 1;
+                carry = false;
+            }
+        }
+        if carry {
+            bytes.insert(0, b'1');
+        }
+    }
+    let scaled = String::from_utf8(bytes).unwrap_or_default();
+    let trimmed = scaled.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// One thing CypherGoat can trade, on one chain.
@@ -630,14 +661,16 @@ pub struct Trade {
     pub ticker_to: String,
 }
 
+/// Maximum number of recent swap orders retained on disk.
+pub const MAX_SAVED_ORDERS: usize = 20;
+
 /// One recent swap kept on disk so it can be resumed after a restart.
 ///
 /// Deliberately minimal: no deposit or payout address is stored. Those are
 /// metadata about the wallet and can be asked of the service again by id
 /// when the order is refreshed. The order id itself is still sensitive, so
-/// the file is `0600`, capped and removable (`/set swap-save off`).
-pub const MAX_SAVED_ORDERS: usize = 20;
-
+/// the file is `0600`, capped at [`MAX_SAVED_ORDERS`], and removable
+/// (`/set swap-save off`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedOrder {
     pub rail: Rail,
@@ -803,16 +836,7 @@ fn upsert_order(orders: &mut Vec<SavedOrder>, mut order: SavedOrder) {
 }
 
 fn write_orders(path: &Path, orders: &[SavedOrder]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, render_orders(orders))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::write_atomic(path, render_orders(orders).as_bytes(), true)
 }
 
 /// Saved swap orders, newest first. Empty when saving is off.
@@ -896,9 +920,12 @@ fn parse_trade(v: &Value) -> Trade {
 
 #[derive(Clone)]
 pub struct CypherGoat {
-    client: reqwest::Client,
+    /// Optional test-only client override; production instances resolve the
+    /// HTTP client dynamically per request via [`swap_http_client`] so runtime
+    /// Tor mode changes take effect immediately.
+    client: Option<reqwest::Client>,
     pub base: String,
-    pub api_key: String,
+    pub api_key: Zeroizing<String>,
     /// Talking to a relay, which means no key of our own and no referral to
     /// set: both belong to the relay.
     pub relay: bool,
@@ -947,11 +974,18 @@ impl CypherGoat {
 
     fn build(base: String, api_key: String, relay: bool) -> Self {
         Self {
-            client: swap_http_client(),
+            client: None,
             base,
-            api_key,
+            api_key: Zeroizing::new(api_key),
             relay,
         }
+    }
+
+    fn http_client(&self) -> Result<reqwest::Client, String> {
+        if let Some(client) = &self.client {
+            return Ok(client.clone());
+        }
+        swap_http_client()
     }
 
     /// Whether a quote or a swap can be attempted: a relay needs nothing
@@ -973,12 +1007,13 @@ impl CypherGoat {
     /// build once knew and the service has dropped cannot be quoted, so
     /// offering it would only produce a request that fails.
     pub async fn assets(&self) -> Result<Vec<Asset>, String> {
+        self.preflight().await?;
         self.assets_from(coins_url(crate::tor::mode())).await
     }
 
     async fn assets_from(&self, url: &str) -> Result<Vec<Asset>, String> {
-        let res = self
-            .client
+        let client = self.http_client()?;
+        let res = client
             .get(url)
             .send()
             .await
@@ -987,7 +1022,9 @@ impl CypherGoat {
         if !status.is_success() {
             return Err(format!("coins: HTTP {}", status.as_u16()));
         }
-        let body = res.text().await.unwrap_or_default();
+        let body = crate::read_text_limited(res, crate::MAX_HTTP_BODY_JSON)
+            .await
+            .map_err(|e| format!("coins: {e}"))?;
         let list = parse_assets(&body);
         if list.is_empty() {
             return Err("coins: empty catalogue".to_string());
@@ -996,12 +1033,16 @@ impl CypherGoat {
     }
 
     async fn get(&self, path: &str, params: Vec<(String, String)>) -> Result<Value, Fetch> {
+        let client = self
+            .http_client()
+            .map_err(|e| Fetch::Final(format!("cyphergoat: {e}")))?;
         let url = format!("{}{}", self.base, path);
-        let mut req = self.client.get(&url).query(&params);
+        let mut req = client.get(&url).query(&params);
         // A relay is not given the key: it has its own, and sending ours
         // would put a credential in a third party's request log.
         if !self.relay {
-            req = req.header("Authorization", format!("Bearer {}", self.api_key));
+            let auth = Zeroizing::new(format!("Bearer {}", self.api_key.as_str()));
+            req = req.header("Authorization", auth.as_str());
         }
         let res = req.send().await.map_err(|e| {
             // Classified before `unreachable` takes the error: a
@@ -1016,22 +1057,32 @@ impl CypherGoat {
             }
         })?;
         let status = res.status();
-        let body = res.text().await.unwrap_or_default();
+        let body = crate::read_text_limited(res, crate::MAX_HTTP_BODY_JSON)
+            .await
+            .map_err(|e| Fetch::Final(format!("cyphergoat: {e}")))?;
         if !status.is_success() {
             // The error body is either `{"error": "why"}` or an empty
             // `{"error": {}}`. The string is the message worth showing;
             // an unnamed object says nothing the status has not already
             // said, so the raw JSON stays off the screen. A body that is
-            // not that shape (an HTML error page, say) is kept as the
-            // only hint there is.
+            // not that shape (an HTML error page, say) is truncated and
+            // stripped of control characters before display.
             let parsed = serde_json::from_str::<Value>(&body).ok();
             let why = match parsed {
                 Some(v) if v.get("error").is_some() => v
                     .get("error")
                     .and_then(Value::as_str)
-                    .map(str::to_string)
+                    .map(|s| crate::sanitize_error_snippet(s, 200))
+                    .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("HTTP {}", status.as_u16())),
-                _ => format!("HTTP {} {body}", status.as_u16()),
+                _ => {
+                    let snippet = crate::sanitize_error_snippet(&body, 200);
+                    if snippet.is_empty() {
+                        format!("HTTP {}", status.as_u16())
+                    } else {
+                        format!("HTTP {} {snippet}", status.as_u16())
+                    }
+                }
             };
             return Err(Fetch::Final(format!("cyphergoat: {}", why.trim())));
         }
@@ -1149,11 +1200,8 @@ impl CypherGoat {
                 // place to repeat a secret.
                 format!("{e} — {ticker_from}→{ticker_to} {amount_from} via {provider}")
             })?;
-        if v.get("error").is_some() {
-            return Err(format!(
-                "cyphergoat: {}",
-                str_field(&v, "message").max(str_field(&v, "error"))
-            ));
+        if let Some(detail) = cyphergoat_body_error(&v) {
+            return Err(format!("cyphergoat: {detail}"));
         }
         let trade = parse_trade(&v);
         if trade.deposit_addr.is_empty() {
@@ -1208,6 +1256,27 @@ fn unreachable_label(e: reqwest::Error, url: &str, label: &str) -> String {
     }
 }
 
+/// Extract an inline error message from a 200-OK CypherGoat JSON payload.
+/// Prefers `message` over `error` (never lexicographic `.max()`).
+fn cyphergoat_body_error(v: &Value) -> Option<String> {
+    let err_val = v.get("error")?;
+    if err_val.is_null() || err_val == &Value::Bool(false) {
+        return None;
+    }
+    let msg = crate::sanitize_error_snippet(&str_field(v, "message"), 200);
+    if !msg.is_empty() {
+        return Some(msg);
+    }
+    let err = err_val
+        .as_str()
+        .map(|s| crate::sanitize_error_snippet(s, 200))
+        .unwrap_or_default();
+    if !err.is_empty() {
+        return Some(err);
+    }
+    Some("swap refused".to_string())
+}
+
 /// A `GhostSwap` partner client: one counterparty, quoted and created
 /// directly, holding the deposit while the swap runs.
 ///
@@ -1217,23 +1286,27 @@ fn unreachable_label(e: reqwest::Error, url: &str, label: &str) -> String {
 /// with no per-request referral parameter to set.
 #[derive(Clone)]
 pub struct GhostSwap {
-    client: reqwest::Client,
+    /// Optional test-only client override; production instances resolve the
+    /// HTTP client dynamically per request via [`swap_http_client`].
+    client: Option<reqwest::Client>,
     /// The API base, with no trailing slash.
     pub base: String,
     /// The partner public key credential.
     pub public_key: String,
-    /// The partner secret credential.
-    pub secret: String,
+    /// The partner secret credential (zeroized on drop).
+    pub secret: Zeroizing<String>,
 }
 
 impl GhostSwap {
     /// A client for the partner API with the given credentials.
     #[must_use]
     pub fn new(public_key: String, secret: String) -> Self {
+        let secret = Zeroizing::new(secret);
+        let trimmed_secret = secret.trim().to_string();
         Self::build(
             GHOST_API_BASE.to_string(),
             public_key.trim().to_string(),
-            secret.trim().to_string(),
+            trimmed_secret,
         )
     }
 
@@ -1247,11 +1320,18 @@ impl GhostSwap {
 
     fn build(base: String, public_key: String, secret: String) -> Self {
         Self {
-            client: swap_http_client(),
+            client: None,
             base,
             public_key,
-            secret,
+            secret: Zeroizing::new(secret),
         }
+    }
+
+    fn http_client(&self) -> Result<reqwest::Client, String> {
+        if let Some(client) = &self.client {
+            return Ok(client.clone());
+        }
+        swap_http_client()
     }
 
     /// Whether a quote or a swap can be attempted: both halves of the
@@ -1267,8 +1347,12 @@ impl GhostSwap {
         crate::tor::reachable().await
     }
 
-    fn auth_header(&self) -> String {
-        format!("Bearer {}:{}", self.public_key, self.secret)
+    fn auth_header(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!(
+            "Bearer {}:{}",
+            self.public_key,
+            self.secret.as_str()
+        ))
     }
 
     async fn post(
@@ -1277,11 +1361,12 @@ impl GhostSwap {
         body: Value,
         idempotency_key: Option<&str>,
     ) -> Result<Value, String> {
+        let client = self.http_client().map_err(|e| format!("ghostswap: {e}"))?;
         let url = format!("{}{}", self.base, path);
-        let mut req = self
-            .client
+        let auth = self.auth_header();
+        let mut req = client
             .post(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", auth.as_str())
             .json(&body);
         if let Some(key) = idempotency_key {
             req = req.header("Idempotency-Key", key);
@@ -1294,11 +1379,12 @@ impl GhostSwap {
     }
 
     async fn get(&self, path: &str) -> Result<Value, String> {
+        let client = self.http_client().map_err(|e| format!("ghostswap: {e}"))?;
         let url = format!("{}{}", self.base, path);
-        let res = self
-            .client
+        let auth = self.auth_header();
+        let res = client
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", auth.as_str())
             .send()
             .await
             .map_err(|e| unreachable_label(e, &url, "ghostswap"))?;
@@ -1536,22 +1622,33 @@ impl SwapRouter {
     }
 }
 
-/// Build the HTTP client used by swap providers.
-///
-/// Without a timeout reqwest waits indefinitely, which leaves the pane on
-/// "quoting…" instead of saying the rate is late. If the primary builder
-/// fails, fall back to a client pinned to a dead SOCKS endpoint so Tor mode
-/// still fails closed rather than leaking over clearnet via `Client::default()`.
-fn swap_http_client() -> reqwest::Client {
-    crate::tor::proxy_builder(crate::tor::client_builder().timeout(Duration::from_secs(20)))
-        .build()
-        .unwrap_or_else(|_| {
-            crate::tor::client_builder()
-                .timeout(Duration::from_secs(20))
-                .proxy(reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static proxy"))
-                .build()
-                .expect("dead-proxy fallback client")
-        })
+static SWAP_CLIENTS: OnceLock<Mutex<HashMap<Option<String>, reqwest::Client>>> = OnceLock::new();
+
+/// Resolve the HTTP client for swap providers dynamically from the current
+/// Tor proxy setting, caching one client per proxy key and failing closed on
+/// proxy or client build errors.
+fn swap_http_client() -> Result<reqwest::Client, String> {
+    swap_http_client_for(crate::tor::proxy_url())
+}
+
+fn swap_http_client_for(proxy: Option<String>) -> Result<reqwest::Client, String> {
+    let mut clients = SWAP_CLIENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = clients.get(&proxy) {
+        return Ok(client.clone());
+    }
+    let mut builder = crate::tor::client_builder().timeout(Duration::from_secs(20));
+    if let Some(ref p) = proxy {
+        let px = reqwest::Proxy::all(p).map_err(|e| format!("tor proxy: {e}"))?;
+        let no_proxy = reqwest::NoProxy::from_string("127.0.0.1,::1,localhost")
+            .ok_or_else(|| "tor proxy: bad no-proxy list".to_string())?;
+        builder = builder.proxy(px.no_proxy(Some(no_proxy)));
+    }
+    let client = builder.build().map_err(|e| format!("swap client: {e}"))?;
+    clients.insert(proxy, client.clone());
+    Ok(client)
 }
 
 /// Read a GhostSwap response: the error envelope names its reason, and
@@ -1559,7 +1656,9 @@ fn swap_http_client() -> reqwest::Client {
 /// along — they carry the credential pair and the payout address.
 async fn ghost_body(res: reqwest::Response) -> Result<Value, String> {
     let status = res.status();
-    let body = res.text().await.unwrap_or_default();
+    let body = crate::read_text_limited(res, crate::MAX_HTTP_BODY_JSON)
+        .await
+        .map_err(|e| format!("ghostswap: {e}"))?;
     if !status.is_success() {
         return Err(ghost_error(&body, status.as_u16()));
     }
@@ -1571,15 +1670,19 @@ async fn ghost_body(res: reqwest::Response) -> Result<Value, String> {
 fn ghost_error(body: &str, status: u16) -> String {
     let parsed = serde_json::from_str::<Value>(body).ok();
     let err = parsed.as_ref().and_then(|v| v.get("error"));
-    let message = err.map_or_else(String::new, |e| str_field(e, "message"));
+    let message = err.map_or_else(String::new, |e| {
+        crate::sanitize_error_snippet(&str_field(e, "message"), 200)
+    });
     if message.is_empty() {
         return format!("ghostswap: HTTP {status}");
     }
-    let code = err.map_or_else(String::new, |e| str_field(e, "code"));
+    let code = err.map_or_else(String::new, |e| {
+        crate::sanitize_error_snippet(&str_field(e, "code"), 64)
+    });
     if code.is_empty() {
-        format!("ghostswap: {}", message.trim())
+        format!("ghostswap: {message}")
     } else {
-        format!("ghostswap: {} ({})", message.trim(), code.trim())
+        format!("ghostswap: {message} ({code})")
     }
 }
 
@@ -1914,13 +2017,13 @@ mod tests {
 
         // A direct client: the test must not depend on Tor being up.
         let cg = CypherGoat {
-            client: {
+            client: Some({
                 #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
-            },
+            }),
             base: format!("http://{addr}"),
-            api_key: "test".to_string(),
+            api_key: Zeroizing::new("test".to_string()),
             relay: false,
         };
         cg.create("", "xmr", "btc", "xmr", "btc", 1.0, "4addr", "fixedfloat")
@@ -1961,13 +2064,13 @@ mod tests {
         });
 
         let cg = CypherGoat {
-            client: {
+            client: Some({
                 #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
-            },
+            }),
             base: format!("http://{addr}"),
-            api_key: "test".to_string(),
+            api_key: Zeroizing::new("test".to_string()),
             relay: false,
         };
         let err = cg
@@ -1990,13 +2093,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let cg = CypherGoat {
-            client: {
+            client: Some({
                 #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
-            },
+            }),
             base: format!("http://{addr}"),
-            api_key: "test".to_string(),
+            api_key: Zeroizing::new("test".to_string()),
             relay: false,
         };
         let err = match cg.quote("eth", "xmr", "eth", "xmr", 0.11).await {
@@ -2040,13 +2143,13 @@ mod tests {
         });
 
         let cg = CypherGoat {
-            client: {
+            client: Some({
                 #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
-            },
+            }),
             base: format!("http://{addr}"),
-            api_key: "test".to_string(),
+            api_key: Zeroizing::new("test".to_string()),
             relay: false,
         };
         let rate = match cg.quote("eth", "xmr", "eth", "xmr", 0.11).await {
@@ -2191,9 +2294,96 @@ mod tests {
         let direct = CypherGoat::new(" k ".to_string());
         assert!(!direct.relay);
         assert!(direct.ready());
-        assert_eq!(direct.api_key, "k");
+        assert_eq!(direct.api_key.as_str(), "k");
         assert_eq!(direct.base, API_BASE);
         assert!(!CypherGoat::new(String::new()).ready(), "no key, no swaps");
+    }
+
+    #[test]
+    fn wei_uses_exact_decimal_scaling_without_float_drift() {
+        assert_eq!(wei(0.5), "500000000000000000");
+        assert_eq!(wei(0.3), "300000000000000000");
+        assert_eq!(wei(1.15), "1150000000000000000");
+        assert_eq!(wei(0.000000000000000001), "1");
+        assert_eq!(wei(0.0), "0");
+        assert_eq!(wei(-1.0), "0");
+        assert_eq!(wei(f64::NAN), "0");
+    }
+
+    #[test]
+    fn cyphergoat_body_error_prefers_message_over_error() {
+        // Previously `.max()` compared strings lexicographically, so "bad" beat "amount too low".
+        let v: Value =
+            serde_json::from_str(r#"{"error":"bad","message":"amount too low"}"#).unwrap();
+        assert_eq!(cyphergoat_body_error(&v).as_deref(), Some("amount too low"));
+
+        let v: Value = serde_json::from_str(r#"{"error":"bad pair"}"#).unwrap();
+        assert_eq!(cyphergoat_body_error(&v).as_deref(), Some("bad pair"));
+
+        let v: Value = serde_json::from_str(r#"{"error":{}}"#).unwrap();
+        assert_eq!(cyphergoat_body_error(&v).as_deref(), Some("swap refused"));
+
+        let v: Value = serde_json::from_str(r#"{"error":null}"#).unwrap();
+        assert_eq!(cyphergoat_body_error(&v), None);
+    }
+
+    #[test]
+    fn swap_http_client_caches_by_proxy_and_fails_closed() {
+        assert!(swap_http_client_for(None).is_ok());
+        assert!(swap_http_client_for(Some("socks5h://127.0.0.1:9050".to_string())).is_ok());
+        let err = swap_http_client_for(Some("://bad proxy\n".to_string())).unwrap_err();
+        assert!(err.contains("tor proxy"), "{err}");
+    }
+
+    #[test]
+    fn write_orders_creates_0600_atomically() {
+        let dir = std::env::temp_dir().join(format!("xmrtui-swaps-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("swaps");
+        write_orders(&path, &[sample_order("CG-99", 42)]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let back = parse_orders(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].trade_id, "CG-99");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn raw_http_error_body_is_truncated_and_stripped_of_controls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = format!("\x1b[31m<html>\n{}\n</html>", "A".repeat(400));
+            let res = format!(
+                "HTTP/1.1 502 Bad Gateway\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(res.as_bytes()).await.unwrap();
+        });
+
+        let cg = CypherGoat {
+            client: Some(crate::tor::client_builder().build().unwrap()),
+            base: format!("http://{addr}"),
+            api_key: Zeroizing::new("test".to_string()),
+            relay: false,
+        };
+        let err = cg.status("CG-1").await.unwrap_err();
+        assert!(!err.contains('\x1b'), "ANSI escape leaked: {err:?}");
+        assert!(!err.contains('\n'), "newline leaked: {err:?}");
+        assert!(err.len() < 260, "unbounded error body: {}", err.len());
+        server.await.unwrap();
     }
 
     #[test]
@@ -2220,9 +2410,9 @@ mod tests {
             .build()
             .expect("tor http client");
         let cg = CypherGoat {
-            client,
+            client: Some(client),
             base: API_BASE.to_string(),
-            api_key: String::new(),
+            api_key: Zeroizing::new(String::new()),
             relay: false,
         };
         let assets = cg
@@ -2270,13 +2460,13 @@ mod tests {
         });
 
         let cg = CypherGoat {
-            client: {
+            client: Some({
                 #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
-            },
+            }),
             base: format!("http://{addr}"),
-            api_key: String::new(),
+            api_key: Zeroizing::new(String::new()),
             relay: true,
         };
         cg.create("", "xmr", "btc", "xmr", "btc", 1.0, "4addr", "fixedfloat")
@@ -2479,14 +2669,14 @@ mod tests {
         });
 
         let ghost = GhostSwap {
-            client: {
+            client: Some({
                 #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::new()
-            },
+            }),
             base: format!("http://{addr}"),
             public_key: "pk".to_string(),
-            secret: "sk".to_string(),
+            secret: Zeroizing::new("sk".to_string()),
         };
         let trade = ghost
             .create("xmr", "btc", "xmr", "btc", 0.1, "4payout")

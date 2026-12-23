@@ -43,6 +43,7 @@
 
 use std::{
     cmp::Ordering,
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
         Arc,
@@ -50,12 +51,16 @@ use std::{
     time::Duration,
 };
 
+use curve25519_dalek::{EdwardsPoint, Scalar as DalekScalar};
 use monero_oxide::{
     block::{Block, BlockHeader},
-    ed25519::CompressedPoint,
+    ed25519::{CompressedPoint, Scalar as OxideScalar},
+    io::VarInt,
+    primitives::keccak256,
     transaction::{Input, NotPruned, Output, Timelock, Transaction, TransactionPrefix},
 };
 use randomx_rs::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
+use zeroize::Zeroizing;
 
 /// Bytes to ask the daemon to leave free in the coinbase `extra`, for
 /// the miner's nonce space. 60 matches what every other miner asks;
@@ -269,43 +274,100 @@ pub fn decompose(amount: u64) -> Vec<u64> {
     out
 }
 
-/// The coinbase prefix paying `total` to `spend_key` at `height`,
-/// with the miner's tx public key in `extra` (tag `0x01` + 32 bytes).
-/// Returns the prefix and where its `extra` sits in the serialized
-/// transaction (past the length varint), which the pane reports as
-/// the reserved offset.
+/// Generate a uniformly random nonzero ed25519 scalar `r` (reduced mod l)
+/// for a coinbase transaction's one-time key derivation.
+fn random_nonzero_scalar() -> Zeroizing<DalekScalar> {
+    use rand_core::{OsRng, RngCore as _};
+    let mut wide = Zeroizing::new([0u8; 64]);
+    loop {
+        OsRng.fill_bytes(wide.as_mut());
+        let r = DalekScalar::from_bytes_mod_order_wide(&wide);
+        if r != DalekScalar::ZERO {
+            return Zeroizing::new(r);
+        }
+    }
+}
+
+/// The coinbase prefix paying `total` to `(spend_pub, view_pub)` at `height`,
+/// using the one-time transaction secret `tx_secret` (`r`):
+/// - `tx_extra` carries `0x01 || R` where `R = (r * G).compress()`.
+/// - Shared secret `D = (8 * r * A).compress()`.
+/// - Each output `i` has stealth key `P_i = H_s(D || varint(i)) * G + B`, and
+///   for HF15+ (`major >= 15`) `view_tag_i = Keccak256(b"view_tag" || D || varint(i))[0]`.
+/// - For HF12+ (`major >= 12`), emits a single output for `total`; earlier
+///   hardforks use decimal [`decompose`].
+///
+/// Returns the prefix and where `extra` sits in the serialized transaction,
+/// which the pane reports as the reserved offset.
 fn coinbase_prefix(
+    major: u8,
     height: u64,
     total: u64,
-    spend_key: [u8; 32],
-    miner_key: [u8; 32],
+    spend_pub: EdwardsPoint,
+    view_pub: EdwardsPoint,
+    tx_secret: &DalekScalar,
 ) -> (TransactionPrefix, u64) {
+    let tx_pub_bytes = EdwardsPoint::mul_base(tx_secret).compress().to_bytes();
+    let shared_secret = (view_pub * tx_secret)
+        .mul_by_cofactor()
+        .compress()
+        .to_bytes();
+
     let mut extra = Vec::with_capacity(33);
     extra.push(0x01);
-    extra.extend_from_slice(&miner_key);
+    extra.extend_from_slice(&tx_pub_bytes);
+
+    let amounts = if major >= 12 {
+        vec![total]
+    } else {
+        decompose(total)
+    };
+    let outputs = amounts
+        .into_iter()
+        .enumerate()
+        .map(|(i, amount)| {
+            let mut hs_preimage = Vec::with_capacity(40);
+            hs_preimage.extend_from_slice(&shared_secret);
+            VarInt::write(&i, &mut hs_preimage).expect("Vec write");
+            let hs: DalekScalar = OxideScalar::hash(&hs_preimage).into();
+            let output_key = (EdwardsPoint::mul_base(&hs) + spend_pub)
+                .compress()
+                .to_bytes();
+
+            let view_tag = if major >= 15 {
+                let mut vt_preimage = Vec::with_capacity(8 + 32 + 8);
+                vt_preimage.extend_from_slice(b"view_tag");
+                vt_preimage.extend_from_slice(&shared_secret);
+                VarInt::write(&i, &mut vt_preimage).expect("Vec write");
+                Some(keccak256(&vt_preimage)[0])
+            } else {
+                None
+            };
+
+            Output {
+                amount: Some(amount),
+                key: CompressedPoint::from(output_key),
+                view_tag,
+            }
+        })
+        .collect();
+
     let prefix = TransactionPrefix {
         additional_timelock: Timelock::Block((height + 60) as usize),
         inputs: vec![Input::Gen(height as usize)],
-        outputs: decompose(total)
-            .into_iter()
-            .map(|amount| Output {
-                amount: Some(amount),
-                key: CompressedPoint::from(spend_key),
-                view_tag: None,
-            })
-            .collect(),
+        outputs,
         extra,
     };
     // Serialized coinbase: version varint, then the prefix, then (for
     // a V2 with no proofs) a trailing RCT-type byte — so the length
     // alone cannot say where `extra` starts. Locate it by content:
-    // the tag byte followed by the miner key, at the tail.
+    // the tag byte followed by the tx public key, at the tail.
     let probe: Transaction<NotPruned> = Transaction::V2 {
         prefix: prefix.clone(),
         proofs: None,
     };
     let bytes = probe.serialize();
-    let needle: Vec<u8> = std::iter::once(0x01).chain(miner_key).collect();
+    let needle: Vec<u8> = std::iter::once(0x01).chain(tx_pub_bytes).collect();
     let extra_at = bytes
         .windows(needle.len())
         .rposition(|w| w == needle.as_slice())
@@ -354,8 +416,9 @@ fn assemble_template(
     major: u8,
     height: u64,
     prev_hash: [u8; 32],
-    spend_key: [u8; 32],
-    miner_key: [u8; 32],
+    spend_pub: EdwardsPoint,
+    view_pub: EdwardsPoint,
+    tx_secret: &DalekScalar,
     reward: u64,
     backlog: &[BacklogTx],
     median_weight: u64,
@@ -367,7 +430,7 @@ fn assemble_template(
     // depends on the weight budget — iterate twice: once with no
     // backlog fees (an upper bound on the coinbase size is the same
     // shape), once with the real total.
-    let (probe_prefix, _) = coinbase_prefix(height, reward, spend_key, miner_key);
+    let (probe_prefix, _) = coinbase_prefix(major, height, reward, spend_pub, view_pub, tx_secret);
     let probe: Transaction<NotPruned> = Transaction::V2 {
         prefix: probe_prefix,
         proofs: None,
@@ -375,7 +438,8 @@ fn assemble_template(
     let coinbase_weight = probe.serialize().len() as u64;
     let (tx_hashes, fees) = fit_backlog(backlog, median_weight, coinbase_weight);
     let total = reward.saturating_add(fees);
-    let (prefix, reserved_offset) = coinbase_prefix(height, total, spend_key, miner_key);
+    let (prefix, reserved_offset) =
+        coinbase_prefix(major, height, total, spend_pub, view_pub, tx_secret);
     let coinbase = Transaction::V2 {
         prefix,
         proofs: None,
@@ -423,21 +487,15 @@ pub async fn build_template_local(
     wallet_address: &str,
 ) -> Result<Template, String> {
     // Any network suffices to read the keys: the address string
-    // already proved its checksum, and the spend key is what the
-    // coinbase pays. The network only gates `from_str`'s check.
+    // already proved its checksum, and both spend and view public keys
+    // are needed to derive the one-time stealth output key and view tag.
     let parsed = monero_address::MoneroAddress::from_str_with_unchecked_network(wallet_address)
         .map_err(|e| format!("miner address: {e}"))?;
-    let spend_key = parsed.spend().compress().to_bytes();
-    // A fresh miner tx key per template: it is the coinbase
-    // commitment's randomness in disguise, and reusing it across
-    // templates would link them. Random bytes are fine — the key is
-    // never spent from.
-    let miner_key: [u8; 32] = {
-        use rand_core::{OsRng, RngCore as _};
-        let mut k = [0u8; 32];
-        OsRng.fill_bytes(&mut k);
-        k
-    };
+    let spend_pub: EdwardsPoint = parsed.spend().into();
+    let view_pub: EdwardsPoint = parsed.view().into();
+    // Fresh nonzero scalar `r` per template so every coinbase derives a
+    // unique one-time stealth output key `P = H_s(8rA || i)G + B`.
+    let tx_secret = random_nonzero_scalar();
     let data = rpc_call(daemon_url, "get_miner_data", serde_json::json!([])).await?;
     let height = data["height"].as_u64().ok_or("get_miner_data: no height")?;
     let major = data["major_version"].as_u64().unwrap_or(16) as u8;
@@ -482,8 +540,9 @@ pub async fn build_template_local(
         major,
         height,
         prev_hash,
-        spend_key,
-        miner_key,
+        spend_pub,
+        view_pub,
+        &tx_secret,
         reward,
         &backlog,
         median_weight,
@@ -533,8 +592,19 @@ pub fn parse_template(body: &str) -> Result<Template, String> {
     };
     let hashing_blob = hex("blockhashing_blob")?;
     let template_blob = hex("blocktemplate_blob")?;
-    if hashing_blob.len() < NONCE_OFFSET + NONCE_LEN {
+    let hash_nonce = nonce_offset(&hashing_blob);
+    if hash_nonce
+        .checked_add(NONCE_LEN)
+        .is_none_or(|end| end > hashing_blob.len())
+    {
         return Err("get_block_template: hashing blob too short".to_string());
+    }
+    let tpl_nonce = nonce_offset(&template_blob);
+    if tpl_nonce
+        .checked_add(NONCE_LEN)
+        .is_none_or(|end| end > template_blob.len())
+    {
+        return Err("get_block_template: template blob too short".to_string());
     }
     let seed_bytes = hex("seed_hash")?;
     let mut seed_hash = [0u8; 32];
@@ -737,6 +807,7 @@ pub fn search_with_vm(
     start: u32,
     stride: u32,
 ) {
+    let stride = stride.max(1);
     let mut blob = template.hashing_blob.clone();
     let at = template.nonce_offset();
     if at + NONCE_LEN > blob.len() {
@@ -801,6 +872,7 @@ pub fn search_with_vm(
 /// of this `Arc` per call.
 pub struct DatasetCache {
     slot: std::sync::Mutex<Option<([u8; 32], RandomXDataset)>>,
+    build_lock: std::sync::Mutex<()>,
 }
 
 impl Default for DatasetCache {
@@ -813,12 +885,23 @@ impl DatasetCache {
     pub fn new() -> Self {
         Self {
             slot: std::sync::Mutex::new(None),
+            build_lock: std::sync::Mutex::new(()),
         }
     }
 
     /// The dataset for `seed`, building it when this cache holds a
-    /// different seed (or none).
+    /// different seed (or none). Concurrent misses serialize on `build_lock`
+    /// so two callers never allocate two 2 GiB datasets simultaneously.
     pub fn get(&self, seed: &[u8; 32]) -> Result<RandomXDataset, String> {
+        {
+            let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((s, ds)) = &*slot {
+                if s == seed {
+                    return Ok(ds.clone());
+                }
+            }
+        }
+        let _building = self.build_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((s, ds)) = &*slot {
@@ -833,10 +916,6 @@ impl DatasetCache {
     }
 }
 
-/// Build the 2 GiB dataset for `seed` once, share it across workers.
-/// This is the slow part of a start (~1 s of cache hashing); the
-/// caller runs it off the event loop and caches by seed, so an epoch
-/// change is the only time it runs again.
 /// The flags a full-mem VM needs: the recommended set does *not*
 /// include `FLAG_FULL_MEM`, and a VM built for the dataset without it
 /// is refused outright.
@@ -844,6 +923,10 @@ pub fn full_mem_flags() -> RandomXFlag {
     RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_FULL_MEM
 }
 
+/// Build the 2 GiB dataset for `seed` once, share it across workers.
+/// This is the slow part of a start (~1 s of cache hashing); the
+/// caller runs it off the event loop and caches by seed, so an epoch
+/// change is the only time it runs again.
 pub fn dataset_for(seed: &[u8; 32]) -> Result<(RandomXDataset, RandomXFlag), String> {
     let flags = full_mem_flags();
     let cache =
@@ -963,6 +1046,9 @@ pub fn decode_stratum_target(hex_str: &str) -> Result<([u8; 32], u128), String> 
         }
         32 => {
             target.copy_from_slice(&bytes);
+            if target.iter().all(|&b| b == 0) {
+                return Err("stratum target is zero".to_string());
+            }
             let top = u64::from_le_bytes(target[24..32].try_into().unwrap());
             let diff = if top > 0 {
                 (u64::MAX as u128) / (top as u128)
@@ -983,7 +1069,8 @@ pub fn parse_stratum_job(v: &serde_json::Value) -> Result<StratumJob, String> {
         .to_string();
     let blob_hex = v["blob"].as_str().ok_or("stratum job missing blob")?;
     let blob = hex::decode(blob_hex).map_err(|e| format!("stratum blob hex: {e}"))?;
-    if blob.len() < 43 {
+    let at = nonce_offset(&blob);
+    if at.checked_add(NONCE_LEN).is_none_or(|end| end > blob.len()) {
         return Err(format!("stratum blob too short: {} bytes", blob.len()));
     }
     let target_hex = v["target"].as_str().ok_or("stratum job missing target")?;
@@ -1019,6 +1106,31 @@ fn hash_le_target(hash: &[u8; 32], target: &[u8; 32]) -> bool {
     true
 }
 
+/// Maximum byte length of a single Stratum JSON-RPC line (64 KiB).
+const MAX_STRATUM_LINE: usize = 64 * 1024;
+
+/// Read a single newline-delimited Stratum message bounded to `max_bytes`.
+/// Returns `Ok(None)` on EOF and `Err` if a line exceeds `max_bytes`.
+async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    let mut line = String::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited
+        .read_line(&mut line)
+        .await
+        .map_err(|e| format!("pool read: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_bytes {
+        return Err(format!("pool line exceeded {max_bytes} byte safety limit"));
+    }
+    Ok(Some(line))
+}
+
 /// A live TCP JSON-RPC Stratum connection to a Monero mining pool (P2Pool,
 /// MoneroOcean, SupportXMR, HashVault, etc.).
 pub struct StratumClient {
@@ -1026,20 +1138,77 @@ pub struct StratumClient {
     writer: tokio::net::tcp::OwnedWriteHalf,
     session_id: String,
     next_id: u64,
+    pending_jobs: VecDeque<StratumJob>,
 }
 
 impl StratumClient {
-    /// Connect to `addr` (`host:port`), log in with `wallet_address`, and
-    /// return the client plus the initial [`StratumJob`].
+    /// Connect to `addr` (`host:port` or `[ipv6]:port`), honoring
+    /// [`crate::tor::mode`], log in with `wallet_address`, and return the
+    /// client plus the initial [`StratumJob`].
     pub async fn connect(addr: &str, wallet_address: &str) -> Result<(Self, StratumJob), String> {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-        let stream = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::net::TcpStream::connect(addr),
+        Self::connect_with(
+            addr,
+            wallet_address,
+            crate::tor::mode(),
+            &crate::tor::socks_addr(),
         )
         .await
-        .map_err(|_| format!("pool connect timeout: {addr}"))?
-        .map_err(|e| format!("pool connect {addr}: {e}"))?;
+    }
+
+    async fn connect_with(
+        addr: &str,
+        wallet_address: &str,
+        mode: crate::tor::Mode,
+        proxy: &str,
+    ) -> Result<(Self, StratumJob), String> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (host, port) = crate::tor::split_host_port(addr)
+            .ok_or_else(|| format!("invalid pool address: {addr}"))?;
+        let onion = crate::tor::is_onion_host(&host);
+        let loopback = crate::tor::is_loopback_host(&host);
+
+        let stream = match mode {
+            crate::tor::Mode::Off => {
+                if onion {
+                    return Err("a .onion pool needs tor — /set tor on".to_string());
+                }
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio::net::TcpStream::connect((host.as_str(), port)),
+                )
+                .await
+                .map_err(|_| format!("pool connect timeout: {addr}"))?
+                .map_err(|e| format!("pool connect {addr}: {e}"))?
+            }
+            crate::tor::Mode::On => {
+                if onion {
+                    crate::tor::socks_connect(proxy, &host, port).await?
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        tokio::net::TcpStream::connect((host.as_str(), port)),
+                    )
+                    .await
+                    .map_err(|_| format!("pool connect timeout: {addr}"))?
+                    .map_err(|e| format!("pool connect {addr}: {e}"))?
+                }
+            }
+            crate::tor::Mode::Only => {
+                if loopback {
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        tokio::net::TcpStream::connect((host.as_str(), port)),
+                    )
+                    .await
+                    .map_err(|_| format!("pool connect timeout: {addr}"))?
+                    .map_err(|e| format!("pool connect {addr}: {e}"))?
+                } else {
+                    // Remote DNS over SOCKS5 (ATYP 3): never invokes OS DNS or direct TCP.
+                    crate::tor::socks_connect(proxy, &host, port).await?
+                }
+            }
+        };
 
         let (read_half, mut writer) = stream.into_split();
         let mut reader = tokio::io::BufReader::new(read_half);
@@ -1061,14 +1230,13 @@ impl StratumClient {
             .await
             .map_err(|e| format!("pool login write: {e}"))?;
 
-        let mut resp_line = String::new();
-        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut resp_line))
-            .await
-            .map_err(|_| "pool login response timeout".to_string())?
-            .map_err(|e| format!("pool login read: {e}"))?;
-        if resp_line.is_empty() {
-            return Err("pool closed connection on login".to_string());
-        }
+        let resp_line = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_line_limited(&mut reader, MAX_STRATUM_LINE),
+        )
+        .await
+        .map_err(|_| "pool login response timeout".to_string())??
+        .ok_or_else(|| "pool closed connection on login".to_string())?;
         let v: serde_json::Value =
             serde_json::from_str(&resp_line).map_err(|e| format!("pool login json: {e}"))?;
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -1086,6 +1254,7 @@ impl StratumClient {
                 writer,
                 session_id,
                 next_id: 2,
+                pending_jobs: VecDeque::new(),
             },
             job,
         ))
@@ -1094,13 +1263,19 @@ impl StratumClient {
     /// Wait up to `timeout` for a new `job` push from the pool. Returns
     /// `Ok(None)` on timeout so the caller can poll for found shares.
     pub async fn poll_job(&mut self, timeout: Duration) -> Result<Option<StratumJob>, String> {
-        use tokio::io::AsyncBufReadExt as _;
-        let mut line = String::new();
-        match tokio::time::timeout(timeout, self.reader.read_line(&mut line)).await {
+        if let Some(job) = self.pending_jobs.pop_front() {
+            return Ok(Some(job));
+        }
+        match tokio::time::timeout(
+            timeout,
+            read_line_limited(&mut self.reader, MAX_STRATUM_LINE),
+        )
+        .await
+        {
             Err(_) => Ok(None),
-            Ok(Err(e)) => Err(format!("pool read: {e}")),
-            Ok(Ok(0)) => Err("pool closed connection".to_string()),
-            Ok(Ok(_)) => {
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(None)) => Err("pool closed connection".to_string()),
+            Ok(Ok(Some(line))) => {
                 let v: serde_json::Value = match serde_json::from_str(&line) {
                     Ok(v) => v,
                     Err(_) => return Ok(None),
@@ -1114,7 +1289,9 @@ impl StratumClient {
         }
     }
 
-    /// Submit a winning share to the pool.
+    /// Submit a winning share to the pool and wait for the pool's JSON-RPC
+    /// reply matching the request `id`. Interleaved `job` pushes are buffered
+    /// for the next [`Self::poll_job`] call.
     pub async fn submit(&mut self, share: &StratumShare) -> Result<(), String> {
         use tokio::io::AsyncWriteExt as _;
         let id = self.next_id;
@@ -1136,7 +1313,41 @@ impl StratumClient {
             .write_all(line.as_bytes())
             .await
             .map_err(|e| format!("pool submit write: {e}"))?;
-        Ok(())
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("pool submit response timeout".to_string());
+            }
+            let resp_line = tokio::time::timeout(
+                remaining,
+                read_line_limited(&mut self.reader, MAX_STRATUM_LINE),
+            )
+            .await
+            .map_err(|_| "pool submit response timeout".to_string())??
+            .ok_or_else(|| "pool closed connection on submit".to_string())?;
+            let v: serde_json::Value =
+                serde_json::from_str(&resp_line).map_err(|e| format!("pool submit json: {e}"))?;
+            if v["method"].as_str() == Some("job") {
+                if let Ok(job) = parse_stratum_job(&v["params"]) {
+                    self.pending_jobs.push_back(job);
+                }
+                continue;
+            }
+            if v.get("id").and_then(|x| x.as_u64()) != Some(id) {
+                continue;
+            }
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                return Err(format!("pool rejected share: {err}"));
+            }
+            if let Some(status) = v.pointer("/result/status").and_then(|s| s.as_str()) {
+                if !status.eq_ignore_ascii_case("OK") {
+                    return Err(format!("pool rejected share: {status}"));
+                }
+            }
+            return Ok(());
+        }
     }
 }
 
@@ -1191,10 +1402,15 @@ pub fn spawn_pool_workers(
                 }
             };
             let mut blob = job.blob.clone();
+            let at = nonce_offset(&blob);
+            if at.checked_add(NONCE_LEN).is_none_or(|end| end > blob.len()) {
+                control.report_error("stratum job blob too short for nonce".to_string());
+                return;
+            }
             let mut nonce = start;
             let mut local_hashes: u64 = 0;
             while !control.stopped() {
-                blob[39..43].copy_from_slice(&nonce.to_le_bytes());
+                blob[at..at + NONCE_LEN].copy_from_slice(&nonce.to_le_bytes());
                 let hash_vec = match vm.calculate_hash(&blob) {
                     Ok(h) => h,
                     Err(e) => {
@@ -1414,11 +1630,15 @@ mod tests {
 
     #[test]
     fn a_locally_built_template_is_a_readable_block() {
-        let addr = monero_address::MoneroAddress::from_str_with_unchecked_network(
-            "41wEN2fCE4HLhknjL2hKi9VbpMUDEt6WuR3J5u4Q5nkfKTnomJ7yFjtBafP4Xkh1xyTN1KBGgGb5xebGgKWyDkRFFduvzGA",
-        )
-        .expect("test address");
-        let spend_key = addr.spend().compress().to_bytes();
+        let (keys, _) = crate::wallet::Keys::generate_mnemonic();
+        let addr_str = keys.main_address(monero_address::Network::Mainnet);
+        let addr = monero_address::MoneroAddress::from_str_with_unchecked_network(&addr_str)
+            .expect("test address");
+        let spend_pub: EdwardsPoint = addr.spend().into();
+        let view_pub: EdwardsPoint = addr.view().into();
+        let tx_secret = random_nonzero_scalar();
+        let expected_tx_pub = EdwardsPoint::mul_base(&tx_secret).compress().to_bytes();
+
         let backlog = vec![BacklogTx {
             hash: [7; 32],
             fee: 1_234_000,
@@ -1428,8 +1648,9 @@ mod tests {
             16,
             3_824_911,
             [9; 32],
-            spend_key,
-            [5; 32],
+            spend_pub,
+            view_pub,
+            &tx_secret,
             600_000_000_000,
             &backlog,
             300_000,
@@ -1446,17 +1667,263 @@ mod tests {
         let prefix = block.miner_transaction().prefix();
         assert_eq!(prefix.inputs, vec![Input::Gen(3_824_911)]);
         assert_eq!(prefix.additional_timelock, Timelock::Block(3_824_911 + 60));
-        let total: u64 = prefix.outputs.iter().map(|o| o.amount.unwrap_or(0)).sum();
-        assert_eq!(total, 600_000_000_000 + 1_234_000);
-        assert!(prefix.outputs.iter().all(|o| o.key.to_bytes() == spend_key));
+        // HF12+ emits a single coinbase output for the total reward + fees.
+        assert_eq!(prefix.outputs.len(), 1);
+        assert_eq!(prefix.outputs[0].amount, Some(600_000_000_000 + 1_234_000));
+        // Output key must be a derived stealth one-time key, never the raw spend key.
+        assert_ne!(
+            prefix.outputs[0].key.to_bytes(),
+            spend_pub.compress().to_bytes()
+        );
+        // HF15+ must include the view tag.
+        assert!(prefix.outputs[0].view_tag.is_some());
         assert_eq!(prefix.extra.len(), 33);
         assert_eq!(prefix.extra[0], 0x01);
-        assert_eq!(&prefix.extra[1..], &[5u8; 32]);
+        assert_eq!(&prefix.extra[1..], &expected_tx_pub);
         assert_eq!(block.transactions, vec![[7; 32]]);
         let coinbase_at = t.nonce_offset() + NONCE_LEN;
         let at = coinbase_at + t.reserved_offset as usize;
         assert_eq!(t.template_blob[at], 0x01);
-        assert_eq!(&t.template_blob[at + 1..at + 33], &[5u8; 32]);
+        assert_eq!(&t.template_blob[at + 1..at + 33], &expected_tx_pub);
+
+        // Verify wallet-side cryptographic derivation: D = 8 * a * R,
+        // P_0 = H_s(D || varint(0)) * G + B, view_tag = Keccak256("view_tag" || D || varint(0))[0].
+        let r_point = curve25519_dalek::edwards::CompressedEdwardsY(expected_tx_pub)
+            .decompress()
+            .expect("R is a valid ed25519 point");
+        let shared = (r_point * *keys.view)
+            .mul_by_cofactor()
+            .compress()
+            .to_bytes();
+        let mut hs_in = Vec::new();
+        hs_in.extend_from_slice(&shared);
+        VarInt::write(&0usize, &mut hs_in).unwrap();
+        let hs: DalekScalar = OxideScalar::hash(&hs_in).into();
+        let expected_key = (EdwardsPoint::mul_base(&hs) + EdwardsPoint::mul_base(&keys.spend))
+            .compress()
+            .to_bytes();
+        assert_eq!(prefix.outputs[0].key.to_bytes(), expected_key);
+
+        let mut vt_in = b"view_tag".to_vec();
+        vt_in.extend_from_slice(&shared);
+        VarInt::write(&0usize, &mut vt_in).unwrap();
+        let expected_vt = keccak256(&vt_in)[0];
+        assert_eq!(prefix.outputs[0].view_tag, Some(expected_vt));
+
+        // End-to-end verification with monero_wallet::Scanner on a coinbase-only block!
+        let coinbase_only = assemble_template(
+            16,
+            3_824_911,
+            [9; 32],
+            spend_pub,
+            view_pub,
+            &tx_secret,
+            600_000_000_000,
+            &[],
+            300_000,
+            724_970_809_702,
+            [3; 32],
+            1_796_912_000,
+        )
+        .expect("coinbase-only template");
+        let coinbase_block = Block::read(&mut coinbase_only.template_blob.as_slice()).unwrap();
+        let mut scanner = monero_wallet::Scanner::new(keys.view_pair());
+        let scanned = scanner
+            .scan(monero_daemon_rpc::prelude::ScannableBlock {
+                block: coinbase_block,
+                transactions: vec![],
+                output_index_for_first_ringct_output: Some(0),
+            })
+            .expect("scanner scans locally built coinbase block")
+            .ignore_additional_timelock();
+        assert_eq!(
+            scanned.len(),
+            1,
+            "scanner must recognize the coinbase output"
+        );
+        assert_eq!(scanned[0].commitment().amount, 600_000_000_000);
+
+        // HF12..14: single output, no view tag; pre-HF12: decimal decompose, no view tag.
+        let (hf14, _) = coinbase_prefix(
+            14,
+            2_000_000,
+            601_234_000_000,
+            spend_pub,
+            view_pub,
+            &tx_secret,
+        );
+        assert_eq!(hf14.outputs.len(), 1);
+        assert!(hf14.outputs[0].view_tag.is_none());
+
+        let (hf11, _) = coinbase_prefix(
+            11,
+            1_500_000,
+            601_234_000_000,
+            spend_pub,
+            view_pub,
+            &tx_secret,
+        );
+        assert!(hf11.outputs.len() > 1);
+        assert!(hf11.outputs.iter().all(|o| o.view_tag.is_none()));
+    }
+
+    #[test]
+    fn parse_template_validates_both_blobs_and_stratum_rejects_zero_32b_target() {
+        // Short template_blob with valid hashing_blob must be refused.
+        let body = format!(
+            r#"{{"id":"0","jsonrpc":"2.0","result":{{
+                "status":"OK",
+                "blockhashing_blob":"{HASHING}",
+                "blocktemplate_blob":"1010",
+                "difficulty":1,
+                "seed_hash":"e2aa0b7b55042cd48b02e395d78fa66a29815ccc1584e38db2d1f0e8485cd44f"
+            }}}}"#
+        );
+        let err = parse_template(&body).unwrap_err();
+        assert!(err.contains("template blob too short"), "{err}");
+
+        // All-zero 32-byte Stratum target must be rejected.
+        let err = decode_stratum_target(&"00".repeat(32)).unwrap_err();
+        assert!(err.contains("zero"), "{err}");
+    }
+
+    #[test]
+    fn search_with_vm_clamps_zero_stride() {
+        let mut t = fixture();
+        t.difficulty = 1;
+        t.target = target_for_difficulty(1);
+        let control = Arc::new(Control::new());
+        let flags = RandomXFlag::get_recommended_flags();
+        let cache = RandomXCache::new(flags, &t.seed_hash).expect("cache");
+        let vm = RandomXVM::new(flags, Some(cache), None).expect("vm");
+        search_with_vm(&t, &control, &vm, 0, 0);
+        assert!(control.take_found().is_some());
+    }
+
+    #[tokio::test]
+    async fn stratum_connect_honors_tor_mode_and_never_leaks_clearnet() {
+        // Bind then drop a local port so SOCKS is guaranteed closed.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let dead_socks = closed_addr.to_string();
+
+        // Mode::Off refuses .onion pools.
+        let err = StratumClient::connect_with(
+            "pool.onion:3333",
+            "4addr",
+            crate::tor::Mode::Off,
+            &dead_socks,
+        )
+        .await
+        .err()
+        .expect("Mode::Off must refuse .onion");
+        assert!(err.contains("/set tor on"), "{err}");
+
+        // Mode::Only routes clearnet and lookalike 127.* hosts through SOCKS (never direct).
+        let err = StratumClient::connect_with(
+            "pool.example.invalid:3333",
+            "4addr",
+            crate::tor::Mode::Only,
+            &dead_socks,
+        )
+        .await
+        .err()
+        .expect("Mode::Only must route clearnet through SOCKS");
+        assert!(err.contains("tor socks"), "{err}");
+
+        let err = StratumClient::connect_with(
+            "127.attacker.com:3333",
+            "4addr",
+            crate::tor::Mode::Only,
+            &dead_socks,
+        )
+        .await
+        .err()
+        .expect("Mode::Only must not treat 127.attacker.com as loopback");
+        assert!(err.contains("tor socks"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stratum_line_limit_and_submit_reply_correlation() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        // 1. Oversized line (> 64 KiB) fails cleanly.
+        let oversized = vec![b'a'; MAX_STRATUM_LINE + 128];
+        let mut cursor = tokio::io::BufReader::new(std::io::Cursor::new(oversized));
+        let err = read_line_limited(&mut cursor, MAX_STRATUM_LINE)
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
+
+        // 2. Submit correlates JSON-RPC id, buffers interleaved job push, and reports rejections.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seed = "e2aa0b7b55042cd48b02e395d78fa66a29815ccc1584e38db2d1f0e8485cd44f";
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (r, mut w) = sock.into_split();
+            let mut r = tokio::io::BufReader::new(r);
+            let mut line = String::new();
+            // Login
+            r.read_line(&mut line).await.unwrap();
+            let login_resp = format!(
+                r#"{{"id":1,"jsonrpc":"2.0","error":null,"result":{{"id":"sess1","job":{{"job_id":"j1","blob":"{HASHING}","target":"ffffffff","seed_hash":"{seed}","height":10}}}}}}"#
+            );
+            w.write_all(format!("{login_resp}\n").as_bytes())
+                .await
+                .unwrap();
+
+            // First submit: push a job first, then accept id=2.
+            line.clear();
+            r.read_line(&mut line).await.unwrap();
+            let job_push = format!(
+                r#"{{"jsonrpc":"2.0","method":"job","params":{{"job_id":"j2","blob":"{HASHING}","target":"ffffffff","seed_hash":"{seed}","height":11}}}}"#
+            );
+            w.write_all(format!("{job_push}\n").as_bytes())
+                .await
+                .unwrap();
+            w.write_all(
+                b"{\"id\":2,\"jsonrpc\":\"2.0\",\"error\":null,\"result\":{\"status\":\"OK\"}}\n",
+            )
+            .await
+            .unwrap();
+
+            // Second submit (id=3): reject.
+            line.clear();
+            r.read_line(&mut line).await.unwrap();
+            w.write_all(b"{\"id\":3,\"jsonrpc\":\"2.0\",\"error\":{\"code\":-1,\"message\":\"low diff\"},\"result\":null}\n")
+                .await
+                .unwrap();
+        });
+
+        let (mut client, job1) = StratumClient::connect_with(
+            &addr.to_string(),
+            "4addr",
+            crate::tor::Mode::Only,
+            "127.0.0.1:1",
+        )
+        .await
+        .expect("loopback pool allowed in Mode::Only");
+        assert_eq!(job1.job_id, "j1");
+
+        let share = StratumShare {
+            job_id: "j1".into(),
+            nonce_hex: "00000001".into(),
+            result_hex: "00".repeat(32),
+        };
+        client.submit(&share).await.expect("first share accepted");
+        // Buffered job push must be returned by poll_job immediately.
+        let job2 = client
+            .poll_job(Duration::from_millis(50))
+            .await
+            .unwrap()
+            .expect("buffered job returned");
+        assert_eq!(job2.job_id, "j2");
+
+        let err = client.submit(&share).await.unwrap_err();
+        assert!(err.contains("low diff"), "{err}");
+        server.await.unwrap();
     }
 
     #[tokio::test]

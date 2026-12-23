@@ -11,8 +11,8 @@
 //!
 //! ```text
 //! off    clearnet only, onion refused
-//! on     onion through Tor, clearnet as before
-//! only   onion through Tor, clearnet refused (loopback still allowed)
+//! on     onion daemons and external HTTP (price/swap) through Tor, clearnet daemons direct
+//! only   all non-loopback traffic through Tor, clearnet daemons refused (loopback still allowed)
 //! ```
 //!
 //! `only` fails closed on purpose: talking to a public node directly is
@@ -95,7 +95,11 @@ pub fn mode() -> Mode {
 /// Persist the mode. No secret is stored, but the file still says how much
 /// the user cares about being seen, so it is not world-readable.
 pub fn set_mode(m: Mode) -> Result<(), String> {
-    set_mode_in(&path(), m)
+    set_mode_in(&path(), m)?;
+    if m == Mode::Off {
+        clear_bridges();
+    }
+    Ok(())
 }
 
 fn mode_in(path: &std::path::Path) -> Mode {
@@ -106,16 +110,8 @@ fn mode_in(path: &std::path::Path) -> Mode {
 }
 
 fn set_mode_in(path: &std::path::Path, m: Mode) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("tor dir: {e}"))?;
-    }
-    std::fs::write(path, format!("{}\n", m.name())).map_err(|e| format!("tor: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::write_atomic(path, format!("{}\n", m.name()).as_bytes(), true)
+        .map_err(|e| format!("tor: {e}"))
 }
 
 /// The SOCKS5 endpoint: `XMRTUI_TOR_SOCKS`, else Tor's usual port.
@@ -160,15 +156,21 @@ pub fn proxy_builder_result(
 }
 
 /// [`proxy_builder_result`] for call sites that build a client once and
-/// have no error channel (the swap client). On a proxy misconfiguration
-/// it substitutes a dead SOCKS endpoint so every request fails closed
-/// instead of silently going out over clearnet.
+/// have no error channel. On a proxy misconfiguration it substitutes a dead
+/// SOCKS endpoint on the caller's builder (preserving timeouts and headers)
+/// so every request fails closed instead of silently going out over clearnet.
 pub fn proxy_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    match proxy_builder_result(builder) {
-        Ok(b) => b,
-        Err(_) => client_builder()
-            .proxy(reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static proxy")),
-    }
+    let Some(p) = proxy_url() else {
+        return builder;
+    };
+    let proxy = reqwest::Proxy::all(&p)
+        .ok()
+        .and_then(|proxy| {
+            reqwest::NoProxy::from_string("127.0.0.1,::1,localhost")
+                .map(|no_proxy| proxy.no_proxy(Some(no_proxy)))
+        })
+        .unwrap_or_else(|| reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static proxy"));
+    builder.proxy(proxy)
 }
 
 /// A client builder with rustls' process-wide crypto provider installed.
@@ -248,18 +250,98 @@ fn load_pem_certs_from_paths(files: &[PathBuf], dirs: &[PathBuf]) -> Vec<reqwest
 
 /// True for a daemon URL that can only be reached through Tor.
 pub fn is_onion(url: &str) -> bool {
-    host_port(url).is_some_and(|(host, _)| is_onion_host(&host))
+    url_host_port(url).is_some_and(|(host, _)| is_onion_host(&host))
 }
 
-fn is_onion_host(host: &str) -> bool {
+pub(crate) fn is_onion_host(host: &str) -> bool {
     host.trim_end_matches('.')
         .to_lowercase()
         .ends_with(".onion")
 }
 
-fn is_loopback(host: &str) -> bool {
-    let h = host.trim_matches(['[', ']']).to_lowercase();
-    h == "localhost" || h == "::1" || h.starts_with("127.")
+/// True ONLY for `localhost` (case-insensitive) or a valid loopback IP address
+/// (`127.0.0.0/8` or `::1`). Hostnames like `127.attacker.com` or
+/// `127.0.0.1.nip.io` return `false`.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let h = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Extract the `host[:port]` authority from a URL or bare host string,
+/// stripping scheme, userinfo (`user:pass@`), and path/query/fragment
+/// (`['/', '?', '#']`).
+pub(crate) fn parse_authority(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority)
+        .trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Parse `(host, port)` from a URL or `host:port` string, handling IPv6
+/// brackets (`[::1]:18081`). When no port is present, falls back to
+/// `default_port` if provided.
+pub(crate) fn parse_host_port(input: &str, default_port: Option<u16>) -> Option<(String, u16)> {
+    let authority = parse_authority(input)?;
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            default_port?
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        return Some((host.to_string(), port));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            // Unbracketed IPv6 literal with no port is only valid if a default port exists.
+            if let (Some(port), Ok(_)) = (default_port, authority.parse::<std::net::Ipv6Addr>()) {
+                return Some((authority.to_string(), port));
+            }
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host.to_string(), port));
+    }
+    Some((authority.to_string(), default_port?))
+}
+
+/// `host:port` out of an `http://` or `https://` URL, using the scheme's
+/// default port when omitted.
+pub(crate) fn url_host_port(url: &str) -> Option<(String, u16)> {
+    let trimmed = url.trim();
+    let default = match trimmed.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => 443,
+        _ => 80,
+    };
+    parse_host_port(trimmed, Some(default))
+}
+
+/// Parse an explicit `host:port` (or `[ipv6]:port`) address with no default port.
+pub(crate) fn split_host_port(addr: &str) -> Option<(String, u16)> {
+    parse_host_port(addr, None)
 }
 
 /// The URL to actually dial for `url`.
@@ -272,9 +354,9 @@ pub async fn dial(url: &str) -> Result<String, String> {
 }
 
 async fn dial_with(url: &str, mode: Mode, proxy: &str) -> Result<String, String> {
-    let (host, port) = host_port(url).ok_or_else(|| format!("not a daemon url: {url}"))?;
+    let (host, port) = url_host_port(url).ok_or_else(|| format!("not a daemon url: {url}"))?;
     if !is_onion_host(&host) {
-        if mode == Mode::Only && !is_loopback(&host) {
+        if mode == Mode::Only && !is_loopback_host(&host) {
             return Err(format!(
                 "tor only: refusing clearnet {host} — /set tor on to allow it"
             ));
@@ -289,8 +371,8 @@ async fn dial_with(url: &str, mode: Mode, proxy: &str) -> Result<String, String>
         // a handshake this side of the tunnel. Onion daemons are http.
         return Err("onion daemons are http, not https".to_string());
     }
-    let key = format!("{host}:{port}");
-    if let Some(base) = bridges()
+    let key = (proxy.to_string(), format!("{host}:{port}"));
+    if let Some((base, _)) = bridges()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
@@ -308,17 +390,19 @@ async fn dial_with(url: &str, mode: Mode, proxy: &str) -> Result<String, String>
         .local_addr()
         .map_err(|e| format!("tor bridge: {e}"))?;
     let base = format!("http://{addr}");
+    let proxy_owned = proxy.to_string();
+    let handle = tokio::spawn(serve(listener, host, port, proxy_owned));
+    let abort = handle.abort_handle();
     // Four lanes dial the same daemon at once; the second check keeps one
-    // bridge rather than four, and the loser's listener is dropped here.
+    // bridge rather than four, and the loser's task is aborted here.
     {
         let mut map = bridges().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key) {
+        if let Some((existing, _)) = map.get(&key) {
+            abort.abort();
             return Ok(existing.clone());
         }
-        map.insert(key.clone(), base.clone());
+        map.insert(key, (base.clone(), abort));
     }
-    let proxy = proxy.to_string();
-    tokio::spawn(serve(listener, key, proxy));
     Ok(base)
 }
 
@@ -369,19 +453,32 @@ pub async fn start_local() -> Result<String, String> {
     // Android has no systemd: Termux goes straight to `tor` on `PATH`.
     #[cfg(target_os = "android")]
     let why: Vec<String> = Vec::new();
-    let Some(port) = local_port(&socks) else {
+    if local_port(&socks).is_none() {
         return Err(format!(
             "tor socks {socks} is not on this machine — start tor there"
         ));
-    };
+    }
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("tor data dir {}: {e}", dir.display()))?;
+    crate::chmod_mode(&dir, 0o700);
     let log = log_path();
     if let Some(parent) = log.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let file =
-        std::fs::File::create(&log).map_err(|e| format!("tor log {}: {e}", log.display()))?;
+    let file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let f = opts
+            .open(&log)
+            .map_err(|e| format!("tor log {}: {e}", log.display()))?;
+        crate::chmod_mode(&log, 0o600);
+        f
+    };
     let copy = file
         .try_clone()
         .map_err(|e| format!("tor log {}: {e}", log.display()))?;
@@ -391,12 +488,15 @@ pub async fn start_local() -> Result<String, String> {
     // own instead, next to the state it is about to create.
     let torrc = dir.join("torrc");
     if !torrc.exists() {
-        std::fs::write(&torrc, "").map_err(|e| format!("tor config {}: {e}", torrc.display()))?;
+        crate::write_atomic(&torrc, b"", true)
+            .map_err(|e| format!("tor config {}: {e}", torrc.display()))?;
+    } else {
+        crate::chmod_mode(&torrc, 0o600);
     }
     let mut cmd = std::process::Command::new("tor");
     cmd.arg("-f").arg(&torrc);
     cmd.arg("--SocksPort")
-        .arg(port.to_string())
+        .arg(&socks)
         .arg("--DataDirectory")
         .arg(&dir)
         .stdin(std::process::Stdio::null())
@@ -439,6 +539,9 @@ pub async fn start_local() -> Result<String, String> {
             return Err(format!("tor exited ({status}) — see {}", log.display()));
         }
         if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            forget_pid();
             return Err(format!(
                 "tor started, but socks {socks} did not answer — see {}",
                 log.display()
@@ -453,12 +556,19 @@ fn start_lock() -> &'static tokio::sync::Mutex<()> {
     START.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// How long a `systemctl start tor` attempt may run before it is killed.
+#[cfg(not(target_os = "android"))]
+const SERVICE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Try the system Tor service, user unit first. `Err` carries why each
 /// attempt did not bring the proxy up.
 #[cfg(not(target_os = "android"))]
 async fn start_service(socks: &str) -> Result<String, Vec<String>> {
     let mut why = Vec::new();
-    for args in [&["--user", "start", "tor"][..], &["start", "tor"][..]] {
+    for args in [
+        &["--user", "--no-ask-password", "start", "tor"][..],
+        &["--no-ask-password", "start", "tor"][..],
+    ] {
         match service("systemctl", args).await {
             Ok(()) => {
                 if reachable().await.is_ok() {
@@ -475,35 +585,63 @@ async fn start_service(socks: &str) -> Result<String, Vec<String>> {
     Err(why)
 }
 
-/// Run a starter command to completion and keep its first error line, so a
-/// refused `systemctl` can be reported without the whole invocation.
+/// Run a starter command with a hard timeout and keep its first error line,
+/// so a wedged or polkit-blocked `systemctl` never hangs the caller.
 #[cfg(not(target_os = "android"))]
 async fn service(program: &str, args: &[&str]) -> Result<(), String> {
-    let out = tokio::process::Command::new(program)
+    let shown = format!("{program} {}", args.join(" "));
+    let mut child = tokio::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("{program} {}: {e}", args.join(" ")))?;
-    if out.status.success() {
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("{shown}: {e}"))?;
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let status = match tokio::time::timeout(SERVICE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("{shown}: {e}"));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!(
+                "{shown}: timed out after {}s",
+                SERVICE_TIMEOUT.as_secs()
+            ));
+        }
+    };
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let line = stderr
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("failed");
-    Err(format!("{program} {}: {line}", args.join(" ")))
+    Err(format!("{shown}: {line}"))
 }
 
 /// The port to start a local Tor on, when the SOCKS endpoint is loopback.
 fn local_port(addr: &str) -> Option<u16> {
-    let (host, port) = addr.rsplit_once(':')?;
-    if !is_loopback(host) {
+    let (host, port) = split_host_port(addr)?;
+    if !is_loopback_host(&host) {
         return None;
     }
-    port.parse().ok()
+    Some(port)
 }
 
 /// Where a Tor this app starts keeps its state, next to the other XDG data
@@ -642,12 +780,9 @@ fn remember_pid(pid: u32) {
     if pid == 0 {
         return;
     }
-    if let Some(dir) = pid_path().parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     // Best effort: failing here only costs `/tor off` the ability to stop
     // the proxy, which the user can still do themselves.
-    let _ = std::fs::write(pid_path(), format!("{pid}\n"));
+    let _ = crate::write_atomic(&pid_path(), format!("{pid}\n").as_bytes(), true);
 }
 
 fn forget_pid() {
@@ -656,13 +791,37 @@ fn forget_pid() {
 
 /// Whether `pid` is the Tor this app spawns, judged by its command line:
 /// `None` when that cannot be read (the process is gone, or there is no
-/// `/proc` to ask).
+/// `/proc` or `ps` to ask).
 fn owns(pid: i32) -> Option<bool> {
     if pid <= 0 {
         return None;
     }
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let cmd = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let cmd = {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        String::from_utf8_lossy(&cmdline).replace('\0', " ")
+    };
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    let cmd = {
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "command="])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        text
+    };
+    #[cfg(not(unix))]
+    let cmd = {
+        let _ = pid;
+        return None;
+    };
     Some(cmd.contains("tor") && cmd.contains(data_dir().to_string_lossy().as_ref()))
 }
 
@@ -699,63 +858,36 @@ async fn probe(proxy: &str, wait: Duration) -> Result<(), String> {
     }
 }
 
-fn bridges() -> &'static Mutex<HashMap<String, String>> {
-    static BRIDGES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+type BridgeMap = HashMap<(String, String), (String, tokio::task::AbortHandle)>;
+
+fn bridges() -> &'static Mutex<BridgeMap> {
+    static BRIDGES: OnceLock<Mutex<BridgeMap>> = OnceLock::new();
     BRIDGES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// `host:port` out of an `http://` URL, with the scheme's default port.
-fn host_port(url: &str) -> Option<(String, u16)> {
-    let trimmed = url.trim();
-    let (scheme, rest) = trimmed.split_once("://").unwrap_or(("http", trimmed));
-    let default = if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else {
-        80
-    };
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit('@').next()?;
-    if authority.is_empty() {
-        return None;
-    }
-    // `[::1]:18081` keeps its brackets off the host but on the split.
-    if let Some(end) = authority.strip_prefix('[') {
-        let (host, tail) = end.split_once(']')?;
-        let port = tail
-            .strip_prefix(':')
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(default);
-        return Some((host.to_string(), port));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
-        None => Some((authority.to_string(), default)),
+/// Drop all cached loopback bridges and abort their accept loops.
+pub(crate) fn clear_bridges() {
+    let mut map = bridges().lock().unwrap_or_else(|e| e.into_inner());
+    for (_, (_, abort)) in map.drain() {
+        abort.abort();
     }
 }
 
 /// Accept HTTP connections on the bridge and tunnel each through SOCKS.
-async fn serve(listener: TcpListener, target: String, proxy: String) {
+async fn serve(listener: TcpListener, host: String, port: u16, proxy: String) {
     loop {
         let Ok((mut inbound, _)) = listener.accept().await else {
             return;
         };
-        let target = target.clone();
+        let host = host.clone();
         let proxy = proxy.clone();
         tokio::spawn(async move {
-            let Some((host, port)) = split_host_port(&target) else {
-                return;
-            };
             let Ok(mut outbound) = socks_connect(&proxy, &host, port).await else {
                 return;
             };
             let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
         });
     }
-}
-
-fn split_host_port(s: &str) -> Option<(String, u16)> {
-    let (host, port) = s.rsplit_once(':')?;
-    Some((host.to_string(), port.parse().ok()?))
 }
 
 /// Open a TCP tunnel to `host:port` through the SOCKS5 proxy at `proxy`.
@@ -870,26 +1002,49 @@ mod tests {
         assert_eq!(mode_in(&path), Mode::Off, "missing file means off");
         set_mode_in(&path, Mode::Only).expect("save");
         assert_eq!(mode_in(&path), Mode::Only);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         set_mode_in(&path, Mode::On).expect("save");
         assert_eq!(mode_in(&path), Mode::On);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn urls_parse_scheme_host_port() {
         assert_eq!(
-            host_port("http://abc.onion:18081"),
+            url_host_port("http://abc.onion:18081"),
             Some(("abc.onion".into(), 18081))
         );
         assert_eq!(
-            host_port("https://node.example/"),
+            url_host_port("https://node.example/"),
             Some(("node.example".into(), 443))
         );
         assert_eq!(
-            host_port("http://node.example:18089"),
+            url_host_port("http://node.example:18089"),
             Some(("node.example".into(), 18089))
         );
         assert!(is_onion("http://abc.onion:18081"));
         assert!(!is_onion("http://abc.onion.example:18081"));
+    }
+
+    #[test]
+    fn loopback_rejects_lookalike_hostnames() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.2"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("127.attacker.com"));
+        assert!(!is_loopback_host("127.0.0.1.nip.io"));
+        assert!(!is_loopback_host("127.0.0.1.evil.tld"));
+        assert!(!is_loopback_host("localhost.evil.com"));
+        assert_eq!(local_port("127.attacker.com:9050"), None);
+        assert_eq!(local_port("127.0.0.1.nip.io:9050"), None);
     }
 
     /// Tor writes its progress as a log line; the pane reads the last one
@@ -948,12 +1103,35 @@ mod tests {
             .expect_err("only should refuse clearnet");
         assert!(err.contains("clearnet"), "{err}");
 
+        // Lookalike 127.* domains must NOT bypass tor-only mode.
+        let err = dial_with("http://127.attacker.com:18081", Mode::Only, "127.0.0.1:1")
+            .await
+            .expect_err("127.attacker.com must be refused in Mode::Only");
+        assert!(err.contains("clearnet"), "{err}");
+
+        let err = dial_with("http://127.0.0.1.nip.io:18081", Mode::Only, "127.0.0.1:1")
+            .await
+            .expect_err("127.0.0.1.nip.io must be refused in Mode::Only");
+        assert!(err.contains("clearnet"), "{err}");
+
         // A local daemon never leaves the machine, so it is not a leak.
         assert_eq!(
             dial_with("http://127.0.0.1:18081", Mode::Only, "127.0.0.1:1")
                 .await
                 .unwrap(),
             "http://127.0.0.1:18081"
+        );
+        assert_eq!(
+            dial_with("http://localhost:18081", Mode::Only, "127.0.0.1:1")
+                .await
+                .unwrap(),
+            "http://localhost:18081"
+        );
+        assert_eq!(
+            dial_with("http://[::1]:18081", Mode::Only, "127.0.0.1:1")
+                .await
+                .unwrap(),
+            "http://[::1]:18081"
         );
         assert_eq!(
             dial_with("http://node.example:18081", Mode::On, "127.0.0.1:1")
@@ -1083,6 +1261,17 @@ mod tests {
         let (host, port) = rx.try_recv().expect("socks saw the destination");
         assert_eq!(host, "bridge-test.onion");
         assert_eq!(port, 18081);
+
+        // Bridges are keyed by (proxy, host:port) and cleared on clear_bridges().
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(4);
+        let proxy2 = fake_socks(echo_addr.to_string(), tx2).await;
+        let base2 = dial_with("http://bridge-test.onion:18081", Mode::On, &proxy2)
+            .await
+            .expect("second bridge for different proxy");
+        assert_ne!(base, base2, "different proxies must not share a bridge");
+
+        clear_bridges();
+        assert!(bridges().lock().unwrap().is_empty());
     }
 
     #[tokio::test]

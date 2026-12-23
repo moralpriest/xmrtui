@@ -148,6 +148,9 @@ impl Price {
         if !fiat.is_finite() || fiat <= 0.0 {
             return Err("amount must be positive".to_string());
         }
+        if !self.per_xmr.is_finite() || self.per_xmr <= 0.0 {
+            return Err("invalid quote rate".to_string());
+        }
         let pico = (fiat / self.per_xmr * PICO as f64).round();
         if !(1.0..=(u64::MAX as f64)).contains(&pico) {
             return Err("amount converts to nothing (or overflows)".to_string());
@@ -250,8 +253,15 @@ fn strip_suffix_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
 /// glance or not at all.
 fn money(v: f64) -> String {
     let s = format!("{:.2}", v);
-    let (int, frac) = s.split_once('.').unwrap_or((&s, "00"));
+    let (neg, unsigned) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.as_str()),
+    };
+    let (int, frac) = unsigned.split_once('.').unwrap_or((unsigned, "00"));
     let mut out = String::with_capacity(s.len() + int.len() / 3);
+    if neg {
+        out.push('-');
+    }
     for (i, c) in int.chars().enumerate() {
         if i > 0 && (int.len() - i) % 3 == 0 {
             out.push(',');
@@ -544,7 +554,7 @@ async fn get_text_checked(url: &str) -> Result<String, FetchError> {
             retry_after,
         });
     }
-    resp.text()
+    crate::read_text_limited(resp, crate::MAX_HTTP_BODY_JSON)
         .await
         .map_err(|e| FetchError::plain(format!("price: {e}")))
 }
@@ -606,11 +616,12 @@ async fn fetch_kraken_quote(pair: &str) -> Result<f64, String> {
 /// stablecoins quoted in USD). XMR/USD and XMR/EUR fall back to Kraken when
 /// CoinGecko fails, so a rate limit or outage does not blank the title.
 ///
-/// Successful network quotes are cached in-process for a minute, so the
-/// title poll, a send-form conversion and a swap lookup for the same pair
-/// do not each spend a request. An expired entry is refreshed; a failed
-/// refresh returns an error rather than silently pretending an old rate is
-/// new, which lets the caller keep its own aged quote and back off.
+/// Successful network quotes are cached in-process for five minutes
+/// (`CACHE_TTL` / [`POLL_SECS`]), so the title poll, a send-form conversion
+/// and a swap lookup for the same pair do not each spend a request. An
+/// expired entry is refreshed; a failed refresh returns an error rather than
+/// silently pretending an old rate is new, which lets the caller keep its own
+/// aged quote and back off.
 pub async fn quote(ticker: &str, currency: &str) -> Result<Price, String> {
     let ticker = ticker.trim().to_ascii_lowercase();
     let currency = self::currency(currency)
@@ -725,7 +736,7 @@ pub fn remember_quote(quote: &Price) {
     });
     rows.sort_by(|a, b| a.currency.cmp(&b.currency));
     rows.truncate(MAX_CACHED_QUOTES);
-    let _ = std::fs::write(path, render_cached(&rows));
+    let _ = crate::write_atomic(&path, render_cached(&rows).as_bytes(), false);
 }
 
 fn parse_cached(text: &str) -> Vec<Price> {
@@ -1255,5 +1266,24 @@ mod tests {
         // still gets its comma.
         assert_eq!(money(999.999), "1,000.00");
         assert_eq!(money(1_000_000.0), "1,000,000.00");
+        assert_eq!(money(-100.0), "-100.00");
+        assert_eq!(money(-1_000.0), "-1,000.00");
+        assert_eq!(money(-0.5), "-0.50");
+        assert_eq!(money(-1_234_567.89), "-1,234,567.89");
+    }
+
+    #[test]
+    fn parse_amount_rejects_invalid_quote_rates() {
+        for bad in [0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let p = Price {
+                currency: "usd".to_string(),
+                per_xmr: bad,
+                at: 1_000,
+            };
+            assert!(
+                p.parse_amount("$50").is_err(),
+                "expected invalid rate {bad} to fail"
+            );
+        }
     }
 }

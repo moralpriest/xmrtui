@@ -187,3 +187,216 @@ pub fn munlock_slice(bytes: &[u8]) {
         }
     }
 }
+
+/// Byte cap for JSON API responses and static ban lists (4 MiB).
+pub(crate) const MAX_HTTP_BODY_JSON: usize = 4 * 1024 * 1024;
+
+/// Byte cap for daemon RPC responses (16 MiB).
+pub(crate) const MAX_HTTP_BODY_RPC: usize = 16 * 1024 * 1024;
+
+/// Read an HTTP response body up to `max_bytes`, failing cleanly if the
+/// server announces or streams more bytes than the cap.
+pub(crate) async fn read_body_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("response body exceeds limit of {max_bytes} bytes"));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds limit of {max_bytes} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Bounded UTF-8 (lossy) text read over [`read_body_limited`].
+pub(crate) async fn read_text_limited(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let bytes = read_body_limited(resp, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Sanitize a raw error body for display: drop control characters (including
+/// ANSI escapes, newlines, tabs), collapse whitespace, and cap length.
+pub(crate) fn sanitize_error_snippet(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && count < max_chars {
+                out.push(' ');
+                prev_space = true;
+                count += 1;
+            }
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        prev_space = false;
+        count += 1;
+    }
+    out.trim_end().to_string()
+}
+
+/// Best-effort chmod on Unix; no-op elsewhere.
+pub(crate) fn chmod_mode(path: &std::path::Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// Atomically write `bytes` to `path` via a unique sibling temp file,
+/// `sync_all`, and `rename`. When `mode_0600` is true, the temp file is
+/// created with mode `0600` on Unix before any bytes are written so there is
+/// no TOCTOU window where another user could read it.
+pub(crate) fn write_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode_0600: bool,
+) -> std::io::Result<()> {
+    use rand_core::{OsRng, RngCore as _};
+    use std::io::Write as _;
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let pid = std::process::id();
+
+    let mut last_err = None;
+    let mut tmp_path = None;
+    let mut file = None;
+    for _ in 0..16 {
+        let mut nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        let candidate = dir.join(format!(".{file_name}.tmp.{pid}.{}", hex::encode(nonce)));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if mode_0600 {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_path, mut file) = match (tmp_path, file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp file collision")
+            }));
+        }
+    };
+
+    let res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if mode_0600 {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_sets_0600_and_replaces_existing() {
+        let dir = std::env::temp_dir().join(format!("xmrtui-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("secret.txt");
+        write_atomic(&path, b"first", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            // Loosen existing permissions and ensure a subsequent atomic write tightens them.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_atomic(&path, b"second", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_error_snippet_strips_controls_and_truncates() {
+        assert_eq!(
+            sanitize_error_snippet("bad\x1b[31m\r\n\tgateway\0!", 200),
+            "bad [31m gateway !"
+        );
+        assert_eq!(sanitize_error_snippet("abcdef", 4), "abcd");
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_rejects_oversized_response() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let body = "x".repeat(256);
+            let res = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(res.as_bytes()).await;
+        });
+
+        let client = crate::tor::client_builder().build().unwrap();
+        let resp = client.get(format!("http://{addr}")).send().await.unwrap();
+        let err = read_body_limited(resp, 64).await.unwrap_err();
+        assert!(err.contains("exceeds limit"), "{err}");
+    }
+}

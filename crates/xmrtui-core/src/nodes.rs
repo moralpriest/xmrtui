@@ -169,21 +169,26 @@ pub fn all(current: usize, only: Option<usize>) -> impl Iterator<Item = (usize, 
 }
 
 /// Resolve `/node` input: operator label, hostname fragment, or URL.
-/// Bare `host[:port]` gets `http://` (default port :18081).
+/// Explicit URLs (`://`) pass through unchanged; bare `host[:port]` gets
+/// `http://` (default port `:18081`). Empty input returns `""`.
 pub fn resolve(network_idx: usize, s: &str) -> String {
-    let q = s.trim().to_lowercase();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let q = trimmed.to_lowercase();
+    if q.contains("://") {
+        return trimmed.to_string();
+    }
     for r in for_network_idx(network_idx) {
         if r.label.contains(&q) || r.host.contains(&q) {
             return r.url();
         }
     }
-    if q.contains("://") {
-        return s.trim().to_string();
-    }
     if q.contains(':') {
-        return format!("http://{}", s.trim());
+        return format!("http://{trimmed}");
     }
-    format!("http://{}:18081", s.trim())
+    format!("http://{trimmed}:18081")
 }
 
 #[cfg(test)]
@@ -247,6 +252,8 @@ mod tests {
 
     #[test]
     fn resolve_labels_urls_bare() {
+        assert_eq!(resolve(0, ""), "");
+        assert_eq!(resolve(0, "   "), "");
         assert_eq!(resolve(0, "seth"), "http://node.sethforprivacy.com:18089");
         assert_eq!(
             resolve(0, "cakewallet"),
@@ -255,6 +262,15 @@ mod tests {
         assert_eq!(
             resolve(0, "https://example.com:18089"),
             "https://example.com:18089"
+        );
+        // Explicit scheme URLs must bypass curated substring matching.
+        assert_eq!(
+            resolve(0, "https://seth.custom.invalid:18089"),
+            "https://seth.custom.invalid:18089"
+        );
+        assert_eq!(
+            resolve(0, "http://node.sethforprivacy.com:18089"),
+            "http://node.sethforprivacy.com:18089"
         );
         assert_eq!(resolve(0, "example.com:18089"), "http://example.com:18089");
         assert_eq!(resolve(0, "example.com"), "http://example.com:18081");
