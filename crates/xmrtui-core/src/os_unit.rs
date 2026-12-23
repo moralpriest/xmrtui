@@ -7,12 +7,14 @@
 //! [`CommandRunner`] seam.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
+#[cfg(any(target_os = "linux", test))]
+use std::{process::Stdio, time::Duration};
 
 /// How long one `systemctl` call may take before it is killed. A user
 /// manager that is not answering must not hang its caller: a call from the
 /// event loop would freeze the TUI with the terminal still in raw mode.
+#[cfg(any(target_os = "linux", test))]
 const SYSTEMCTL_WAIT: Duration = Duration::from_secs(10);
 
 /// Seam for invoking OS service managers (`systemctl`, `launchctl`,
@@ -59,6 +61,7 @@ pub fn systemd_user_dir() -> PathBuf {
 
 /// Run `systemctl --user <args>` with a 10-second deadline so a wedged D-Bus
 /// session cannot hang the caller.
+#[cfg(any(target_os = "linux", test))]
 pub fn systemctl(args: &[&str]) -> Result<String, String> {
     let shown = format!("systemctl --user {}", args.join(" "));
     let mut child = Command::new("systemctl")
@@ -107,6 +110,7 @@ pub fn systemctl(args: &[&str]) -> Result<String, String> {
     Ok(stdout.trim().to_string())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn read_pipe(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         let mut text = String::new();
@@ -130,6 +134,7 @@ pub fn schtasks(args: &[&str]) -> Result<String, String> {
 /// Quote one `ExecStart` word the way systemd reads it. A `%` starts a
 /// specifier and a `$` an environment variable, so both are doubled; the
 /// quotes keep spaces inside one argument.
+#[cfg(any(target_os = "linux", test))]
 pub fn exec_arg(word: &str) -> String {
     let escaped = word
         .replace('\\', "\\\\")

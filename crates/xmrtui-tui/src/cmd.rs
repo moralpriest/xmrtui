@@ -12,6 +12,30 @@ pub struct MenuItem {
     pub locked_ok: bool,
 }
 
+impl MenuItem {
+    /// Other spellings `/` accepts for this command. Kept here so the
+    /// palette can find and name them as well as `parse` can run them.
+    pub fn aliases(&self) -> &'static [&'static str] {
+        match self.name {
+            "rm" => &["delete"],
+            "outputs" => &["coins"],
+            "account" => &["acct", "accounts"],
+            "local" => &["cuprate"],
+            "service" => &["svc"],
+            "miner" => &["mine"],
+            "donate" => &["tip"],
+            "connect" => &["node", "nodes"],
+            "theme" => &["themes"],
+            "lang" => &["language"],
+            "keys" => &["viewkey", "spendkey"],
+            "key-images" => &["keyimages", "key_images"],
+            "contact" => &["contacts"],
+            "exit" => &["quit", "q"],
+            _ => &[],
+        }
+    }
+}
+
 pub const COMMANDS: &[MenuItem] = &[
     MenuItem {
         name: "create",
@@ -357,8 +381,8 @@ pub enum Parsed {
         key: Option<String>,
         dir: Option<String>,
     },
-    /// `/fee [level]`. A level may be a word; a bare `/fee` steps to the
-    /// next one, which is the quickest way to see what the choices cost.
+    /// `/fee [level]`. A level may be a word; bare `/fee` opens the
+    /// picker.
     Fee {
         arg: Option<String>,
     },
@@ -453,16 +477,21 @@ pub fn filter_menu<'a>(query: &str, unlocked: bool) -> Vec<&'a MenuItem> {
     COMMANDS
         .iter()
         .filter(|m| {
-            // create/restore/open are how you get in. Once a wallet is
-            // open they are not a feature, so they leave the palette.
-            let door = matches!(m.name, "create" | "restore" | "open");
+            // create and restore are how you get in. Once a wallet is
+            // open they would replace it; /open stays to switch to
+            // another existing file.
+            let door = matches!(m.name, "create" | "restore");
             if unlocked {
                 !door
             } else {
                 m.locked_ok
             }
         })
-        .filter(|m| m.name.contains(&q) || m.desc.to_lowercase().contains(&q))
+        .filter(|m| {
+            m.name.contains(&q)
+                || m.aliases().iter().any(|a| a.contains(&q))
+                || m.desc.to_lowercase().contains(&q)
+        })
         .collect()
 }
 
@@ -687,7 +716,38 @@ mod tests {
         assert!(filter_menu("", false).iter().any(|m| m.name == "exit"));
         assert!(filter_menu("", false).iter().any(|m| m.name == "debug"));
         assert!(!filter_menu("", true).iter().any(|m| m.name == "create"));
+        assert!(filter_menu("", true).iter().any(|m| m.name == "open"));
+        assert!(filter_menu("", false).iter().any(|m| m.name == "open"));
+        // Every alias `parse` accepts is discoverable by typing it.
+        for (alias, canonical) in [
+            ("delete", "rm"),
+            ("coins", "outputs"),
+            ("acct", "account"),
+            ("accounts", "account"),
+            ("cuprate", "local"),
+            ("svc", "service"),
+            ("mine", "miner"),
+            ("tip", "donate"),
+            ("node", "connect"),
+            ("nodes", "connect"),
+            ("themes", "theme"),
+            ("language", "lang"),
+            ("viewkey", "keys"),
+            ("spendkey", "keys"),
+            ("keyimages", "key-images"),
+            ("key_images", "key-images"),
+            ("contacts", "contact"),
+            ("quit", "exit"),
+            ("q", "exit"),
+        ] {
+            assert!(
+                filter_menu(alias, true).iter().any(|m| m.name == canonical),
+                "alias /{alias} should find /{canonical}"
+            );
+            assert!(parse(&format!("/{alias}")).is_some());
+        }
         assert!(matches!(parse("/exit"), Some(Parsed::Quit)));
+        assert!(matches!(parse("/quit"), Some(Parsed::Quit)));
         assert!(matches!(parse("/seed"), Some(Parsed::Seed)));
         assert!(matches!(parse("/lock"), Some(Parsed::Lock)));
         assert!(matches!(parse("/close"), Some(Parsed::Close)));

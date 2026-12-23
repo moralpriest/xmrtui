@@ -170,6 +170,36 @@ fn chrome_shows_identity_network_and_every_pane() {
     assert!(!out.contains("2 Send"), "send stays behind /:\n{out}");
 }
 
+/// The lock card names the running version in the top-right corner of its
+/// border, opposite the `xmrtui` title on the same line. The unlocked
+/// dashboard has no launch card.
+#[test]
+fn launch_page_shows_the_version_in_the_top_right_corner() {
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let app = App::new();
+    for (w, h) in [(100, 24), (48, 24)] {
+        let out = draw(&app, w, h);
+        let border = out
+            .lines()
+            .find(|l| l.contains('╭') && l.contains("xmrtui"))
+            .expect("launch card border");
+        assert!(
+            border.contains(&version),
+            "version on the card border ({w} cols): {border:?}"
+        );
+        let title_at = border.find("xmrtui").expect("title");
+        let version_at = border.find(&version).expect("version");
+        assert!(
+            version_at > title_at,
+            "version sits opposite the title: {border:?}"
+        );
+    }
+
+    let unlocked = unlocked();
+    let out = draw(&unlocked, 100, 24);
+    assert!(!out.contains(&version), "unlocked dashboard: {out}");
+}
+
 /// The unlocked chrome names the node next to the sync state, and the
 /// hero line names it too. The lock screen already has its own node row.
 #[test]
@@ -3956,6 +3986,38 @@ mod keys {
         assert_eq!(app.u_name, "ghost");
     }
 
+    #[test]
+    fn open_switches_from_an_open_wallet() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.view.address =
+            "4AdUndXhGGM6kV3m4nNv7pQf2sT8wL6xB9cD1eF5gH7jK3mN8pQrS4tU6vW9xY".to_string();
+        app.pane = Pane::Send;
+        app.focus = Some(Focus::SAddr);
+        app.prompt = "/op".to_string();
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!app.unlocked, "the open wallet is released first");
+        assert!(app.form_open, "the picker replaces it");
+        assert_eq!(app.unlock_mode, UnlockMode::Open);
+        assert!(matches!(
+            app.focus,
+            Some(Focus::UName) | Some(Focus::UPassword)
+        ));
+        assert!(app.view.address.is_empty(), "secrets scrubbed");
+
+        let mut app = unlocked();
+        type_str(&ctx, &mut app, "/open savings");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(!app.unlocked);
+        assert!(app.form_open);
+        assert_eq!(app.unlock_mode, UnlockMode::Open);
+        assert_eq!(app.u_name, "savings", "explicit name wins");
+        assert!(matches!(
+            app.focus,
+            Some(Focus::UName) | Some(Focus::UPassword)
+        ));
+    }
+
     /// `esc` closes the unlock form, so `/` on an empty field is the
     /// only way to reach `/nodes` from the card. A field that already
     /// holds text keeps the character: a password may contain a slash.
@@ -4391,6 +4453,41 @@ mod keys {
         assert!(app.show_tx, "enter opens the detail");
         press(&ctx, &mut app, KeyCode::Esc);
         assert!(!app.show_tx);
+    }
+
+    #[test]
+    fn quit_is_listed_in_the_palette() {
+        let ctx = ctx();
+        let mut app = App::new();
+        type_str(&ctx, &mut app, "/quit");
+        assert!(
+            app.menu_matches().iter().any(|m| m.name == "exit"),
+            "typed /quit finds /exit"
+        );
+        let out = super::draw(&app, 120, 30);
+        assert!(out.contains("/quit"), "alias shown in palette:\n{out}");
+    }
+
+    #[test]
+    fn esc_backs_out_of_the_wallet_to_the_wallet_list() {
+        let ctx = ctx();
+        let mut app = unlocked();
+        app.unlocked = true;
+        // From a pane the first esc returns to the balance and the wallet
+        // stays open.
+        app.set_pane(Pane::Send);
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::Balance);
+        assert!(app.unlocked, "the first esc only leaves the pane");
+        // With nothing left to unwind, esc closes the wallet to the shelf
+        // instead of doing nothing.
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(!app.unlocked, "esc closes the wallet");
+        assert!(
+            !app.form_open,
+            "back on the wallet list, not the unlock form"
+        );
+        assert_eq!(app.unlock_mode, UnlockMode::Create);
     }
 
     #[test]
@@ -5228,7 +5325,10 @@ mod keys {
         let mut app = unlocked();
         let out = super::draw(&app, 120, 30);
         let footer = out.lines().last().unwrap_or_default();
-        assert!(footer.contains("w close"), "footer names w:\n{footer}");
+        assert!(
+            footer.contains("w/esc close"),
+            "footer names w and esc:\n{footer}"
+        );
         assert!(!press(&ctx, &mut app, KeyCode::Char('w')));
         assert!(!app.unlocked && !app.form_open && app.focus.is_none());
         assert!(app.view.address.is_empty(), "secrets scrubbed");
@@ -5760,6 +5860,104 @@ mod keys {
         assert_eq!(crate::local_pref(""), None);
         assert_eq!(crate::local_pref("maybe"), None);
     }
+
+    #[test]
+    fn fee_command_opens_a_picker_with_all_four_levels() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.fee_level = xmrtui_core::wallet::FeeLevel::Elevated;
+        type_str(&ctx, &mut app, "/fee");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.fee_picker.is_some(),
+            "bare /fee opens the picker instead of cycling"
+        );
+        assert!(app.prompt.is_empty(), "the command leaves the prompt");
+        let text = draw(&app, 100, 30);
+        for level in ["low", "normal", "elevated", "priority"] {
+            assert!(
+                text.contains(level),
+                "{level} missing from the picker:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("● elevated"),
+            "the cursor starts on the priority in force:\n{text}"
+        );
+        assert!(
+            text.contains("preview · enter apply · esc cancel"),
+            "the card names its keys:\n{text}"
+        );
+
+        // Arrows preview without saving; Esc restores the original priority.
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(
+            app.fee_level,
+            xmrtui_core::wallet::FeeLevel::Priority,
+            "walking previews the highlighted level"
+        );
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.fee_picker.is_none());
+        assert_eq!(app.fee_level, xmrtui_core::wallet::FeeLevel::Elevated);
+
+        // Choosing closes the picker and returns the level to keep.
+        app.open_fee_picker();
+        app.fee_picker_move(-1);
+        assert_eq!(
+            app.take_fee_picker(),
+            Some(xmrtui_core::wallet::FeeLevel::Normal)
+        );
+        assert!(app.fee_picker.is_none());
+    }
+
+    #[test]
+    fn network_command_opens_a_picker_with_all_three_networks() {
+        let ctx = ctx();
+        let mut app = App::new();
+        app.network_idx = 1;
+        type_str(&ctx, &mut app, "/network");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(
+            app.network_picker.is_some(),
+            "bare /network opens the picker"
+        );
+        assert!(app.prompt.is_empty(), "the command leaves the prompt");
+        let text = draw(&app, 100, 30);
+        for net in ["mainnet", "stagenet", "testnet"] {
+            assert!(text.contains(net), "{net} missing from the picker:\n{text}");
+        }
+        assert!(
+            text.contains("● stagenet"),
+            "the cursor starts on the network in force:\n{text}"
+        );
+        assert!(
+            text.contains("preview · enter apply · esc cancel"),
+            "the card names its keys:\n{text}"
+        );
+
+        // Walking previews the choice; Esc restores the original network.
+        press(&ctx, &mut app, KeyCode::Down);
+        assert_eq!(
+            app.network_idx, 2,
+            "walking previews the highlighted network"
+        );
+        press(&ctx, &mut app, KeyCode::Esc);
+        assert!(app.network_picker.is_none());
+        assert_eq!(app.network_idx, 1);
+
+        // Choosing closes the picker and returns the level to keep.
+        app.open_network_picker();
+        app.network_picker_move(-1);
+        assert_eq!(app.take_network_picker(), Some((0, 1)));
+        assert!(app.network_picker.is_none());
+        assert_eq!(app.network_idx, 0);
+
+        // A named network still switches directly.
+        type_str(&ctx, &mut app, "/network testnet");
+        press(&ctx, &mut app, KeyCode::Enter);
+        assert!(app.network_picker.is_none());
+        assert_eq!(app.network_idx, 2);
+    }
 }
 
 /// Live: the ETA on screen has to come from the call chain the app
@@ -5997,6 +6195,63 @@ fn every_palette_paints_every_glyph() {
     crate::theme::set(was);
 }
 
+fn halfblocks_fixture(w: u16, h: u16) -> crate::tui::Halfblocks {
+    crate::tui::Halfblocks {
+        width: w,
+        height: h,
+        cells: vec![([0xF2, 0x68, 0x22], [0x1A, 0x1B, 0x1E]); usize::from(w) * usize::from(h)],
+    }
+}
+
+#[test]
+fn halfblocks_paint_top_and_bottom_pixels_clipped_to_the_area() {
+    let mark = crate::tui::Halfblocks {
+        width: 3,
+        height: 2,
+        cells: (0u8..6).map(|i| ([i, 0, 0], [0, i, 0])).collect(),
+    };
+    let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 4, 4));
+    ratatui::widgets::Widget::render(&mark, ratatui::layout::Rect::new(1, 1, 2, 3), &mut buf);
+    assert_eq!(buf[(1, 1)].symbol(), "▀");
+    assert_eq!(buf[(1, 1)].fg, Color::Rgb(0, 0, 0));
+    assert_eq!(buf[(2, 2)].fg, Color::Rgb(4, 0, 0));
+    assert_eq!(buf[(2, 2)].bg, Color::Rgb(0, 4, 0));
+    assert_eq!(buf[(3, 1)].symbol(), " ", "the third column is clipped");
+    assert_eq!(buf[(1, 3)].symbol(), " ", "nothing below the mark");
+}
+
+/// Termux on a phone in portrait opens around 42-48 columns by 24 rows.
+/// The lock screen, the form with its mark, and every pane must draw there.
+#[test]
+fn termux_phone_sizes_draw_the_unlock_screen_and_every_pane() {
+    let with_marks = |mut app: App| {
+        app.logo = Some(halfblocks_fixture(crate::tui::LOGO_W, crate::tui::LOGO_H));
+        app.logo_sm = Some(halfblocks_fixture(
+            crate::tui::LOGO_SM_W,
+            crate::tui::LOGO_SM_H,
+        ));
+        app
+    };
+    let mut states: Vec<(String, App)> = vec![("welcome".into(), with_marks(App::new()))];
+    let mut form = with_marks(App::new());
+    form.form_open = true;
+    states.push(("unlock form".into(), form));
+    for (_, _, pane) in crate::tui::tab_spec(crate::i18n::Lang::En) {
+        let mut app = with_marks(unlocked());
+        app.set_pane(pane);
+        states.push((format!("{pane:?}"), app));
+    }
+    let mut debug = with_marks(unlocked());
+    debug.set_pane(Pane::Debug);
+    states.push(("Debug".into(), debug));
+    for (w, h) in [(42, 24), (48, 24)] {
+        for (name, app) in &states {
+            let out = draw(app, w, h);
+            assert!(!out.trim().is_empty(), "{name} at {w}x{h} drew nothing");
+        }
+    }
+}
+
 /// Every pane, list and card at every terminal size, including windows far
 /// smaller than anything a person would use. A draw that computes a row
 /// past the buffer panics inside ratatui, and a resize does not wait for a
@@ -6143,6 +6398,12 @@ fn every_pane_and_card_draws_at_every_size() {
     let mut themes = unlocked();
     themes.open_theme_picker();
     states.push(("theme picker".into(), themes));
+    let mut fee = unlocked();
+    fee.open_fee_picker();
+    states.push(("fee picker".into(), fee));
+    let mut network_picker = App::new();
+    network_picker.open_network_picker();
+    states.push(("network picker".into(), network_picker));
     let mut fiat = unlocked();
     fiat.open_fiat_picker(Some("usd"));
     states.push(("fiat picker".into(), fiat));

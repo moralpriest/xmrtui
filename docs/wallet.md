@@ -112,16 +112,24 @@ rejected rather than resolved.
 ### Container
 
 ```
-"XMRWAL01"    8 bytes, magic and layout version
+"XMRWAL02"    8 bytes, magic and layout version
+m_cost        4 bytes (u32 LE), Argon2id memory in KiB (default 65536 = 64 MiB)
+t_cost        4 bytes (u32 LE), Argon2id iterations (default 3)
+p_cost        4 bytes (u32 LE), Argon2id lanes (default 1)
 salt         16 bytes, fresh random per save
 nonce        12 bytes, fresh random per save
-ciphertext   ChaCha20-Poly1305 over the plaintext below
+ciphertext   ChaCha20-Poly1305 over the plaintext below, with the full
+             48-byte header authenticated as AEAD Associated Data (AAD)
 ```
 
-The key is `Argon2(password, salt, 32 bytes)` using the `argon2` crate's
-defaults (Argon2id, 19 MiB, 2 passes, 1 lane). The password is never
-written to disk, never logged, and is zeroized after the key is derived.
-Every save re-randomises salt and nonce and rewrites the whole file.
+The key is `Argon2id(password, salt, 32 bytes)` using the parameters stored in
+the header (default 64 MiB, 3 passes, 1 lane). Because the entire 48-byte
+header is bound as AEAD Associated Data, tampering with the magic or KDF
+parameters fails authentication. The password is never written to disk, never
+logged, and is zeroized after the key is derived; derived keys are best-effort
+locked in physical RAM (`mlock`/`VirtualLock`) and zeroized on drop. Every save
+re-randomises salt and nonce and atomically rewrites the file (`0600`, `fsync`,
+rename).
 
 ### Plaintext layout
 
@@ -151,14 +159,14 @@ In order:
 16. coin names, key image plus the text, sorted by key image
 17. tx keys, transaction hash plus the per-transaction secret key,
     sorted by hash — only sends this wallet built have one
+18. deleted account indices, sorted
 
 Notes are keyed by txid rather than row on purpose: a rescan rebuilds the
 history, and a note must follow its payment, not whatever now sits at
-that index.
+that index. Opening a file with unexpected trailing bytes fails loudly so
+an older binary cannot silently strip newer metadata on save.
 
-File permissions follow the process umask; the contents are encrypted
-regardless. Exports (below) are created `0600` because they are plain
-text.
+Wallet files and exports are created `0600` on Unix.
 
 ### Other files under `~/.xmrtui`
 
@@ -255,7 +263,9 @@ existing per-output key-image field already holds the value, so the
 wallet file format gains no new section and older files still open. The
 format is not `monero-wallet-cli`'s binary export.
 
-Only one wallet is open per process. Locking or closing drops it entirely.
+Only one wallet is open per process. Locking or closing drops it entirely;
+`/open [name]` while a wallet is open saves it, closes it, and opens the
+picker for another file.
 
 ## Locking
 
@@ -264,9 +274,10 @@ keys are gone, and the unlock form returns with the same name filled in.
 The password is not kept; unlocking derives the keys again from encrypted
 keys on disk.
 
-`w`, `^W` or `/close` closes the wallet back to the wallet list instead:
-the same keys and screen state are scrubbed, but no unlock form is left
-up, so the next step is picking a wallet from the shelf or typing `/`.
+`w`, `^W`, `/close` or `esc` on the balance closes the wallet back to the
+wallet list instead: the same keys and screen state are scrubbed, but no
+unlock form is left up, so the next step is picking a wallet from the shelf
+or typing `/`. From another pane `esc` returns to the balance first.
 
 Auto-lock fires after five idle minutes by default. Idle is measured from
 the last keystroke, click or paste, not the last repaint, so a screen
@@ -921,8 +932,8 @@ scan and build.
   seconds. `/set failover off` reports a dead node instead of replacing
   it. This never runs at unlock: a saved node that is down is still
   reported by that connect, not silently swapped for a public one.
-- `/network mainnet|stagenet|testnet` switches; the address encoding and
-  the node list follow.
+- `/network mainnet|stagenet|testnet` switches; bare `/network` opens a
+  picker. The address encoding and the node list follow.
 - **Tor**: `/tor off|on|only` (`/set tor ...` still works; persisted in
   `~/.xmrtui/tor`). A bare `/tor` names the mode and checks that the
   SOCKS port answers. A `.onion` daemon is reachable with `on` or `only`: the client cannot
@@ -1109,7 +1120,7 @@ row hides later in a language with long words.
 | `tab` / `shift-tab` | next / previous field |
 | `↑↓`, `pgup`/`pgdn` | move selection, page |
 | `enter` | act on selection, or build the form |
-| `esc` | back to the balance |
+| `esc` | back to the balance; from the balance, close to the wallet list |
 | `c` | copy the address or hash on screen |
 | `^L` | lock now |
 | `w` / `^W` | close to the wallet list |
@@ -1141,37 +1152,40 @@ session only: locking clears it, because every line may name an address.
 
 | Command | Effect |
 | --- | --- |
-| `/create`, `/restore`, `/open [name]` | get into a wallet |
-| `/rm <name>` | delete a wallet file (asks for its file password) |
+| `/create`, `/restore`, `/open [name]` | get into a wallet; `/open` also switches while one is open |
+| `/rm <name>` | delete a wallet file (asks for its file password; alias `/delete`) |
 | `/rename <old> <new>` | rename a wallet file (asks for its file password) |
-| `/lang [code]` | UI language: `en`, `es`, `fr`, `de`, `pt`, `ru`, `zh`, `ja`; bare for a picker |
+| `/lang [code]` | UI language: `en`, `es`, `fr`, `de`, `pt`, `ru`, `zh`, `ja`; bare for a picker (alias `/language`) |
 | `/send [amount] [address] [from <source>]` | one payment; `/send +` for several |
 | `/sweep <address> [below <xmr>] [tx <txid>] [from <source>]` | empty the wallet or one source, small outputs, or one transaction's outputs |
 | `/outputs` | coins: name one, freeze one, pick the ones a send spends (alias `/coins`) |
+| `/account [N\|new <label>\|name <label>]` | accounts: switch, create or label (aliases `/acct`, `/accounts`) |
 | `/check <txid> <tx key> <address>` | verify a payment proof against the chain |
 | `/receive [new\|main\|N]` | show or mint an address |
 | `/request [amount]` | request card: amount + address + QR (`a`; empty clears) |
 | `/swap` | instant exchange |
 | `/donate [amount]` | tip the project: amount + address + QR; enter reviews a normal send (alias `/tip`) |
-| `/connect [label\|url\|local]` | pick a daemon (alias `/node`); `user:pass@` in the URL logs in |
-| `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths |
+| `/connect [label\|url\|local]` | pick a daemon (aliases `/node`, `/nodes`); `user:pass@` in the URL logs in |
+| `/local` | the Cuprate node this app runs: state, height, rpc, chain and log paths (alias `/cuprate`) |
+| `/service [install\|remove\|status]` | run the local node under systemd (alias `/svc`) |
 | `/watch [status\|enable [mins]\|disable]` | one-command watch-only background sync & desktop payment notifications (Linux/macOS/Windows) |
 | `/miner [threads]` | solo-mine to the primary address: enter starts/stops (alias `/mine`) |
-| `/network [mainnet\|stagenet\|testnet]` | show or switch network |
-| `/theme [name]` | pick or set the palette |
-| `/fee [low\|normal\|elevated\|priority]` | next send's priority |
+| `/network [mainnet\|stagenet\|testnet]` | network; bare opens the picker |
+| `/theme [name]` | pick or set the palette (alias `/themes`) |
+| `/fee [low\|normal\|elevated\|priority]` | next send's priority; bare opens the picker |
 | `/sort [date\|amount\|fiat\|address\|direction] [asc\|desc]` | activity order |
 | `/note [text]` | note on the selected payment (bare clears) |
 | `/find [text]` | filter activity (bare clears) |
 | `/name [text]` | name the address on screen (bare clears) |
 | `/export [path]` | activity as CSV |
 | `/backup [path]` | encrypted wallet copy (bare: `~/.xmrtui/exports/`) |
-| `/key-images export [path]` / `/key-images import <path>` | move key images between a spending wallet and a watch-only one |
-| `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive) |
+| `/key-images export [path]` / `/key-images import <path>` | move key images between a spending wallet and a watch-only one (aliases `/keyimages`, `/key_images`) |
+| `/contact [add <name> <address>\|rm <name>\|list]` | address book; bare opens the picker (`^O` on send/receive; alias `/contacts`) |
 | `/fiat [code\|off]` | quote currency (bare opens the list; type to filter, `^s` sorts, `^p` pins) |
 | `/stealth [on\|off]` | hide amounts, balances and addresses (`s`) |
 | `/set theme\|fiat\|lock\|sound\|tor\|local\|failover <value>` | settings (see below) |
 | `/sound` | play a payment cue now (`/sound send` for the send tick) |
+| `/keys` | export private view and spend key hex (aliases `/viewkey`, `/spendkey`) |
 | `/seed` | show the 25 words again (asks for the file password) |
 | `/password` | re-encrypt the wallet file under a new password |
 | `/lock` | drop the keys, keep the file |
@@ -1180,7 +1194,7 @@ session only: locking clears it, because every line may name an address.
 | `/rescan <height\|YYYY-MM-DD>` | re-read the chain from a height or a date |
 | `/copy` | copy the address on screen |
 | `/debug [clear]` | session event log |
-| `/exit` | save and leave |
+| `/exit` | save and leave (aliases `/quit`, `/q`) |
 
 `/set` keys: `theme`, `fiat` (any quoted code, or `off`), `lock` (seconds
 idle, 0 = off), `sound` (`on`/`off`, the cues that ring when a payment
@@ -1356,8 +1370,10 @@ The first line is the prebuilt Linux x86_64 release, fetched by
 tag with `XMRTUI_VERSION`; `GITHUB_TOKEN` is only needed for a private fork.
 Every other platform uses the Cargo lines, from a checkout or with
 `cargo install --git … --locked -p xmrtui-tui`. The release workflow
-(.github/workflows/release.yml) runs only on a `v*` tag, because cuprated
-makes a cold build much too slow to run on every push.
+(.github/workflows/release.yml) runs on `main` and bumps the version, changelog
+and tag itself when release-worthy conventional commits land; manual runs can
+force a patch, minor or major bump. It does not run a cold cuprated build on
+every push that only touches docs, CI or chores.
 
 | Feature | Package | Effect |
 | --- | --- | --- |

@@ -198,31 +198,11 @@ pub fn api_key() -> String {
 /// The file wins over a variable that is already set, unlike the usual
 /// dotenv rule: this file is the credential a checkout is configured
 /// with, and a placeholder left in the environment should not shadow it.
-pub fn load_key_from_dotenv() {
-    let Ok(text) = std::fs::read_to_string(".env") else {
-        return;
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let target = match k.trim() {
-            KEY_ENV | KEY_ENV_ALT => KEY_ENV,
-            GHOST_PUBLIC_ENV => GHOST_PUBLIC_ENV,
-            GHOST_SECRET_ENV => GHOST_SECRET_ENV,
-            _ => continue,
-        };
-        let v = v.split(" #").next().unwrap_or(v).trim();
-        let v = v.trim_matches(|c| c == '"' || c == '\'');
-        if !v.is_empty() {
-            std::env::set_var(target, v);
-        }
-    }
-}
+/// No-op: mutating process environment from an arbitrary working-directory
+/// `.env` file via `std::env::set_var` is unsound in multi-threaded Rust
+/// (and a CWD-hijack hazard). Set `CYPHERGOAT_API_KEY`, `GHOSTSWAP_PUBLIC_KEY`,
+/// and `GHOSTSWAP_SECRET` in the process environment instead.
+pub fn load_key_from_dotenv() {}
 
 /// Network name CypherGoat expects: the lowercase chain id. Coins with a
 /// single network use their own ticker; the two with several have to
@@ -702,13 +682,17 @@ impl SavedOrder {
 }
 
 fn swaps_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".xmrtui").join("swaps")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("swaps")
 }
 
 fn swap_save_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".xmrtui").join("swap-save")
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("swap-save")
 }
 
 /// Whether swap orders may be saved. On by default; `/set swap-save off`
@@ -1562,7 +1546,7 @@ fn swap_http_client() -> reqwest::Client {
     crate::tor::proxy_builder(crate::tor::client_builder().timeout(Duration::from_secs(20)))
         .build()
         .unwrap_or_else(|_| {
-            reqwest::Client::builder()
+            crate::tor::client_builder()
                 .timeout(Duration::from_secs(20))
                 .proxy(reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static proxy"))
                 .build()

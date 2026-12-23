@@ -37,7 +37,6 @@ use zeroize::Zeroizing;
 use monero_address::Network;
 use monero_simple_request_rpc::SimpleRequestTransport;
 use monero_wallet::address::MoneroAddress;
-use ratatui_image::protocol::Protocol;
 use theme::Severity;
 use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane, WalletFileAction};
 use wallet::{
@@ -489,8 +488,9 @@ const QUIT_SAVE_WAIT: Duration = Duration::from_secs(2);
 /// next crash report is evidence instead of a memory of what was on
 /// screen. `~/.xmrtui/crash.log`, epoch seconds, appended.
 fn log_crash(info: &std::panic::PanicHookInfo<'_>) {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let dir = std::path::PathBuf::from(home).join(".xmrtui");
+    let dir = xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui");
     let _ = std::fs::create_dir_all(&dir);
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -510,7 +510,35 @@ fn log_crash(info: &std::panic::PanicHookInfo<'_>) {
     }
 }
 
+const USAGE: &str = "\
+xmrtui — terminal UI for the xmrtui Monero wallet
+
+USAGE:
+    xmrtui [--local-node | --no-local-node]
+
+OPTIONS:
+    --local-node       Start the local Monero node once a wallet is open
+    --no-local-node    Do not start the local node this run
+    -h, --help         Print this help
+    -V, --version      Print the version";
+
 fn main() -> io::Result<()> {
+    // `--help` and `--version` must work with no terminal attached: the
+    // release smoke test pipes them from a runner with no /dev/tty.
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--help" || a == "-h")
+    {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--version" || a == "-V")
+    {
+        println!("xmrtui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // The node child is this same binary. Handle it before the terminal,
     // theme or wallet state are touched: it has no screen and must not take
     // the TUI's raw-mode path.
@@ -525,6 +553,7 @@ fn main() -> io::Result<()> {
     // Before the runtime: scanning allocates a batch inside whichever
     // worker thread fetched it, and an uncapped glibc keeps that memory in
     // a per-thread arena forever.
+    xmrtui_core::harden_process();
     xmrtui_core::cap_malloc_arenas();
     // A panic mid-loop would otherwise leave the terminal in raw mode on
     // the alternate screen: restore it first, then let the default hook
@@ -1262,6 +1291,8 @@ fn play_sample(name: &str, bytes: &[u8]) {
         ("pw-play", &[]),
         ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
         ("mpv", &["--no-video", "--really-quiet"]),
+        ("play-audio", &[]),
+        ("termux-media-player", &["play"]),
     ];
     for (player, args) in PLAYERS {
         let Ok(mut child) = std::process::Command::new(player)
@@ -1329,20 +1360,18 @@ fn toast_err(ctx: &Ctx, msg: impl Into<String>) {
 
 /// Pre-encode the logo as unicode halfblocks — pure cells, no
 /// terminal-specific placement. Kitty placement doubled the logo on
-/// Ghostty (two stacked copies, one gray) and ratatui-image has no
-/// delete API, so stateful graphics aren't worth it for a static mark.
-/// None → block-art fallback.
-fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
+/// Ghostty (two stacked copies, one gray), so stateful graphics aren't
+/// worth it for a static mark. None → block-art fallback.
+fn init_logo() -> (Option<tui::Halfblocks>, Option<tui::Halfblocks>, String) {
     let img = match image::load_from_memory(include_bytes!("../assets/xmr-symbol.png")) {
         Ok(img) => img,
         Err(_) => return (None, None, "gfx: bad png (ascii)".to_string()),
     };
     // Composite transparent PNG onto the TUI background (0x1A1B1E) before
-    // handing to ratatui-image. The halfblocks encoder does `to_rgb8()`
-    // which drops alpha — transparent pixels would become black (0,0,0)
-    // and appear as black squares around the logo. Also pre-blends
-    // semi-transparent antialiased edges so Triangle filtering inside
-    // halfblocks (on RGB) produces correctly blended edge colors.
+    // encoding. `to_rgb8()` drops alpha — transparent pixels would become
+    // black (0,0,0) and appear as black squares around the logo. Also
+    // pre-blends semi-transparent antialiased edges so Triangle filtering
+    // (on RGB) produces correctly blended edge colors.
     const BG_R: u16 = 0x1A;
     const BG_G: u16 = 0x1B;
     const BG_B: u16 = 0x1E;
@@ -1365,15 +1394,25 @@ fn init_logo() -> (Option<Protocol>, Option<Protocol>, String) {
             px[3] = 255;
         }
     }
-    let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
-    let composited = image::DynamicImage::ImageRgb8(rgb);
-    let encode = |w, h| {
-        ratatui_image::protocol::halfblocks::Halfblocks::new(
-            composited.clone(),
-            ratatui::layout::Size::new(w, h),
-        )
-        .ok()
-        .map(Protocol::Halfblocks)
+    let composited = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+    let encode = |w: u16, h: u16| {
+        let px = image::imageops::resize(
+            &composited,
+            u32::from(w),
+            u32::from(h) * 2,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut cells = Vec::with_capacity(usize::from(w) * usize::from(h));
+        for y in 0..u32::from(h) {
+            for x in 0..u32::from(w) {
+                cells.push((px.get_pixel(x, y * 2).0, px.get_pixel(x, y * 2 + 1).0));
+            }
+        }
+        Some(tui::Halfblocks {
+            width: w,
+            height: h,
+            cells,
+        })
     };
     let large = encode(tui::LOGO_W, tui::LOGO_H);
     let small = encode(tui::LOGO_SM_W, tui::LOGO_SM_H);
@@ -1425,6 +1464,217 @@ fn swap_amount_digit(app: &App, c: char) -> bool {
 
 /// Prompt owns the keyboard unless a field is focused.
 /// Returns true when the app should exit.
+/// Route a key event to whichever modal overlay [`App::active_overlay`]
+/// reports. Exhaustive over [`tui::OverlayKind`] so a new overlay cannot be
+/// added without wiring its key handling.
+fn handle_overlay_key(
+    ctx: &Ctx,
+    app: &mut App,
+    overlay: tui::OverlayKind,
+    code: KeyCode,
+    mods: KeyModifiers,
+) -> bool {
+    use tui::OverlayKind;
+    match overlay {
+        OverlayKind::Seed => match code {
+            KeyCode::Esc => app.cancel_seed_card(),
+            KeyCode::Enter => submit_seed(ctx, app),
+            KeyCode::Char('c' | 'C') if app.seed_words.is_some() => copy_seed(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        },
+        OverlayKind::Donate => match code {
+            KeyCode::Esc => app.cancel_donate_card(),
+            KeyCode::Enter => submit_donate(ctx, app),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char('c' | 'C')
+                if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && app
+                        .donate_card
+                        .as_ref()
+                        .is_some_and(|d| d.amount.is_empty()) =>
+            {
+                copy_donate(ctx)
+            }
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Request => match code {
+            KeyCode::Esc => app.cancel_request_card(),
+            KeyCode::Enter => submit_request(ctx, app),
+            KeyCode::Up => app.step_receive(-1),
+            KeyCode::Down => app.step_receive(1),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) => app.type_char(c),
+            _ => {}
+        },
+        OverlayKind::ContactAdd => match code {
+            KeyCode::Esc => app.cancel_contact_add(),
+            KeyCode::Enter => submit_contact_add(ctx, app),
+            KeyCode::Tab | KeyCode::Down => app.cycle_focus(),
+            KeyCode::BackTab | KeyCode::Up => app.cycle_focus_back(),
+            KeyCode::Backspace => app.backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.type_char(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Contact => match code {
+            KeyCode::Esc => app.cancel_contact_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.contact_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.contact_picker_move(1),
+            KeyCode::Home => app.contact_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.contact_picker_move(PAGE_JUMP),
+            KeyCode::Char('a' | 'A') => app.open_contact_add(),
+            KeyCode::Enter => contact_enter(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Asset => match code {
+            KeyCode::Esc => {
+                if !app.asset_picker_escape() {
+                    app.cancel_asset_picker();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => app.asset_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.asset_picker_move(1),
+            KeyCode::PageUp => app.asset_picker_move(-PAGE_JUMP),
+            KeyCode::PageDown => app.asset_picker_move(PAGE_JUMP),
+            KeyCode::Home => app.asset_picker_goto(0),
+            KeyCode::End => app.asset_picker_goto(usize::MAX),
+            KeyCode::Enter => asset_enter(ctx, app),
+            KeyCode::Backspace => app.asset_picker_backspace(),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.asset_picker_type(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Payout => match code {
+            KeyCode::Esc => app.cancel_payout_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.payout_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.payout_picker_move(1),
+            KeyCode::Home => app.payout_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.payout_picker_move(PAGE_JUMP),
+            KeyCode::Enter => payout_enter(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Fiat => match code {
+            KeyCode::Esc => {
+                if !app.fiat_picker_escape() {
+                    app.cancel_fiat_picker();
+                }
+            }
+            KeyCode::Up => app.fiat_picker_move(-1),
+            KeyCode::Down => app.fiat_picker_move(1),
+            KeyCode::PageUp => app.fiat_picker_move(-FIAT_PAGE),
+            KeyCode::PageDown => app.fiat_picker_move(FIAT_PAGE),
+            KeyCode::Home => app.fiat_picker_goto(0),
+            KeyCode::End => app.fiat_picker_goto(usize::MAX),
+            KeyCode::Enter => fiat_enter(ctx, app),
+            KeyCode::Backspace => app.fiat_picker_backspace(),
+            KeyCode::Char('p' | 'P') if app.fiat_command_letter('p') => pin_fiat(ctx, app),
+            KeyCode::Char('s' | 'S') if app.fiat_command_letter('s') => sort_fiat(ctx, app),
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                app.fiat_picker_type(c)
+            }
+            _ => {}
+        },
+        OverlayKind::Keys => match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                app.keys_card = None;
+                app.clear_note();
+            }
+            KeyCode::Char('v') => {
+                if let Some(k) = app.keys_card.as_ref() {
+                    copy_osc52(&k.view_hex);
+                    toast(ctx, "copied private view key (auto-clears in 30s)");
+                    ctx.rt.spawn(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        copy_osc52("");
+                    });
+                }
+            }
+            KeyCode::Char('b') => match backup_wallet(ctx, None) {
+                Ok(msg) => app.note(Severity::Info, msg),
+                Err(e) => app.note(Severity::Err, e),
+            },
+            KeyCode::Char('s') => {
+                if let Some(k) = app.keys_card.as_ref() {
+                    if let Some(spend) = k.spend_hex.as_deref() {
+                        copy_osc52(spend);
+                        toast(ctx, "copied private spend key (auto-clears in 30s)");
+                        ctx.rt.spawn(async {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            copy_osc52("");
+                        });
+                    } else {
+                        toast_err(ctx, "watch-only wallet has no spend key");
+                    }
+                }
+            }
+            _ => {}
+        },
+        OverlayKind::Account => match code {
+            KeyCode::Esc => app.cancel_account_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.account_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.account_picker_move(1),
+            KeyCode::Home => app.account_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.account_picker_move(PAGE_JUMP),
+            KeyCode::Enter => apply_account_picker(ctx, app),
+            KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                if let Some(idx) = app.selected_account_picker() {
+                    account_cmd(ctx, app, Some("delete".to_string()), Some(idx.to_string()));
+                }
+            }
+            _ => {}
+        },
+        OverlayKind::Lang => match code {
+            KeyCode::Esc => app.cancel_lang_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.lang_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.lang_picker_move(1),
+            KeyCode::Home => app.lang_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.lang_picker_move(PAGE_JUMP),
+            KeyCode::Enter => {
+                if let Some(lang) = app.take_lang_picker() {
+                    i18n::save_current();
+                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
+                }
+            }
+            _ => {}
+        },
+        OverlayKind::Theme => match code {
+            KeyCode::Esc => app.cancel_theme_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.theme_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.theme_picker_move(1),
+            KeyCode::Home => app.theme_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.theme_picker_move(PAGE_JUMP),
+            KeyCode::Enter => keep_theme(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Fee => match code {
+            KeyCode::Esc => app.cancel_fee_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.fee_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.fee_picker_move(1),
+            KeyCode::Home => app.fee_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.fee_picker_move(PAGE_JUMP),
+            KeyCode::Enter => fee_enter(ctx, app),
+            _ => {}
+        },
+        OverlayKind::Network => match code {
+            KeyCode::Esc => app.cancel_network_picker(),
+            KeyCode::Up | KeyCode::Char('k') => app.network_picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.network_picker_move(1),
+            KeyCode::Home => app.network_picker_move(-PAGE_JUMP),
+            KeyCode::End => app.network_picker_move(PAGE_JUMP),
+            KeyCode::Enter => network_enter(ctx, app),
+            _ => {}
+        },
+    }
+    false
+}
+
 fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bool {
     if mods.contains(KeyModifiers::CONTROL) {
         // The send form's two chords. They only mean something while
@@ -1461,6 +1711,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             && app.contact_picker.is_none()
             && app.fiat_picker.is_none()
             && app.theme_picker.is_none()
+            && app.fee_picker.is_none()
+            && app.network_picker.is_none()
             && app.pw_change.is_none()
             && matches!(code, KeyCode::Char('o' | 'O'))
         {
@@ -1474,6 +1726,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             && app.pane == Pane::Swap
             && app.fiat_picker.is_none()
             && app.theme_picker.is_none()
+            && app.fee_picker.is_none()
+            && app.network_picker.is_none()
         {
             match code {
                 KeyCode::Char('n' | 'N') => {
@@ -1674,255 +1928,14 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         }
         return false;
     }
-    // The seed card holds the master secret, so it owns the keyboard for
-    // the same reason the password card does.
-    if app.seed_card.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_seed_card(),
-            KeyCode::Enter => submit_seed(ctx, app),
-            // Once the words are up there is no field to type into, so
-            // `c` takes the words instead of a letter for the password.
-            KeyCode::Char('c' | 'C') if app.seed_words.is_some() => copy_seed(ctx, app),
-            KeyCode::Backspace => app.backspace(),
-            KeyCode::Char(c) => app.type_char(c),
-            _ => {}
-        }
-        return false;
-    }
-    // The donation card is a form too: the amount is a buffer, and Enter
-    // hands it to the send review rather than paying it directly. It takes
-    // fiat symbols and codes (e.g. `10 cad`), so once an amount is being
-    // typed `c` belongs to the field and `^C` copies; when the field is
-    // empty, bare `c` copies the address too.
-    if app.donate_card.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_donate_card(),
-            KeyCode::Enter => submit_donate(ctx, app),
-            KeyCode::Backspace => app.backspace(),
-            KeyCode::Char('c' | 'C')
-                if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && app
-                        .donate_card
-                        .as_ref()
-                        .is_some_and(|d| d.amount.is_empty()) =>
-            {
-                copy_donate(ctx)
-            }
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.type_char(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    // The request card is a modal too: the amount is a buffer, so no
-    // shortcut may fire while it is open. ↑↓ picks the address the ask is
-    // for, which is the other input the card has.
-    if app.request_card.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_request_card(),
-            KeyCode::Enter => submit_request(ctx, app),
-            KeyCode::Up => app.step_receive(-1),
-            KeyCode::Down => app.step_receive(1),
-            KeyCode::Backspace => app.backspace(),
-            KeyCode::Char(c) => app.type_char(c),
-            _ => {}
-        }
-        return false;
-    }
-    // Naming a contact is typing, not commanding: the buffers are the
-    // name and address, so no shortcut fires and Enter saves. esc drops
-    // the form and returns to the list it was opened from.
-    if app.contact_add.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_contact_add(),
-            KeyCode::Enter => submit_contact_add(ctx, app),
-            KeyCode::Tab | KeyCode::Down => app.cycle_focus(),
-            KeyCode::BackTab | KeyCode::Up => app.cycle_focus_back(),
-            KeyCode::Backspace => app.backspace(),
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.type_char(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    // The address book is a modal list: arrows walk it, Enter uses the
-    // highlighted contact, `a` starts a new one, esc closes it.
-    if app.contact_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_contact_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.contact_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.contact_picker_move(1),
-            KeyCode::Home => app.contact_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.contact_picker_move(PAGE_JUMP),
-            KeyCode::Char('a' | 'A') => app.open_contact_add(),
-            KeyCode::Enter => contact_enter(ctx, app),
-            _ => {}
-        }
-        return false;
-    }
-    // The swap form's two lists are modals, and they own the keyboard:
-    // a letter typed here is a search, never a ticker in the field behind
-    // them.
-    if app.asset_picker.is_some() {
-        match code {
-            KeyCode::Esc => {
-                if !app.asset_picker_escape() {
-                    app.cancel_asset_picker();
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') => app.asset_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.asset_picker_move(1),
-            KeyCode::PageUp => app.asset_picker_move(-PAGE_JUMP),
-            KeyCode::PageDown => app.asset_picker_move(PAGE_JUMP),
-            KeyCode::Home => app.asset_picker_goto(0),
-            KeyCode::End => app.asset_picker_goto(usize::MAX),
-            KeyCode::Enter => asset_enter(ctx, app),
-            KeyCode::Backspace => app.asset_picker_backspace(),
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.asset_picker_type(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.payout_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_payout_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.payout_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.payout_picker_move(1),
-            KeyCode::Home => app.payout_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.payout_picker_move(PAGE_JUMP),
-            KeyCode::Enter => payout_enter(ctx, app),
-            _ => {}
-        }
-        return false;
-    }
-    // The fiat list is a modal too, and quieter than the theme picker:
-    // moving the highlight only moves the highlight, because a poll per
-    // row would be fifty requests to a rate-limited API.
-    if app.fiat_picker.is_some() {
-        match code {
-            KeyCode::Esc => {
-                // The first press clears the filter, the second closes.
-                if !app.fiat_picker_escape() {
-                    app.cancel_fiat_picker();
-                }
-            }
-            KeyCode::Up => app.fiat_picker_move(-1),
-            KeyCode::Down => app.fiat_picker_move(1),
-            KeyCode::PageUp => app.fiat_picker_move(-FIAT_PAGE),
-            KeyCode::PageDown => app.fiat_picker_move(FIAT_PAGE),
-            KeyCode::Home => app.fiat_picker_goto(0),
-            KeyCode::End => app.fiat_picker_goto(usize::MAX),
-            KeyCode::Enter => fiat_enter(ctx, app),
-            KeyCode::Backspace => app.fiat_picker_backspace(),
-            // `p` and `s` act as soon as they cannot be another letter
-            // of the search: `canadian` then `p` pins CAD and `swiss`
-            // then `s` sorts, while `php` and `pkr` still take the `p`
-            // they need.
-            KeyCode::Char('p' | 'P') if app.fiat_command_letter('p') => pin_fiat(ctx, app),
-            KeyCode::Char('s' | 'S') if app.fiat_command_letter('s') => sort_fiat(ctx, app),
-            // Everything else printable narrows the list, so `cad` is a
-            // search rather than a sequence of actions.
-            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                app.fiat_picker_type(c)
-            }
-            _ => {}
-        }
-        return false;
-    }
-    // The theme picker is a modal: every palette it walks past is on
-    // screen, so Enter is the only key that may keep one and esc is the
-    // only way out without.
-    if app.keys_card.is_some() {
-        match code {
-            KeyCode::Esc | KeyCode::Enter => {
-                app.keys_card = None;
-                app.clear_note();
-            }
-            KeyCode::Char('v') => {
-                if let Some(k) = app.keys_card.as_ref() {
-                    copy_osc52(&k.view_hex);
-                    toast(ctx, "copied private view key (auto-clears in 30s)");
-                    ctx.rt.spawn(async {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        copy_osc52("");
-                    });
-                }
-            }
-            KeyCode::Char('b') => match backup_wallet(ctx, None) {
-                Ok(msg) => app.note(Severity::Info, msg),
-                Err(e) => app.note(Severity::Err, e),
-            },
-            KeyCode::Char('s') => {
-                if let Some(k) = app.keys_card.as_ref() {
-                    if let Some(spend) = k.spend_hex.as_deref() {
-                        copy_osc52(spend);
-                        toast(ctx, "copied private spend key (auto-clears in 30s)");
-                        ctx.rt.spawn(async {
-                            tokio::time::sleep(Duration::from_secs(30)).await;
-                            copy_osc52("");
-                        });
-                    } else {
-                        toast_err(ctx, "watch-only wallet has no spend key");
-                    }
-                }
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.account_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_account_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.account_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.account_picker_move(1),
-            KeyCode::Home => app.account_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.account_picker_move(PAGE_JUMP),
-            KeyCode::Enter => apply_account_picker(ctx, app),
-            KeyCode::Char('d' | 'D') | KeyCode::Delete => {
-                if let Some(idx) = app.selected_account_picker() {
-                    account_cmd(ctx, app, Some("delete".to_string()), Some(idx.to_string()));
-                }
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.lang_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_lang_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.lang_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.lang_picker_move(1),
-            KeyCode::Home => app.lang_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.lang_picker_move(PAGE_JUMP),
-            KeyCode::Enter => {
-                if let Some(lang) = app.take_lang_picker() {
-                    i18n::save_current();
-                    toast(ctx, format!("language: {} ({})", lang.name(), lang.code()));
-                }
-            }
-            _ => {}
-        }
-        return false;
-    }
-    if app.theme_picker.is_some() {
-        match code {
-            KeyCode::Esc => app.cancel_theme_picker(),
-            KeyCode::Up | KeyCode::Char('k') => app.theme_picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.theme_picker_move(1),
-            KeyCode::Home => app.theme_picker_move(-PAGE_JUMP),
-            KeyCode::End => app.theme_picker_move(PAGE_JUMP),
-            KeyCode::Enter => keep_theme(ctx, app),
-            _ => {}
-        }
-        return false;
+    if let Some(overlay) = app.active_overlay() {
+        return handle_overlay_key(ctx, app, overlay, code, mods);
     }
     match code {
         KeyCode::Esc => {
-            app.close();
+            if !app.close() {
+                close_wallet(ctx, app);
+            }
             false
         }
         // `?` is not a second door. It opens the same palette `/` does.
@@ -2303,6 +2316,14 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
                 app.theme_picker_goto(i);
                 keep_theme(ctx, app);
             }
+            Some(Click::Fee(i)) => {
+                app.fee_picker_goto(i);
+                fee_enter(ctx, app);
+            }
+            Some(Click::Network(i)) => {
+                app.network_picker_goto(i);
+                network_enter(ctx, app);
+            }
             // A currency row is the whole action: there is nothing to
             // preview, so a click that only moved the highlight would
             // need a second click to do anything.
@@ -2326,7 +2347,9 @@ fn handle_mouse(ctx: &Ctx, app: &mut App, m: MouseEvent) {
         },
         // Right-click is the back key: it closes the detail view, the
         // palette, or a pane, and never sends anything.
-        MouseEventKind::Down(MouseButton::Right) => app.close(),
+        MouseEventKind::Down(MouseButton::Right) => {
+            app.close();
+        }
         _ => {}
     }
 }
@@ -2359,6 +2382,7 @@ fn open_explorer(ctx: &Ctx, app: &App) {
             launchers.push(b);
         }
     }
+    launchers.push("termux-open-url".to_string());
     launchers.push("xdg-open".to_string());
     launchers.push("open".to_string());
     let launched = launchers.iter().any(|cmd| {
@@ -3309,37 +3333,11 @@ fn run_command_locked(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
     match c {
         cmd::Parsed::WalletDelete { name } => wallet_delete(app, name),
         cmd::Parsed::WalletRename { from, to } => wallet_rename(app, from, to),
-        cmd::Parsed::UnlockMode(m, name_arg) => {
-            open_unlock_form(
-                app,
-                match m {
-                    cmd::UnlockModeCmd::Create => tui::UnlockMode::Create,
-                    cmd::UnlockModeCmd::Restore => tui::UnlockMode::Restore,
-                    cmd::UnlockModeCmd::Open => tui::UnlockMode::Open,
-                },
-            );
-            app.focus = Some(match app.unlock_mode {
-                tui::UnlockMode::Restore => tui::Focus::USeed,
-                tui::UnlockMode::Open => {
-                    app.refresh_wallets();
-                    // An explicit `/open name` wins over the highlight. A
-                    // name with no file stays typed so Enter can report
-                    // it missing instead of opening something else.
-                    if let Some(name) = name_arg {
-                        app.u_name = name;
-                    }
-                    if let Some(i) = app.wallet_files.iter().position(|n| *n == app.u_name) {
-                        app.wallet_sel = i;
-                    }
-                    if app.wallet_files.is_empty() {
-                        tui::Focus::UName
-                    } else {
-                        tui::Focus::UPassword
-                    }
-                }
-                _ => tui::Focus::UName,
-            });
-        }
+        cmd::Parsed::UnlockMode(m, name_arg) => match m {
+            cmd::UnlockModeCmd::Open => open_wallet_picker(app, name_arg),
+            cmd::UnlockModeCmd::Create => open_unlock_form(app, tui::UnlockMode::Create),
+            cmd::UnlockModeCmd::Restore => open_unlock_form(app, tui::UnlockMode::Restore),
+        },
         cmd::Parsed::Debug { clear } => open_debug(app, clear),
         cmd::Parsed::Check {
             txid,
@@ -3803,18 +3801,27 @@ fn spawn_tor_poll(ctx: &Ctx) {
 
 /// `/fee [level]`: the priority the next quote and send are built at. It
 /// is a preference, so it works before a wallet is open — nothing about
-/// it needs keys, and choosing it early is the point.
+/// it needs keys, and choosing it early is the point. Bare `/fee` opens
+/// the picker; a named level applies straight away.
 fn set_fee_level(ctx: &Ctx, app: &mut App, arg: Option<&str>) {
-    let level = match arg {
-        Some(a) => match FeeLevel::from_name(a) {
-            Some(l) => l,
-            None => {
-                toast_err(ctx, "usage: /fee [low|normal|elevated|priority]");
-                return;
-            }
-        },
-        None => app.fee_level.next(),
+    let Some(a) = arg else {
+        app.open_fee_picker();
+        return;
     };
+    match FeeLevel::from_name(a) {
+        Some(level) => apply_fee_level(ctx, app, level),
+        None => toast_err(ctx, "usage: /fee [low|normal|elevated|priority]"),
+    }
+}
+
+/// Keep the highlighted priority from the picker.
+fn fee_enter(ctx: &Ctx, app: &mut App) {
+    if let Some(level) = app.take_fee_picker() {
+        apply_fee_level(ctx, app, level);
+    }
+}
+
+fn apply_fee_level(ctx: &Ctx, app: &mut App, level: FeeLevel) {
     // A screen already showing a quoted fee paid for the old level; keep
     // the two from disagreeing by dropping the quote.
     let quoted = app.send_confirm.take().is_some();
@@ -4144,7 +4151,10 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
         cmd::Parsed::Close => close_wallet(ctx, app),
         cmd::Parsed::Save => save_now(ctx),
         cmd::Parsed::Rescan { height } => rescan(ctx, height),
-        cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "wallet already open"),
+        cmd::Parsed::UnlockMode(cmd::UnlockModeCmd::Open, name) => {
+            switch_wallet(ctx, app, name)
+        }
+        cmd::Parsed::UnlockMode(_, _) => toast_err(ctx, "close the wallet first — /close"),
         // The file being deleted or renamed may be the one the wallet is
         // writing to; lock first, so nothing is saved over the change.
         cmd::Parsed::WalletDelete { .. } | cmd::Parsed::WalletRename { .. } => {
@@ -4165,18 +4175,32 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
         app.prompt.clear();
         return;
     }
-    let before = app.network_idx;
-    match arg.as_deref().map(|s| s.to_lowercase()).as_deref() {
-        Some("mainnet") | Some("main") => app.network_idx = 0,
-        Some("stagenet") | Some("stage") => app.network_idx = 1,
-        Some("testnet") | Some("test") => app.network_idx = 2,
-        Some(_) => {
+    let Some(arg) = arg else {
+        app.open_network_picker();
+        return;
+    };
+    let target = match arg.to_lowercase().as_str() {
+        "mainnet" | "main" => 0usize,
+        "stagenet" | "stage" => 1,
+        "testnet" | "test" => 2,
+        _ => {
             app.note(Severity::Err, "usage: /network mainnet|stagenet|testnet");
+            app.prompt.clear();
+            return;
         }
-        None => {
-            app.note(Severity::Info, format!("network: {}", app.network_name()));
-        }
+    };
+    apply_network(ctx, app, target, app.network_idx);
+    app.prompt.clear();
+}
+
+fn network_enter(ctx: &Ctx, app: &mut App) {
+    if let Some((chosen, origin)) = app.take_network_picker() {
+        apply_network(ctx, app, chosen, origin);
     }
+}
+
+fn apply_network(ctx: &Ctx, app: &mut App, target: usize, before: usize) {
+    app.network_idx = target.min(2);
     // A local node runs one chain, so a network change is the one case where
     // a running child cannot follow: stop it instead of leaving a mainnet
     // node under a stagenet screen. Its data stays, so switching back and
@@ -4198,20 +4222,23 @@ fn network_cmd(ctx: &Ctx, app: &mut App, arg: Option<String>) {
             );
         }
     }
-    app.prompt.clear();
 }
 
 /// `~/.xmrtui/theme`: the last palette chosen, one name, no config file to
 /// parse. A theme is a preference, not state — a missing or unreadable
 /// file just means the default.
 fn theme_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".xmrtui").join("theme")
+    xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui")
+        .join("theme")
 }
 
 fn fee_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".xmrtui").join("fee")
+    xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui")
+        .join("fee")
 }
 
 /// The priority chosen last time, `normal` if none was ever chosen. A
@@ -4233,8 +4260,10 @@ fn save_fee_level(level: FeeLevel) {
 }
 
 fn fiat_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".xmrtui").join("fiat")
+    xmrtui_core::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".xmrtui")
+        .join("fiat")
 }
 
 fn fiat_favorites_path() -> std::path::PathBuf {
@@ -4811,6 +4840,41 @@ fn open_unlock_form(app: &mut App, mode: tui::UnlockMode) {
         tui::UnlockMode::Restore => tui::Focus::USeed,
         _ => tui::Focus::UName,
     });
+}
+
+/// Put the open-wallet picker on screen, with `name` typed if given.
+/// Shared by `/open` on the lock screen and while another wallet is open:
+/// the form is the same either way.
+fn open_wallet_picker(app: &mut App, name: Option<String>) {
+    open_unlock_form(app, tui::UnlockMode::Open);
+    app.refresh_wallets();
+    // An explicit `/open name` wins over the highlight. A name with no
+    // file stays typed so Enter can report it missing instead of opening
+    // something else.
+    if let Some(name) = name {
+        app.u_name = name;
+    }
+    if let Some(i) = app.wallet_files.iter().position(|n| *n == app.u_name) {
+        app.wallet_sel = i;
+    }
+    app.focus = Some(if app.wallet_files.is_empty() {
+        tui::Focus::UName
+    } else {
+        tui::Focus::UPassword
+    });
+}
+
+/// `/open` while a wallet is already open: drop it (saving first, the
+/// same release `/close` uses) and put the picker up for another. The
+/// seed gate still wins: an unbacked-up seed must not leave the screen.
+fn switch_wallet(ctx: &Ctx, app: &mut App, name: Option<String>) {
+    if seed_gate_holds(app) {
+        toast_err(ctx, "back up the seed first — /open waits");
+        return;
+    }
+    let old = release_wallet(ctx, true);
+    app.close_wallet(old);
+    open_wallet_picker(app, name);
 }
 
 /// `r` on the shelf: the old name is the argument already, so only the new
@@ -9491,6 +9555,7 @@ const CLIPBOARD_CMDS: &[(&str, &[&str])] = &[
     ("xclip", &["-o", "-selection", "clipboard"]),
     ("xsel", &["-b"]),
     ("pbpaste", &[]),
+    ("termux-clipboard-get", &[]),
 ];
 
 /// `ctrl+v`: read the clipboard ourselves instead of waiting for a paste
