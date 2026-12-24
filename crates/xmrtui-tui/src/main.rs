@@ -1597,6 +1597,12 @@ fn idle(app: &App) -> bool {
         && !app.menu_open()
 }
 
+/// Whether tab-bar navigation (`←`/`→`, and `Tab`/`BackTab` on panes
+/// without form fields) is live.
+fn can_cycle_pane(app: &App) -> bool {
+    app.unlocked && idle(app) && !app.show_tx && app.send_confirm.is_none()
+}
+
 /// The welcome card with nothing over it: the shelf owns the keyboard, so
 /// its single letters act on the highlighted file instead of being typed
 /// into a prompt. A form or the palette takes the keys back.
@@ -2337,6 +2343,8 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         KeyCode::Tab => {
             if app.unlock_name_taken() {
                 say_name_taken(app);
+            } else if can_cycle_pane(app) && app.fields().is_empty() {
+                app.cycle_pane(1);
             } else {
                 app.cycle_focus();
             }
@@ -2345,9 +2353,19 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         KeyCode::BackTab => {
             if app.unlock_name_taken() {
                 say_name_taken(app);
+            } else if can_cycle_pane(app) && app.fields().is_empty() {
+                app.cycle_pane(-1);
             } else {
                 app.cycle_focus_back();
             }
+            false
+        }
+        KeyCode::Left if can_cycle_pane(app) => {
+            app.cycle_pane(-1);
+            false
+        }
+        KeyCode::Right if can_cycle_pane(app) => {
+            app.cycle_pane(1);
             false
         }
         KeyCode::Backspace => {
@@ -5091,6 +5109,12 @@ fn ensure_hist_prices(ctx: &Ctx, app: &App) {
         .get(&currency)
         .is_some_and(|s| s.covers(&currency, from, to))
     {
+        return;
+    }
+    // Instant cache hit: derive from cached USD history + FX table with
+    // zero network requests so switching `/fiat` repaints on the same frame.
+    if let Some(cached) = price::cached_historical_series(&currency, from, to) {
+        sh.hist_prices.insert(currency, Arc::new(cached));
         return;
     }
     if let Some((c, f, t, at)) = &sh.hist_fetch {

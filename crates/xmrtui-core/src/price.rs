@@ -485,7 +485,18 @@ impl RateCache {
     }
 }
 
+/// How long the in-process USD FX table (`open.er-api.com/v6/latest/USD`)
+/// is reused before refreshing. Matches the API's `max-age=3600` header.
+const FX_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+
+struct FxTable {
+    rates: HashMap<String, f64>,
+    fetched: Instant,
+}
+
 static RATE_CACHE: OnceLock<Mutex<RateCache>> = OnceLock::new();
+static FX_CACHE: OnceLock<Mutex<Option<FxTable>>> = OnceLock::new();
+static USD_HIST_CACHE: OnceLock<Mutex<Option<HistSeries>>> = OnceLock::new();
 static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, reqwest::Client>>> = OnceLock::new();
 static GECKO_COOLDOWN_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
@@ -620,11 +631,119 @@ fn needs_usd_cross(currency: &str) -> bool {
     matches!(currency, "pyg")
 }
 
-async fn fetch_usd_cross(currency: &str) -> Result<f64, String> {
+fn fx_cache_path() -> PathBuf {
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("fx-cache")
+}
+
+fn render_fx_cache(at: u64, rates: &HashMap<String, f64>) -> String {
+    let mut rows: Vec<(&str, f64)> = rates.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    rows.sort_by_key(|(k, _)| *k);
+    let mut out = format!("at\t{at}\n");
+    for (code, rate) in rows {
+        let _ = writeln!(out, "{code}\t{rate}");
+    }
+    out
+}
+
+fn parse_fx_cache(text: &str) -> Option<(u64, HashMap<String, f64>)> {
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    let (tag, ts) = header.split_once('\t')?;
+    if tag != "at" {
+        return None;
+    }
+    let at = ts.parse::<u64>().ok()?;
+    let mut rates = HashMap::new();
+    for line in lines {
+        let Some((code, val)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(cur) = currency(code) else {
+            continue;
+        };
+        let Ok(rate) = val.parse::<f64>() else {
+            continue;
+        };
+        if rate.is_finite() && rate > 0.0 {
+            rates.insert(cur.to_string(), rate);
+        }
+    }
+    (!rates.is_empty()).then_some((at, rates))
+}
+
+fn remember_fx_table(at: u64, rates: &HashMap<String, f64>) {
+    let path = fx_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = crate::write_atomic(&path, render_fx_cache(at, rates).as_bytes(), false);
+}
+
+fn load_fx_cache_from_disk() -> Option<FxTable> {
+    let text = std::fs::read_to_string(fx_cache_path()).ok()?;
+    let (at, rates) = parse_fx_cache(&text)?;
+    let age = now_unix().saturating_sub(at);
+    let fetched = Instant::now()
+        .checked_sub(Duration::from_secs(age.min(FX_CACHE_TTL.as_secs() * 2)))
+        .unwrap_or_else(Instant::now);
+    Some(FxTable { rates, fetched })
+}
+
+/// Synchronous lookup of a cached USD→`code` FX rate from memory or disk.
+/// Never touches the network.
+pub fn cached_fx_rate(code: &str) -> Option<f64> {
+    let cur = currency(code)?;
+    if cur == "usd" {
+        return Some(1.0);
+    }
+    let cell = FX_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = load_fx_cache_from_disk();
+    }
+    guard.as_ref().and_then(|t| t.rates.get(cur).copied())
+}
+
+async fn fetch_usd_fx_table() -> Result<HashMap<String, f64>, String> {
+    let cell = FX_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = load_fx_cache_from_disk();
+        }
+        if let Some(table) = guard.as_ref() {
+            if table.fetched.elapsed() < FX_CACHE_TTL {
+                return Ok(table.rates.clone());
+            }
+        }
+    }
     let body = get_text_checked("https://open.er-api.com/v6/latest/USD")
         .await
         .map_err(|e| e.msg)?;
-    parse_usd_cross(&body, currency)
+    let rates = parse_usd_cross_table(&body)?;
+    let now = now_unix();
+    remember_fx_table(now, &rates);
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(FxTable {
+        rates: rates.clone(),
+        fetched: Instant::now(),
+    });
+    Ok(rates)
+}
+
+async fn fetch_usd_cross(currency: &str) -> Result<f64, String> {
+    let cur = currency.trim().to_ascii_lowercase();
+    if cur == "usd" {
+        return Ok(1.0);
+    }
+    let rates = fetch_usd_fx_table().await?;
+    rates
+        .get(&cur)
+        .copied()
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .ok_or_else(|| format!("price: no {} usd cross rate in the answer", cur.to_uppercase()))
 }
 
 /// Quote one coin directly in `currency` from CoinGecko (or 1.0 immediately
@@ -668,6 +787,15 @@ async fn direct_quote(ticker: &str, currency: &str) -> Result<Price, String> {
                 Some(pair) => fetch_kraken_quote(pair)
                     .await
                     .map_err(|kraken_err| format!("{}; fallback: {kraken_err}", gecko_err.msg))?,
+                None if ticker == "xmr" => {
+                    let usd = fetch_kraken_quote("XMRUSD").await.map_err(|kraken_err| {
+                        format!("{}; fallback: {kraken_err}", gecko_err.msg)
+                    })?;
+                    let cross = fetch_usd_cross(currency)
+                        .await
+                        .map_err(|cross_err| format!("{}; cross: {cross_err}", gecko_err.msg))?;
+                    usd * cross
+                }
                 None => return Err(gecko_err.msg),
             }
         }
@@ -686,8 +814,10 @@ async fn direct_quote(ticker: &str, currency: &str) -> Result<Price, String> {
     Ok(price)
 }
 
-/// Quote through a USD cross rate when the currency has no direct CoinGecko
-/// pair: `XMR/PYG = XMR/USD * USD/PYG`.
+/// Quote through a USD cross rate: `COIN/CUR = COIN/USD * USD/CUR`.
+/// Runs the USD quote and FX table lookup in parallel on a cold cache;
+/// once both are warm, switching to any of the 51 currencies resolves in
+/// 0 ms with 0 network requests.
 async fn cross_quote(ticker: &str, currency: &str) -> Result<Price, String> {
     let cache = RATE_CACHE.get_or_init(|| Mutex::new(RateCache::default()));
     let now = Instant::now();
@@ -698,12 +828,13 @@ async fn cross_quote(ticker: &str, currency: &str) -> Result<Price, String> {
     {
         return Ok(hit);
     }
-    let usd = direct_quote(ticker, "usd").await?;
-    let cross = fetch_usd_cross(currency).await?;
+    let (usd_res, cross_res) = tokio::join!(direct_quote(ticker, "usd"), fetch_usd_cross(currency));
+    let usd = usd_res?;
+    let cross = cross_res?;
     let price = Price {
         currency: currency.to_string(),
         per_xmr: usd.per_xmr * cross,
-        at: now_unix(),
+        at: usd.at,
     };
     cache.lock().unwrap_or_else(|e| e.into_inner()).put(
         ticker,
@@ -717,8 +848,9 @@ async fn cross_quote(ticker: &str, currency: &str) -> Result<Price, String> {
 /// Quote one coin in `currency` from CoinGecko (or 1.0 immediately for USD
 /// stablecoins quoted in USD). XMR/USD and XMR/EUR fall back to Kraken when
 /// CoinGecko fails, so a rate limit or outage does not blank the title.
-/// Currencies without a direct CoinGecko pair (PYG) cross the USD quote
-/// through open.er-api.com.
+/// Non-USD XMR quotes cross the cached USD quote through the cached
+/// `open.er-api.com` FX table so switching across all 51 currencies needs
+/// zero extra network requests once warm.
 ///
 /// Successful network quotes are cached in-process for five minutes
 /// (`CACHE_TTL` / [`POLL_SECS`]), so the title poll, a send-form conversion
@@ -731,7 +863,7 @@ pub async fn quote(ticker: &str, currency: &str) -> Result<Price, String> {
     let currency = self::currency(currency)
         .ok_or_else(|| format!("unsupported currency: {}", currency.trim()))?
         .to_string();
-    if needs_usd_cross(&currency) {
+    if currency != "usd" && (ticker == "xmr" || needs_usd_cross(&currency)) {
         return cross_quote(&ticker, &currency).await;
     }
     direct_quote(&ticker, &currency).await
@@ -759,12 +891,33 @@ fn price_cache_path() -> PathBuf {
 /// switching back to a currency instead of leaving it blank until the
 /// first network answer arrives.
 pub fn cached_quote(code: &str) -> Option<Price> {
-    let cur = code.trim().to_ascii_lowercase();
-    currency(&cur)?;
-    let text = std::fs::read_to_string(price_cache_path()).ok()?;
-    parse_cached(&text)
-        .into_iter()
-        .find(|p| p.currency.eq_ignore_ascii_case(&cur))
+    let cur = currency(code)?;
+    let rows = std::fs::read_to_string(price_cache_path())
+        .ok()
+        .map(|text| parse_cached(&text))
+        .unwrap_or_default();
+    let direct = rows.iter().find(|p| p.currency.eq_ignore_ascii_case(cur)).cloned();
+    if cur == "usd" {
+        return direct;
+    }
+    let derived = rows
+        .iter()
+        .find(|p| p.currency.eq_ignore_ascii_case("usd"))
+        .and_then(|usd| {
+            let fx = cached_fx_rate(cur)?;
+            let per_xmr = usd.per_xmr * fx;
+            (per_xmr.is_finite() && per_xmr > 0.0).then(|| Price {
+                currency: cur.to_string(),
+                per_xmr,
+                at: usd.at,
+            })
+        });
+    match (direct, derived) {
+        (Some(d), Some(c)) => Some(if c.at >= d.at { c } else { d }),
+        (Some(d), None) => Some(d),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
 }
 
 /// Remember one successful XMR quote across launches. The file holds only
@@ -879,23 +1032,169 @@ impl HistSeries {
     }
 }
 
+/// Scale every `(timestamp, rate)` point by `factor`, dropping non-finite
+/// or non-positive results.
+fn scale_series(points: Vec<(u64, f64)>, factor: f64) -> Vec<(u64, f64)> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return Vec::new();
+    }
+    points
+        .into_iter()
+        .filter_map(|(t, r)| {
+            let scaled = r * factor;
+            (scaled.is_finite() && scaled > 0.0).then_some((t, scaled))
+        })
+        .collect()
+}
+
+fn usd_hist_cache_path() -> PathBuf {
+    crate::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".xmrtui")
+        .join("price-history-usd")
+}
+
+fn render_hist_cache(series: &HistSeries) -> String {
+    let mut out = format!("range\t{}\t{}\n", series.from, series.to);
+    for (t, r) in &series.points {
+        let _ = writeln!(out, "{t}\t{r}");
+    }
+    out
+}
+
+fn parse_hist_cache(text: &str) -> Option<HistSeries> {
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    let mut hcols = header.split('\t');
+    let (Some("range"), Some(f), Some(t), None) =
+        (hcols.next(), hcols.next(), hcols.next(), hcols.next())
+    else {
+        return None;
+    };
+    let from = f.parse::<u64>().ok()?;
+    let to = t.parse::<u64>().ok()?;
+    let mut points = Vec::new();
+    for line in lines {
+        let Some((ts, val)) = line.split_once('\t') else {
+            continue;
+        };
+        let (Ok(ts), Ok(rate)) = (ts.parse::<u64>(), val.parse::<f64>()) else {
+            continue;
+        };
+        if ts > 0 && rate.is_finite() && rate > 0.0 {
+            points.push((ts, rate));
+        }
+    }
+    points.sort_by_key(|(ts, _)| *ts);
+    points.dedup_by_key(|(ts, _)| *ts);
+    (!points.is_empty()).then_some(HistSeries {
+        currency: "usd".to_string(),
+        from,
+        to,
+        points,
+    })
+}
+
+fn remember_usd_hist(from: u64, to: u64, points: &[(u64, f64)]) {
+    if points.is_empty() {
+        return;
+    }
+    let cell = USD_HIST_CACHE.get_or_init(|| Mutex::new(None));
+    let merged = {
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pts = points.to_vec();
+        let (mut lo, mut hi) = (from, to);
+        if let Some(prev) = guard.as_ref() {
+            lo = lo.min(prev.from);
+            hi = hi.max(prev.to);
+            pts.extend_from_slice(&prev.points);
+        }
+        pts.sort_by_key(|(t, _)| *t);
+        pts.dedup_by_key(|(t, _)| *t);
+        let series = HistSeries {
+            currency: "usd".to_string(),
+            from: lo,
+            to: hi,
+            points: pts,
+        };
+        *guard = Some(series.clone());
+        series
+    };
+    let path = usd_hist_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = crate::write_atomic(&path, render_hist_cache(&merged).as_bytes(), false);
+}
+
+fn cached_usd_hist(from: u64, to: u64) -> Option<HistSeries> {
+    let cell = USD_HIST_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        if let Ok(text) = std::fs::read_to_string(usd_hist_cache_path()) {
+            *guard = parse_hist_cache(&text);
+        }
+    }
+    guard
+        .as_ref()
+        .filter(|s| s.covers("usd", from, to) && !s.points.is_empty())
+        .cloned()
+}
+
+/// Synchronously derive a historical series for any of the 51 supported
+/// currencies from the cached USD base history + cached FX table.
+/// Returns `None` if either cache is cold; never touches the network.
+pub fn cached_historical_series(code: &str, from: u64, to: u64) -> Option<HistSeries> {
+    let cur = currency(code)?;
+    let usd = cached_usd_hist(from, to)?;
+    if cur == "usd" {
+        return Some(usd);
+    }
+    let cross = cached_fx_rate(cur)?;
+    let points = scale_series(usd.points, cross);
+    (!points.is_empty()).then_some(HistSeries {
+        currency: cur.to_string(),
+        from: usd.from,
+        to: usd.to,
+        points,
+    })
+}
+
+async fn usd_historical_series(from: u64, to: u64) -> Result<Vec<(u64, f64)>, String> {
+    let from = from.min(to);
+    let to = to.max(from);
+    if let Some(hit) = cached_usd_hist(from, to) {
+        return Ok(hit.points);
+    }
+    let points = historical_series_direct("usd", from, to).await?;
+    remember_usd_hist(from, to, &points);
+    Ok(points)
+}
+
 /// Historical XMR price points in `code` (a currency code like `usd`)
-/// between `from` and `to` (Unix seconds), from CoinGecko's range endpoint.
-/// One request covers the whole activity list, so a wallet with years of
-/// history is not one API call per row. The public endpoint only serves
-/// the past 365 days; older ranges fall back to Kraken's daily OHLC for
-/// USD/EUR (and rows it cannot cover stay blank). PYG has no historical
-/// series in either source, so it returns an empty answer without a
-/// request. If CoinGecko fails and Kraken has no pair, the error is
-/// returned so the caller can back off.
+/// between `from` and `to` (Unix seconds). Uses the shared USD base series
+/// (CoinGecko 365-day range + Kraken daily OHLC fallback, cached in memory
+/// and on disk) crossed through the cached `open.er-api.com` FX table in
+/// parallel, so switching between any of the 51 currencies once warm takes
+/// 0 network requests.
 pub async fn historical_series(code: &str, from: u64, to: u64) -> Result<Vec<(u64, f64)>, String> {
     let cur = code.to_ascii_lowercase();
     if currency(&cur).is_none() {
         return Err(format!("price: unknown currency {cur}"));
     }
-    if needs_usd_cross(&cur) {
+    if cur == "usd" {
+        return usd_historical_series(from, to).await;
+    }
+    let (usd_res, cross_res) = tokio::join!(usd_historical_series(from, to), fetch_usd_cross(&cur));
+    let usd_points = usd_res?;
+    if usd_points.is_empty() {
         return Ok(Vec::new());
     }
+    let cross = cross_res?;
+    Ok(scale_series(usd_points, cross))
+}
+
+async fn historical_series_direct(cur: &str, from: u64, to: u64) -> Result<Vec<(u64, f64)>, String> {
     let from = from.min(to);
     let to = to.max(from);
     let cutoff = now_unix().saturating_sub(HISTORY_MAX_AGE_DAYS * 86_400);
@@ -925,17 +1224,29 @@ pub async fn historical_series(code: &str, from: u64, to: u64) -> Result<Vec<(u6
         }
     }
     if points.is_empty() || from < cutoff {
-        if let Some(pair) = kraken_pair("xmr", &cur) {
-            match kraken_ohlc(pair, from, to).await {
-                Ok(mut older) => {
-                    points.append(&mut older);
-                    points.sort_by_key(|(t, _)| *t);
-                    points.dedup_by_key(|(t, _)| *t);
+        let fallback = if let Some(pair) = kraken_pair("xmr", cur) {
+            kraken_ohlc(pair, from, to).await
+        } else {
+            match kraken_ohlc("XMRUSD", from, to).await {
+                Ok(usd_pts) => match fetch_usd_cross(cur).await {
+                    Ok(cross) => Ok(scale_series(usd_pts, cross)),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        };
+        match fallback {
+            Ok(mut older) => {
+                if let Some(&(earliest, _)) = points.first() {
+                    older.retain(|(t, _)| *t < earliest);
                 }
-                Err(e) => {
-                    if points.is_empty() && first_err.is_none() {
-                        first_err = Some(e);
-                    }
+                points.append(&mut older);
+                points.sort_by_key(|(t, _)| *t);
+                points.dedup_by_key(|(t, _)| *t);
+            }
+            Err(e) => {
+                if points.is_empty() && first_err.is_none() {
+                    first_err = Some(e);
                 }
             }
         }
@@ -1073,6 +1384,37 @@ pub fn parse_id(body: &str, id: &str, currency: &str) -> Result<f64, String> {
 /// tested without a network or an API key.
 pub fn parse(body: &str, currency: &str) -> Result<f64, String> {
     parse_id(body, "monero", currency)
+}
+
+/// Pull all supported currencies out of `{"result":"success","rates":{...}}`.
+pub fn parse_usd_cross_table(body: &str) -> Result<HashMap<String, f64>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
+    if let Some(result) = v.get("result") {
+        let status = result.as_str().unwrap_or("malformed");
+        if !status.eq_ignore_ascii_case("success") {
+            return Err(format!("price: usd cross result {status}"));
+        }
+    }
+    let rates = v
+        .get("rates")
+        .and_then(|r| r.as_object())
+        .ok_or_else(|| "price: no rates table in usd cross answer".to_string())?;
+    let mut out = HashMap::with_capacity(CURRENCIES.len());
+    for &(code, _, _) in CURRENCIES {
+        let upper = code.to_ascii_uppercase();
+        if let Some(r) = rates
+            .get(&upper)
+            .and_then(|v| v.as_f64())
+            .filter(|r| r.is_finite() && *r > 0.0)
+        {
+            out.insert(code.to_string(), r);
+        }
+    }
+    if out.is_empty() {
+        return Err("price: no supported rates in usd cross answer".to_string());
+    }
+    Ok(out)
 }
 
 /// Pull `{"result":"success","rates":{"PYG":6215.4}}` apart. Split out so
@@ -1353,6 +1695,77 @@ mod tests {
         assert!(
             parse_usd_cross("not json", "PYG").is_err(),
             "malformed json"
+        );
+    }
+
+    #[test]
+    fn scale_series_crosses_usd_points_and_drops_invalid() {
+        let pts = vec![(1000, 200.0), (2000, 350.0), (3000, 0.0), (4000, -5.0)];
+        let scaled = scale_series(pts, 6000.0);
+        assert_eq!(scaled, vec![(1000, 1_200_000.0), (2000, 2_100_000.0)]);
+        assert!(scale_series(vec![(1000, 200.0)], 0.0).is_empty());
+        assert!(scale_series(vec![(1000, 200.0)], f64::NAN).is_empty());
+    }
+
+    #[test]
+    fn fx_and_hist_disk_caches_round_trip() {
+        let mut rates = HashMap::new();
+        rates.insert("pyg".to_string(), 6215.44);
+        rates.insert("cad".to_string(), 1.43);
+        rates.insert("inr".to_string(), 92.91);
+        let text = render_fx_cache(1_798_000_000, &rates);
+        let (at, parsed) = parse_fx_cache(&text).expect("fx cache parses");
+        assert_eq!(at, 1_798_000_000);
+        assert_eq!(parsed.get("pyg"), Some(&6215.44));
+        assert_eq!(parsed.get("cad"), Some(&1.43));
+        assert_eq!(parsed.get("inr"), Some(&92.91));
+
+        let series = HistSeries {
+            currency: "usd".to_string(),
+            from: 1000,
+            to: 5000,
+            points: vec![(1500, 200.0), (3500, 375.0)],
+        };
+        let htext = render_hist_cache(&series);
+        let hparsed = parse_hist_cache(&htext).expect("hist cache parses");
+        assert_eq!(hparsed, series);
+    }
+
+    #[test]
+    fn all_currencies_resolve_synchronously_once_caches_are_warm() {
+        let mut rates = HashMap::new();
+        for (i, &(code, _, _)) in CURRENCIES.iter().enumerate() {
+            rates.insert(code.to_string(), (i as f64) + 1.5);
+        }
+        *FX_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = Some(FxTable {
+            rates,
+            fetched: Instant::now(),
+        });
+        *USD_HIST_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = Some(HistSeries {
+            currency: "usd".to_string(),
+            from: 1000,
+            to: 5000,
+            points: vec![(2000, 300.0), (4000, 375.0)],
+        });
+
+        let start = Instant::now();
+        for &(code, _, _) in CURRENCIES {
+            let s = cached_historical_series(code, 1500, 4500)
+                .unwrap_or_else(|| panic!("missing cached series for {code}"));
+            assert_eq!(s.currency, code);
+            assert_eq!(s.points.len(), 2);
+            assert!(s.rate_at(2000).unwrap() > 0.0);
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "51 currency switches took {:?}",
+            start.elapsed()
         );
     }
 

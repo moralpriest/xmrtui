@@ -489,9 +489,10 @@ back to Kraken if CoinGecko is unavailable. A quote older
 than 15 minutes says how old it is, on both labels, and an unreachable
 API changes nothing — the last quote stays with its age rather than
 turning into an error. Activity rows use the historical rate at block
-time where CoinGecko's public 365-day window reaches (older USD/EUR rows
-fall back to Kraken daily candles); PYG has no historical series, so its
-rows stay blank like any row neither source covers. Neither number is ever used to size a send. `f`
+time where CoinGecko's public 365-day window reaches; older rows (and
+any currency when CoinGecko is unavailable) fall back to Kraken daily
+candles, crossed through `open.er-api.com` for currencies other than USD
+and EUR. Neither number is ever used to size a send. `f`
 turns the quote off and back on with one key, for this session only;
 `/fiat off` is the setting that outlives it.
 
