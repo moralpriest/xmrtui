@@ -1829,7 +1829,7 @@ fn the_fiat_list_scrolls_with_the_highlight() {
     let out = draw(&app, 100, 40);
     assert!(out.contains("Ukrainian hryvnia"), "last row:\n{out}");
     assert!(!out.contains("US dollar"), "scrolled past the top:\n{out}");
-    assert!(out.contains("50/50"), "position in the list:\n{out}");
+    assert!(out.contains("51/51"), "position in the list:\n{out}");
 }
 
 /// `p` is the point of the ordering: the currency someone keeps quoting
@@ -1865,7 +1865,7 @@ fn a_pinned_currency_moves_under_the_dollar() {
     let out = draw(&app, 100, 40);
     assert!(!out.contains('★'), "no mark left behind:\n{out}");
     assert!(
-        out.contains("Ukrainian hryvnia") && out.contains("50/50"),
+        out.contains("Ukrainian hryvnia") && out.contains("51/51"),
         "still selected at the end of the table:\n{out}"
     );
 }
@@ -1890,7 +1890,7 @@ fn typing_narrows_the_fiat_list_to_the_match() {
 
     // The first esc widens the list again rather than closing it.
     assert!(app.fiat_picker_escape(), "esc clears the filter");
-    assert_eq!(app.fiat_rows().len(), 50);
+    assert_eq!(app.fiat_rows().len(), 51);
     assert!(app.fiat_picker.is_some(), "still open");
     assert!(!app.fiat_picker_escape(), "a second esc closes it");
     app.cancel_fiat_picker();
@@ -2129,7 +2129,7 @@ fn a_fiat_filter_with_no_match_keeps_the_list_open() {
     app.fiat_picker_backspace();
     app.fiat_picker_backspace();
     app.fiat_picker_backspace();
-    assert_eq!(app.fiat_rows().len(), 50, "erasing brings them back");
+    assert_eq!(app.fiat_rows().len(), 51, "erasing brings them back");
 }
 
 /// The receive pane is where a hidden address matters most: the text and

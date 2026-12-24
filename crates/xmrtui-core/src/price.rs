@@ -275,11 +275,12 @@ fn money(v: f64) -> String {
 
 /// `(code, prefix printed before the number, name)`.
 ///
-/// Restricted to currencies CoinGecko actually quotes: a code it does not
-/// answer for would fail the poll forever, and a silent frozen label is
-/// worse than refusing the word. A prefix that is a code rather than a
-/// sign carries its own trailing space, so `CHF 1,234.56` does not read
-/// as a symbol glued to the digits.
+/// Restricted to currencies the app can actually quote: a code with no
+/// feed would fail the poll forever, and a silent frozen label is worse
+/// than refusing the word. CoinGecko quotes every row except PYG, which
+/// is crossed through USD via open.er-api.com. A prefix that is a code
+/// rather than a sign carries its own trailing space, so `CHF 1,234.56`
+/// does not read as a symbol glued to the digits.
 const CURRENCIES: &[(&str, &str, &str)] = &[
     ("usd", "$", "US dollar"),
     ("eur", "€", "euro"),
@@ -315,6 +316,7 @@ const CURRENCIES: &[(&str, &str, &str)] = &[
     ("brl", "R$", "Brazilian real"),
     ("mxn", "MX$", "Mexican peso"),
     ("ars", "ARS ", "Argentine peso"),
+    ("pyg", "₲", "Paraguayan guarani"),
     ("clp", "CLP ", "Chilean peso"),
     ("cop", "COP ", "Colombian peso"),
     ("pen", "PEN ", "Peruvian sol"),
@@ -612,9 +614,111 @@ async fn fetch_kraken_quote(pair: &str) -> Result<f64, String> {
     parse_kraken_ticker(&body)
 }
 
+/// Currencies with no direct CoinGecko pair, crossed through USD via
+/// open.er-api.com's free rates table.
+fn needs_usd_cross(currency: &str) -> bool {
+    matches!(currency, "pyg")
+}
+
+async fn fetch_usd_cross(currency: &str) -> Result<f64, String> {
+    let body = get_text_checked("https://open.er-api.com/v6/latest/USD")
+        .await
+        .map_err(|e| e.msg)?;
+    parse_usd_cross(&body, currency)
+}
+
+/// Quote one coin directly in `currency` from CoinGecko (or 1.0 immediately
+/// for USD stablecoins quoted in USD). XMR/USD and XMR/EUR fall back to Kraken
+/// when CoinGecko fails, so a rate limit or outage does not blank the title.
+async fn direct_quote(ticker: &str, currency: &str) -> Result<Price, String> {
+    if is_usd_stablecoin(ticker) && currency == "usd" {
+        return Ok(Price {
+            currency: currency.to_string(),
+            per_xmr: 1.0,
+            at: now_unix(),
+        });
+    }
+    let id = coingecko_id(ticker)
+        .ok_or_else(|| format!("no fiat price feed for {}", ticker.to_uppercase()))?;
+    let cache = RATE_CACHE.get_or_init(|| Mutex::new(RateCache::default()));
+    let now = Instant::now();
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ticker, currency, now)
+    {
+        return Ok(hit);
+    }
+    let cooling = coingecko_cooldown_remaining(now);
+    let gecko = if let Some(remaining) = cooling {
+        Err(FetchError::plain(format!(
+            "price: coingecko cooling down ({}s)",
+            remaining.as_secs().max(1)
+        )))
+    } else {
+        fetch_coingecko_quote(id, currency).await
+    };
+    let rate = match gecko {
+        Ok(rate) => rate,
+        Err(gecko_err) => {
+            if cooling.is_none() {
+                set_coingecko_cooldown(gecko_err.retry_after.unwrap_or(GECKO_COOLDOWN));
+            }
+            match kraken_pair(ticker, currency) {
+                Some(pair) => fetch_kraken_quote(pair)
+                    .await
+                    .map_err(|kraken_err| format!("{}; fallback: {kraken_err}", gecko_err.msg))?,
+                None => return Err(gecko_err.msg),
+            }
+        }
+    };
+    let price = Price {
+        currency: currency.to_string(),
+        per_xmr: rate,
+        at: now_unix(),
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).put(
+        ticker,
+        &price.currency,
+        price.clone(),
+        Instant::now(),
+    );
+    Ok(price)
+}
+
+/// Quote through a USD cross rate when the currency has no direct CoinGecko
+/// pair: `XMR/PYG = XMR/USD * USD/PYG`.
+async fn cross_quote(ticker: &str, currency: &str) -> Result<Price, String> {
+    let cache = RATE_CACHE.get_or_init(|| Mutex::new(RateCache::default()));
+    let now = Instant::now();
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ticker, currency, now)
+    {
+        return Ok(hit);
+    }
+    let usd = direct_quote(ticker, "usd").await?;
+    let cross = fetch_usd_cross(currency).await?;
+    let price = Price {
+        currency: currency.to_string(),
+        per_xmr: usd.per_xmr * cross,
+        at: now_unix(),
+    };
+    cache.lock().unwrap_or_else(|e| e.into_inner()).put(
+        ticker,
+        &price.currency,
+        price.clone(),
+        Instant::now(),
+    );
+    Ok(price)
+}
+
 /// Quote one coin in `currency` from CoinGecko (or 1.0 immediately for USD
 /// stablecoins quoted in USD). XMR/USD and XMR/EUR fall back to Kraken when
 /// CoinGecko fails, so a rate limit or outage does not blank the title.
+/// Currencies without a direct CoinGecko pair (PYG) cross the USD quote
+/// through open.er-api.com.
 ///
 /// Successful network quotes are cached in-process for five minutes
 /// (`CACHE_TTL` / [`POLL_SECS`]), so the title poll, a send-form conversion
@@ -627,59 +731,10 @@ pub async fn quote(ticker: &str, currency: &str) -> Result<Price, String> {
     let currency = self::currency(currency)
         .ok_or_else(|| format!("unsupported currency: {}", currency.trim()))?
         .to_string();
-    if is_usd_stablecoin(&ticker) && currency == "usd" {
-        return Ok(Price {
-            currency,
-            per_xmr: 1.0,
-            at: now_unix(),
-        });
+    if needs_usd_cross(&currency) {
+        return cross_quote(&ticker, &currency).await;
     }
-    let id = coingecko_id(&ticker)
-        .ok_or_else(|| format!("no fiat price feed for {}", ticker.to_uppercase()))?;
-    let cache = RATE_CACHE.get_or_init(|| Mutex::new(RateCache::default()));
-    let now = Instant::now();
-    if let Some(hit) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&ticker, &currency, now)
-    {
-        return Ok(hit);
-    }
-    let cooling = coingecko_cooldown_remaining(now);
-    let gecko = if let Some(remaining) = cooling {
-        Err(FetchError::plain(format!(
-            "price: coingecko cooling down ({}s)",
-            remaining.as_secs().max(1)
-        )))
-    } else {
-        fetch_coingecko_quote(id, &currency).await
-    };
-    let rate = match gecko {
-        Ok(rate) => rate,
-        Err(gecko_err) => {
-            if cooling.is_none() {
-                set_coingecko_cooldown(gecko_err.retry_after.unwrap_or(GECKO_COOLDOWN));
-            }
-            match kraken_pair(&ticker, &currency) {
-                Some(pair) => fetch_kraken_quote(pair)
-                    .await
-                    .map_err(|kraken_err| format!("{}; fallback: {kraken_err}", gecko_err.msg))?,
-                None => return Err(gecko_err.msg),
-            }
-        }
-    };
-    let price = Price {
-        currency,
-        per_xmr: rate,
-        at: now_unix(),
-    };
-    cache.lock().unwrap_or_else(|e| e.into_inner()).put(
-        &ticker,
-        &price.currency,
-        price.clone(),
-        Instant::now(),
-    );
-    Ok(price)
+    direct_quote(&ticker, &currency).await
 }
 
 /// [`quote`] reduced to the rate alone.
@@ -829,12 +884,17 @@ impl HistSeries {
 /// One request covers the whole activity list, so a wallet with years of
 /// history is not one API call per row. The public endpoint only serves
 /// the past 365 days; older ranges fall back to Kraken's daily OHLC for
-/// USD/EUR (and rows it cannot cover stay blank). If CoinGecko fails and
-/// Kraken has no pair, the error is returned so the caller can back off.
+/// USD/EUR (and rows it cannot cover stay blank). PYG has no historical
+/// series in either source, so it returns an empty answer without a
+/// request. If CoinGecko fails and Kraken has no pair, the error is
+/// returned so the caller can back off.
 pub async fn historical_series(code: &str, from: u64, to: u64) -> Result<Vec<(u64, f64)>, String> {
     let cur = code.to_ascii_lowercase();
     if currency(&cur).is_none() {
         return Err(format!("price: unknown currency {cur}"));
+    }
+    if needs_usd_cross(&cur) {
+        return Ok(Vec::new());
     }
     let from = from.min(to);
     let to = to.max(from);
@@ -1015,6 +1075,25 @@ pub fn parse(body: &str, currency: &str) -> Result<f64, String> {
     parse_id(body, "monero", currency)
 }
 
+/// Pull `{"result":"success","rates":{"PYG":6215.4}}` apart. Split out so
+/// the parsing can be tested without a network or an API key.
+pub fn parse_usd_cross(body: &str, currency: &str) -> Result<f64, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("price json: {e}"))?;
+    if let Some(result) = v.get("result") {
+        let status = result.as_str().unwrap_or("malformed");
+        if !status.eq_ignore_ascii_case("success") {
+            return Err(format!("price: usd cross result {status}"));
+        }
+    }
+    let code = currency.trim().to_ascii_uppercase();
+    v.get("rates")
+        .and_then(|r| r.get(&code))
+        .and_then(|r| r.as_f64())
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .ok_or_else(|| format!("price: no {code} usd cross rate in the answer"))
+}
+
 fn age_text(secs: u64) -> String {
     match secs {
         s if s < 3_600 => format!("{}m", s / 60),
@@ -1174,6 +1253,107 @@ mod tests {
         };
         assert!(chf.parse_amount("CHF 110").is_ok());
         assert!(chf.parse_amount("110 chf").is_ok());
+    }
+
+    #[test]
+    fn pyg_brl_and_ars_lookup_by_code_name_and_case() {
+        for (code, named) in [
+            ("pyg", "Paraguayan guarani"),
+            ("brl", "Brazilian real"),
+            ("ars", "Argentine peso"),
+        ] {
+            assert_eq!(currency(code), Some(code));
+            assert_eq!(currency(&code.to_uppercase()), Some(code));
+            assert_eq!(currency(named), Some(code));
+            assert_eq!(currency(&named.to_uppercase()), Some(code));
+        }
+        assert_eq!(currency("PyG"), Some("pyg"));
+        assert_eq!(currency("BRL"), Some("brl"));
+        assert_eq!(currency("ArS"), Some("ars"));
+
+        let p = |c: &str| Price {
+            currency: c.to_string(),
+            per_xmr: 123.4,
+            at: 0,
+        };
+        assert_eq!(p("pyg").label(0), "1 XMR ≈ ₲123.40");
+        assert_eq!(p("brl").label(0), "1 XMR ≈ R$123.40");
+        assert_eq!(p("ars").label(0), "1 XMR ≈ ARS 123.40");
+    }
+
+    #[test]
+    fn pyg_brl_and_ars_amounts_parse_and_are_detected() {
+        let p = |c: &str| Price {
+            currency: c.to_string(),
+            per_xmr: 100.0,
+            at: 0,
+        };
+        let pyg = p("pyg");
+        assert_eq!(pyg.parse_amount("₲50").unwrap(), 500_000_000_000);
+        assert_eq!(pyg.parse_amount("₲ 50").unwrap(), 500_000_000_000);
+        assert_eq!(pyg.parse_amount("50 PYG").unwrap(), 500_000_000_000);
+        assert_eq!(pyg.parse_amount("PYG 50").unwrap(), 500_000_000_000);
+        assert_eq!(detect_currency("₲50"), Some("pyg"));
+        assert_eq!(detect_currency("50 PYG"), Some("pyg"));
+        assert!(Price::looks_fiat("₲50"));
+        assert!(Price::looks_fiat("50 PYG"));
+
+        let brl = p("brl");
+        assert_eq!(brl.parse_amount("R$50").unwrap(), 500_000_000_000);
+        assert_eq!(brl.parse_amount("50 brl").unwrap(), 500_000_000_000);
+        assert_eq!(detect_currency("R$50"), Some("brl"));
+        assert_eq!(detect_currency("50 brl"), Some("brl"));
+        assert!(Price::looks_fiat("R$50"));
+        assert!(Price::looks_fiat("50 brl"));
+
+        let ars = p("ars");
+        assert_eq!(ars.parse_amount("ARS 50").unwrap(), 500_000_000_000);
+        assert_eq!(ars.parse_amount("50 ars").unwrap(), 500_000_000_000);
+        assert_eq!(detect_currency("ARS 50"), Some("ars"));
+        assert_eq!(detect_currency("50 ars"), Some("ars"));
+        assert!(Price::looks_fiat("ARS 50"));
+        assert!(Price::looks_fiat("50 ars"));
+    }
+
+    #[test]
+    fn usd_cross_rates_are_parsed_strictly() {
+        let body =
+            r#"{"result":"success","base_code":"USD","rates":{"PYG":6215.443238,"BRL":5.1}}"#;
+        assert_eq!(parse_usd_cross(body, "pyg").unwrap(), 6215.443238);
+        assert_eq!(parse_usd_cross(body, "PYG").unwrap(), 6215.443238);
+        assert_eq!(
+            parse_usd_cross(r#"{"rates":{"PYG":6215.0}}"#, "pyg").unwrap(),
+            6215.0,
+            "result may be absent"
+        );
+        assert!(
+            parse_usd_cross(r#"{"result":"success","rates":{}}"#, "PYG").is_err(),
+            "missing rate"
+        );
+        assert!(
+            parse_usd_cross(r#"{"result":"success","rates":{"PYG":0}}"#, "PYG").is_err(),
+            "zero rate"
+        );
+        assert!(
+            parse_usd_cross(r#"{"result":"success","rates":{"PYG":-1}}"#, "PYG").is_err(),
+            "negative rate"
+        );
+        assert!(
+            parse_usd_cross(r#"{"result":"error","rates":{"PYG":6215.0}}"#, "PYG").is_err(),
+            "error result"
+        );
+        assert!(
+            parse_usd_cross(
+                r#"{"result":"error","error-type":"unsupported-code"}"#,
+                "PYG"
+            )
+            .is_err(),
+            "error without rates"
+        );
+        assert!(
+            parse_usd_cross("not json", "PYG").is_err(),
+            "malformed json"
+        );
     }
 
     #[test]

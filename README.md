@@ -466,9 +466,10 @@ empty field, never a zero.
 `/fiat cad` puts `1 XMR ≈ CA$123.40` in the title bar, right aligned,
 and prices the hero balance too: under `14.4831 XMR` the same rate reads
 `≈ CA$1,787.27`, and one `CA$144.32` beside every amount in the activity
-list. Any currency CoinGecko quotes works, by code or by name
+list. Every currency in the table works, by code or by name
 (`/fiat canadian dollar`), and dollar currencies keep their own prefix so
-CAD never looks like USD. A bare `/fiat` opens the whole list, each row
+CAD never looks like USD. PYG has no CoinGecko pair; it is crossed through
+USD via open.er-api.com. A bare `/fiat` opens the whole list, each row
 showing the prefix it would print, with USD on top: typing `cad` or
 `canadian` narrows it to the match, `^s` reorders it by code, and `^p`
 pins a currency you use often just under the dollar (plain `p` and `s`
@@ -489,8 +490,8 @@ than 15 minutes says how old it is, on both labels, and an unreachable
 API changes nothing — the last quote stays with its age rather than
 turning into an error. Activity rows use the historical rate at block
 time where CoinGecko's public 365-day window reaches (older USD/EUR rows
-fall back to Kraken daily candles); rows neither source covers stay
-blank. Neither number is ever used to size a send. `f`
+fall back to Kraken daily candles); PYG has no historical series, so its
+rows stay blank like any row neither source covers. Neither number is ever used to size a send. `f`
 turns the quote off and back on with one key, for this session only;
 `/fiat off` is the setting that outlives it.
 
