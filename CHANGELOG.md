@@ -4,6 +4,11 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0](https://github.com/moralpriest/xmrtui/compare/v0.2.0...v0.3.0) - 2026-12-24
+
+### Features
+- **bootstrap**: Add P2P mainnet node bootstrap over QUIC/UDP (iroh-blobs) ([cbc7d27](https://github.com/moralpriest/xmrtui/commit/cbc7d2765a68a0220f7923113b2d93f0461f34cb))
+
 ## [0.2.0](https://github.com/moralpriest/xmrtui/compare/v0.1.2...v0.2.0) - 2026-12-23
 
 ### Features
