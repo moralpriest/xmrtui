@@ -10785,7 +10785,7 @@ dependencies = [
 
 [[package]]
 name = "xmrtui-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -10821,7 +10821,7 @@ dependencies = [
 
 [[package]]
 name = "xmrtui-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -10836,7 +10836,7 @@ dependencies = [
 
 [[package]]
 name = "xmrtui-tui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.23.1",
  "crossterm",

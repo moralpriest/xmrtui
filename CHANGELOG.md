@@ -4,6 +4,11 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.1](https://github.com/moralpriest/xmrtui/compare/v0.4.0...v0.4.1) - 2026-12-24
+
+### Performance
+- **fiat**: Cache USD history and full FX table for instant currency switching ([37085d5](https://github.com/moralpriest/xmrtui/commit/37085d58bd041cf868d7f177af5f60a412b9303f))
+
 ## [0.4.0](https://github.com/moralpriest/xmrtui/compare/v0.3.1...v0.4.0) - 2026-12-24
 
 ### Features
