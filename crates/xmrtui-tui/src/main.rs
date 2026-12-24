@@ -1,3 +1,4 @@
+mod bootstrap_cli;
 mod cmd;
 mod daemon;
 mod i18n;
@@ -137,6 +138,12 @@ pub struct Shared {
     pub daemon_net: String,
     pub daemon_status: daemon::ConnStatus,
     pub daemon_error: String,
+    /// Stop signal for an active in-TUI `/bootstrap send` session.
+    pub bootstrap_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Live status line shown on `/local` during bootstrap send/receive.
+    pub bootstrap_status: String,
+    /// Active bootstrap ticket shown on `/local` while serving.
+    pub bootstrap_ticket: Option<String>,
     /// Whether a node that stops answering mid-session is replaced by the
     /// next curated one. Session-only (`/set failover off`), never saved:
     /// which node the wallet talks to next is the user's call at unlock.
@@ -350,6 +357,9 @@ impl Default for Shared {
             daemon_net: String::new(),
             daemon_status: daemon::ConnStatus::Idle,
             daemon_error: String::new(),
+            bootstrap_stop: None,
+            bootstrap_status: String::new(),
+            bootstrap_ticket: None,
             failover: true,
             network: Network::Mainnet,
             tip: 0,
@@ -544,10 +554,16 @@ OPTIONS:
     --local-node       Start the local Monero node once a wallet is open
     --no-local-node    Do not start the local node this run
     --no-auto-update   Skip automatic update check on launch this run
+    bootstrap send     Serve local mainnet chain over QUIC/UDP (iroh-blobs)
+    bootstrap receive <ticket> [--replace]
+                       Download a mainnet chain from a bootstrap ticket
     -h, --help         Print this help
     -V, --version      Print the version";
 
 fn main() -> io::Result<()> {
+    if let Some(code) = bootstrap_cli::cli_entry() {
+        std::process::exit(code);
+    }
     // `--help` and `--version` must work with no terminal attached: the
     // release smoke test pipes them from a runner with no /dev/tty.
     if std::env::args_os()
@@ -924,6 +940,8 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
         }
     }
     app.shared_notice(sh.notice_sev, &sh.notice);
+    app.bootstrap_status = sh.bootstrap_status.clone();
+    app.bootstrap_ticket = sh.bootstrap_ticket.clone();
     // Taken, not read: the flash and the bell are events, and a frame
     // that saw the payment must be the only one that reacts to it.
     if let Some((amount, at)) = sh.paid.take() {
@@ -2231,6 +2249,22 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             run_service(ctx, network, action);
             false
         }
+        // `b` on `/local` starts (or stops) a mainnet P2P node bootstrap send.
+        KeyCode::Char('b') if idle(app) && app.pane == Pane::Local => {
+            let active = ctx
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bootstrap_stop
+                .is_some();
+            let action = if active {
+                Some("stop".to_string())
+            } else {
+                Some("send".to_string())
+            };
+            run_bootstrap(ctx, app, action, None);
+            false
+        }
         KeyCode::Char('r') if idle(app) && app.pane == Pane::Receive => {
             name_subaddress_prompt(ctx, app);
             false
@@ -2994,6 +3028,269 @@ fn submit_add_node(ctx: &Ctx, app: &mut App) {
 /// block it had instead of bootstrapping again. A start that is still in
 /// flight has no handle to terminate yet, so it is told to stop as soon as it
 /// has one rather than being forgotten.
+/// Run `/bootstrap send`, `/bootstrap stop`, or `/bootstrap receive <ticket>`
+/// inside the TUI, automatically pausing and restarting the local mainnet node.
+fn run_bootstrap(ctx: &Ctx, app: &mut App, action: Option<String>, ticket: Option<String>) {
+    if let Err(e) = xmrtui_core::bootstrap::ensure_mainnet(app.network_name()) {
+        toast_err(ctx, e);
+        return;
+    }
+
+    match action.as_deref() {
+        Some("stop") => {
+            let tx = {
+                let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let tx = sh.bootstrap_stop.take();
+                if tx.is_some() {
+                    sh.bootstrap_status = "stopping…".to_string();
+                    sh.bootstrap_ticket = None;
+                }
+                tx
+            };
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+                toast(ctx, "Stopping bootstrap sender…");
+            } else {
+                toast(ctx, "No bootstrap transfer is currently running.");
+            }
+        }
+        Some("send") => {
+            app.set_pane(Pane::Local);
+            let (already, child) = {
+                let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.bootstrap_stop.is_some() {
+                    (true, None)
+                } else {
+                    (false, sh.local.take())
+                }
+            };
+            if already {
+                toast(
+                    ctx,
+                    "Bootstrap already serving — run /bootstrap stop (or press b in /local) to stop.",
+                );
+                return;
+            }
+
+            let had_child = child.is_some();
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            {
+                let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.bootstrap_stop = Some(stop_tx);
+                sh.bootstrap_ticket = None;
+                sh.bootstrap_status = "pausing local node & indexing mainnet chain…".to_string();
+                if let Some(warn) = xmrtui_core::bootstrap::tor_warning(tor::mode()) {
+                    sh.say(Severity::Info, format!("{warn} Indexing mainnet chain…"));
+                } else {
+                    sh.say(
+                        Severity::Info,
+                        "Pausing local node & indexing mainnet chain…",
+                    );
+                }
+            }
+
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                let rpc = local::local_rpc_url(xmrtui_core::bootstrap::NETWORK);
+                let (height, version) = match local::info(&rpc).await {
+                    Ok(info) => (info.height, info.version),
+                    Err(_) => (0, "unknown".to_string()),
+                };
+
+                if let Some(node) = child {
+                    node.shutdown().await;
+                }
+                let guard = match xmrtui_core::bootstrap::ServiceGuard::pause_if_active() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.bootstrap_stop = None;
+                        sh.bootstrap_status = format!("failed: {e}");
+                        sh.say(Severity::Err, format!("bootstrap send: {e}"));
+                        return;
+                    }
+                };
+                if local::rpc_answers(&rpc) {
+                    let _ = guard.resume();
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    sh.bootstrap_stop = None;
+                    sh.bootstrap_status = format!("blocked: node still answering on {rpc}");
+                    sh.say(
+                        Severity::Err,
+                        format!("bootstrap send: a mainnet node is still answering on {rpc} — stop it first"),
+                    );
+                    return;
+                }
+
+                let data_root = xmrtui_core::bootstrap::mainnet_data_dir();
+                let prog_shared = shared.clone();
+                let session = match xmrtui_core::bootstrap::start_send(
+                    data_root,
+                    height,
+                    version,
+                    move |ev| {
+                        if let xmrtui_core::bootstrap::SendProgress::Indexing {
+                            files_done,
+                            files_total,
+                            ..
+                        } = ev
+                        {
+                            let msg = format!("indexing {files_done}/{files_total} files…");
+                            let mut sh = prog_shared.lock().unwrap_or_else(|e| e.into_inner());
+                            sh.bootstrap_status = msg.clone();
+                            sh.say(Severity::Info, format!("Bootstrap {msg}"));
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = guard.resume();
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.bootstrap_stop = None;
+                        sh.bootstrap_status = format!("failed: {e}");
+                        sh.say(Severity::Err, format!("bootstrap send failed: {e}"));
+                        return;
+                    }
+                };
+
+                copy_osc52(&session.ticket);
+                {
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    sh.bootstrap_status =
+                        "serving over QUIC/UDP (ticket copied — press b to stop)".to_string();
+                    sh.bootstrap_ticket = Some(session.ticket.clone());
+                    sh.say(
+                        Severity::Ok,
+                        "Bootstrap serving (ticket copied to clipboard) — press b in /local to stop",
+                    );
+                }
+
+                let _ = stop_rx.await;
+                session.shutdown().await;
+                let _ = guard.resume();
+                {
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    sh.bootstrap_stop = None;
+                    sh.bootstrap_ticket = None;
+                    sh.bootstrap_status.clear();
+                    sh.say(
+                        Severity::Info,
+                        if had_child {
+                            "Bootstrap stopped. Press Enter in /local to restart the local node."
+                        } else {
+                            "Bootstrap stopped."
+                        },
+                    );
+                }
+            });
+        }
+        Some("receive" | "recv") => {
+            let Some(ticket) = ticket else {
+                toast_err(ctx, "usage: /bootstrap receive <ticket>");
+                return;
+            };
+            app.set_pane(Pane::Local);
+            let child = {
+                let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.bootstrap_ticket = None;
+                sh.bootstrap_status = "connecting over QUIC/UDP…".to_string();
+                sh.local.take()
+            };
+            if let Some(warn) = xmrtui_core::bootstrap::tor_warning(tor::mode()) {
+                toast(ctx, format!("{warn} Connecting…"));
+            } else {
+                toast(ctx, "Connecting to bootstrap sender over QUIC/UDP…");
+            }
+            let shared = ctx.shared.clone();
+            ctx.rt.spawn(async move {
+                if let Some(node) = child {
+                    node.shutdown().await;
+                }
+                let guard = match xmrtui_core::bootstrap::ServiceGuard::pause_if_active() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.say(Severity::Err, format!("bootstrap receive: {e}"));
+                        return;
+                    }
+                };
+                let data_root = xmrtui_core::bootstrap::mainnet_data_dir();
+                let prog_shared = shared.clone();
+                let res = xmrtui_core::bootstrap::receive_chain(
+                    &ticket,
+                    data_root,
+                    false,
+                    |_| Ok(()),
+                    move |ev| {
+                        let msg = match ev {
+                            xmrtui_core::bootstrap::ReceiveProgress::Connecting => {
+                                "Bootstrap: connecting over QUIC/UDP…".to_string()
+                            }
+                            xmrtui_core::bootstrap::ReceiveProgress::ManifestVerified(m) => {
+                                format!(
+                                    "Bootstrap: verified mainnet height {} ({} files), downloading…",
+                                    m.height, m.file_count
+                                )
+                            }
+                            xmrtui_core::bootstrap::ReceiveProgress::Downloading {
+                                bytes_done,
+                                bytes_total,
+                            } => {
+                                if bytes_done == 0 {
+                                    format!(
+                                        "Bootstrap: downloading {:.2} GiB (resumable)…",
+                                        bytes_total as f64 / (1024.0 * 1024.0 * 1024.0)
+                                    )
+                                } else {
+                                    "Bootstrap: download verified, exporting…".to_string()
+                                }
+                            }
+                            xmrtui_core::bootstrap::ReceiveProgress::Exporting {
+                                files_done,
+                                files_total,
+                            } => {
+                                format!("Bootstrap: exporting {files_done}/{files_total} files…")
+                            }
+                            xmrtui_core::bootstrap::ReceiveProgress::Swapping => {
+                                "Bootstrap: swapping verified chain into place…".to_string()
+                            }
+                            xmrtui_core::bootstrap::ReceiveProgress::Done(m) => {
+                                format!("Bootstrap complete! Installed mainnet height {}.", m.height)
+                            }
+                        };
+                        let mut sh = prog_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.bootstrap_status = msg.clone();
+                        sh.say(Severity::Info, msg);
+                    },
+                )
+                .await;
+                let _ = guard.resume();
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                match res {
+                    Ok(m) => {
+                        sh.bootstrap_status =
+                            format!("complete (mainnet height {})", m.height);
+                        sh.say(
+                            Severity::Ok,
+                            format!("Mainnet bootstrap complete (height {}).", m.height),
+                        );
+                    }
+                    Err(e) => {
+                        sh.bootstrap_status = format!("failed: {e}");
+                        sh.say(Severity::Err, format!("bootstrap receive failed: {e}"));
+                    }
+                }
+            });
+        }
+        _ => toast(
+            ctx,
+            "usage: /bootstrap send  |  /bootstrap stop  |  /bootstrap receive <ticket>",
+        ),
+    }
+}
+
 fn local_stop(ctx: &Ctx) {
     let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
     // Stopped means stopped: the auto-start at the next unlock must not
@@ -4149,6 +4446,7 @@ fn run_command(ctx: &Ctx, app: &mut App, c: cmd::Parsed) -> bool {
             }
         }
         cmd::Parsed::Service { action } => run_service(ctx, app.network_name().to_string(), action),
+        cmd::Parsed::Bootstrap { action, ticket } => run_bootstrap(ctx, app, action, ticket),
         cmd::Parsed::Watch { action, arg1, arg2 } => {
             run_watch(ctx, app, action, arg1, arg2);
         }

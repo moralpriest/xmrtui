@@ -33,6 +33,8 @@ Canonical domain vocabulary for `xmrtui` (see `AGENTS.md` and `docs/agents/domai
 - **Tor mode (`off` / `on` / `only`):** Persisted routing setting in `~/.xmrtui/tor`. `off` disables Tor and refuses `.onion` daemons; `on` enables Tor routing for `.onion` daemons and reqwest traffic; `only` is intended to fail closed against clearnet traffic (see `docs/review-report.md` for open leak fixes).
 - **Local node (`/local`):** Embedded `cuprated` Monero node launched as a re-exec'd child process (`--xmrtui-cuprate-node`) owned by the TUI session.
 - **User service (`/service`):** Background OS service (Linux systemd user unit, macOS `launchd` agent, Windows Task Scheduler task) running the same embedded `cuprated` binary across TUI exits and logins.
+- **Node bootstrap (`/bootstrap`):** Direct peer-to-peer transfer of a synced mainnet local Cuprate chain (`fjall/` and `tapes/`) from one `xmrtui` instance to another over QUIC/UDP, with chunk-verified resume and a compatibility manifest.
+- **Bootstrap ticket:** Self-contained cryptographic token (also shown as a QR code) issued by `/bootstrap send` that lets a receiver connect to the sender and verify every transferred chunk.
 - **Watch timer (`/watch`):** Background OS timer invoking `xmrtui --watch-sync` against an auto-provisioned watch-only wallet copy (`~/.xmrtui/watch-<net>.xmrw`) to emit desktop payment alerts without exposing spend keys.
 - **Failover:** Automatic daemon switch when a mid-session tip check fails on a remote curated node (configurable via `/set failover on|off`).
 - **Stealth mode (`s` / `/stealth`):** Session-only UI masking mode that replaces balances, amounts, and addresses with fixed-width bullets (`••••`).

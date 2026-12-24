@@ -118,6 +118,11 @@ pub const COMMANDS: &[MenuItem] = &[
         locked_ok: false,
     },
     MenuItem {
+        name: "bootstrap",
+        desc: "P2P mainnet node bootstrap over QUIC — /bootstrap [send|receive <ticket>]",
+        locked_ok: true,
+    },
+    MenuItem {
         name: "watch",
         desc: "watch-only background payment alerts — /watch [enable [mins]|disable|status]",
         locked_ok: false,
@@ -314,6 +319,11 @@ pub enum Parsed {
     /// systemd instead of this process. Bare reports what is installed.
     Service {
         action: Option<String>,
+    },
+    /// `/bootstrap [send|receive <ticket>]`: P2P mainnet chain transfer over QUIC/UDP.
+    Bootstrap {
+        action: Option<String>,
+        ticket: Option<String>,
     },
     /// `/watch [status|install <password-file> [mins]|remove]`: watch-only
     /// background sync and desktop payment notifications via systemd user timer.
@@ -607,6 +617,10 @@ pub fn parse(input: &str) -> Option<Parsed> {
         }
         "local" | "cuprate" => Some(Parsed::Local),
         "service" | "svc" => Some(Parsed::Service { action: arg(0) }),
+        "bootstrap" => Some(Parsed::Bootstrap {
+            action: arg(0),
+            ticket: arg(1),
+        }),
         "watch" => Some(Parsed::Watch {
             action: arg(0),
             arg1: arg(1),

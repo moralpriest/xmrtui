@@ -7,6 +7,7 @@
 //!
 //! Anything that needs a screen belongs in the other crate.
 
+pub mod bootstrap;
 pub mod contacts;
 pub mod miner;
 pub mod node_auth;

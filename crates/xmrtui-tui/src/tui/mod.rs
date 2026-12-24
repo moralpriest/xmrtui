@@ -1588,6 +1588,8 @@ pub struct App {
     /// background poll (never by a draw: a `systemctl` call is a process
     /// spawn, and a wedged user manager must not touch the event loop).
     pub local_service: local::ServiceState,
+    pub bootstrap_status: String,
+    pub bootstrap_ticket: Option<String>,
     /// Solo mining, as the pane shows it: whether a run is live, the
     /// template it is working, the measured hashrate, and why not when
     /// it cannot start. Filled by the miner loop, never by a draw.
@@ -1873,6 +1875,8 @@ impl App {
             local_rate: 0.0,
             local_log: Vec::new(),
             local_service: local::ServiceState::default(),
+            bootstrap_status: String::new(),
+            bootstrap_ticket: None,
             miner_running: false,
             miner_pool: None,
             miner_threads: 0,
@@ -5365,10 +5369,10 @@ impl App {
             Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
             Pane::Node => "↑↓ pick  enter  a add  n net  r re-test  tab custom  esc back",
             Pane::Local if self.local_service_active => {
-                "enter connect  ·  s service  ·  o settings  ·  esc back"
+                "enter connect  ·  s service  ·  b bootstrap  ·  o settings  ·  esc back"
             }
             Pane::Local => {
-                "enter start/connect  ·  x stop  ·  s service  ·  o settings  ·  esc back"
+                "enter start/connect  ·  x stop  ·  s service  ·  b bootstrap  ·  o settings  ·  esc back"
             }
             Pane::Miner if self.miner_running => "enter stop  p pool  ·  esc back (keeps mining)",
             Pane::Miner => "enter start  p pool  ·  esc back",
@@ -9493,6 +9497,17 @@ impl App {
                 theme::muted()
             },
         );
+        if !self.bootstrap_status.is_empty() || self.bootstrap_ticket.is_some() {
+            let status_style = if self.bootstrap_ticket.is_some() {
+                theme::ok()
+            } else {
+                theme::accent_soft()
+            };
+            form.kv("bootstrap", &self.bootstrap_status, status_style);
+            if let Some(ticket) = &self.bootstrap_ticket {
+                form.kv("ticket", ticket, theme::text());
+            }
+        }
         if self.local_running {
             let (state, st) = match (info, self.local_tip) {
                 (Some(i), _) if i.busy || i.height < target => {
