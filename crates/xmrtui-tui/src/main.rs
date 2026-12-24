@@ -174,6 +174,10 @@ pub struct Shared {
     pub sent: bool,
     pub swap_rate: Option<swap::Rate>,
     pub swap_trade: Option<swap::Trade>,
+    /// Set by `swap_create` when a new trade is created so the event loop
+    /// can open the send confirmation + password prompt for XMR-funded swaps
+    /// without firing on saved orders loaded at startup.
+    pub swap_just_created: bool,
     pub swap_msg: String,
     /// The catalogue of assets and chains, once it has been read. Taken
     /// by the UI on the next frame, like the rate.
@@ -372,6 +376,7 @@ impl Default for Shared {
             sent: false,
             swap_rate: None,
             swap_trade: None,
+            swap_just_created: false,
             swap_msg: String::new(),
             swap_assets: None,
             swap_sell_price: None,
@@ -705,7 +710,10 @@ fn main() -> io::Result<()> {
     }
 
     loop {
-        refresh_view(&ctx.shared, &mut app);
+        if refresh_view(&ctx.shared, &mut app) {
+            app.set_pane(Pane::Send);
+            send_review(&ctx, &mut app);
+        }
         ensure_swap_sell_price(&ctx, &app);
         ensure_send_fiat_price(&ctx, &app);
         ensure_hist_prices(&ctx, &app);
@@ -831,7 +839,8 @@ fn main() -> io::Result<()> {
 }
 
 /// Copy wallet/daemon/swap snapshot into the render view.
-fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
+fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) -> bool {
+    let mut auto_send_swap = false;
     let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
     // Clone-on-change: this runs every frame, and most fields are
     // unchanged between frames. `String`/`Vec` assignment only allocates
@@ -1081,25 +1090,42 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     if sh.swap_sell_price.is_some() {
         app.swap_sell_price = sh.swap_sell_price.clone();
     }
-    // Auto-fill the send form when an xmr-funded swap is created.
+    // Auto-fill the send form when an xmr-funded swap is created. When
+    // it was just created interactively from an unlocked spending wallet,
+    // immediately open the send review + password prompt so the user does
+    // not have to manually switch to the Send tab.
+    let just_created = std::mem::take(&mut sh.swap_just_created);
     if let Some(t) = &app.swap.trade {
-        if t.ticker_from == "xmr"
+        if t.ticker_from.eq_ignore_ascii_case("xmr")
+            && !t.status.done()
             && !t.deposit_addr.is_empty()
+            && t.amount_from > 0.0
             && app.swap_paid_for.as_deref() != Some(&t.trade_id)
         {
             app.swap_paid_for = Some(t.trade_id.clone());
-            app.s_addr = t.deposit_addr.clone();
-            app.s_amount = format!("{:.12}", t.amount_from);
+            app.s_multi = false;
+            app.s_addr = t.deposit_addr.trim().to_string();
+            let amt = format!("{:.12}", t.amount_from);
+            let amt = amt.trim_end_matches('0').trim_end_matches('.');
+            app.s_amount = if amt.is_empty() {
+                "0".to_string()
+            } else {
+                amt.to_string()
+            };
             app.s_from.clear();
             app.sweeping = false;
             app.sweep_below = None;
             app.sweep_tx = None;
             app.send_confirm = None;
             app.send_prebuilt = None;
-            app.flash(
-                Severity::Ok,
-                "swap deposit filled — 2 Send to review + broadcast",
-            );
+            if just_created && app.unlocked {
+                auto_send_swap = true;
+            } else {
+                app.flash(
+                    Severity::Ok,
+                    "swap deposit filled — 2 Send to review + broadcast",
+                );
+            }
         }
     }
     if let Some(w) = sh.wallet.clone() {
@@ -1284,6 +1310,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) {
     // the snapshot above may have been skipped. The cached addresses keep
     // the shown address with the selection the user just moved.
     app.sync_receive_address();
+    auto_send_swap
 }
 
 /// The sample played when a payment lands. Embedded so the binary stays
@@ -1583,15 +1610,17 @@ fn welcome_idle(app: &App) -> bool {
 }
 
 /// Whether a typed character opens the swap amount rather than landing
-/// in the field the cursor was on. The pair, chain and receive-to all
-/// take their values from lists, so a digit typed on the form can only
-/// be the amount. A command being written keeps its digits.
+/// in the field the cursor was on. The sell and buy tickers take their
+/// values from lists, so a digit typed there can only be the amount.
+/// The receive-to field holds an address (ETH `0x…`, BTC `1…`/`bc1…`,
+/// XMR `4…`/`8…`), so digits typed there belong to the address. A
+/// command being written keeps its digits.
 fn swap_amount_digit(app: &App, c: char) -> bool {
     if app.pane != Pane::Swap || !(c.is_ascii_digit() || c == '.') {
         return false;
     }
     match app.focus {
-        Some(tui::Focus::SwFrom | tui::Focus::SwTo | tui::Focus::SwPayout) => true,
+        Some(tui::Focus::SwFrom | tui::Focus::SwTo) => true,
         None => app.prompt.is_empty(),
         _ => false,
     }
@@ -9125,7 +9154,7 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     // "Own address" is the receive pane's selection, so a swap can pay a
     // subaddress instead of always the main one.
     let payout = if !app.swap.payout_addr.trim().is_empty() {
-        app.swap.payout_addr.clone()
+        app.swap.payout_addr.trim().to_string()
     } else if to == "xmr" {
         app.shown_address()
     } else {
@@ -9182,6 +9211,7 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
             Ok(trade) => {
                 let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 sh.swap_trade = Some(trade);
+                sh.swap_just_created = true;
                 sh.swap_msg.clear();
                 return;
             }
@@ -10630,5 +10660,83 @@ mod service_key_tests {
             notice.contains("stop this app's local node first"),
             "notice: {notice:?}"
         );
+    }
+
+    /// Typing an ETH (`0x…`), BTC (`1…`/`bc1…`), or external XMR (`4…`)
+    /// address into the swap payout field must keep digits in `SwPayout`
+    /// instead of jumping focus to `SwAmount`.
+    #[test]
+    fn swap_payout_field_accepts_digits_for_eth_and_other_addresses() {
+        let mut app = App::new();
+        app.set_pane(Pane::Swap);
+        app.swap.from = "xmr".to_string();
+        app.swap.to = "eth".to_string();
+
+        app.focus = Some(tui::Focus::SwPayout);
+        for c in "0x742d35Cc6634C0532925a3b844Bc454e4438f44e".chars() {
+            assert!(
+                !swap_amount_digit(&app, c),
+                "digit {c:?} in SwPayout must not redirect to SwAmount"
+            );
+            app.type_char(c);
+        }
+        assert_eq!(
+            app.swap.payout_addr,
+            "0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
+        );
+        assert!(app.swap.amount.is_empty());
+
+        // Digits on ticker fields (SwFrom / SwTo) still jump to SwAmount.
+        app.focus = Some(tui::Focus::SwFrom);
+        assert!(swap_amount_digit(&app, '0'));
+        app.focus = Some(tui::Focus::SwTo);
+        assert!(swap_amount_digit(&app, '5'));
+    }
+
+    /// A newly created XMR-funded swap fills the send form and signals the
+    /// event loop to immediately review and prompt for the wallet password,
+    /// whereas a resumed saved trade only pre-fills without jumping tabs.
+    #[test]
+    fn newly_created_xmr_swap_triggers_send_review_and_password_prompt() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut app = App::new();
+        app.unlocked = true;
+
+        let trade = swap::Trade {
+            trade_id: "cg-123".to_string(),
+            provider: "stealthex".to_string(),
+            rail: swap::Rail::CypherGoat,
+            status: swap::TradeStatus::Waiting,
+            ticker_from: "xmr".to_string(),
+            ticker_to: "eth".to_string(),
+            amount_from: 0.25,
+            amount_to: 0.06,
+            deposit_addr: "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A".to_string(),
+            deposit_memo: String::new(),
+            payout_addr: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e".to_string(),
+        };
+
+        {
+            let mut sh = shared.lock().unwrap();
+            sh.swap_trade = Some(trade.clone());
+            sh.swap_just_created = true;
+        }
+        assert!(
+            refresh_view(&shared, &mut app),
+            "newly created XMR swap should immediately trigger send_review"
+        );
+        assert_eq!(app.s_addr, trade.deposit_addr);
+        assert_eq!(app.s_amount, "0.25");
+        assert!(!app.s_multi);
+
+        // A resumed trade (swap_just_created == false) must not jump tabs.
+        let mut app2 = App::new();
+        app2.unlocked = true;
+        {
+            let mut sh = shared.lock().unwrap();
+            sh.swap_trade = Some(trade);
+            sh.swap_just_created = false;
+        }
+        assert!(!refresh_view(&shared, &mut app2));
     }
 }
