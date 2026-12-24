@@ -4,6 +4,11 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.1](https://github.com/moralpriest/xmrtui/compare/v0.3.0...v0.3.1) - 2026-12-24
+
+### Bug Fixes
+- **swap**: Support non-XMR payout addresses and auto-prompt send ([5f295c5](https://github.com/moralpriest/xmrtui/commit/5f295c5d71efdd9217380d41331622231878f616))
+
 ## [0.3.0](https://github.com/moralpriest/xmrtui/compare/v0.2.0...v0.3.0) - 2026-12-24
 
 ### Features
