@@ -4,6 +4,11 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0](https://github.com/moralpriest/xmrtui/compare/v0.3.1...v0.4.0) - 2026-12-24
+
+### Features
+- **fiat**: Add PYG support with BRL and ARS coverage ([b07afd9](https://github.com/moralpriest/xmrtui/commit/b07afd94b5abd162c4fc1b6badcf6752e3b0c43a))
+
 ## [0.3.1](https://github.com/moralpriest/xmrtui/compare/v0.3.0...v0.3.1) - 2026-12-24
 
 ### Bug Fixes
