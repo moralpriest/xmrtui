@@ -2341,6 +2341,32 @@ impl App {
         self.menu_sel = 0;
     }
 
+    /// Step through the 8 tab-bar panes (`dir = 1` forward, `-1` backward),
+    /// wrapping around at both ends.
+    pub fn cycle_pane(&mut self, dir: i32) {
+        const TABS: [Pane; 8] = [
+            Pane::Balance,
+            Pane::Send,
+            Pane::Receive,
+            Pane::Swap,
+            Pane::Outputs,
+            Pane::Node,
+            Pane::Local,
+            Pane::Miner,
+        ];
+        let next = match TABS.iter().position(|&p| p == self.pane) {
+            Some(i) => TABS[(i as i32 + dir).rem_euclid(TABS.len() as i32) as usize],
+            None => {
+                if dir >= 0 {
+                    TABS[0]
+                } else {
+                    TABS[TABS.len() - 1]
+                }
+            }
+        };
+        self.set_pane(next);
+    }
+
     /// Lock the wallet. The caller has already dropped the wallet and
     /// its keys from `Shared`; this is the half that must not survive in
     /// the UI: an address, a balance, a half-typed send, a swap trade
@@ -2967,7 +2993,7 @@ impl App {
     /// The fields of whichever surface owns the keyboard. The visible
     /// surface owns Tab: an open pane's fields win even on the unlock
     /// screen, else Tab types into a hidden form.
-    fn fields(&self) -> Vec<Focus> {
+    pub(crate) fn fields(&self) -> Vec<Focus> {
         // Once the words are up there is nothing left to type, so Tab has
         // no field to walk to.
         if self.delete_account_card.is_some() {
@@ -5353,11 +5379,15 @@ impl App {
             Pane::Balance if self.show_tx => {
                 "c copy  ·  o explorer  ·  w close  ·  enter / esc back"
             }
-            Pane::Balance if self.stealth => "type /  ·  s stealth off  ·  w/esc close  ·  q quit",
-            Pane::Balance if !self.view.fiat_on && self.view.fiat.is_none() => {
-                "type /  ·  f fiat on  ·  s stealth  ·  w/esc close  ·  q quit"
+            Pane::Balance if self.stealth => {
+                "tab/←→ tabs  ·  type /  ·  s stealth off  ·  w/esc close  ·  q quit"
             }
-            Pane::Balance => "type /  ·  f fiat off  ·  s stealth  ·  w/esc close  ·  q quit",
+            Pane::Balance if !self.view.fiat_on && self.view.fiat.is_none() => {
+                "tab/←→ tabs  ·  type /  ·  f fiat on  ·  s stealth  ·  w/esc close  ·  q quit"
+            }
+            Pane::Balance => {
+                "tab/←→ tabs  ·  type /  ·  f fiat off  ·  s stealth  ·  w/esc close  ·  q quit"
+            }
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
             Pane::Swap if self.swap.trade.as_ref().is_some_and(|t| t.status.done()) => {

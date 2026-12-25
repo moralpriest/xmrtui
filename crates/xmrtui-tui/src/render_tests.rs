@@ -5379,6 +5379,44 @@ mod keys {
     }
 
     #[test]
+    fn tab_and_arrows_cycle_main_menu_tabs_and_footer_names_them() {
+        let ctx = ctx();
+        let mut app = unlocked();
+
+        // Dashboard footer advertises tab/←→ navigation.
+        let out = super::draw(&app, 120, 30);
+        let footer = out.lines().last().unwrap_or_default();
+        assert!(
+            footer.contains("tab/←→ tabs"),
+            "footer names tab/←→ tabs:\n{footer}"
+        );
+
+        // Tab from Balance moves to Send; on Send (which has form fields),
+        // Tab focuses the first field while Right still advances the tab.
+        assert_eq!(app.pane, Pane::Balance);
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.pane, Pane::Send);
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.pane, Pane::Send);
+        assert_eq!(app.focus, Some(Focus::SAddr));
+
+        // Esc leaves the field so Right/Left can step through tabs again.
+        app.focus = None;
+        press(&ctx, &mut app, KeyCode::Right);
+        assert_eq!(app.pane, Pane::Receive);
+        press(&ctx, &mut app, KeyCode::Left);
+        assert_eq!(app.pane, Pane::Send);
+        press(&ctx, &mut app, KeyCode::Left);
+        assert_eq!(app.pane, Pane::Balance);
+
+        // Wrapping backwards from Balance lands on Miner; Tab wraps back to Balance.
+        press(&ctx, &mut app, KeyCode::BackTab);
+        assert_eq!(app.pane, Pane::Miner);
+        press(&ctx, &mut app, KeyCode::Tab);
+        assert_eq!(app.pane, Pane::Balance);
+    }
+
+    #[test]
     fn fiat_code_can_be_typed_in_every_amount_field() {
         let ctx = ctx();
         let mut app = unlocked();
