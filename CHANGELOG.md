@@ -4,6 +4,11 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0](https://github.com/moralpriest/xmrtui/compare/v0.4.1...v0.5.0) - 2026-12-25
+
+### Features
+- **tui**: Add pane cycling helper and tab/arrow footer hints ([e9ff2b1](https://github.com/moralpriest/xmrtui/commit/e9ff2b15f5aef58f9109040a14022de9793d338e))
+
 ## [0.4.1](https://github.com/moralpriest/xmrtui/compare/v0.4.0...v0.4.1) - 2026-12-24
 
 ### Performance
