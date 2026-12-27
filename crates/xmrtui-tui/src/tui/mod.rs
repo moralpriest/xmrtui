@@ -1147,18 +1147,191 @@ fn asset_color(ticker: &str) -> Option<Color> {
         "zec" => (0xF4, 0xB7, 0x28),
         _ => return None,
     };
-    let light = match theme::palette().card {
-        Color::Rgb(r, g, b) => (r as u16 + g as u16 + b as u16) / 3 > 140,
-        _ => false,
+    Some(theme_color(r, g, b))
+}
+
+/// A brand colour adapted to the current card: light themes darken it
+/// and dark themes lighten it until it reaches 3:1 against the card, so
+/// a saturated hue stays legible on paper or on black.
+fn theme_color(r: u8, g: u8, b: u8) -> Color {
+    let rgb = match theme::palette().card {
+        Color::Rgb(cr, cg, cb) => adapt_on((r, g, b), (cr, cg, cb)),
+        _ => (r, g, b),
     };
-    let shade = |c: u8| {
-        if light {
-            (c as u16 * 6 / 10) as u8
+    Color::Rgb(rgb.0, rgb.1, rgb.2)
+}
+
+pub(crate) fn adapt_on((r, g, b): (u8, u8, u8), card: (u8, u8, u8)) -> (u8, u8, u8) {
+    let light = (card.0 as u16 + card.1 as u16 + card.2 as u16) / 3 > 140;
+    let mix = |c: u8, toward: u8, steps: i32| {
+        (c as i32 + (toward as i32 - c as i32) * steps / 10).clamp(0, 255) as u8
+    };
+    let mut c = if light {
+        (mix(r, 0, 4), mix(g, 0, 4), mix(b, 0, 4))
+    } else {
+        (r, g, b)
+    };
+    if !light {
+        for step in 1..=10 {
+            if contrast(c, card) >= 3.0 {
+                break;
+            }
+            c = (mix(r, 255, step), mix(g, 255, step), mix(b, 255, step));
+        }
+    }
+    c
+}
+
+fn luminance((r, g, b): (u8, u8, u8)) -> f64 {
+    let lin = |c: u8| {
+        let v = c as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
         } else {
-            c
+            ((v + 0.055) / 1.055).powf(2.4)
         }
     };
-    Some(Color::Rgb(shade(r), shade(g), shade(b)))
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+pub(crate) fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// A fiat currency's colour, from the notes and flags that mark it in
+/// the world: dollar green, euro blue, yen red, rupee saffron. Like coin
+/// colours, these stay the same in every theme and are darkened on a
+/// light card.
+pub(crate) fn fiat_color(code: &str) -> Option<Color> {
+    let (r, g, b) = fiat_rgb(code)?;
+    Some(theme_color(r, g, b))
+}
+
+pub(crate) fn fiat_rgb(code: &str) -> Option<(u8, u8, u8)> {
+    Some(match code.trim().to_lowercase().as_str() {
+        "aed" => (0x00, 0x97, 0x39),
+        "ars" => (0x4A, 0x9E, 0xDB),
+        "aud" => (0x2F, 0x6F, 0xDB),
+        "bdt" => (0x00, 0x6A, 0x4E),
+        "bgn" => (0x00, 0x96, 0x6E),
+        "brl" => (0x00, 0x9C, 0x3B),
+        "cad" => (0xE0, 0x4B, 0x4B),
+        "chf" => (0xD5, 0x2B, 0x1E),
+        "clp" => (0x2B, 0x6C, 0xB0),
+        "cny" => (0xDE, 0x29, 0x10),
+        "cop" => (0xEA, 0xB3, 0x08),
+        "czk" => (0x11, 0x45, 0x7E),
+        "dkk" => (0xC6, 0x0C, 0x30),
+        "egp" => (0xC9, 0xA2, 0x27),
+        "eur" => (0x3B, 0x6F, 0xE0),
+        "gbp" => (0x8B, 0x5C, 0xF6),
+        "ghs" => (0x00, 0x6B, 0x3F),
+        "hkd" => (0xC8, 0x10, 0x2E),
+        "huf" => (0x47, 0x70, 0x50),
+        "idr" => (0xDC, 0x26, 0x26),
+        "ils" => (0x25, 0x63, 0xEB),
+        "inr" => (0xF5, 0x9E, 0x0B),
+        "isk" => (0x02, 0x52, 0x9C),
+        "jpy" => (0xE5, 0x48, 0x4D),
+        "kes" => (0xC8, 0x1E, 0x1E),
+        "krw" => (0x2B, 0x62, 0xC9),
+        "kwd" => (0x00, 0x7A, 0x3D),
+        "lkr" => (0x8D, 0x15, 0x3A),
+        "mxn" => (0x00, 0x68, 0x47),
+        "myr" => (0xD6, 0x28, 0x28),
+        "ngn" => (0x00, 0x87, 0x51),
+        "nok" => (0xBA, 0x0C, 0x2F),
+        "nzd" => (0x2E, 0x5A, 0xAC),
+        "pen" => (0xD9, 0x10, 0x23),
+        "php" => (0x1D, 0x4E, 0xD8),
+        "pkr" => (0x2E, 0x8B, 0x57),
+        "pln" => (0xDC, 0x14, 0x3C),
+        "pyg" => (0xD5, 0x2B, 0x1E),
+        "ron" => (0x2B, 0x5E, 0xA7),
+        "rub" => (0x25, 0x63, 0xEB),
+        "sar" => (0x00, 0x6C, 0x35),
+        "sek" => (0x3B, 0x82, 0xF6),
+        "sgd" => (0xEF, 0x33, 0x40),
+        "thb" => (0xA5, 0x19, 0x31),
+        "try" => (0xE3, 0x0A, 0x17),
+        "twd" => (0x3B, 0x7D, 0xD8),
+        "uah" => (0x25, 0x63, 0xEB),
+        "usd" => (0x3D, 0xA3, 0x5D),
+        "uyu" => (0x2B, 0x6C, 0xB0),
+        "vnd" => (0xDA, 0x25, 0x1D),
+        "zar" => (0x00, 0x77, 0x49),
+        _ => return None,
+    })
+}
+
+/// The flag that stands for a currency: the issuer's home for most,
+/// the union's for the euro. Shown beside the code in the `/fiat` picker
+/// where a glance beats reading three letters.
+pub(crate) fn fiat_flag(code: &str) -> Option<&'static str> {
+    match code.trim().to_lowercase().as_str() {
+        "aed" => Some("🇦🇪"),
+        "ars" => Some("🇦🇷"),
+        "aud" => Some("🇦🇺"),
+        "bdt" => Some("🇧🇩"),
+        "bgn" => Some("🇧🇬"),
+        "brl" => Some("🇧🇷"),
+        "cad" => Some("🇨🇦"),
+        "chf" => Some("🇨🇭"),
+        "clp" => Some("🇨🇱"),
+        "cny" => Some("🇨🇳"),
+        "cop" => Some("🇨🇴"),
+        "czk" => Some("🇨🇿"),
+        "dkk" => Some("🇩🇰"),
+        "egp" => Some("🇪🇬"),
+        "eur" => Some("🇪🇺"),
+        "gbp" => Some("🇬🇧"),
+        "ghs" => Some("🇬🇭"),
+        "hkd" => Some("🇭🇰"),
+        "huf" => Some("🇭🇺"),
+        "idr" => Some("🇮🇩"),
+        "ils" => Some("🇮🇱"),
+        "inr" => Some("🇮🇳"),
+        "isk" => Some("🇮🇸"),
+        "jpy" => Some("🇯🇵"),
+        "kes" => Some("🇰🇪"),
+        "krw" => Some("🇰🇷"),
+        "kwd" => Some("🇰🇼"),
+        "lkr" => Some("🇱🇰"),
+        "mxn" => Some("🇲🇽"),
+        "myr" => Some("🇲🇾"),
+        "ngn" => Some("🇳🇬"),
+        "nok" => Some("🇳🇴"),
+        "nzd" => Some("🇳🇿"),
+        "pen" => Some("🇵🇪"),
+        "php" => Some("🇵🇭"),
+        "pkr" => Some("🇵🇰"),
+        "pln" => Some("🇵🇱"),
+        "pyg" => Some("🇵🇾"),
+        "ron" => Some("🇷🇴"),
+        "rub" => Some("🇷🇺"),
+        "sar" => Some("🇸🇦"),
+        "sek" => Some("🇸🇪"),
+        "sgd" => Some("🇸🇬"),
+        "thb" => Some("🇹🇭"),
+        "try" => Some("🇹🇷"),
+        "twd" => Some("🇹🇼"),
+        "uah" => Some("🇺🇦"),
+        "usd" => Some("🇺🇸"),
+        "uyu" => Some("🇺🇾"),
+        "vnd" => Some("🇻🇳"),
+        "zar" => Some("🇿🇦"),
+        _ => None,
+    }
+}
+
+/// A fiat symbol in its currency's colour, bold, like an asset ticker.
+fn fiat_style(code: &str) -> Style {
+    let st = match fiat_color(code) {
+        Some(c) => Style::default().fg(c),
+        None => theme::text(),
+    };
+    st.add_modifier(Modifier::BOLD)
 }
 
 /// A ticker in its coin's colour, bold: the colour alone is decoration on

@@ -20,6 +20,21 @@ ignore = [
   # rsa 0.9 rides in on arti's tor-llcrypto; the fix is 0.10.0.
   "RUSTSEC-2023-0071",
   # rustc-serialize 0.3.25 has no fixed release at all. It reaches the
-  # lockfile through an old transitive dependency, not through this code.
+  # lockfile through cryptonight-rs (via cuprated), not through this code.
   "RUSTSEC-2022-0004",
+  # rustc-serialize 0.3.25 is unmaintained with no fixed release; same
+  # cryptonight-rs path as RUSTSEC-2022-0004.
+  "RUSTSEC-2025-0025",
+  # bincode 2.0.1 is unmaintained with no fixed release; it is in the
+  # lockfile through typed-index-collections (tor-netdir, via arti).
+  "RUSTSEC-2025-0141",
+  # chrono 0.4.46 is unmaintained with no fixed release; pulled in
+  # transitively via cuprated, iroh-blobs, rmcp, schemars, serde_with.
+  "RUSTSEC-2026-0543",
+  # humantime 2.4.0 is unmaintained with no fixed release; pulled in
+  # transitively via arti-client and tor-* (from cuprated).
+  "RUSTSEC-2026-0542",
+  # paste 1.0.15 is unmaintained with no fixed release; pulled in
+  # transitively via cuprate-* and tor-*.
+  "RUSTSEC-2024-0436",
 ]

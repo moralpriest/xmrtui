@@ -1815,9 +1815,68 @@ fn the_fiat_list_opens_on_the_dollar_and_marks_the_one_in_use() {
     // after the arrow has left it.
     app.fiat_picker_move(1);
     let out = draw(&app, 100, 40);
-    assert!(out.contains("• chf"), "still the currency quoted:\n{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.contains("chf") && l.contains('•') && l.contains("🇨🇭")),
+        "still the currency quoted:\n{out}"
+    );
     app.fiat_picker_move(-1);
     assert_eq!(app.take_fiat_picker(), Some("usd"), "enter quotes the row");
+}
+
+/// Every currency in the picker has a flag, so the list is scannable
+/// before the code is read.
+#[test]
+fn every_fiat_currency_has_a_flag() {
+    for (code, _, _) in xmrtui_core::price::all() {
+        assert!(crate::tui::fiat_flag(code).is_some(), "{code} has no flag");
+    }
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    let out = draw(&app, 100, 40);
+    assert!(out.contains("🇺🇸"), "the dollar's flag:\n{out}");
+    assert!(out.contains("🇪🇺"), "the euro's flag:\n{out}");
+}
+
+/// A fiat symbol carries its currency's colour, like an asset ticker in
+/// the swap list, while the row around it stays readable body text.
+#[test]
+fn fiat_symbols_wear_their_currency_colour() {
+    let mut app = unlocked();
+    app.open_fiat_picker(Some("usd"));
+    let mut term = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
+    term.draw(|f| app.draw(f)).expect("draw");
+    let buf = term.backend().buffer();
+    let area = buf.area();
+    let (x, y) = (0..area.height)
+        .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+        .find(|&(x, y)| buf[(x, y)].symbol() == "€")
+        .expect("euro symbol is on its row");
+    assert_eq!(
+        buf[(x, y)].fg,
+        crate::tui::fiat_color("eur").expect("euro has a colour")
+    );
+    // The row's name is not painted in the currency colour.
+    let name_x = (x..area.width)
+        .find(|&x| buf[(x, y)].symbol() == "e")
+        .expect("name starts on the same row");
+    assert_ne!(buf[(name_x, y)].fg, buf[(x, y)].fg);
+}
+
+/// A fiat symbol stays legible on every theme's card.
+#[test]
+fn every_fiat_colour_reaches_3_to_1_on_every_theme() {
+    for palette in crate::theme::PALETTES {
+        let Color::Rgb(cr, cg, cb) = palette.card else {
+            continue;
+        };
+        for (code, _, _) in xmrtui_core::price::all() {
+            let rgb = crate::tui::fiat_rgb(code).expect("fiat colour");
+            let (r, g, b) = crate::tui::adapt_on(rgb, (cr, cg, cb));
+            let ratio = crate::tui::contrast((r, g, b), (cr, cg, cb));
+            assert!(ratio >= 3.0, "{code} on {}: {ratio:.2}:1", palette.name);
+        }
+    }
 }
 
 /// Fifty rows do not fit a card, so the list scrolls with the highlight.
@@ -2095,7 +2154,8 @@ fn a_searched_currency_is_pinned_from_its_star() {
     }
     let out = draw(&app, 100, 40);
     assert!(
-        out.contains(&format!("{} ☆  cad", crate::theme::SEL)),
+        out.lines()
+            .any(|l| l.contains(crate::theme::SEL) && l.contains("☆") && l.contains("cad")),
         "the star is on the searched row:\n{out}"
     );
     let (x, y) = find_hit(&app, 100, 40, |h| matches!(h, Hit::FiatStar(0))).expect("pin star");
@@ -2105,7 +2165,8 @@ fn a_searched_currency_is_pinned_from_its_star() {
     assert!(app.fiat_picker.is_some(), "the list stays open");
     let out = draw(&app, 100, 40);
     assert!(
-        out.contains(&format!("{} ★  cad", crate::theme::SEL)),
+        out.lines()
+            .any(|l| l.contains(crate::theme::SEL) && l.contains("★") && l.contains("cad")),
         "and now says pinned:\n{out}"
     );
 }

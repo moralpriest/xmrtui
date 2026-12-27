@@ -605,22 +605,34 @@ impl App {
             // wide: flush left, `$` and `CHF ` would put the digits and
             // every name after them in a different column per row.
             let sample = format!("{prefix}1,234.56");
-            let mut spans = vec![Span::styled(
-                format!(
-                    " {} {}{} {code:<3}  {sample:>12}  {name}",
-                    if active { theme::SEL } else { " " },
-                    if pinned { "★" } else { "☆" },
-                    // The arrow already says which row Enter would take;
-                    // the dot keeps saying which one is in use once the
-                    // highlight has moved on.
-                    if !active && picker.current == Some(*code) {
-                        "•"
-                    } else {
-                        " "
-                    },
+            let pad = 12usize.saturating_sub(sample.chars().count());
+            let sym_st = if active {
+                theme::chip()
+            } else {
+                fiat_style(code)
+            };
+            let flag = fiat_flag(code).unwrap_or("  ");
+            let mut spans = vec![
+                Span::styled(
+                    format!(
+                        " {} {}{} {flag} {code:<3}  {}",
+                        if active { theme::SEL } else { " " },
+                        if pinned { "★" } else { "☆" },
+                        // The arrow already says which row Enter would take;
+                        // the dot keeps saying which one is in use once the
+                        // highlight has moved on.
+                        if !active && picker.current == Some(*code) {
+                            "•"
+                        } else {
+                            " "
+                        },
+                        " ".repeat(pad),
+                    ),
+                    row_st,
                 ),
-                row_st,
-            )];
+                Span::styled(format!("{prefix}1,234.56"), sym_st),
+                Span::styled(format!("  {name}"), row_st),
+            ];
             if active {
                 let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
                 spans.push(Span::styled(

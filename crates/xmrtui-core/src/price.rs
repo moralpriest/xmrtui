@@ -118,7 +118,7 @@ impl Price {
         let text = text.trim();
         // A fiat marker is this currency's symbol, or its code. The
         // code is matched case-insensitively and may hug the number.
-        let sym = symbol(&self.currency);
+        let sym = parse_symbol(&self.currency);
         let body = if let Some(rest) = strip_prefix_ci(text, sym) {
             rest.trim()
         } else if let Some(rest) = strip_suffix_ci(text, &self.currency) {
@@ -163,7 +163,7 @@ impl Price {
     /// Plain numbers without a fiat marker parse directly as coin units.
     pub fn parse_coin_amount(&self, text: &str) -> Result<f64, String> {
         let text = text.trim();
-        let sym = symbol(&self.currency);
+        let sym = parse_symbol(&self.currency);
         let body = if let Some(rest) = strip_prefix_ci(text, sym) {
             rest.trim()
         } else if let Some(rest) = strip_suffix_ci(text, &self.currency) {
@@ -296,43 +296,43 @@ const CURRENCIES: &[(&str, &str, &str)] = &[
     ("twd", "NT$", "Taiwan dollar"),
     ("krw", "₩", "South Korean won"),
     ("inr", "₹", "Indian rupee"),
-    ("pkr", "PKR ", "Pakistani rupee"),
-    ("bdt", "BDT ", "Bangladeshi taka"),
-    ("lkr", "LKR ", "Sri Lankan rupee"),
+    ("pkr", "₨", "Pakistani rupee"),
+    ("bdt", "৳", "Bangladeshi taka"),
+    ("lkr", "රු ", "Sri Lankan rupee"),
     ("idr", "Rp", "Indonesian rupiah"),
     ("myr", "RM", "Malaysian ringgit"),
     ("php", "₱", "Philippine peso"),
     ("thb", "฿", "Thai baht"),
     ("vnd", "₫", "Vietnamese dong"),
     ("ils", "₪", "Israeli shekel"),
-    ("aed", "AED ", "UAE dirham"),
-    ("sar", "SAR ", "Saudi riyal"),
-    ("kwd", "KWD ", "Kuwaiti dinar"),
-    ("egp", "EGP ", "Egyptian pound"),
-    ("zar", "ZAR ", "South African rand"),
+    ("aed", "د.إ ", "UAE dirham"),
+    ("sar", "﷼ ", "Saudi riyal"),
+    ("kwd", "د.ك ", "Kuwaiti dinar"),
+    ("egp", "E£", "Egyptian pound"),
+    ("zar", "R", "South African rand"),
     ("ngn", "₦", "Nigerian naira"),
-    ("kes", "KES ", "Kenyan shilling"),
-    ("ghs", "GHS ", "Ghanaian cedi"),
+    ("kes", "KSh ", "Kenyan shilling"),
+    ("ghs", "₵", "Ghanaian cedi"),
     ("brl", "R$", "Brazilian real"),
     ("mxn", "MX$", "Mexican peso"),
-    ("ars", "ARS ", "Argentine peso"),
+    ("ars", "AR$", "Argentine peso"),
     ("pyg", "₲", "Paraguayan guarani"),
-    ("clp", "CLP ", "Chilean peso"),
-    ("cop", "COP ", "Colombian peso"),
-    ("pen", "PEN ", "Peruvian sol"),
-    ("uyu", "UYU ", "Uruguayan peso"),
-    ("sek", "SEK ", "Swedish krona"),
-    ("nok", "NOK ", "Norwegian krone"),
-    ("dkk", "DKK ", "Danish krone"),
-    ("isk", "ISK ", "Icelandic króna"),
-    ("pln", "PLN ", "Polish złoty"),
-    ("czk", "CZK ", "Czech koruna"),
-    ("huf", "HUF ", "Hungarian forint"),
-    ("ron", "RON ", "Romanian leu"),
-    ("bgn", "BGN ", "Bulgarian lev"),
+    ("clp", "CL$", "Chilean peso"),
+    ("cop", "COL$", "Colombian peso"),
+    ("pen", "S/ ", "Peruvian sol"),
+    ("uyu", "$U", "Uruguayan peso"),
+    ("sek", "kr ", "Swedish krona"),
+    ("nok", "kr ", "Norwegian krone"),
+    ("dkk", "kr ", "Danish krone"),
+    ("isk", "kr ", "Icelandic króna"),
+    ("pln", "zł ", "Polish złoty"),
+    ("czk", "Kč ", "Czech koruna"),
+    ("huf", "Ft ", "Hungarian forint"),
+    ("ron", "lei ", "Romanian leu"),
+    ("bgn", "лв ", "Bulgarian lev"),
     ("try", "₺", "Turkish lira"),
     ("rub", "₽", "Russian ruble"),
-    ("uah", "UAH ", "Ukrainian hryvnia"),
+    ("uah", "₴", "Ukrainian hryvnia"),
 ];
 
 fn row(currency: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
@@ -352,6 +352,18 @@ pub fn all() -> impl Iterator<Item = (&'static str, &'static str, &'static str)>
 /// does not quote, which `currency()` has already refused by then.
 pub fn symbol(currency: &str) -> &'static str {
     row(currency).map_or("", |r| r.1)
+}
+
+/// The symbol a typed amount may carry as a fiat marker. A bare ASCII
+/// letter (`R` for the rand) is display only: it would read `Rs50`, the
+/// rupee, or `r50` as that currency, so those need the code.
+fn parse_symbol(currency: &str) -> &'static str {
+    let s = symbol(currency).trim();
+    if s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic() {
+        ""
+    } else {
+        s
+    }
 }
 
 /// What people call it, for a toast: `Canadian dollar`, not `cad`.
@@ -393,16 +405,25 @@ pub fn detect_currency(text: &str) -> Option<&'static str> {
     if strip_suffix_ci(text, "us").is_some() || strip_prefix_ci(text, "us").is_some() {
         return Some("usd");
     }
-    // Check multi-char symbols (e.g. `CA$`, `A$`, `CN¥`) before single-char symbols (`$`, `¥`).
-    for &(code, sym, _) in CURRENCIES {
-        let s = sym.trim();
-        if s.chars().count() > 1 && strip_prefix_ci(text, s).is_some() {
+    // A symbol shared by several currencies (`kr` for the Nordic kroner)
+    // cannot name one of them; only the code can. Check multi-char symbols
+    // (`CA$`, `A$`, `CN¥`) before single-char symbols (`$`, `¥`).
+    let unique = |s: &str| {
+        CURRENCIES
+            .iter()
+            .filter(|(_, sym, _)| sym.trim() == s)
+            .count()
+            == 1
+    };
+    for &(code, _, _) in CURRENCIES {
+        let s = parse_symbol(code);
+        if s.chars().count() > 1 && unique(s) && strip_prefix_ci(text, s).is_some() {
             return Some(code);
         }
     }
-    for &(code, sym, _) in CURRENCIES {
-        let s = sym.trim();
-        if s.chars().count() == 1 && strip_prefix_ci(text, s).is_some() {
+    for &(code, _, _) in CURRENCIES {
+        let s = parse_symbol(code);
+        if s.chars().count() == 1 && unique(s) && strip_prefix_ci(text, s).is_some() {
             return Some(code);
         }
     }
@@ -743,7 +764,12 @@ async fn fetch_usd_cross(currency: &str) -> Result<f64, String> {
         .get(&cur)
         .copied()
         .filter(|r| r.is_finite() && *r > 0.0)
-        .ok_or_else(|| format!("price: no {} usd cross rate in the answer", cur.to_uppercase()))
+        .ok_or_else(|| {
+            format!(
+                "price: no {} usd cross rate in the answer",
+                cur.to_uppercase()
+            )
+        })
 }
 
 /// Quote one coin directly in `currency` from CoinGecko (or 1.0 immediately
@@ -896,7 +922,10 @@ pub fn cached_quote(code: &str) -> Option<Price> {
         .ok()
         .map(|text| parse_cached(&text))
         .unwrap_or_default();
-    let direct = rows.iter().find(|p| p.currency.eq_ignore_ascii_case(cur)).cloned();
+    let direct = rows
+        .iter()
+        .find(|p| p.currency.eq_ignore_ascii_case(cur))
+        .cloned();
     if cur == "usd" {
         return direct;
     }
@@ -1194,7 +1223,11 @@ pub async fn historical_series(code: &str, from: u64, to: u64) -> Result<Vec<(u6
     Ok(scale_series(usd_points, cross))
 }
 
-async fn historical_series_direct(cur: &str, from: u64, to: u64) -> Result<Vec<(u64, f64)>, String> {
+async fn historical_series_direct(
+    cur: &str,
+    from: u64,
+    to: u64,
+) -> Result<Vec<(u64, f64)>, String> {
     let from = from.min(to);
     let to = to.max(from);
     let cutoff = now_unix().saturating_sub(HISTORY_MAX_AGE_DAYS * 86_400);
@@ -1620,7 +1653,7 @@ mod tests {
         };
         assert_eq!(p("pyg").label(0), "1 XMR ≈ ₲123.40");
         assert_eq!(p("brl").label(0), "1 XMR ≈ R$123.40");
-        assert_eq!(p("ars").label(0), "1 XMR ≈ ARS 123.40");
+        assert_eq!(p("ars").label(0), "1 XMR ≈ AR$123.40");
     }
 
     #[test]
@@ -1653,8 +1686,58 @@ mod tests {
         assert_eq!(ars.parse_amount("50 ars").unwrap(), 500_000_000_000);
         assert_eq!(detect_currency("ARS 50"), Some("ars"));
         assert_eq!(detect_currency("50 ars"), Some("ars"));
+        assert_eq!(detect_currency("AR$50"), Some("ars"));
         assert!(Price::looks_fiat("ARS 50"));
         assert!(Price::looks_fiat("50 ars"));
+    }
+
+    #[test]
+    fn every_currency_has_a_symbol_and_shared_ones_need_their_code() {
+        for (code, sym, _) in CURRENCIES {
+            let p = Price {
+                currency: code.to_string(),
+                per_xmr: 100.0,
+                at: 0,
+            };
+            let marker = parse_symbol(code);
+            let typed = if marker.is_empty() {
+                format!("50 {code}")
+            } else {
+                format!("{marker}50")
+            };
+            if !marker.is_empty()
+                && CURRENCIES
+                    .iter()
+                    .filter(|(_, s, _)| s.trim() == sym.trim())
+                    .count()
+                    == 1
+            {
+                assert_eq!(detect_currency(&typed), Some(*code), "{code} via {typed}");
+            }
+            assert_eq!(
+                p.parse_amount(&typed).unwrap(),
+                500_000_000_000,
+                "{code} via {typed}"
+            );
+        }
+        // Nordic kroner share `kr`; only the code names one of them.
+        assert_eq!(detect_currency("kr 50"), None);
+        assert_eq!(detect_currency("50 sek"), Some("sek"));
+        assert_eq!(detect_currency("50 ISK"), Some("isk"));
+        assert_eq!(detect_currency("₨50"), Some("pkr"));
+        assert_eq!(detect_currency("৳50"), Some("bdt"));
+        assert_eq!(detect_currency("₵50"), Some("ghs"));
+        assert_eq!(detect_currency("₴50"), Some("uah"));
+        assert_eq!(detect_currency("€50"), Some("eur"));
+        assert_eq!(detect_currency("50 cad"), Some("cad"));
+        assert_eq!(detect_currency("£50"), Some("gbp"));
+        assert_eq!(detect_currency("E£50"), Some("egp"));
+        // A bare `R` is display only: it would swallow `Rs50` (rupee)
+        // and a plain `r50`.
+        assert_eq!(detect_currency("r50"), None);
+        assert_eq!(detect_currency("Rs50"), None);
+        assert_eq!(detect_currency("R50"), None);
+        assert_eq!(detect_currency("50 zar"), Some("zar"));
     }
 
     #[test]
@@ -1737,10 +1820,7 @@ mod tests {
         for (i, &(code, _, _)) in CURRENCIES.iter().enumerate() {
             rates.insert(code.to_string(), (i as f64) + 1.5);
         }
-        *FX_CACHE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap() = Some(FxTable {
+        *FX_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(FxTable {
             rates,
             fetched: Instant::now(),
         });
