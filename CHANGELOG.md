@@ -4,6 +4,11 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.1](https://github.com/moralpriest/xmrtui/compare/v0.5.0...v0.5.1) - 2026-12-27
+
+### Bug Fixes
+- **fiat**: Keep symbol parsing unambiguous, legible, and tested ([d762583](https://github.com/moralpriest/xmrtui/commit/d7625833ecc41d0b22418cbbb121f83da6d828de))
+
 ## [0.5.0](https://github.com/moralpriest/xmrtui/compare/v0.4.1...v0.5.0) - 2026-12-25
 
 ### Features
