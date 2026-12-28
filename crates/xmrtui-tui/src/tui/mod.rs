@@ -75,10 +75,6 @@ const RATE_TAU: f64 = 12.0;
 /// Below this the estimate is noise, and an ETA from noise is worse than
 /// no ETA: "1.2 blk/s" over a chain reads as days and is never right.
 const RATE_FLOOR: f64 = 0.05;
-/// Rows of the receive pane's holdings list before it is clipped: a
-/// wallet whose subaddresses were handed out one per deposit can hold
-/// hundreds, and that pane is not a table.
-const HOLDINGS_MAX: usize = 6;
 /// Braille spinner frame time. The 100ms draw loop advances it free.
 const SPIN_MS: u128 = 110;
 
@@ -1841,6 +1837,10 @@ pub struct App {
     log: Vec<LogLine>,
     /// Lines above the newest still in view. 0 = pinned to the bottom.
     log_scroll: usize,
+    /// First holdings row on the receive pane, and how many rows the last
+    /// frame had room for. Only the frame knows both bounds, so it clamps.
+    hold_scroll: std::cell::Cell<usize>,
+    hold_rows: std::cell::Cell<usize>,
     status: Status,
     /// Persistent message inside a pane — form errors must survive
     /// redraws, unlike the transient footer status.
@@ -2091,6 +2091,8 @@ impl App {
             backup_passphrase: false,
             log: Vec::new(),
             log_scroll: 0,
+            hold_scroll: Default::default(),
+            hold_rows: Default::default(),
             status: Status {
                 text: String::new(),
                 sev: Severity::Info,
@@ -3551,6 +3553,17 @@ impl App {
                 // Main plus every address handed out: up is older, down is
                 // newer, and there is nothing past the newest — an address
                 // nobody has been given is not worth walking to.
+                // PgUp/PgDn/Home/End scroll the holdings by what is on
+                // screen; the arrows stay on the address.
+                Pane::Receive if delta.unsigned_abs() > 1 => {
+                    let step = if delta.abs() > PAGE {
+                        delta as isize
+                    } else {
+                        delta.signum() as isize * self.hold_rows.get() as isize
+                    };
+                    self.hold_scroll
+                        .set(self.hold_scroll.get().saturating_add_signed(step));
+                }
                 Pane::Receive => self.step_receive(delta),
                 _ => {}
             },
@@ -8493,33 +8506,65 @@ impl App {
         }
         // Which address actually holds the money. A subaddress that a CLI
         // handed out is invisible otherwise: the balance above is one
-        // number, and sending spends from all of them. Only funded
-        // addresses are listed, so this stays a few rows.
+        // number, and sending spends from all of them. Funded addresses
+        // come first, then the rest of the user's own at zero.
         form.hairline();
         form.heading(crate::i18n::tr("holdings"));
-        let funded: Vec<&AddressBalance> =
-            self.view.holdings.iter().filter(|h| h.amount > 0).collect();
-        if funded.is_empty() {
+        let mut listed: Vec<(Option<(u32, u32)>, u64)> = self
+            .view
+            .holdings
+            .iter()
+            .filter(|h| h.amount > 0)
+            .map(|h| (h.subaddress, h.amount))
+            .collect();
+        // With no subaddresses and no money, the empty message says more
+        // than a lone "main 0".
+        if !listed.is_empty() || self.view.known > 0 {
+            let empty: Vec<_> = std::iter::once(None)
+                .chain((1..=self.view.known).map(|i| Some((0, i))))
+                .filter(|a| listed.iter().all(|(funded, _)| funded != a))
+                .map(|a| (a, 0))
+                .collect();
+            listed.extend(empty);
+        }
+        if listed.is_empty() {
             form.dim(crate::i18n::tr("nothing on any address yet"));
         } else {
-            for h in funded.iter().take(HOLDINGS_MAX) {
+            // Whatever the pane has left once the three rows below the
+            // list are spoken for, one of them going to the position line
+            // when the list does not fit.
+            let room = (text_area.height as usize).saturating_sub(form.lines.len() + 3);
+            let visible = if listed.len() <= room {
+                listed.len()
+            } else {
+                room.saturating_sub(1).max(1)
+            };
+            let start = self.hold_scroll.get().min(listed.len() - visible);
+            self.hold_scroll.set(start);
+            self.hold_rows.set(visible);
+            for &(subaddress, amount) in listed.iter().skip(start).take(visible) {
                 form.kv(
                     &wallet::sub_label_named(
-                        h.subaddress,
+                        subaddress,
                         if self.stealth {
                             None
                         } else {
-                            h.subaddress
+                            subaddress
                                 .and_then(|i| self.view.labels.get(&i))
                                 .map(String::as_str)
                         },
                     ),
-                    &format!("{} XMR", self.xmr(h.amount)),
-                    theme::text(),
+                    &format!("{} XMR", self.xmr(amount)),
+                    if amount > 0 {
+                        theme::text()
+                    } else {
+                        theme::muted()
+                    },
                 );
             }
-            if funded.len() > HOLDINGS_MAX {
-                form.dim(&crate::trf!("+{} more", funded.len() - HOLDINGS_MAX));
+            if listed.len() > visible {
+                let more = crate::trf!("+{} more", listed.len() - visible);
+                form.dim(&format!("{more}  ·  PgUp/PgDn"));
             }
         }
         // One line on how to get another one: an address handed to a
@@ -8884,6 +8929,10 @@ impl App {
                         if let Some(fiat) = self.xmr_fiat(buy_xmr.then_some(r.amount_to)) {
                             let _ = write!(text, "  {fiat}");
                         }
+                        if s.from.eq_ignore_ascii_case("xmr") && r.amount_from > 0.0 {
+                            let fee = swap::dev_fee_xmr_str(r.amount_from);
+                            let _ = write!(text, "  (+2% dev fee: {fee} XMR)");
+                        }
                     }
                     best.raw(&text, theme::ok().add_modifier(Modifier::BOLD));
                 }
@@ -9126,6 +9175,25 @@ impl App {
                     ),
                     theme::text(),
                 );
+                if t.ticker_from.eq_ignore_ascii_case("xmr") && t.amount_from > 0.0 {
+                    let fee_str = if self.stealth {
+                        HIDDEN.to_string()
+                    } else {
+                        swap::dev_fee_xmr_str(t.amount_from)
+                    };
+                    let total_str = if self.stealth {
+                        HIDDEN.to_string()
+                    } else {
+                        let total = t.amount_from + swap::dev_fee_xmr(t.amount_from);
+                        let s = format!("{total:.12}");
+                        s.trim_end_matches('0').trim_end_matches('.').to_string()
+                    };
+                    tail.kv(
+                        "dev fee (2%)",
+                        &format!("{fee_str} XMR  (total {total_str} XMR + tx fee)"),
+                        theme::muted(),
+                    );
+                }
                 // The trade parsed from CypherGoat's reply carries the
                 // payout estimate too; showing it is what makes the fiat
                 // suffix on this side mean something.

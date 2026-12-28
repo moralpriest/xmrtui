@@ -7241,3 +7241,60 @@ fn miner_openalias_cursor_and_empty_fiat_regressions() {
         "stale OpenAlias reply must not overwrite edited destination"
     );
 }
+
+/// Every funded address has to be reachable: the list takes the rows the
+/// pane has, and PgUp/PgDn walk the rest.
+#[test]
+fn receive_pane_reaches_every_holding() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    app.view.holdings = (1..=40)
+        .map(|i| AddressBalance {
+            subaddress: Some((0, i)),
+            amount: u64::from(41 - i) * 1_000_000_000_000,
+        })
+        .collect();
+    let rows = |out: &str| {
+        (1..=40)
+            .filter(|i| out.contains(&format!("sub {i} ")))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(rows(&draw(&app, 100, 70)).len(), 40, "tall pane lists all");
+
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..40 {
+        let out = draw(&app, 100, 30);
+        assert!(out.contains("esc back"), "key hint stays:\n{out}");
+        seen.extend(rows(&out));
+        app.page(1);
+    }
+    assert_eq!(seen.len(), 40, "paging reaches every row: {seen:?}");
+
+    // Paging past the end must not bank presses that PgUp has to undo.
+    let end = draw(&app, 100, 30);
+    app.page(-1);
+    assert_ne!(rows(&draw(&app, 100, 30)), rows(&end), "PgUp moves at once");
+}
+
+/// An empty subaddress is still the user's: it is listed at zero, below
+/// the funded ones, rather than left out.
+#[test]
+fn receive_pane_lists_empty_subaddresses_at_zero() {
+    let mut app = unlocked();
+    app.set_pane(Pane::Receive);
+    app.view.known = 3;
+    app.receive_index = Some(0);
+    let out = draw(&app, 100, 50);
+    let at = |name: &str| out.find(name).unwrap_or_else(|| panic!("{name}:\n{out}"));
+    assert!(at("sub 12 ") < at("sub 1 "), "funded first:\n{out}");
+    assert!(
+        at("sub 1 ") < at("sub 2 ") && at("sub 2 ") < at("sub 3 "),
+        "{out}"
+    );
+    assert_eq!(
+        out.lines().filter(|l| l.contains(" 0 XMR")).count(),
+        3,
+        "one zero row each:\n{out}"
+    );
+}
