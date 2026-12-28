@@ -9177,14 +9177,14 @@ impl App {
             }
             tail.hint(if deposit_mode {
                 if done {
-                    crate::i18n::tr("c copy address  ·  enter re-quote  ·  tab edit")
+                    crate::i18n::tr("c copy address  ·  enter re-quote  ·  tab edit  ·  esc back")
                 } else {
-                    crate::i18n::tr("c copy address  ·  enter refresh status  ·  tab edit")
+                    crate::i18n::tr("c copy address  ·  enter refresh status  ·  tab edit  ·  esc back")
                 }
             } else if t.ticker_from == "xmr" {
-                crate::i18n::tr("c copy address  ·  2 send — the deposit is already filled in")
+                crate::i18n::tr("c copy address  ·  2 send — the deposit is already filled in  ·  esc back")
             } else {
-                crate::i18n::tr("c copy address  ·  enter refresh status")
+                crate::i18n::tr("c copy address  ·  enter refresh status  ·  esc back")
             });
             if qr_area.is_none() && !done {
                 tail.dim(crate::i18n::tr("no room for the QR here"));
@@ -9233,13 +9233,10 @@ impl App {
             // funds. GhostSwap is the counterparty itself.
             match s.rail {
                 swap::Rail::CypherGoat => tail.dim(crate::i18n::tr(
-                    "rates by CypherGoat — no fee of its own, no custody",
+                    "g switch provider  ·  rates by CypherGoat — no fee of its own, no custody",
                 )),
                 swap::Rail::GhostSwap => tail.dim(crate::i18n::tr(
-                    "rates by GhostSwap — direct counterparty, holds the deposit during the swap",
-                )),
-                swap::Rail::StealthEx => tail.dim(crate::i18n::tr(
-                    "rates by StealthEX — direct counterparty, holds the deposit during the swap",
+                    "g switch provider  ·  rates by GhostSwap — direct counterparty, holds the deposit during the swap",
                 )),
             }
         }

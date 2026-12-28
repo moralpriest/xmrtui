@@ -2107,7 +2107,14 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     }
     match code {
         KeyCode::Esc => {
-            if !app.close() {
+            if app.pane == Pane::Swap
+                && app.swap.trade.is_some()
+                && app.focus.is_none()
+                && app.prompt.is_empty()
+                && !app.show_help
+            {
+                clear_swap_trade(ctx, app);
+            } else if !app.close() {
                 close_wallet(ctx, app);
             }
             false
@@ -2184,17 +2191,28 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
             swap_quote(ctx, app);
             false
         }
-        // `g` switches which service new quotes are asked of. Idle only,
-        // unlike `r`: the amount field takes fiat words (`50 gbp`), so a
-        // `g` typed there is a character, not a command. A live trade
-        // keeps the rail that made it either way.
+        // `g` switches which service new quotes are asked of. Allowed
+        // whenever not typing a payout address or fiat letters in the
+        // amount field (`50 gbp`), so pressing `g` on `/swap` works
+        // without having to press Esc first. A live trade keeps the rail
+        // that made it either way.
         KeyCode::Char('g')
             if app.unlocked
                 && app.pane == Pane::Swap
                 && !swap_trade_live(app)
-                && idle(app)
+                && app.prompt.is_empty()
+                && app.naming.is_none()
+                && app.out_naming.is_none()
+                && !app.menu_open()
                 && app.asset_picker.is_none()
-                && app.payout_picker.is_none() =>
+                && app.payout_picker.is_none()
+                && app.focus != Some(tui::Focus::SwPayout)
+                && (app.focus != Some(tui::Focus::SwAmount)
+                    || app
+                        .swap
+                        .amount
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.')) =>
         {
             toggle_swap_rail(ctx, app);
             false
@@ -4028,7 +4046,7 @@ fn spawn_auto_update(ctx: &Ctx, manual: bool) {
     });
 }
 
-/// `/set swap cyphergoat|ghostswap|stealthex`: which service new quotes are asked
+/// `/set swap cyphergoat|ghostswap`: which service new quotes are asked
 /// of this session. The choice is never written down — which counterparty
 /// someone traded with is not a setting this app keeps.
 fn set_swap(ctx: &Ctx, app: &mut App, value: &str) {
@@ -4051,23 +4069,22 @@ fn switch_rail(ctx: &Ctx, app: &mut App, rail: swap::Rail) {
         toast_err(ctx, swap::NO_KEY_GHOST);
         return;
     }
-    if rail == swap::Rail::StealthEx && !swap::StealthEx::from_env().ready() {
-        toast_err(ctx, swap::NO_KEY_STEALTHEX);
-        return;
+    if let Ok(mut sh) = ctx.shared.lock() {
+        sh.swap_rate = None;
+        sh.swap_msg.clear();
     }
     app.swap.rail = rail;
     app.swap.rate = None;
+    app.swap.message.clear();
     app.quote_sel = 0;
     toast(ctx, format!("swaps via {} — enter to quote", rail.label()));
 }
 
-/// `g` on the swap pane: cycle to the next rail, with the same rules as
-/// [`set_swap`].
+/// `g` on the swap pane: toggle between CypherGoat and GhostSwap.
 fn toggle_swap_rail(ctx: &Ctx, app: &mut App) {
     let next = match app.swap.rail {
         swap::Rail::CypherGoat => swap::Rail::GhostSwap,
-        swap::Rail::GhostSwap => swap::Rail::StealthEx,
-        swap::Rail::StealthEx => swap::Rail::CypherGoat,
+        swap::Rail::GhostSwap => swap::Rail::CypherGoat,
     };
     switch_rail(ctx, app, next);
 }
@@ -9037,6 +9054,17 @@ fn swap_quote_matches(app: &App) -> bool {
     amount > 0.0 && (amount - rate.amount_from).abs() < 1e-9
 }
 
+fn clear_swap_trade(ctx: &Ctx, app: &mut App) {
+    if let Ok(mut sh) = ctx.shared.lock() {
+        sh.swap_trade = None;
+        sh.swap_msg.clear();
+    }
+    app.swap.trade = None;
+    app.swap.message.clear();
+    app.swap_paid_for = None;
+    app.focus = Some(tui::Focus::SwAmount);
+}
+
 /// Enter on the swap pane. A live trade refreshes; a finished one asks
 /// for a fresh quote instead of creating a second order from the stale
 /// estimate; an edited amount re-quotes before anything is created.
@@ -9054,11 +9082,7 @@ fn swap_enter(ctx: &Ctx, app: &mut App) {
 
 fn swap_quote(ctx: &Ctx, app: &mut App) {
     let rail = app.swap.rail;
-    let router = swap::SwapRouter::new(
-        cyphergoat_client(),
-        swap::GhostSwap::from_env(),
-        swap::StealthEx::from_env(),
-    );
+    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
     if let Err(no_key) = router.require_ready(rail) {
         app.swap.message = no_key;
         return;
@@ -9213,11 +9237,7 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     // The rail is the quote's, not the pane's current choice: the number
     // on screen was offered by one service and must be taken up there.
     let rail = rate.rail;
-    let router = swap::SwapRouter::new(
-        cyphergoat_client(),
-        swap::GhostSwap::from_env(),
-        swap::StealthEx::from_env(),
-    );
+    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
     if let Err(no_key) = router.require_ready(rail) {
         app.swap.message = no_key;
         return;
@@ -9270,11 +9290,7 @@ fn swap_refresh(ctx: &Ctx) {
         }
         (trade.rail, trade.trade_id)
     };
-    let router = swap::SwapRouter::new(
-        cyphergoat_client(),
-        swap::GhostSwap::from_env(),
-        swap::StealthEx::from_env(),
-    );
+    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
     ctx.rt.spawn(async move {
         match router.status(rail, &id).await {
             Ok(trade) => {

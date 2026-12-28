@@ -1365,7 +1365,7 @@ impl XmrForAgents {
             Ok(r) => r,
             Err(e) => return failed(e),
         };
-        // Direct counterparties (GhostSwap, StealthEX) have no provider to pin:
+        // GhostSwap is a direct counterparty with no provider to pin:
         // refuse it here — before the lock and before any network call — rather
         // than silently ignoring it once a quote is already half-made.
         if rail != Rail::CypherGoat && p.provider.as_deref().is_some_and(|s| !s.trim().is_empty()) {
@@ -1911,7 +1911,6 @@ mod tests {
                 swaps: SwapRouter::new(
                     swap::CypherGoat::from_env(),
                     swap::GhostSwap::new(String::new(), String::new()),
-                    swap::StealthEx::new(String::new()),
                 ),
             })),
         };
