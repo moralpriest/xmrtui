@@ -4,6 +4,14 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.2](https://github.com/moralpriest/xmrtui/compare/v0.5.1...v0.5.2) - 2026-12-28
+
+### Bug Fixes
+- **ci**: Fix cross-platform build, lint, test, and harden workflows ([28b33ef](https://github.com/moralpriest/xmrtui/commit/28b33ef2c602d0b2e394bc828a4cb2539d3b3d5b))
+
+### Build & CI
+- Suppress zizmor dangerous-triggers on guarded workflow_run ([27e4b6e](https://github.com/moralpriest/xmrtui/commit/27e4b6e2fd7b5a8708bda4e2b8f78a1455def486))
+
 ## [0.5.1](https://github.com/moralpriest/xmrtui/compare/v0.5.0...v0.5.1) - 2026-12-27
 
 ### Bug Fixes
