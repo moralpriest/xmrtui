@@ -64,6 +64,21 @@ pub const NO_KEY_GHOST: &str =
 /// already say whose account a swap belongs to.
 pub const GHOST_NOTE: &str = "Rates from GhostSwap, the direct counterparty: it holds the deposit during the swap, unlike the CypherGoat aggregator which holds nothing. The rate shown is already net of the network fee.";
 
+/// Where StealthEX partner swaps are quoted and created.
+pub const STEALTHEX_API_BASE: &str = "https://api.stealthex.io";
+
+/// The environment variable holding the StealthEX partner API key.
+pub const STEALTHEX_KEY_ENV: &str = "STEALTHEX_API_KEY";
+
+/// What the swap screen says when StealthEX credentials are missing.
+pub const NO_KEY_STEALTHEX: &str =
+    "no StealthEX access — set STEALTHEX_API_KEY, or XMRTUI_RELAY for a relay";
+
+/// What the caller is told about who takes a cut on the StealthEX rail.
+/// Partner attribution rides on the API key itself, with no per-request
+/// referral parameter to send.
+pub const STEALTHEX_NOTE: &str = "Rates from StealthEX, the direct counterparty: it holds the deposit during the swap, unlike the CypherGoat aggregator which holds nothing.";
+
 /// Which service a quote or a trade belongs to. The tag travels with the
 /// [`Rate`]/[`Trade`] because a status refresh must ask the service that
 /// created the trade, never whichever rail is selected now.
@@ -74,14 +89,17 @@ pub enum Rail {
     CypherGoat,
     /// GhostSwap directly: one counterparty, holds the deposit mid-swap.
     GhostSwap,
+    /// StealthEX directly: one counterparty, holds the deposit mid-swap.
+    StealthEx,
 }
 
 impl Rail {
-    /// The machine name for output (`cyphergoat`/`ghostswap`).
+    /// The machine name for output (`cyphergoat`/`ghostswap`/`stealthex`).
     pub fn name(&self) -> &'static str {
         match self {
             Self::CypherGoat => "cyphergoat",
             Self::GhostSwap => "ghostswap",
+            Self::StealthEx => "stealthex",
         }
     }
 
@@ -90,20 +108,22 @@ impl Rail {
         match self {
             Self::CypherGoat => "CypherGoat",
             Self::GhostSwap => "GhostSwap",
+            Self::StealthEx => "StealthEX",
         }
     }
 }
 
 /// Parse a rail choice. Absent or blank is the aggregator — the default
-/// every caller had before the second rail existed — and an unknown word
+/// every caller had before the direct rails existed — and an unknown word
 /// is an error naming it, so a typo cannot silently route a swap.
 pub fn parse_rail(s: Option<&str>) -> Result<Rail, String> {
     let v = s.unwrap_or("").trim().to_ascii_lowercase();
     match v.as_str() {
         "" | "cyphergoat" => Ok(Rail::CypherGoat),
         "ghostswap" | "ghost" => Ok(Rail::GhostSwap),
+        "stealthex" | "stealth" => Ok(Rail::StealthEx),
         other => Err(format!(
-            "unknown swap rail {other:?} — use cyphergoat or ghostswap"
+            "unknown swap rail {other:?} — use cyphergoat, ghostswap, or stealthex"
         )),
     }
 }
@@ -223,6 +243,38 @@ pub fn ghost_ticker(ticker: &str, network: &str) -> String {
         return "usdtrx".to_string();
     }
     t
+}
+
+/// The ticker StealthEX v2 expects. Like GhostSwap, StealthEX encodes the
+/// chain into the symbol for multi-network stablecoins (`usdttrc20`,
+/// `usdterc20`, `usdcsol`, etc.) rather than taking a separate network field.
+pub fn stealthex_ticker(ticker: &str, network: &str) -> String {
+    let t = ticker.trim().to_lowercase();
+    let n = network.trim().to_lowercase();
+    match t.as_str() {
+        "usdt" => match n.as_str() {
+            "tron" | "trx" | "trc20" => "usdttrc20".to_string(),
+            "eth" | "erc20" | "ethereum" => "usdterc20".to_string(),
+            "sol" | "solana" => "usdtsol".to_string(),
+            "bsc" | "bep20" => "usdtbep20".to_string(),
+            "matic" | "polygon" => "usdtmatic".to_string(),
+            "arbitrum" | "arb" => "usdtarb".to_string(),
+            "optimism" | "op" => "usdtop".to_string(),
+            "ton" => "usdtton".to_string(),
+            _ => "usdttrc20".to_string(),
+        },
+        "usdc" => match n.as_str() {
+            "tron" | "trx" | "trc20" => "usdctrc20".to_string(),
+            "sol" | "solana" => "usdcsol".to_string(),
+            "base" => "usdcbase".to_string(),
+            "arbitrum" | "arb" => "usdcarb".to_string(),
+            "optimism" | "op" => "usdcop".to_string(),
+            "matic" | "polygon" => "usdcmatic".to_string(),
+            "eth" | "erc20" | "ethereum" | "" => "usdc".to_string(),
+            _ => "usdc".to_string(),
+        },
+        _ => t,
+    }
 }
 
 /// The wallet URI for a deposit address, or the bare address when the
@@ -588,7 +640,7 @@ impl TradeStatus {
             "expired" => Self::Expired,
             "halted" => Self::Halted,
             "refunded" => Self::Refunded,
-            "hold" => Self::Held,
+            "hold" | "verifying" => Self::Held,
             "overdue" => Self::Overdue,
             _ => Self::Unknown,
         }
@@ -866,12 +918,14 @@ pub fn remove_saved_order(rail: Rail, trade_id: &str) {
 }
 
 /// Whether a status error means the service does not know this order any
-/// more (CypherGoat: "Transaction not found"; GhostSwap: "swap not found").
+/// more (CypherGoat: "Transaction not found"; GhostSwap: "swap not found";
+/// StealthEX: "Could not find exchange").
 pub fn order_not_found(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     m.contains("transaction not found")
         || m.contains("swap not found")
         || m.contains("order not found")
+        || m.contains("could not find exchange")
 }
 
 /// Save or update one order. Best effort: a read-only home must not break
@@ -1459,7 +1513,186 @@ impl GhostSwap {
     }
 }
 
-/// Unified swap router owning both configured rail adapters.
+/// A `StealthEX` partner client: one counterparty, quoted and created
+/// directly via the v2 API (or through the swap relay), holding the
+/// deposit while the swap runs.
+///
+/// In relay mode (`via_relay: true`), the relay holds `STEALTHEX_API_KEY`
+/// and attaches `Authorization: Bearer ...` upstream so the client never
+/// carries or exposes the key.
+#[derive(Clone)]
+pub struct StealthEx {
+    /// Optional test-only client override; production instances resolve the
+    /// HTTP client dynamically per request via [`swap_http_client`].
+    client: Option<reqwest::Client>,
+    /// The API base (or `{relay}/stealthex`), with no trailing slash.
+    pub base: String,
+    /// The partner API key (zeroized on drop; empty in relay mode).
+    pub api_key: Zeroizing<String>,
+    /// True when talking through the swap relay (no client key sent).
+    via_relay: bool,
+}
+
+impl StealthEx {
+    /// A direct client for the partner API with the given API key.
+    #[must_use]
+    pub fn new(api_key: String) -> Self {
+        let api_key = Zeroizing::new(api_key);
+        let trimmed = api_key.trim().to_string();
+        Self::build(STEALTHEX_API_BASE.to_string(), trimmed, false)
+    }
+
+    /// A client pointed at a swap relay: the relay holds the API key, so
+    /// this client sends no `Authorization` header.
+    #[must_use]
+    pub fn via_relay(base: String) -> Self {
+        let base = format!("{}/stealthex", base.trim_end_matches('/'));
+        Self::build(base, String::new(), true)
+    }
+
+    /// The client the environment asks for: [`RELAY_ENV`] (or
+    /// [`RELAY_DEFAULT`]) when set, else direct with [`STEALTHEX_KEY_ENV`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        if let Some(base) = relay_choice(std::env::var(RELAY_ENV).ok().as_deref()) {
+            return Self::via_relay(base);
+        }
+        let key = std::env::var(STEALTHEX_KEY_ENV).unwrap_or_default();
+        Self::new(key)
+    }
+
+    fn build(base: String, api_key: String, via_relay: bool) -> Self {
+        Self {
+            client: None,
+            base,
+            api_key: Zeroizing::new(api_key),
+            via_relay,
+        }
+    }
+
+    fn http_client(&self) -> Result<reqwest::Client, String> {
+        if let Some(client) = &self.client {
+            return Ok(client.clone());
+        }
+        swap_http_client()
+    }
+
+    /// Whether a quote or a swap can be attempted.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.via_relay || !self.api_key.is_empty()
+    }
+
+    /// Fail before a swap request when Tor is the route and its SOCKS port
+    /// is not up, as in [`CypherGoat::preflight`].
+    pub async fn preflight(&self) -> Result<(), String> {
+        crate::tor::reachable().await
+    }
+
+    fn auth_header(&self) -> Option<Zeroizing<String>> {
+        if self.via_relay || self.api_key.is_empty() {
+            None
+        } else {
+            Some(Zeroizing::new(format!("Bearer {}", self.api_key.as_str())))
+        }
+    }
+
+    async fn get(&self, path: &str) -> Result<Value, String> {
+        let client = self.http_client().map_err(|e| format!("stealthex: {e}"))?;
+        let url = format!("{}{}", self.base, path);
+        let mut req = client.get(&url);
+        if let Some(auth) = self.auth_header() {
+            req = req.header("Authorization", auth.as_str());
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|e| unreachable_label(e, &url, "stealthex"))?;
+        stealthex_body(res).await
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+        let client = self.http_client().map_err(|e| format!("stealthex: {e}"))?;
+        let url = format!("{}{}", self.base, path);
+        let mut req = client.post(&url).json(&body);
+        if let Some(auth) = self.auth_header() {
+            req = req.header("Authorization", auth.as_str());
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|e| unreachable_label(e, &url, "stealthex"))?;
+        stealthex_body(res).await
+    }
+
+    /// A floating-rate estimate, plus the pair's minimum deposit amount
+    /// when the range endpoint answers.
+    pub async fn quote(
+        &self,
+        ticker_from: &str,
+        ticker_to: &str,
+        network_from: &str,
+        network_to: &str,
+        amount_from: f64,
+    ) -> Result<Rate, String> {
+        let from = stealthex_ticker(ticker_from, network_from);
+        let to = stealthex_ticker(ticker_to, network_to);
+        let est_path = format!("/api/v2/estimate/{from}/{to}?amount={amount_from}");
+        let range_path = format!("/api/v2/range/{from}/{to}");
+        let (est_res, range_res) = tokio::join!(self.get(&est_path), self.get(&range_path));
+        let min_from = range_res.ok().map(|r| num(&r["min_amount"])).unwrap_or(0.0);
+        let v = est_res?;
+        parse_stealthex_quote(&v, amount_from, min_from)
+    }
+
+    /// Create a floating-rate swap. Returns deposit details: send funds there.
+    ///
+    /// Never retried automatically: a swap created despite a lost answer
+    /// must not be created a second time.
+    pub async fn create(
+        &self,
+        ticker_from: &str,
+        ticker_to: &str,
+        network_from: &str,
+        network_to: &str,
+        amount_from: f64,
+        address: &str,
+    ) -> Result<Trade, String> {
+        let from = stealthex_ticker(ticker_from, network_from);
+        let to = stealthex_ticker(ticker_to, network_to);
+        let body = serde_json::json!({
+            "currency_from": from,
+            "currency_to": to,
+            "address_to": address,
+            "amount_from": amount_from.to_string(),
+            "fixed": false,
+        });
+        let v = self
+            .post("/api/v2/exchange", body)
+            .await
+            .map_err(|e| format!("{e} — {from}→{to} {amount_from}"))?;
+        let trade = parse_stealthex_trade(&v);
+        if trade.deposit_addr.is_empty() {
+            return Err("stealthex: swap created without a deposit address".to_string());
+        }
+        Ok(trade)
+    }
+
+    /// Track a swap by the id `StealthEX` gave it.
+    pub async fn status(&self, id: &str) -> Result<Trade, String> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("stealthex: invalid swap id".to_string());
+        }
+        let v = self.get(&format!("/api/v2/exchange/{id}")).await?;
+        Ok(parse_stealthex_trade(&v))
+    }
+}
+
+/// Unified swap router owning all configured rail adapters.
 ///
 /// Callers in `xmrtui-tui` and `xmrtui-mcp` cross this single seam instead of
 /// branching on [`Rail`] for credentials, Tor preflight, quotes, creates,
@@ -1468,22 +1701,28 @@ impl GhostSwap {
 pub struct SwapRouter {
     cyphergoat: CypherGoat,
     ghostswap: GhostSwap,
+    stealthex: StealthEx,
 }
 
 impl SwapRouter {
     /// Build a router from explicit rail clients (useful in tests).
     #[must_use]
-    pub fn new(cyphergoat: CypherGoat, ghostswap: GhostSwap) -> Self {
+    pub fn new(cyphergoat: CypherGoat, ghostswap: GhostSwap, stealthex: StealthEx) -> Self {
         Self {
             cyphergoat,
             ghostswap,
+            stealthex,
         }
     }
 
     /// Build a router from the current process environment.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::new(CypherGoat::from_env(), GhostSwap::from_env())
+        Self::new(
+            CypherGoat::from_env(),
+            GhostSwap::from_env(),
+            StealthEx::from_env(),
+        )
     }
 
     /// Whether `rail` has the credentials (or relay) needed to send requests.
@@ -1492,6 +1731,7 @@ impl SwapRouter {
         match rail {
             Rail::CypherGoat => self.cyphergoat.ready(),
             Rail::GhostSwap => self.ghostswap.ready(),
+            Rail::StealthEx => self.stealthex.ready(),
         }
     }
 
@@ -1501,6 +1741,7 @@ impl SwapRouter {
         match rail {
             Rail::CypherGoat => NO_KEY,
             Rail::GhostSwap => NO_KEY_GHOST,
+            Rail::StealthEx => NO_KEY_STEALTHEX,
         }
     }
 
@@ -1510,6 +1751,7 @@ impl SwapRouter {
         match rail {
             Rail::CypherGoat => NOTE,
             Rail::GhostSwap => GHOST_NOTE,
+            Rail::StealthEx => STEALTHEX_NOTE,
         }
     }
 
@@ -1527,6 +1769,7 @@ impl SwapRouter {
         match rail {
             Rail::CypherGoat => self.cyphergoat.preflight().await,
             Rail::GhostSwap => self.ghostswap.preflight().await,
+            Rail::StealthEx => self.stealthex.preflight().await,
         }
     }
 
@@ -1555,6 +1798,17 @@ impl SwapRouter {
             }
             Rail::GhostSwap => {
                 self.ghostswap
+                    .quote(
+                        ticker_from,
+                        ticker_to,
+                        network_from,
+                        network_to,
+                        amount_from,
+                    )
+                    .await
+            }
+            Rail::StealthEx => {
+                self.stealthex
                     .quote(
                         ticker_from,
                         ticker_to,
@@ -1609,6 +1863,18 @@ impl SwapRouter {
                     )
                     .await
             }
+            Rail::StealthEx => {
+                self.stealthex
+                    .create(
+                        ticker_from,
+                        ticker_to,
+                        network_from,
+                        network_to,
+                        amount_from,
+                        address,
+                    )
+                    .await
+            }
         }
     }
 
@@ -1618,6 +1884,7 @@ impl SwapRouter {
         match rail {
             Rail::CypherGoat => self.cyphergoat.status(id).await,
             Rail::GhostSwap => self.ghostswap.status(id).await,
+            Rail::StealthEx => self.stealthex.status(id).await,
         }
     }
 }
@@ -1748,6 +2015,89 @@ fn parse_ghost_trade(v: &Value) -> Trade {
         provider: "GhostSwap".to_string(),
         ticker_from: str_field(s, "from").to_lowercase(),
         ticker_to: str_field(s, "to").to_lowercase(),
+    }
+}
+
+/// Read a StealthEX response: the error envelope names its reason, and
+/// anything else is the HTTP status.
+async fn stealthex_body(res: reqwest::Response) -> Result<Value, String> {
+    let status = res.status();
+    let body = crate::read_text_limited(res, crate::MAX_HTTP_BODY_JSON)
+        .await
+        .map_err(|e| format!("stealthex: {e}"))?;
+    if !status.is_success() {
+        return Err(stealthex_error(&body, status.as_u16()));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("stealthex: json: {e}"))
+}
+
+/// StealthEX v2 errors are `{"err": {"kind": "...", "details": "..."}}`.
+fn stealthex_error(body: &str, status: u16) -> String {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let err = parsed.as_ref().and_then(|v| v.get("err"));
+    let details = err
+        .map(|e| crate::sanitize_error_snippet(&str_field(e, "details"), 200))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .map(|v| crate::sanitize_error_snippet(&str_field(v, "message"), 200))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    if details.is_empty() {
+        return format!("stealthex: HTTP {status}");
+    }
+    let kind = err.map_or_else(String::new, |e| {
+        crate::sanitize_error_snippet(&str_field(e, "kind"), 64)
+    });
+    if kind.is_empty() {
+        format!("stealthex: {details}")
+    } else {
+        format!("stealthex: {details} ({kind})")
+    }
+}
+
+/// A StealthEX estimate becomes a one-row [`Rate`].
+fn parse_stealthex_quote(v: &Value, amount_from: f64, min_from: f64) -> Result<Rate, String> {
+    let amount_to = num(&v["estimated_amount"]);
+    if amount_to <= 0.0 {
+        return Err("stealthex: quote without an amount".to_string());
+    }
+    Ok(Rate {
+        trade_id: String::new(),
+        amount_from,
+        amount_to,
+        provider: "StealthEX".to_string(),
+        quotes: vec![Quote {
+            provider: "StealthEX".to_string(),
+            amount_to,
+            kyc_level: 2,
+        }],
+        min_from,
+        rail: Rail::StealthEx,
+    })
+}
+
+/// Parse a StealthEX v2 exchange object (`POST /api/v2/exchange` or
+/// `GET /api/v2/exchange/{id}`).
+fn parse_stealthex_trade(v: &Value) -> Trade {
+    let mut amount_from = num(&v["amount_from"]);
+    if amount_from <= 0.0 {
+        amount_from = num(&v["expected_amount"]);
+    }
+    Trade {
+        trade_id: str_field(v, "id"),
+        rail: Rail::StealthEx,
+        status: TradeStatus::parse(&str_field(v, "status").to_lowercase()),
+        deposit_addr: str_field(v, "address_from"),
+        deposit_memo: str_field(v, "extra_id_from"),
+        payout_addr: str_field(v, "address_to"),
+        amount_from,
+        amount_to: num(&v["amount_to"]),
+        provider: "StealthEX".to_string(),
+        ticker_from: str_field(v, "currency_from").to_lowercase(),
+        ticker_to: str_field(v, "currency_to").to_lowercase(),
     }
 }
 
@@ -2703,5 +3053,55 @@ mod tests {
         assert!(request.contains("\"address\":\"4payout\""), "{request}");
         assert!(request.contains("\"amountFrom\":\"0.1\""), "{request}");
         assert!(!request.contains("extraId"), "{request}");
+    }
+
+    #[test]
+    fn stealthex_parsing_and_tickers() {
+        assert_eq!(parse_rail(Some("stealthex")).unwrap(), Rail::StealthEx);
+        assert_eq!(parse_rail(Some("stealth")).unwrap(), Rail::StealthEx);
+        assert_eq!(Rail::StealthEx.name(), "stealthex");
+        assert_eq!(Rail::StealthEx.label(), "StealthEX");
+
+        assert_eq!(stealthex_ticker("usdt", "tron"), "usdttrc20");
+        assert_eq!(stealthex_ticker("usdt", "eth"), "usdterc20");
+        assert_eq!(stealthex_ticker("usdc", "sol"), "usdcsol");
+        assert_eq!(stealthex_ticker("btc", "btc"), "btc");
+
+        let q = serde_json::json!({ "estimated_amount": "12.077581" });
+        let r = parse_stealthex_quote(&q, 0.1, 0.00024).unwrap();
+        assert_eq!(r.provider, "StealthEX");
+        assert_eq!(r.rail, Rail::StealthEx);
+        assert!((r.amount_to - 12.077581).abs() < 1e-6);
+        assert!((r.min_from - 0.00024).abs() < 1e-6);
+
+        let tx = serde_json::json!({
+            "id": "sx-123",
+            "status": "verifying",
+            "currency_from": "btc",
+            "currency_to": "xmr",
+            "amount_from": "0.1",
+            "amount_to": "12.07",
+            "address_from": "bc1qdep",
+            "extra_id_from": "memo1",
+            "address_to": "4payout"
+        });
+        let t = parse_stealthex_trade(&tx);
+        assert_eq!(t.trade_id, "sx-123");
+        assert_eq!(t.rail, Rail::StealthEx);
+        assert_eq!(t.status, TradeStatus::Held);
+        assert_eq!(t.deposit_addr, "bc1qdep");
+        assert_eq!(t.deposit_memo, "memo1");
+        assert_eq!(t.payout_addr, "4payout");
+
+        assert_eq!(
+            stealthex_error(
+                r#"{"err":{"kind":"InvalidAmount","details":"Amount is out of range"}}"#,
+                400
+            ),
+            "stealthex: Amount is out of range (InvalidAmount)"
+        );
+        assert!(order_not_found(
+            "stealthex: Could not find exchange (NoExchange)"
+        ));
     }
 }

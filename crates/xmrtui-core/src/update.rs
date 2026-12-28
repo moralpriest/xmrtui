@@ -64,8 +64,7 @@ pub fn auto_update_enabled() -> bool {
 pub fn set_auto_update(enabled: bool) -> Result<(), String> {
     let path = pref_path().ok_or_else(|| "cannot resolve home directory".to_string())?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let body = if enabled { "on\n" } else { "off\n" };
     std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))
@@ -237,11 +236,7 @@ async fn fetch_bytes_limited(
         }
     }
     let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("read body: {e}"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read body: {e}"))? {
         if out.len().saturating_add(chunk.len()) > limit {
             return Err(format!("response exceeds {} byte limit", limit));
         }
@@ -486,7 +481,12 @@ fn replace_binary(target: &Path, new_bytes: &[u8]) -> Result<(), InstallError> {
                 dir.display()
             )));
         }
-        Err(e) => return Err(InstallError::Other(format!("create {}: {e}", tmp.display()))),
+        Err(e) => {
+            return Err(InstallError::Other(format!(
+                "create {}: {e}",
+                tmp.display()
+            )))
+        }
     };
 
     if let Err(e) = f.write_all(new_bytes).and_then(|()| f.sync_all()) {
@@ -559,8 +559,8 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn tar_gz_extraction_and_replace() {
-        use flate2::Compression;
         use flate2::write::GzEncoder;
+        use flate2::Compression;
 
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
         {

@@ -9016,11 +9016,12 @@ impl App {
             payload
                 .as_deref()
                 .and_then(|p| qr_rows_fitted(p, tail_area.height))
-                .and_then(&qr_fits)
+                .and_then(qr_fits)
                 .or_else(|| {
-                    s.trade.as_ref().filter(|t| !t.status.done()).and_then(|t| {
-                        qr_rows_quiet(t.deposit_addr.trim(), false).and_then(&qr_fits)
-                    })
+                    s.trade
+                        .as_ref()
+                        .filter(|t| !t.status.done())
+                        .and_then(|t| qr_rows_quiet(t.deposit_addr.trim(), false).and_then(qr_fits))
                 })
         };
         let qr_cols = qr.as_ref().map(|r| qr_width(r)).unwrap_or(0);
@@ -9236,6 +9237,9 @@ impl App {
                 )),
                 swap::Rail::GhostSwap => tail.dim(crate::i18n::tr(
                     "rates by GhostSwap — direct counterparty, holds the deposit during the swap",
+                )),
+                swap::Rail::StealthEx => tail.dim(crate::i18n::tr(
+                    "rates by StealthEX — direct counterparty, holds the deposit during the swap",
                 )),
             }
         }

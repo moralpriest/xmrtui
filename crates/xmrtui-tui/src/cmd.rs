@@ -94,7 +94,7 @@ pub const COMMANDS: &[MenuItem] = &[
     },
     MenuItem {
         name: "swap",
-        desc: "instant exchange — cyphergoat or ghostswap (g on /swap)",
+        desc: "instant exchange — cyphergoat, ghostswap, or stealthex (g on /swap)",
         locked_ok: false,
     },
     MenuItem {

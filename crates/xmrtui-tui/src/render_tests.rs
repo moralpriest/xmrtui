@@ -5701,7 +5701,7 @@ mod keys {
         press(&ctx, &mut app, KeyCode::Char('/'));
         assert!(app.menu_open());
         let out = super::draw(&app, 100, 30);
-        assert!(out.contains("/exit"), "locked palette renders:\n{out}");
+        assert!(out.contains("/create"), "locked palette renders:\n{out}");
     }
 
     #[test]

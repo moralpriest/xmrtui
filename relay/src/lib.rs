@@ -19,10 +19,11 @@ use std::{
 };
 
 use axum::{
-    extract::{ConnectInfo, RawQuery, State},
+    body::Bytes,
+    extract::{ConnectInfo, Path, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use url::form_urlencoded;
@@ -35,6 +36,12 @@ pub const DEFAULT_SOURCE: &str = "xmrtui";
 
 /// Where requests are forwarded unless `RELAY_UPSTREAM` says otherwise.
 pub const DEFAULT_UPSTREAM: &str = "https://api.cyphergoat.com";
+
+/// Where StealthEX requests are forwarded unless `RELAY_STEALTHEX_UPSTREAM` says otherwise.
+pub const DEFAULT_STEALTHEX_UPSTREAM: &str = "https://api.stealthex.io";
+
+/// Maximum client POST body size accepted by the relay (64 KiB).
+pub const MAX_CLIENT_BODY_BYTES: usize = 64 * 1024;
 
 /// Default listen address: loopback only, unless `RELAY_BIND` overrides it.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8099";
@@ -62,6 +69,10 @@ pub struct Config {
     pub source: String,
     /// Per-IP requests per minute; 0 disables limiting.
     pub rate_limit_per_min: u32,
+    /// StealthEX base URL, without a trailing slash.
+    pub stealthex_upstream: String,
+    /// StealthEX partner API key, from the environment (optional; never logged).
+    pub stealthex_api_key: String,
 }
 
 impl Config {
@@ -75,6 +86,10 @@ impl Config {
         if api_key.is_empty() {
             return Err("CYPHERGOAT_API_KEY is not set".to_string());
         }
+        let stealthex_api_key = std::env::var("STEALTHEX_API_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let rate_limit_per_min = match std::env::var("RELAY_RATE_LIMIT_PER_MIN") {
             Ok(v) => v
                 .trim()
@@ -91,6 +106,10 @@ impl Config {
             affiliate: env_or("RELAY_AFFILIATE", DEFAULT_AFFILIATE),
             source: env_or("RELAY_SOURCE", DEFAULT_SOURCE),
             rate_limit_per_min,
+            stealthex_upstream: env_or("RELAY_STEALTHEX_UPSTREAM", DEFAULT_STEALTHEX_UPSTREAM)
+                .trim_end_matches('/')
+                .to_string(),
+            stealthex_api_key,
         })
     }
 }
@@ -247,6 +266,13 @@ pub fn app(config: Config) -> Router {
         .route("/estimate", get(estimate))
         .route("/swap", get(create_swap))
         .route("/transaction", get(transaction))
+        .route(
+            "/stealthex/api/v2/estimate/{from}/{to}",
+            get(stealthex_estimate),
+        )
+        .route("/stealthex/api/v2/range/{from}/{to}", get(stealthex_range))
+        .route("/stealthex/api/v2/exchange", post(stealthex_create))
+        .route("/stealthex/api/v2/exchange/{id}", get(stealthex_status))
         .with_state(state)
 }
 
@@ -394,6 +420,224 @@ fn bad_gateway() -> Response {
         .into_response()
 }
 
+fn valid_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Strip any client-supplied `api_key` query parameter before forwarding to StealthEX.
+fn stealthex_query(raw: Option<&str>) -> String {
+    let mut out = form_urlencoded::Serializer::new(String::new());
+    if let Some(raw) = raw {
+        for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
+            if key == "api_key" {
+                continue;
+            }
+            out.append_pair(&key, &value);
+        }
+    }
+    out.finish()
+}
+
+async fn stealthex_estimate(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((from, to)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    if !valid_segment(&from) || !valid_segment(&to) {
+        return (StatusCode::BAD_REQUEST, "relay: invalid currency\n").into_response();
+    }
+    forward_stealthex(
+        &state,
+        reqwest::Method::GET,
+        &format!("/api/v2/estimate/{from}/{to}"),
+        stealthex_query(query.as_deref()),
+        None,
+        &headers,
+        peer,
+    )
+    .await
+}
+
+async fn stealthex_range(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((from, to)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !valid_segment(&from) || !valid_segment(&to) {
+        return (StatusCode::BAD_REQUEST, "relay: invalid currency\n").into_response();
+    }
+    forward_stealthex(
+        &state,
+        reqwest::Method::GET,
+        &format!("/api/v2/range/{from}/{to}"),
+        String::new(),
+        None,
+        &headers,
+        peer,
+    )
+    .await
+}
+
+async fn stealthex_create(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if body.len() > MAX_CLIENT_BODY_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "relay: body too large\n").into_response();
+    }
+    forward_stealthex(
+        &state,
+        reqwest::Method::POST,
+        "/api/v2/exchange",
+        String::new(),
+        Some(body),
+        &headers,
+        peer,
+    )
+    .await
+}
+
+async fn stealthex_status(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !valid_segment(&id) {
+        return (StatusCode::BAD_REQUEST, "relay: invalid exchange id\n").into_response();
+    }
+    forward_stealthex(
+        &state,
+        reqwest::Method::GET,
+        &format!("/api/v2/exchange/{id}"),
+        String::new(),
+        None,
+        &headers,
+        peer,
+    )
+    .await
+}
+
+async fn forward_stealthex(
+    state: &AppState,
+    method: reqwest::Method,
+    path: &str,
+    query: String,
+    body: Option<Bytes>,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> Response {
+    if state.config.stealthex_api_key.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "relay: stealthex is not configured\n",
+        )
+            .into_response();
+    }
+    if let Some(ip) = client_ip(headers, Some(peer.ip())) {
+        if !state.limiter.check(ip) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "60")],
+                "relay: too many requests\n",
+            )
+                .into_response();
+        }
+    }
+
+    let mut url = format!("{}{}", state.config.stealthex_upstream, path);
+    if !query.is_empty() {
+        url.push('?');
+        url.push_str(&query);
+    }
+
+    let mut req = state
+        .client
+        .request(method, &url)
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", state.config.stealthex_api_key),
+        )
+        .header(header::ACCEPT, "application/json");
+    if let Some(payload) = body {
+        req = req
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(payload);
+    }
+
+    let mut upstream = match req.send().await {
+        Ok(response) => response,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "relay: could not reach stealthex\n",
+            )
+                .into_response()
+        }
+    };
+    let status = upstream.status();
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    if upstream
+        .content_length()
+        .is_some_and(|len| len > MAX_UPSTREAM_BYTES as u64)
+    {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "relay: could not reach stealthex\n",
+        )
+            .into_response();
+    }
+    let initial_cap = upstream
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(64 * 1024));
+    let mut out_body = Vec::with_capacity(initial_cap);
+    loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) => {
+                if out_body.len().saturating_add(chunk.len()) > MAX_UPSTREAM_BYTES {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "relay: could not reach stealthex\n",
+                    )
+                        .into_response();
+                }
+                out_body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    "relay: could not reach stealthex\n",
+                )
+                    .into_response()
+            }
+        }
+    }
+
+    let mut out = HeaderMap::new();
+    out.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
+    );
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (status, out, out_body).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +769,8 @@ mod tests {
             affiliate: DEFAULT_AFFILIATE.to_string(),
             source: DEFAULT_SOURCE.to_string(),
             rate_limit_per_min: 100,
+            stealthex_upstream: DEFAULT_STEALTHEX_UPSTREAM.to_string(),
+            stealthex_api_key: String::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -578,6 +824,8 @@ mod tests {
             affiliate: DEFAULT_AFFILIATE.to_string(),
             source: DEFAULT_SOURCE.to_string(),
             rate_limit_per_min: 100,
+            stealthex_upstream: DEFAULT_STEALTHEX_UPSTREAM.to_string(),
+            stealthex_api_key: String::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -634,6 +882,8 @@ mod tests {
             affiliate: "CGE1".to_string(),
             source: "xmrtui".to_string(),
             rate_limit_per_min: 100,
+            stealthex_upstream: DEFAULT_STEALTHEX_UPSTREAM.to_string(),
+            stealthex_api_key: String::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = listener.local_addr().unwrap();
@@ -674,6 +924,8 @@ mod tests {
             affiliate: DEFAULT_AFFILIATE.to_string(),
             source: DEFAULT_SOURCE.to_string(),
             rate_limit_per_min: 10,
+            stealthex_upstream: DEFAULT_STEALTHEX_UPSTREAM.to_string(),
+            stealthex_api_key: String::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -701,6 +953,8 @@ mod tests {
             affiliate: DEFAULT_AFFILIATE.to_string(),
             source: DEFAULT_SOURCE.to_string(),
             rate_limit_per_min: 10,
+            stealthex_upstream: DEFAULT_STEALTHEX_UPSTREAM.to_string(),
+            stealthex_api_key: String::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

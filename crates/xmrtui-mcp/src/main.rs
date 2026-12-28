@@ -1365,14 +1365,14 @@ impl XmrForAgents {
             Ok(r) => r,
             Err(e) => return failed(e),
         };
-        // GhostSwap is one counterparty: a provider pin would be asking
-        // for a choice that does not exist, so refuse it here — before
-        // the lock and before any network call — rather than silently
-        // ignoring it once a quote is already half-made.
-        if rail == Rail::GhostSwap && p.provider.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            return failed(
-                "provider only applies to the cyphergoat rail — ghostswap is a single counterparty, omit provider",
-            );
+        // Direct counterparties (GhostSwap, StealthEX) have no provider to pin:
+        // refuse it here — before the lock and before any network call — rather
+        // than silently ignoring it once a quote is already half-made.
+        if rail != Rail::CypherGoat && p.provider.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return failed(format!(
+                "provider only applies to the cyphergoat rail — {} is a single counterparty, omit provider",
+                rail.name()
+            ));
         }
         let st = self.state.lock().await;
         if let Err(e) = st.swaps.require_ready(rail) {
@@ -1911,6 +1911,7 @@ mod tests {
                 swaps: SwapRouter::new(
                     swap::CypherGoat::from_env(),
                     swap::GhostSwap::new(String::new(), String::new()),
+                    swap::StealthEx::new(String::new()),
                 ),
             })),
         };

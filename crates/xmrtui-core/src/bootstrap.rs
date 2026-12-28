@@ -254,18 +254,16 @@ pub fn collect_chain_files(root: &Path) -> Result<Vec<(String, PathBuf, u64)>, S
     walk_dir(root, &tapes, &mut out)?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
     if out.is_empty() {
-        return Err(format!("mainnet chain directories in {} are empty", root.display()));
+        return Err(format!(
+            "mainnet chain directories in {} are empty",
+            root.display()
+        ));
     }
     Ok(out)
 }
 
-fn walk_dir(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf, u64)>,
-) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("read {}: {e}", dir.display()))?;
+fn walk_dir(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf, u64)>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry in {}: {e}", dir.display()))?;
         let path = entry.path();
@@ -332,8 +330,7 @@ pub fn swap_staged_chain(data_root: &Path, staged_files: &Path) -> Result<(), St
         std::fs::remove_dir_all(&backup)
             .map_err(|e| format!("remove stale {}: {e}", backup.display()))?;
     }
-    std::fs::create_dir_all(&backup)
-        .map_err(|e| format!("mkdir {}: {e}", backup.display()))?;
+    std::fs::create_dir_all(&backup).map_err(|e| format!("mkdir {}: {e}", backup.display()))?;
 
     let dst_fjall = data_root.join("fjall");
     let dst_tapes = data_root.join("tapes");
@@ -349,10 +346,8 @@ pub fn swap_staged_chain(data_root: &Path, staged_files: &Path) -> Result<(), St
             std::fs::rename(&dst_tapes, backup.join("tapes"))
                 .map_err(|e| format!("backup tapes: {e}"))?;
         }
-        std::fs::rename(&staged_fjall, &dst_fjall)
-            .map_err(|e| format!("install fjall: {e}"))?;
-        std::fs::rename(&staged_tapes, &dst_tapes)
-            .map_err(|e| format!("install tapes: {e}"))?;
+        std::fs::rename(&staged_fjall, &dst_fjall).map_err(|e| format!("install fjall: {e}"))?;
+        std::fs::rename(&staged_tapes, &dst_tapes).map_err(|e| format!("install tapes: {e}"))?;
         Ok(())
     })();
 
@@ -547,7 +542,10 @@ where
     // first fetch the raw HashSeq blob + its first child (CollectionMeta) + manifest.
     let col_hash = ticket.hash();
     downloader
-        .download(HashAndFormat::raw(col_hash), Shuffled::new(vec![provider_id]))
+        .download(
+            HashAndFormat::raw(col_hash),
+            Shuffled::new(vec![provider_id]),
+        )
         .await
         .map_err(|e| format!("fetch collection header: {e}"))?;
     let hs_bytes = store
@@ -562,7 +560,10 @@ where
         .next()
         .ok_or_else(|| "empty bootstrap collection".to_string())?;
     downloader
-        .download(HashAndFormat::raw(meta_hash), Shuffled::new(vec![provider_id]))
+        .download(
+            HashAndFormat::raw(meta_hash),
+            Shuffled::new(vec![provider_id]),
+        )
         .await
         .map_err(|e| format!("fetch collection metadata: {e}"))?;
 
@@ -586,8 +587,8 @@ where
         .get_bytes(manifest_hash)
         .await
         .map_err(|e| format!("read manifest.json: {e}"))?;
-    let manifest: BootstrapManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| format!("parse manifest.json: {e}"))?;
+    let manifest: BootstrapManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| format!("parse manifest.json: {e}"))?;
     manifest.validate()?;
 
     on_progress(ReceiveProgress::ManifestVerified(manifest.clone()));
@@ -598,12 +599,10 @@ where
         let fjall = data_root.join("fjall");
         let tapes = data_root.join("tapes");
         if fjall.exists() {
-            std::fs::remove_dir_all(&fjall)
-                .map_err(|e| format!("remove existing fjall/: {e}"))?;
+            std::fs::remove_dir_all(&fjall).map_err(|e| format!("remove existing fjall/: {e}"))?;
         }
         if tapes.exists() {
-            std::fs::remove_dir_all(&tapes)
-                .map_err(|e| format!("remove existing tapes/: {e}"))?;
+            std::fs::remove_dir_all(&tapes).map_err(|e| format!("remove existing tapes/: {e}"))?;
         }
     }
 
@@ -712,10 +711,8 @@ mod tests {
 
     #[test]
     fn collect_and_swap_roundtrip() {
-        let base = std::env::temp_dir().join(format!(
-            "xmrtui-bootstrap-unit-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("xmrtui-bootstrap-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src = base.join("src");
         std::fs::create_dir_all(src.join("fjall/keyspaces")).unwrap();
@@ -742,17 +739,19 @@ mod tests {
 
     #[tokio::test]
     async fn iroh_bootstrap_end_to_end_roundtrip() {
-        let base = std::env::temp_dir().join(format!(
-            "xmrtui-bootstrap-e2e-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("xmrtui-bootstrap-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let sender_dir = base.join("sender");
         let receiver_dir = base.join("receiver");
         std::fs::create_dir_all(sender_dir.join("fjall/keyspaces")).unwrap();
         std::fs::create_dir_all(sender_dir.join("tapes")).unwrap();
         std::fs::write(sender_dir.join("fjall/version"), b"fjall-v1").unwrap();
-        std::fs::write(sender_dir.join("tapes/block_infos"), b"monero-blocks-payload").unwrap();
+        std::fs::write(
+            sender_dir.join("tapes/block_infos"),
+            b"monero-blocks-payload",
+        )
+        .unwrap();
 
         let session = start_send(
             sender_dir.clone(),

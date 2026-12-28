@@ -7,12 +7,15 @@
 //! escaping behind one module.
 
 use std::path::PathBuf;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 use std::process::{Command, Stdio};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 use std::time::Duration;
 
 /// How long one OS service-manager call may take before it is killed. A
 /// manager that is not answering must not hang its caller: a call from the
 /// event loop would freeze the TUI with the terminal still in raw mode.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 const COMMAND_WAIT: Duration = Duration::from_secs(10);
 
 /// User systemd unit directory (`$XDG_CONFIG_HOME/systemd/user` or
@@ -65,6 +68,7 @@ pub fn validate_cmd_arg(label: &str, value: &str) -> Result<(), String> {
 
 /// Run `program <args>` with a hard deadline so a wedged OS service manager
 /// cannot hang the caller.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 pub fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let shown = format!("{program} {}", args.join(" "));
     let mut child = Command::new(program)
@@ -110,6 +114,7 @@ pub fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Resu
     Ok(stdout.trim().to_string())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 fn read_pipe(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         let mut text = String::new();

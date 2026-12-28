@@ -14,12 +14,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
         return;
     }
-    let target_cxx = format!(
-        "CXX_{}",
-        std::env::var("TARGET")
-            .unwrap_or_default()
-            .replace('-', "_")
-    );
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let target_env = target.replace('-', "_");
+    let target_cxx = format!("CXX_{target_env}");
     for var in [target_cxx.as_str(), "CXX"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
@@ -50,6 +47,43 @@ fn main() {
     }
     if let Some(builtins) = lib_path(&cxx, "-print-libgcc-file-name") {
         link_static(&builtins, "clang_rt_builtins");
+    }
+
+    // `iroh-blobs` calls `libc::syncfs`, which Bionic only exports from API
+    // 29. The kernel syscall exists on older Android too, so supply the
+    // wrapper instead of raising the toolchain's API level.
+    let shim_src = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+        .join("android/syncfs_shim.c");
+    println!("cargo:rerun-if-changed={}", shim_src.display());
+    let cc = std::env::var(format!("CC_{target_env}"))
+        .or_else(|_| std::env::var("CC"))
+        .unwrap_or_else(|_| cxx.trim_end_matches("++").to_string());
+    let ar = std::env::var(format!("AR_{target_env}"))
+        .or_else(|_| std::env::var("AR"))
+        .or_else(|_| {
+            ["llvm-ar", "ar"]
+                .into_iter()
+                .find(|bin| Command::new(bin).arg("--version").output().is_ok())
+                .map(str::to_string)
+                .ok_or(())
+        })
+        .expect("no ar or llvm-ar to archive the syncfs shim");
+    let obj = dir.join("syncfs_shim.o");
+    run(Command::new(&cc)
+        .args(["-c", "-fPIC", "-O2", "-o"])
+        .arg(&obj)
+        .arg(&shim_src));
+    run(Command::new(&ar)
+        .arg("crs")
+        .arg(dir.join("libsyncfs_shim.a"))
+        .arg(&obj));
+    println!("cargo:rustc-link-lib=static=syncfs_shim");
+}
+
+fn run(cmd: &mut Command) {
+    let status = cmd.status().unwrap_or_else(|e| panic!("run {cmd:?}: {e}"));
+    if !status.success() {
+        panic!("{cmd:?} failed: {status}");
     }
 }
 

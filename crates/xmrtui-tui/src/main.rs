@@ -2456,10 +2456,7 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                     }
                 };
                 toast(ctx, &msg);
-            } else if app.unlocked
-                && app.prompt.is_empty()
-                && matches!(c, '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8')
-            {
+            } else if app.unlocked && app.prompt.is_empty() && matches!(c, '1'..='8') {
                 let target = match c {
                     '1' => Pane::Balance,
                     '2' => Pane::Send,
@@ -4031,7 +4028,7 @@ fn spawn_auto_update(ctx: &Ctx, manual: bool) {
     });
 }
 
-/// `/set swap cyphergoat|ghostswap`: which service new quotes are asked
+/// `/set swap cyphergoat|ghostswap|stealthex`: which service new quotes are asked
 /// of this session. The choice is never written down — which counterparty
 /// someone traded with is not a setting this app keeps.
 fn set_swap(ctx: &Ctx, app: &mut App, value: &str) {
@@ -4054,18 +4051,23 @@ fn switch_rail(ctx: &Ctx, app: &mut App, rail: swap::Rail) {
         toast_err(ctx, swap::NO_KEY_GHOST);
         return;
     }
+    if rail == swap::Rail::StealthEx && !swap::StealthEx::from_env().ready() {
+        toast_err(ctx, swap::NO_KEY_STEALTHEX);
+        return;
+    }
     app.swap.rail = rail;
     app.swap.rate = None;
     app.quote_sel = 0;
     toast(ctx, format!("swaps via {} — enter to quote", rail.label()));
 }
 
-/// `g` on the swap pane: the other rail, with the same rules as
+/// `g` on the swap pane: cycle to the next rail, with the same rules as
 /// [`set_swap`].
 fn toggle_swap_rail(ctx: &Ctx, app: &mut App) {
     let next = match app.swap.rail {
         swap::Rail::CypherGoat => swap::Rail::GhostSwap,
-        swap::Rail::GhostSwap => swap::Rail::CypherGoat,
+        swap::Rail::GhostSwap => swap::Rail::StealthEx,
+        swap::Rail::StealthEx => swap::Rail::CypherGoat,
     };
     switch_rail(ctx, app, next);
 }
@@ -9052,7 +9054,11 @@ fn swap_enter(ctx: &Ctx, app: &mut App) {
 
 fn swap_quote(ctx: &Ctx, app: &mut App) {
     let rail = app.swap.rail;
-    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
+    let router = swap::SwapRouter::new(
+        cyphergoat_client(),
+        swap::GhostSwap::from_env(),
+        swap::StealthEx::from_env(),
+    );
     if let Err(no_key) = router.require_ready(rail) {
         app.swap.message = no_key;
         return;
@@ -9207,7 +9213,11 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     // The rail is the quote's, not the pane's current choice: the number
     // on screen was offered by one service and must be taken up there.
     let rail = rate.rail;
-    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
+    let router = swap::SwapRouter::new(
+        cyphergoat_client(),
+        swap::GhostSwap::from_env(),
+        swap::StealthEx::from_env(),
+    );
     if let Err(no_key) = router.require_ready(rail) {
         app.swap.message = no_key;
         return;
@@ -9260,7 +9270,11 @@ fn swap_refresh(ctx: &Ctx) {
         }
         (trade.rail, trade.trade_id)
     };
-    let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
+    let router = swap::SwapRouter::new(
+        cyphergoat_client(),
+        swap::GhostSwap::from_env(),
+        swap::StealthEx::from_env(),
+    );
     ctx.rt.spawn(async move {
         match router.status(rail, &id).await {
             Ok(trade) => {

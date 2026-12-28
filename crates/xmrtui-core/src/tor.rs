@@ -792,6 +792,7 @@ fn forget_pid() {
 /// Whether `pid` is the Tor this app spawns, judged by its command line:
 /// `None` when that cannot be read (the process is gone, or there is no
 /// `/proc` or `ps` to ask).
+#[cfg(unix)]
 fn owns(pid: i32) -> Option<bool> {
     if pid <= 0 {
         return None;
@@ -801,7 +802,7 @@ fn owns(pid: i32) -> Option<bool> {
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         String::from_utf8_lossy(&cmdline).replace('\0', " ")
     };
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let cmd = {
         let out = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "command="])
@@ -817,12 +818,12 @@ fn owns(pid: i32) -> Option<bool> {
         }
         text
     };
-    #[cfg(not(unix))]
-    let cmd = {
-        let _ = pid;
-        return None;
-    };
     Some(cmd.contains("tor") && cmd.contains(data_dir().to_string_lossy().as_ref()))
+}
+
+#[cfg(not(unix))]
+fn owns(_pid: i32) -> Option<bool> {
+    None
 }
 
 #[cfg(unix)]
