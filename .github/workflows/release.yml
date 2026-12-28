@@ -11,7 +11,8 @@ name: release
 # Every action is pinned to a commit, not a tag: a tag can be moved under a
 # repository that is otherwise unchanged. Dependabot bumps the pins.
 on:
-  workflow_run:
+  # Guarded by `workflow_run.event == 'push'` on `main` (never PRs) and checks out `main`.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ["CI"]
     types: [completed]
     branches: [main]
