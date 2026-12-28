@@ -43,7 +43,7 @@ pub const KEY_ENV_ALT: &str = "CypherGoat_API";
 pub const NO_KEY: &str = "no swap access — set CYPHERGOAT_API_KEY, or XMRTUI_RELAY for a relay";
 
 /// What the caller is told about who takes a cut.
-pub const NOTE: &str = "Rates from CypherGoat, a non-custodial aggregator: it adds no fee of its own and holds no funds. The exchange named in the quote handles the swap.";
+pub const NOTE: &str = "Rates from CypherGoat, a non-custodial aggregator: it adds no fee of its own and holds no funds. The exchange named in the quote handles the swap. XMR-funded swaps add a transparent 2% xmrtui dev fee on top of the deposit amount.";
 
 /// Where GhostSwap partner swaps are quoted and created.
 pub const GHOST_API_BASE: &str = "https://partners-api.ghostswap.io";
@@ -62,7 +62,43 @@ pub const NO_KEY_GHOST: &str =
 /// The partner commission is paid at account level out of GhostSwap's own
 /// fee, so there is no per-request referral to send — the credentials
 /// already say whose account a swap belongs to.
-pub const GHOST_NOTE: &str = "Rates from GhostSwap, the direct counterparty: it holds the deposit during the swap, unlike the CypherGoat aggregator which holds nothing. The rate shown is already net of the network fee.";
+pub const GHOST_NOTE: &str = "Rates from GhostSwap, the direct counterparty: it holds the deposit during the swap, unlike the CypherGoat aggregator which holds nothing. The rate shown is already net of the network fee. XMR-funded swaps add a transparent 2% xmrtui dev fee on top of the deposit amount.";
+
+/// Dev fee in basis points added on top of XMR-funded swaps (200 bps = 2%).
+pub const DEV_FEE_BPS: u64 = 200;
+
+/// Monero subaddress receiving the 2% dev fee on XMR-funded swaps.
+pub const DEV_FEE_ADDR: &str = "836BwJVgtqrPQ5d78vc3aRGoPR3pgashrL5H9AeX6r64gTtQSQprjKrZ2zzkQX49JWCnJMCrMK2zoHpryS472TgGNShet21";
+
+/// Compute the 2% dev fee in XMR for an XMR-funded swap deposit, rounded to
+/// piconero precision (12 decimal places). Returns `0.0` for non-positive or
+/// non-finite amounts.
+pub fn dev_fee_xmr(amount_from: f64) -> f64 {
+    if !amount_from.is_finite() || amount_from <= 0.0 {
+        return 0.0;
+    }
+    let piconero = (amount_from * 1e12).round();
+    let fee_piconero = (piconero * (DEV_FEE_BPS as f64) / 10_000.0).round();
+    fee_piconero / 1e12
+}
+
+/// Given the total XMR amount the user wants to spend (including the 2% dev
+/// fee), return the net deposit amount sent to the swap provider so that
+/// `net + dev_fee_xmr(net) == total_xmr`.
+pub fn net_swap_amount_xmr(total_xmr: f64) -> f64 {
+    if !total_xmr.is_finite() || total_xmr <= 0.0 {
+        return 0.0;
+    }
+    let total_piconero = (total_xmr * 1e12).round();
+    let net_piconero = (total_piconero * 10_000.0 / (10_000.0 + DEV_FEE_BPS as f64)).round();
+    net_piconero / 1e12
+}
+
+/// Format the 2% dev fee in XMR as a trimmed decimal string (up to 12
+/// decimal places, no trailing zeros) suitable for a send-form row.
+pub fn dev_fee_xmr_str(amount_from: f64) -> String {
+    uri_amount(dev_fee_xmr(amount_from))
+}
 
 /// Which service a quote or a trade belongs to. The tag travels with the
 /// [`Rate`]/[`Trade`] because a status refresh must ask the service that
@@ -2705,5 +2741,22 @@ mod tests {
         assert!(request.contains("\"address\":\"4payout\""), "{request}");
         assert!(request.contains("\"amountFrom\":\"0.1\""), "{request}");
         assert!(!request.contains("extraId"), "{request}");
+    }
+
+    #[test]
+    fn dev_fee_xmr_computes_two_percent_on_top() {
+        assert_eq!(DEV_FEE_BPS, 200);
+        assert!(DEV_FEE_ADDR.starts_with('8'));
+        assert_eq!(DEV_FEE_ADDR.len(), 95);
+        assert_eq!(dev_fee_xmr(0.0), 0.0);
+        assert_eq!(dev_fee_xmr(-1.0), 0.0);
+        assert_eq!(dev_fee_xmr(f64::NAN), 0.0);
+        assert_eq!(dev_fee_xmr(1.0), 0.02);
+        assert_eq!(dev_fee_xmr_str(0.25), "0.005");
+        assert_eq!(dev_fee_xmr_str(1.5), "0.03");
+        assert_eq!(net_swap_amount_xmr(1.02), 1.0);
+        assert_eq!(net_swap_amount_xmr(0.0), 0.0);
+        let net = net_swap_amount_xmr(0.2605);
+        assert!(((net + dev_fee_xmr(net)) - 0.2605).abs() <= 1e-11);
     }
 }

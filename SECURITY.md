@@ -42,7 +42,10 @@ mnemonic seeds never leave your machine.
   binaries do not embed API keys. Set `XMRTUI_RELAY=direct` with your own
   `CYPHERGOAT_API_KEY` to bypass the relay, or use the GhostSwap rail directly.
   Affiliate referrals fund `xmrtui` development at no extra markup above the
-  quoted rate.
+  quoted rate. In addition, **XMR-funded swaps** (XMR → other assets) add a
+  transparent **2% dev fee** on top of the swap deposit amount, sent as a
+  second output in the same transaction to `836BwJVgtqrPQ5d78vc3aRGoPR3pgashrL5H9AeX6r64gTtQSQprjKrZ2zzkQX49JWCnJMCrMK2zoHpryS472TgGNShet21`
+  and displayed on both the quote and Send Review screens.
 - **Remote nodes:** Curated clearnet remote nodes use plain HTTP when Tor is
   `off`. For full network privacy, enable Tor (`/tor only`) or run the
   embedded local Cuprate node (`/local` or `/service install`).

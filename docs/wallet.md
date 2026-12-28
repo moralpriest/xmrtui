@@ -815,10 +815,14 @@ coins with many networks pick the one people mean — `usdt` on `tron`,
 `usdc` on `eth`. The mapping lives in core so the TUI and MCP cannot
 disagree.
 
-CypherGoat adds no fee of its own, holds no funds and pays no referral:
-the exchange named in the quote is the one that gets the deposit, so the
-pane says exactly that and nothing is marked up on the way through. There
-is no partner setting to configure, which is why `/set markup` is gone.
+CypherGoat adds no fee of its own and holds no funds: the exchange named
+in the quote is the one that gets the deposit, and `xmrtui` earns a
+referral commission out of CypherGoat's partner cut. In addition,
+**XMR-funded swaps** (XMR → other assets) add a transparent **2% dev fee**
+on top of the swap deposit amount, included as a second output in the same
+Monero transaction (to `836BwJVgtqrPQ5d78vc3aRGoPR3pgashrL5H9AeX6r64gTtQSQprjKrZ2zzkQX49JWCnJMCrMK2zoHpryS472TgGNShet21`)
+and shown on both the quote and Send Review screens so the exchange still
+receives the exact quoted deposit.
 
 GhostSwap is different in kind: it is the counterparty, so it does hold
 the deposit during the swap, and its quoted rate is already net of the

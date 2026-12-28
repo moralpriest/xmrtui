@@ -8043,10 +8043,21 @@ impl App {
 
         if let Some(c) = &self.send_confirm {
             if c.recipients.len() > 1 {
-                form.heading(&crate::trf!(
-                    "Review — {} recipients · [enter] broadcasts",
-                    c.recipients.len()
-                ));
+                let is_swap_with_fee = c.recipients.len() == 2
+                    && c.recipients[1].0 == swap::DEV_FEE_ADDR
+                    && self
+                        .swap
+                        .trade
+                        .as_ref()
+                        .is_some_and(|t| t.deposit_addr.trim() == c.recipients[0].0);
+                if is_swap_with_fee {
+                    form.heading("Review swap — 1 tx (deposit + 2% dev fee) · [enter] broadcasts");
+                } else {
+                    form.heading(&crate::trf!(
+                        "Review — {} recipients · [enter] broadcasts",
+                        c.recipients.len()
+                    ));
+                }
                 if c.source.address().is_some() {
                     form.kv(crate::i18n::tr("from"), &c.source.label(), theme::text());
                 }
@@ -8056,8 +8067,17 @@ impl App {
                     } else {
                         theme::clip(addr, 46)
                     };
+                    let label = if is_swap_with_fee {
+                        if i == 0 {
+                            "swap deposit".to_string()
+                        } else {
+                            "dev fee (2%)".to_string()
+                        }
+                    } else {
+                        format!("{}. {}", i + 1, crate::i18n::tr("to"))
+                    };
                     form.kv_end(
-                        &format!("{}. {}", i + 1, crate::i18n::tr("to")),
+                        &label,
                         &shown_addr,
                         theme::text(),
                         Some((format!("{} XMR", self.xmr(*amount)), theme::text())),
@@ -8931,7 +8951,7 @@ impl App {
                         }
                         if s.from.eq_ignore_ascii_case("xmr") && r.amount_from > 0.0 {
                             let fee = swap::dev_fee_xmr_str(r.amount_from);
-                            let _ = write!(text, "  (+2% dev fee: {fee} XMR)");
+                            let _ = write!(text, "  (incl. 2% dev fee: {fee} XMR)");
                         }
                     }
                     best.raw(&text, theme::ok().add_modifier(Modifier::BOLD));
@@ -8957,13 +8977,13 @@ impl App {
                 Constraint::Length(if buy_xmr && self.view.xmr_price.is_some() {
                     30
                 } else {
-                    12
+                    14
                 }),
                 Constraint::Min(6),
             ];
             let header = Row::new(vec![
                 Cell::from(crate::i18n::tr("provider")),
-                Cell::from(format!("{:>12}", crate::i18n::tr("you get"))),
+                Cell::from(format!("{:>14}", crate::i18n::tr("you get"))),
                 Cell::from(crate::i18n::tr("kyc level")),
             ])
             .style(theme::muted());
@@ -8992,7 +9012,7 @@ impl App {
                             }
                             Row::new(vec![
                                 Cell::from(theme::clip(&q.provider, 15)),
-                                Cell::from(format!("{got:>12}")),
+                                Cell::from(format!("{got:>14}")),
                                 Cell::from(Span::styled(
                                     format!(
                                         "{} · {}",

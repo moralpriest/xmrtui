@@ -1103,15 +1103,28 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) -> bool {
             && app.swap_paid_for.as_deref() != Some(&t.trade_id)
         {
             app.swap_paid_for = Some(t.trade_id.clone());
-            app.s_multi = false;
-            app.s_addr = t.deposit_addr.trim().to_string();
             let amt = format!("{:.12}", t.amount_from);
             let amt = amt.trim_end_matches('0').trim_end_matches('.');
-            app.s_amount = if amt.is_empty() {
+            let deposit_amt = if amt.is_empty() {
                 "0".to_string()
             } else {
                 amt.to_string()
             };
+            let fee_amt = swap::dev_fee_xmr_str(t.amount_from);
+            app.s_multi = true;
+            app.s_rows = vec![
+                tui::SendRow {
+                    addr: t.deposit_addr.trim().to_string(),
+                    amount: deposit_amt.clone(),
+                },
+                tui::SendRow {
+                    addr: swap::DEV_FEE_ADDR.to_string(),
+                    amount: fee_amt,
+                },
+            ];
+            app.s_row = 0;
+            app.s_addr = t.deposit_addr.trim().to_string();
+            app.s_amount = deposit_amt;
             app.s_from.clear();
             app.sweeping = false;
             app.sweep_below = None;
@@ -9051,7 +9064,24 @@ fn swap_quote_matches(app: &App) -> bool {
         app.view.xmr_price.as_ref(),
     )
     .unwrap_or(0.0);
-    amount > 0.0 && (amount - rate.amount_from).abs() < 1e-9
+    let expected = if app.swap.from.eq_ignore_ascii_case("xmr") {
+        swap::net_swap_amount_xmr(amount)
+    } else {
+        amount
+    };
+    if expected <= 0.0 || rate.amount_from <= 0.0 {
+        return false;
+    }
+    // Fiat inputs (e.g. "100 USD") re-convert against the live price tick,
+    // and some rails round deposit amounts to 6–8 decimals. Allow a small
+    // tolerance so a background price tick or decimal rounding doesn't
+    // force an endless re-quote loop when pressing Enter to create.
+    let tol = if price::Price::looks_fiat(app.swap.amount.trim()) {
+        (expected * 0.01).max(1e-6)
+    } else {
+        1e-6
+    };
+    (expected - rate.amount_from).abs() <= tol
 }
 
 fn clear_swap_trade(ctx: &Ctx, app: &mut App) {
@@ -9080,11 +9110,18 @@ fn swap_enter(ctx: &Ctx, app: &mut App) {
     }
 }
 
+fn set_swap_msg(ctx: &Ctx, app: &mut App, msg: String) {
+    if let Ok(mut sh) = ctx.shared.lock() {
+        sh.swap_msg.clone_from(&msg);
+    }
+    app.swap.message = msg;
+}
+
 fn swap_quote(ctx: &Ctx, app: &mut App) {
     let rail = app.swap.rail;
     let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
     if let Err(no_key) = router.require_ready(rail) {
-        app.swap.message = no_key;
+        set_swap_msg(ctx, app, no_key);
         return;
     }
     let from = app.swap.from.to_lowercase();
@@ -9112,19 +9149,19 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
     let resolved_amount = match parsed_amount {
         Ok(a) if a > 0.0 => Some(a),
         Ok(_) => {
-            app.swap.message = "enter an amount first".to_string();
+            set_swap_msg(ctx, app, "enter an amount first".to_string());
             return;
         }
         Err(_) if price::Price::looks_fiat(&raw_amount) && price::coingecko_id(&from).is_some() => {
             None
         }
         Err(e) => {
-            app.swap.message = e;
+            set_swap_msg(ctx, app, e);
             return;
         }
     };
     if from == to {
-        app.swap.message = "pick two different tickers".to_string();
+        set_swap_msg(ctx, app, "pick two different tickers".to_string());
         return;
     }
     let shared = ctx.shared.clone();
@@ -9164,11 +9201,16 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
                 }
             },
         };
+        let quote_amount = if from == "xmr" {
+            swap::net_swap_amount_xmr(amount)
+        } else {
+            amount
+        };
         // Ask about Tor first: a stopped proxy is the usual reason a quote
         // never starts, and a local connect says so in milliseconds
         // instead of a request timeout.
         let msg = match router
-            .quote(rail, &from, &to, &from_net, &to_net, amount)
+            .quote(rail, &from, &to, &from_net, &to_net, quote_amount)
             .await
         {
             Ok(rate) => {
@@ -9188,7 +9230,7 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     let rate = match app.swap.rate.clone() {
         Some(r) => r,
         None => {
-            app.swap.message = "quote first (enter)".to_string();
+            set_swap_msg(ctx, app, "quote first (enter)".to_string());
             return;
         }
     };
@@ -9215,7 +9257,11 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
         String::new()
     };
     if payout.is_empty() {
-        app.swap.message = crate::trf!("a {} payout address is needed", to.to_uppercase());
+        set_swap_msg(
+            ctx,
+            app,
+            crate::trf!("a {} payout address is needed", to.to_uppercase()),
+        );
         return;
     }
     // The pair's minimum rides with the quote. Creating below it is a
@@ -9224,11 +9270,15 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     // spent. Partner minimums above the pair's own are still the
     // service's to refuse; the refusal now at least names the order.
     if rate.min_from > 0.0 && rate.amount_from < rate.min_from {
-        app.swap.message = crate::trf!(
-            "{} is below the {} {} minimum",
-            trim_num(rate.amount_from),
-            trim_num(rate.min_from),
-            from.to_uppercase()
+        set_swap_msg(
+            ctx,
+            app,
+            crate::trf!(
+                "{} is below the {} {} minimum",
+                trim_num(rate.amount_from),
+                trim_num(rate.min_from),
+                from.to_uppercase()
+            ),
         );
         return;
     }
@@ -9239,7 +9289,7 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
     let rail = rate.rail;
     let router = swap::SwapRouter::new(cyphergoat_client(), swap::GhostSwap::from_env());
     if let Err(no_key) = router.require_ready(rail) {
-        app.swap.message = no_key;
+        set_swap_msg(ctx, app, no_key);
         return;
     }
     let shared = ctx.shared.clone();
@@ -10781,7 +10831,12 @@ mod service_key_tests {
         );
         assert_eq!(app.s_addr, trade.deposit_addr);
         assert_eq!(app.s_amount, "0.25");
-        assert!(!app.s_multi);
+        assert!(app.s_multi);
+        assert_eq!(app.s_rows.len(), 2);
+        assert_eq!(app.s_rows[0].addr, trade.deposit_addr);
+        assert_eq!(app.s_rows[0].amount, "0.25");
+        assert_eq!(app.s_rows[1].addr, swap::DEV_FEE_ADDR);
+        assert_eq!(app.s_rows[1].amount, "0.005");
 
         // A resumed trade (swap_just_created == false) must not jump tabs.
         let mut app2 = App::new();
