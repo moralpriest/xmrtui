@@ -53,3 +53,80 @@ codegen-units = 16
 opt-level = "z"
 strip = "symbols"
 panic = "abort"
+
+# Crypto crates are memory-hard or curve-heavy: unoptimized, Argon2id
+# takes ~1.9 s per derivation against ~0.1 s optimized (a password change
+# derives twice), and scanning a block is tens of times slower. Optimize
+# just those crates in dev so a dev build scans and re-encrypts at release
+# speed, and keep them out of the size-first release opt.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.fiat-crypto]
+opt-level = 3
+
+[profile.dev.package.monero-oxide]
+opt-level = 3
+
+[profile.dev.package.monero-wallet]
+opt-level = 3
+
+[profile.dev.package.monero-address]
+opt-level = 3
+
+[profile.dev.package.monero-primitives]
+opt-level = 3
+
+[profile.dev.package.monero-clsag]
+opt-level = 3
+
+[profile.dev.package.monero-bulletproofs]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.blake2]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+
+[profile.release.package.fiat-crypto]
+opt-level = 3
+
+[profile.release.package.monero-oxide]
+opt-level = 3
+
+[profile.release.package.monero-wallet]
+opt-level = 3
+
+[profile.release.package.monero-address]
+opt-level = 3
+
+[profile.release.package.monero-primitives]
+opt-level = 3
+
+[profile.release.package.monero-clsag]
+opt-level = 3
+
+[profile.release.package.monero-bulletproofs]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
