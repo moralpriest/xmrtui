@@ -60,10 +60,10 @@ jobs:
           advanced-security: false
           online-audits: false
 
-  linux:
-    name: Format, Clippy & Test
+  fmt:
+    name: Format
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -74,7 +74,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: rustfmt
 
       - name: Check formatting (workspace)
         run: cargo fmt --all -- --check
@@ -82,7 +82,53 @@ jobs:
       - name: Check formatting (relay)
         run: cargo fmt --manifest-path relay/Cargo.toml -- --check
 
+  clippy:
+    name: Clippy (workspace)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-clippy
+
+      - name: System dependencies
+        run: |
+          if ! dpkg -s build-essential pkg-config libssl-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+          fi
+
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Test (workspace)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-test
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
@@ -95,14 +141,32 @@ jobs:
             sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
           fi
 
-      - name: Clippy (workspace)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run offline unit & render tests (workspace)
+        run: cargo nextest run --workspace --locked -E 'not test(live)'
+
+  relay:
+    name: Clippy & Test (relay)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: relay
+          shared-key: linux-relay
 
       - name: Clippy (relay)
         run: cargo clippy --manifest-path relay/Cargo.toml --all-targets --locked -- -D warnings
-
-      - name: Run offline unit & render tests (workspace)
-        run: cargo nextest run --workspace --locked -E 'not test(live)'
 
       - name: Run relay tests
         run: cargo test --locked --manifest-path relay/Cargo.toml
