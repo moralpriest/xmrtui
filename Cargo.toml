@@ -48,7 +48,8 @@ cuprate-address-book = { path = "vendor/cuprate-address-book" }
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+# Parallel LLVM codegen across cores while thin LTO still optimizes across units.
+codegen-units = 16
 opt-level = "z"
 strip = "symbols"
 panic = "abort"
