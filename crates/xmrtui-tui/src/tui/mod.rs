@@ -9267,10 +9267,14 @@ impl App {
                 if done {
                     crate::i18n::tr("c copy address  ·  enter re-quote  ·  tab edit  ·  esc back")
                 } else {
-                    crate::i18n::tr("c copy address  ·  enter refresh status  ·  tab edit  ·  esc back")
+                    crate::i18n::tr(
+                        "c copy address  ·  enter refresh status  ·  tab edit  ·  esc back",
+                    )
                 }
             } else if t.ticker_from == "xmr" {
-                crate::i18n::tr("c copy address  ·  2 send — the deposit is already filled in  ·  esc back")
+                crate::i18n::tr(
+                    "c copy address  ·  2 send — the deposit is already filled in  ·  esc back",
+                )
             } else {
                 crate::i18n::tr("c copy address  ·  enter refresh status  ·  esc back")
             });
