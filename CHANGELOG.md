@@ -4,6 +4,20 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.1](https://github.com/moralpriest/xmrtui/compare/v0.6.0...v0.6.1) - 2026-12-30
+
+### Performance
+- **wallet,tui**: Speed up password change and reduce scan lock contention ([74fabe4](https://github.com/moralpriest/xmrtui/commit/74fabe4f928be59b0b04e4b07964026ce000377a))
+
+### Build & CI
+- Parallelize linux fmt, clippy, test, and relay jobs (#49) ([f7e44d3](https://github.com/moralpriest/xmrtui/commit/f7e44d301308d8c655d5fef10bbbd23ef3deec9b))
+- Use lld linker on linux and parallel release codegen-units (#51) ([9974441](https://github.com/moralpriest/xmrtui/commit/9974441d68570c46876286499e9d8b8a51329240))
+- Add path-based change detection to skip unaffected jobs (#50) ([5e576aa](https://github.com/moralpriest/xmrtui/commit/5e576aa9ceb538631728ef2ca63169869fcdf466))
+- Switch Linux CI and release jobs to Blacksmith runners (#52) ([71828bf](https://github.com/moralpriest/xmrtui/commit/71828bf9218500228b2653bd3dab4a45f31192d9))
+
+### Other Changes
+- Revert "ci: switch Linux CI and release jobs to Blacksmith runners (#52)" (#53) ([03235be](https://github.com/moralpriest/xmrtui/commit/03235be240230ce1c11af4b6db9a20c10d773204))
+
 ## [0.6.0](https://github.com/moralpriest/xmrtui/compare/v0.5.2...v0.6.0) - 2026-12-29
 
 ### Features
