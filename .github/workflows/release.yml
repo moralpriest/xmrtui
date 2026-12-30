@@ -46,7 +46,7 @@ jobs:
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push')
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
@@ -120,7 +120,7 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: blacksmith-8vcpu-ubuntu-2404
+            os: ubuntu-24.04
             archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
@@ -131,7 +131,7 @@ jobs:
           # Termux on arm64 phones. Cross-built with the runner's NDK, so
           # the binary is inspected rather than run.
           - target: aarch64-linux-android
-            os: blacksmith-8vcpu-ubuntu-2404
+            os: ubuntu-24.04
             archive: tar.gz
             cross: true
     steps:
@@ -271,7 +271,7 @@ jobs:
     name: Publish release
     needs: [prepare, build]
     if: needs.prepare.outputs.released == 'true' && !inputs.dry_run
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
