@@ -4,6 +4,16 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.0](https://github.com/moralpriest/xmrtui/compare/v0.5.2...v0.6.0) - 2026-12-29
+
+### Features
+- **swap**: Add transparent 2% dev fee on XMR-funded swaps ([e894f53](https://github.com/moralpriest/xmrtui/commit/e894f535508ebf369777c1ef65d5059802368067))
+
+### Bug Fixes
+- **swap**: Remove duplicate StealthEX rail and fix /swap UX ([dffbd03](https://github.com/moralpriest/xmrtui/commit/dffbd037e11cc580774cc49b888781290a579576))
+- **tui**: Show all subaddresses and scroll holdings on receive pane ([cbf69b0](https://github.com/moralpriest/xmrtui/commit/cbf69b033b095a5f520e7048580ad317bbed2359))
+- **tui**: Run cargo fmt to fix CI formatting check (#48) ([74c7667](https://github.com/moralpriest/xmrtui/commit/74c766781166b0fa3069e0f61820e576bb73384f))
+
 ## [0.5.2](https://github.com/moralpriest/xmrtui/compare/v0.5.1...v0.5.2) - 2026-12-28
 
 ### Bug Fixes

@@ -44,15 +44,21 @@ use theme::Severity;
 use tui::{address_fingerprint, App, Click, HistoryRow, OutputRow, Pane, WalletFileAction};
 use wallet::{
     apply_batch, build_and_send_from, change_password, default_file, draft_send_from, fetch_batch,
-    next_batch, open_locked, save, Daemon, FeeLevel, FetchLanes, Keys, OpenWallet, ScanPhase,
-    FETCH_LANES,
+    next_batch, open_locked, save, Daemon, FeeLevel, FetchLanes, FetchedBatch, Keys, OpenWallet,
+    ScanPhase, FETCH_LANES,
 };
 
 /// Blocks per batch in the TUI. One batch is one `get_blocks.bin` request
-/// (`FETCH_CHUNK`), fetched without the wallet lock and applied under it.
-/// 250 is that request: large enough that a round trip covers real ground,
-/// small enough that the apply hold does not freeze the percent.
+/// (`FETCH_CHUNK`), fetched without the wallet lock and applied in
+/// `APPLY_CHUNK` slices under it. 250 is that request: large enough that
+/// a round trip covers real ground, small enough to keep every lane busy.
 const SCAN_BATCH: u64 = 250;
+
+/// Blocks scanned per wallet-lock acquisition. Fetching stays batched at
+/// `SCAN_BATCH`; only the CPU half is sliced so anything queued on the
+/// wallet lock (a password change, the frame refresh, a quit save) waits
+/// at most one slice instead of a whole batch.
+const APPLY_CHUNK: usize = 16;
 
 /// Wall-clock checkpoint interval for the wallet file. The block-count
 /// save (every 2000) is not enough during a restore: a kill, a lost
@@ -6409,36 +6415,92 @@ async fn scan_loop(
         if !is_current(&shared, &wallet) {
             return;
         }
-        let lock_asked = Instant::now();
-        let mut w = wallet.lock().await;
-        if !is_current(&shared, &wallet) {
-            return;
-        }
-        let lock_ms = lock_asked.elapsed().as_millis();
         let apply_started = Instant::now();
-        let was_partial = w.is_partial();
-        let step = match apply_batch(&mut w, plan, fetched, tip) {
-            Ok(step) => step,
-            Err(e) => {
-                drop(w);
-                {
-                    let mut sh = lock_shared(&shared);
-                    if sh.gen != gen {
-                        return;
-                    }
-                    sh.say(Severity::Err, format!("scan: {e}"));
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(15)) => {}
-                    _ = stop.wait() => return,
-                }
-                continue;
+        let mut lock_ms = 0u128;
+        let mut was_partial = false;
+        let mut new_outputs = 0usize;
+        let mut new_amount = 0u64;
+        let step_from = plan.from;
+        let mut step_to = plan.from;
+        let mut widened = false;
+        let mut complete = false;
+        let mut stale = false;
+        let mut failed: Option<String> = None;
+        let mut remaining = fetched.blocks;
+        let mut first = true;
+        while first || !remaining.is_empty() {
+            let take = remaining.len().min(APPLY_CHUNK);
+            let had_blocks = !remaining.is_empty();
+            let chunk: Vec<_> = remaining.drain(..take).collect();
+            let expected_from = step_to;
+            let lock_asked = Instant::now();
+            let mut w = wallet.lock().await;
+            lock_ms += lock_asked.elapsed().as_millis();
+            if !is_current(&shared, &wallet) {
+                return;
             }
-        };
-        if step.stale {
+            if first {
+                was_partial = w.is_partial();
+                first = false;
+            }
+            let chunk_plan = if had_blocks {
+                let p = next_batch(&w, tip, take as u64);
+                // The cursor moved between slices (a /rescan, or a widening
+                // that rewound the scan): the blocks still in hand belong to
+                // the old cursor, so drop them and plan again.
+                if p.epoch != plan.epoch || p.from != expected_from {
+                    stale = true;
+                    break;
+                }
+                p
+            } else {
+                plan
+            };
+            let chunk_fetched = FetchedBatch {
+                to: expected_from + take as u64,
+                blocks: chunk,
+            };
+            match apply_batch(&mut w, chunk_plan, chunk_fetched, tip) {
+                Ok(step) => {
+                    new_outputs += step.new_outputs;
+                    new_amount += step.new_amount;
+                    step_to = step.to;
+                    widened |= step.widened;
+                    complete = step.complete;
+                    if step.stale {
+                        stale = true;
+                        break;
+                    }
+                    if step.widened {
+                        // The blocks still in hand were read without the
+                        // wider subaddress keys; re-plan from the rewound
+                        // cursor.
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failed {
+            {
+                let mut sh = lock_shared(&shared);
+                if sh.gen != gen {
+                    return;
+                }
+                sh.say(Severity::Err, format!("scan: {e}"));
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                _ = stop.wait() => return,
+            }
+            continue;
+        }
+        if stale {
             // A /rescan moved the cursor after this batch was planned;
             // its blocks belong to the old cursor. Plan again.
-            drop(w);
             continue;
         }
         // Split by phase on purpose: a batch that is all fetch and little
@@ -6446,7 +6508,7 @@ async fn scan_loop(
         // `/debug` shows this so a slow sync can be diagnosed without
         // guessing, or a profiler.
         let apply_ms = apply_started.elapsed().as_millis();
-        let blocks = step.to.saturating_sub(step.from);
+        let blocks = step_to.saturating_sub(step_from);
         let took_ms = fetch_started.elapsed().as_millis().max(1);
         let via = if lanes.uses_bulk() {
             "bulk"
@@ -6458,12 +6520,16 @@ async fn scan_loop(
             blocks as f64 * 1000.0 / took_ms as f64,
             lanes.count()
         );
-        if step.to > step.from {
-            since_save += step.to - step.from;
+        if step_to > step_from {
+            since_save += step_to - step_from;
         }
         // A checkpoint on the clock as well as on the block count: a kill
         // or a lost terminal should cost a minute of scanning, not two
         // thousand blocks.
+        let w = wallet.lock().await;
+        if !is_current(&shared, &wallet) {
+            return;
+        }
         if since_save >= 2000 || saved_at.elapsed() >= SAVE_EVERY {
             since_save = 0;
             saved_at = Instant::now();
@@ -6487,10 +6553,10 @@ async fn scan_loop(
             // A payment found after the backfill is news; the same output
             // during it is history, and announcing a restore as "you were
             // paid" would be a lie every restart.
-            if step.new_outputs > 0 && !was_partial && !partial {
-                sh.paid = Some((step.new_amount, Instant::now()));
+            if new_outputs > 0 && !was_partial && !partial {
+                sh.paid = Some((new_amount, Instant::now()));
             }
-            if step.widened {
+            if widened {
                 // The batch found a payment on the edge of the scanned
                 // range, so the range grew and the cursor went back: say
                 // why the percentage dropped.
@@ -6511,21 +6577,21 @@ async fn scan_loop(
                         theme::num(scanned)
                     ),
                 );
-            } else if step.new_outputs > 0 || step.to > step.from {
-                let mut notice = match step.phase {
-                    ScanPhase::Recent => format!("scanning recent — {}", theme::num(step.to)),
+            } else if new_outputs > 0 || step_to > step_from {
+                let mut notice = match plan.phase {
+                    ScanPhase::Recent => format!("scanning recent — {}", theme::num(step_to)),
                     _ => format!("scanned {}", theme::num(scanned)),
                 };
                 if partial && total > 0 {
                     let _ = write!(notice, " ({}% of chain)", done * 100 / total);
                 }
-                if step.new_outputs > 0 {
-                    let _ = write!(notice, " (+{} outputs)", step.new_outputs);
+                if new_outputs > 0 {
+                    let _ = write!(notice, " (+{} outputs)", new_outputs);
                 }
                 sh.say(Severity::Info, notice);
             }
         }
-        if step.complete {
+        if complete {
             // The tip used for this batch may be old by the time the
             // wallet catches up. Re-read it before calling the wallet
             // synced: `scanned > tip` against a stale tip is exactly how
@@ -6544,7 +6610,7 @@ async fn scan_loop(
                 _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                 _ = stop.wait() => return,
             }
-        } else if step.to <= step.from {
+        } else if step_to <= step_from {
             // Nothing moved: the node's tip is behind the window
             // (a lagging or pruned daemon). Do not spin on it, but do
             // pick up a tip that has moved before sleeping.
@@ -8304,10 +8370,8 @@ fn name_subaddress(ctx: &Ctx, app: &mut App, shown: u32, text: &str) {
 ///
 /// The current password is proved by decrypting the file inside
 /// `change_password`, so a typo leaves it exactly as it was. The rewrite
-/// is synchronous: two Argon2 passes are shorter than a blink, and the
-/// wallet lock is held only while the file is written. A scan batch can
-/// hold that lock, so a busy wallet asks for Enter again rather than
-/// queueing a password in a task nobody is watching.
+/// runs on a blocking task so the UI stays responsive while the KDF and
+/// file write complete.
 fn submit_password_change(ctx: &Ctx, app: &mut App) {
     let Some(pw) = app.pw_change.as_ref() else {
         return;
