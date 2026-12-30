@@ -5080,11 +5080,14 @@ mod keys {
         app.swap.to = "btc".to_string();
         app.swap.payout_addr = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT".to_string();
         app.swap.amount = "0.01".to_string();
+        // The typed amount is the total the user spends; the quote, its
+        // minimum, and `amount_from` are on the deposit, net of the 2% fee.
+        let deposit = xmrtui_core::swap::net_swap_amount_xmr(0.01);
         app.swap.rate = Some(xmrtui_core::swap::Rate {
             rail: xmrtui_core::swap::Rail::CypherGoat,
             trade_id: "est".to_string(),
             min_from: 0.01886,
-            amount_from: 0.01,
+            amount_from: deposit,
             amount_to: 0.00006,
             provider: "Bitania".to_string(),
             quotes: vec![xmrtui_core::swap::Quote {
@@ -5095,11 +5098,18 @@ mod keys {
         });
         press(&ctx, &mut app, KeyCode::Enter);
         assert_eq!(
-            app.swap.message, "0.01 is below the 0.0189 XMR minimum",
+            app.swap.message,
+            format!(
+                "{} is below the {} XMR minimum",
+                crate::trim_num(deposit),
+                crate::trim_num(0.01886)
+            ),
             "the form says how to pass, not a bare 400"
         );
+        // set_swap_msg mirrors the note into the shared state so the next
+        // refresh does not wipe it; what must not appear is the create path.
         assert!(
-            ctx.shared.lock().unwrap().swap_msg.is_empty(),
+            !ctx.shared.lock().unwrap().swap_msg.contains("creating"),
             "nothing was sent"
         );
     }

@@ -24,8 +24,67 @@ concurrency:
 permissions: {}
 
 jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      workspace: ${{ steps.detect.outputs.workspace }}
+      relay: ${{ steps.detect.outputs.relay }}
+      workflows: ${{ steps.detect.outputs.workflows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect affected jobs
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+            {
+              echo "workspace=true"
+              echo "relay=true"
+              echo "workflows=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          echo "Changed files:"
+          echo "$changed"
+
+          workspace=false
+          relay=false
+          workflows=false
+
+          if echo "$changed" | grep -qE '^(Cargo\.toml|Cargo\.lock|crates/|vendor/|\.github/scripts/android-env\.sh|\.github/workflows/ci\.yml)'; then
+            workspace=true
+          fi
+          if echo "$changed" | grep -qE '^(relay/|\.github/workflows/ci\.yml)'; then
+            relay=true
+          fi
+          if echo "$changed" | grep -qE '^\.github/workflows/'; then
+            workflows=true
+          fi
+
+          {
+            echo "workspace=${workspace}"
+            echo "relay=${relay}"
+            echo "workflows=${workflows}"
+          } >> "$GITHUB_OUTPUT"
+
   workflow-lint:
     name: Workflow lint
+    needs: [changes]
+    if: needs.changes.outputs.workflows == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -60,10 +119,12 @@ jobs:
           advanced-security: false
           online-audits: false
 
-  linux:
-    name: Format, Clippy & Test
+  fmt:
+    name: Format
+    needs: [changes]
+    if: needs.changes.outputs.workspace == 'true' || needs.changes.outputs.relay == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -74,7 +135,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: rustfmt
 
       - name: Check formatting (workspace)
         run: cargo fmt --all -- --check
@@ -82,7 +143,58 @@ jobs:
       - name: Check formatting (relay)
         run: cargo fmt --manifest-path relay/Cargo.toml -- --check
 
+  clippy:
+    name: Clippy (workspace)
+    needs: [changes]
+    if: needs.changes.outputs.workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-clippy
+
+      - name: System dependencies
+        run: |
+          if ! dpkg -s build-essential pkg-config libssl-dev lld >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev lld
+          fi
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Test (workspace)
+    needs: [changes]
+    if: needs.changes.outputs.workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-test
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
@@ -91,25 +203,47 @@ jobs:
 
       - name: System dependencies
         run: |
-          if ! dpkg -s build-essential pkg-config libssl-dev >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+          if ! dpkg -s build-essential pkg-config libssl-dev lld >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev lld
           fi
-
-      - name: Clippy (workspace)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Clippy (relay)
-        run: cargo clippy --manifest-path relay/Cargo.toml --all-targets --locked -- -D warnings
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       - name: Run offline unit & render tests (workspace)
         run: cargo nextest run --workspace --locked -E 'not test(live)'
+
+  relay:
+    name: Clippy & Test (relay)
+    needs: [changes]
+    if: needs.changes.outputs.relay == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: relay
+          shared-key: linux-relay
+
+      - name: Clippy (relay)
+        run: cargo clippy --manifest-path relay/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Run relay tests
         run: cargo test --locked --manifest-path relay/Cargo.toml
 
   cross-check:
     name: Check (${{ matrix.os }})
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    needs: [changes]
+    if: needs.changes.outputs.workspace == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
@@ -134,6 +268,8 @@ jobs:
 
   android-check:
     name: Clippy & Link (aarch64-linux-android)
+    needs: [changes]
+    if: needs.changes.outputs.workspace == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
