@@ -26,7 +26,7 @@ permissions: {}
 jobs:
   changes:
     name: Changes
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -85,7 +85,7 @@ jobs:
     name: Workflow lint
     needs: [changes]
     if: needs.changes.outputs.workflows == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -123,7 +123,7 @@ jobs:
     name: Format
     needs: [changes]
     if: needs.changes.outputs.workspace == 'true' || needs.changes.outputs.relay == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -147,7 +147,7 @@ jobs:
     name: Clippy (workspace)
     needs: [changes]
     if: needs.changes.outputs.workspace == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -179,7 +179,7 @@ jobs:
     name: Test (workspace)
     needs: [changes]
     if: needs.changes.outputs.workspace == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -215,7 +215,7 @@ jobs:
     name: Clippy & Test (relay)
     needs: [changes]
     if: needs.changes.outputs.relay == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -270,7 +270,7 @@ jobs:
     name: Clippy & Link (aarch64-linux-android)
     needs: [changes]
     if: needs.changes.outputs.workspace == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
