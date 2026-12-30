@@ -776,6 +776,19 @@ pub struct OpenWallet {
     /// from saving over the same file, which is what an orphan left by
     /// a dead terminal would do on the next launch.
     lock: Option<std::fs::File>,
+    /// Cached Argon2id-derived key for the current password and KDF
+    /// parameters so routine saves (e.g. scan checkpoints) reuse it with
+    /// a fresh ChaCha20Poly1305 nonce instead of re-running Argon2id.
+    cached_kdf: std::sync::Mutex<Option<CachedKdfKey>>,
+}
+
+struct CachedKdfKey {
+    password: Zeroizing<String>,
+    salt: [u8; 16],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    key: Zeroizing<[u8; 32]>,
 }
 
 impl Drop for OpenWallet {
@@ -827,6 +840,7 @@ impl OpenWallet {
             file: PathBuf::new(),
             password: Zeroizing::new(String::new()),
             lock: None,
+            cached_kdf: std::sync::Mutex::new(None),
         }
     }
 
@@ -4272,12 +4286,42 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     }
 
     let mut rng = OsRng;
-    let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
     use rand_core::RngCore as _;
-    rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce);
     let (m_cost, t_cost, p_cost) = default_kdf_params();
+    let cached = wallet.cached_kdf.lock().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|c| {
+                c.password.as_str() == wallet.password.as_str()
+                    && c.m_cost == m_cost
+                    && c.t_cost == t_cost
+                    && c.p_cost == p_cost
+            })
+            .map(|c| (c.salt, Zeroizing::new(*c.key)))
+    });
+    let (salt, key) = match cached {
+        Some(pair) => pair,
+        None => {
+            let mut salt = [0u8; 16];
+            rng.fill_bytes(&mut salt);
+            let mut raw_key = argon_key(&wallet.password, &salt, m_cost, t_cost, p_cost)?;
+            let key = Zeroizing::new(raw_key);
+            raw_key.zeroize();
+            crate::munlock_slice(&raw_key);
+            if let Ok(mut g) = wallet.cached_kdf.lock() {
+                *g = Some(CachedKdfKey {
+                    password: wallet.password.clone(),
+                    salt,
+                    m_cost,
+                    t_cost,
+                    p_cost,
+                    key: key.clone(),
+                });
+            }
+            (salt, key)
+        }
+    };
     let mut header = Vec::with_capacity(HEADER_LEN);
     header.extend_from_slice(MAGIC);
     header.extend_from_slice(&m_cost.to_le_bytes());
@@ -4286,8 +4330,7 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     header.extend_from_slice(&salt);
     header.extend_from_slice(&nonce);
 
-    let mut key = argon_key(&wallet.password, &salt, m_cost, t_cost, p_cost)?;
-    let ct = ChaCha20Poly1305::new_from_slice(&key)
+    let ct = ChaCha20Poly1305::new_from_slice(&*key)
         .map_err(|e| format!("cipher: {e}"))?
         .encrypt(
             &Nonce::from(nonce),
@@ -4297,8 +4340,7 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
             },
         )
         .map_err(|e| format!("encrypt: {e}"))?;
-    key.zeroize();
-    crate::munlock_slice(&key);
+    drop(key);
     drop(p);
 
     let mut file = header;
@@ -4353,6 +4395,13 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
 /// a password opens the file, and the magic/salt/nonce handling should
 /// only be written once.
 fn decrypt_file(path: &Path, password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    decrypt_file_with_kdf(path, password).map(|(pt, _)| pt)
+}
+
+fn decrypt_file_with_kdf(
+    path: &Path,
+    password: &str,
+) -> Result<(Zeroizing<Vec<u8>>, CachedKdfKey), String> {
     let raw = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
     if raw.len() < HEADER_LEN || &raw[..8] != MAGIC {
         return Err("not an xmrtui wallet file".to_string());
@@ -4365,8 +4414,8 @@ fn decrypt_file(path: &Path, password: &str) -> Result<Zeroizing<Vec<u8>>, Strin
     salt.copy_from_slice(&raw[20..36]);
     nonce.copy_from_slice(&raw[36..48]);
     let header = &raw[..HEADER_LEN];
-    let mut key = argon_key(password, &salt, m_cost, t_cost, p_cost)?;
-    let pt = ChaCha20Poly1305::new_from_slice(&key)
+    let mut raw_key = argon_key(password, &salt, m_cost, t_cost, p_cost)?;
+    let pt = ChaCha20Poly1305::new_from_slice(&raw_key)
         .map_err(|e| format!("cipher: {e}"))?
         .decrypt(
             &Nonce::from(nonce),
@@ -4377,9 +4426,17 @@ fn decrypt_file(path: &Path, password: &str) -> Result<Zeroizing<Vec<u8>>, Strin
         )
         .map(Zeroizing::new)
         .map_err(|_| "wrong password or corrupt file".to_string());
-    key.zeroize();
-    crate::munlock_slice(&key);
-    pt
+    let cached = CachedKdfKey {
+        password: Zeroizing::new(password.to_string()),
+        salt,
+        m_cost,
+        t_cost,
+        p_cost,
+        key: Zeroizing::new(raw_key),
+    };
+    raw_key.zeroize();
+    crate::munlock_slice(&raw_key);
+    pt.map(|pt| (pt, cached))
 }
 
 /// Whether `password` is the one this wallet's file is encrypted with.
@@ -4412,10 +4469,14 @@ pub fn change_password(wallet: &mut OpenWallet, current: &str, new: &str) -> Res
     }
     decrypt_file(&wallet.file, current)?;
     let old = std::mem::replace(&mut wallet.password, Zeroizing::new(new.to_string()));
+    let old_kdf = wallet.cached_kdf.lock().ok().and_then(|mut g| g.take());
     match save(wallet) {
         Ok(()) => Ok(()),
         Err(e) => {
             wallet.password = old;
+            if let Ok(mut g) = wallet.cached_kdf.lock() {
+                *g = old_kdf;
+            }
             Err(e)
         }
     }
@@ -4426,7 +4487,7 @@ pub fn open(
     password: &str,
     address_check: Option<Network>,
 ) -> Result<OpenWallet, String> {
-    let pt = decrypt_file(path, password)?;
+    let (pt, kdf) = decrypt_file_with_kdf(path, password)?;
 
     let mut pos = 0;
     let net_byte = *pt
@@ -4815,6 +4876,11 @@ pub fn open(
     }
     wallet.file = path.to_path_buf();
     wallet.password = Zeroizing::new(password.to_string());
+    if (kdf.m_cost, kdf.t_cost, kdf.p_cost) == default_kdf_params() {
+        if let Ok(mut g) = wallet.cached_kdf.lock() {
+            *g = Some(kdf);
+        }
+    }
     Ok(wallet)
 }
 
