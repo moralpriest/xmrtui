@@ -8881,10 +8881,17 @@ impl App {
             // service explains with an empty error object, so the field
             // says it before Enter is spent on one.
             let typed: f64 = parsed_swap.as_ref().copied().unwrap_or(0.0);
+            // The minimum is on the deposit, which for an XMR-funded swap is
+            // net of the 2% dev fee, not the total the user typed.
+            let deposit = if sell_is_xmr {
+                swap::net_swap_amount_xmr(typed)
+            } else {
+                typed
+            };
             let under_min = s
                 .rate
                 .as_ref()
-                .is_some_and(|r| r.min_from > 0.0 && typed > 0.0 && typed < r.min_from);
+                .is_some_and(|r| r.min_from > 0.0 && deposit > 0.0 && deposit < r.min_from);
             let note: Option<(String, Style)> = if self.stealth {
                 None
             } else if under_min {
@@ -9267,10 +9274,14 @@ impl App {
                 if done {
                     crate::i18n::tr("c copy address  ·  enter re-quote  ·  tab edit  ·  esc back")
                 } else {
-                    crate::i18n::tr("c copy address  ·  enter refresh status  ·  tab edit  ·  esc back")
+                    crate::i18n::tr(
+                        "c copy address  ·  enter refresh status  ·  tab edit  ·  esc back",
+                    )
                 }
             } else if t.ticker_from == "xmr" {
-                crate::i18n::tr("c copy address  ·  2 send — the deposit is already filled in  ·  esc back")
+                crate::i18n::tr(
+                    "c copy address  ·  2 send — the deposit is already filled in  ·  esc back",
+                )
             } else {
                 crate::i18n::tr("c copy address  ·  enter refresh status  ·  esc back")
             });
