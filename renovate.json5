@@ -14,10 +14,15 @@
     "minimumReleaseAge": "0 days"
   },
   "minimumReleaseAge": "3 days",
-  "automerge": true,
+  "automerge": false,
   "automergeType": "pr",
   "platformAutomerge": true,
   "packageRules": [
+    {
+      "description": "Automerge non-major updates",
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "automerge": true
+    },
     {
       "description": "Group non-major Cargo updates",
       "matchManagers": ["cargo"],
