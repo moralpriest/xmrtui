@@ -180,6 +180,7 @@ pub struct Shared {
     pub sent: bool,
     pub swap_rate: Option<swap::Rate>,
     pub swap_trade: Option<swap::Trade>,
+    pub swap_history: Vec<swap::SavedOrder>,
     /// Set by `swap_create` when a new trade is created so the event loop
     /// can open the send confirmation + password prompt for XMR-funded swaps
     /// without firing on saved orders loaded at startup.
@@ -382,6 +383,7 @@ impl Default for Shared {
             sent: false,
             swap_rate: None,
             swap_trade: None,
+            swap_history: Vec::new(),
             swap_just_created: false,
             swap_msg: String::new(),
             swap_assets: None,
@@ -650,18 +652,8 @@ fn main() -> io::Result<()> {
     app.local_auto = local_auto_on();
     // Currencies pinned to the top of `/fiat` last session.
     app.fiat_favorites = load_fiat_favorites();
-    // Resume the newest unfinished swap saved by a previous session. The
-    // stored row has no addresses; the first status refresh fills them in.
-    let resumed_swap = swap::load_saved_orders()
-        .into_iter()
-        .find(|o| !o.status.done())
-        .map(|o| o.to_trade());
-    if let Some(trade) = resumed_swap.clone() {
-        ctx.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .swap_trade = Some(trade);
-    }
+    // Swap history is stored encrypted inside each wallet's `.xmrw` file
+    // and loaded when that wallet is unlocked (not from plaintext on disk).
     // The title bar quotes in USD unless a saved choice says otherwise.
     // Paint the last cached quote first so a launch is not blank while
     // the network answer is in flight.
@@ -710,9 +702,6 @@ fn main() -> io::Result<()> {
     // One that already answers is left alone, quietly.
     if app.tor != tor::Mode::Off {
         start_tor(&ctx, true);
-    }
-    if resumed_swap.is_some() {
-        swap_refresh(&ctx);
     }
 
     loop {
@@ -1009,6 +998,7 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) -> bool {
         .as_ref()
         .map(|t| (t.trade_id.clone(), t.status.clone(), t.rail));
     app.swap.trade.clone_from(&sh.swap_trade);
+    app.swap.history.clone_from(&sh.swap_history);
     if let Some(t) = &app.swap.trade {
         if old_trade.as_ref().map(|o| o.0.as_str()) != Some(t.trade_id.as_str()) {
             app.focus = None;
@@ -1018,7 +1008,24 @@ fn refresh_view(shared: &Arc<Mutex<Shared>>, app: &mut App) -> bool {
             && !t.trade_id.trim().is_empty()
             && swap::swap_save_enabled()
         {
-            swap::save_swap_order(&swap::SavedOrder::from_trade(t, unix_now()));
+            let order = swap::SavedOrder::from_trade(t, unix_now());
+            swap::upsert_saved_order(&mut sh.swap_history, order.clone());
+            app.swap.history.clone_from(&sh.swap_history);
+            if let (Some(w_arc), Ok(handle)) = (
+                sh.wallet.clone(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                let shared_arc = shared.clone();
+                handle.spawn(async move {
+                    let mut w = w_arc.lock().await;
+                    swap::upsert_saved_order(&mut w.swap_history, order);
+                    let updated = w.swap_history.clone();
+                    let _ = wallet::save(&w);
+                    if let Ok(mut s) = shared_arc.lock() {
+                        s.swap_history = updated;
+                    }
+                });
+            }
         }
     }
     if app.swap.message != sh.swap_msg {
@@ -2126,7 +2133,9 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
     }
     match code {
         KeyCode::Esc => {
-            if app.pane == Pane::Swap
+            if app.pane == Pane::Swap && app.swap.history_open {
+                app.swap.history_open = false;
+            } else if app.pane == Pane::Swap
                 && app.swap.trade.is_some()
                 && app.focus.is_none()
                 && app.prompt.is_empty()
@@ -2218,6 +2227,7 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
         KeyCode::Char('g')
             if app.unlocked
                 && app.pane == Pane::Swap
+                && !app.swap.history_open
                 && !swap_trade_live(app)
                 && app.prompt.is_empty()
                 && app.naming.is_none()
@@ -2234,6 +2244,120 @@ fn handle_key(ctx: &Ctx, app: &mut App, code: KeyCode, mods: KeyModifiers) -> bo
                         .all(|c| c.is_ascii_digit() || c == '.')) =>
         {
             toggle_swap_rail(ctx, app);
+            false
+        }
+        // `f` on the swap pane toggles Floating vs Fixed rate.
+        KeyCode::Char('f')
+            if app.unlocked
+                && app.pane == Pane::Swap
+                && !app.swap.history_open
+                && !swap_trade_live(app)
+                && app.prompt.is_empty()
+                && app.naming.is_none()
+                && app.out_naming.is_none()
+                && !app.menu_open()
+                && app.asset_picker.is_none()
+                && app.payout_picker.is_none()
+                && app.focus != Some(tui::Focus::SwPayout)
+                && (app.focus != Some(tui::Focus::SwAmount)
+                    || app
+                        .swap
+                        .amount
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.')) =>
+        {
+            toggle_swap_rate_mode(ctx, app);
+            false
+        }
+        // `h` on the swap pane toggles the encrypted swap history view.
+        KeyCode::Char('h')
+            if app.unlocked
+                && app.pane == Pane::Swap
+                && app.prompt.is_empty()
+                && app.naming.is_none()
+                && app.out_naming.is_none()
+                && !app.menu_open()
+                && app.asset_picker.is_none()
+                && app.payout_picker.is_none()
+                && app.focus != Some(tui::Focus::SwPayout)
+                && (app.focus != Some(tui::Focus::SwAmount)
+                    || app
+                        .swap
+                        .amount
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.')) =>
+        {
+            app.swap.history_open = !app.swap.history_open;
+            if app.swap.history_open {
+                app.focus = None;
+                app.swap.history_sel = app
+                    .swap
+                    .history_sel
+                    .min(app.swap.history.len().saturating_sub(1));
+            }
+            false
+        }
+        // Navigation inside the swap history view.
+        KeyCode::Up | KeyCode::Char('k')
+            if app.unlocked && app.pane == Pane::Swap && app.swap.history_open =>
+        {
+            app.swap.history_sel = app.swap.history_sel.saturating_sub(1);
+            false
+        }
+        KeyCode::Down | KeyCode::Char('j')
+            if app.unlocked && app.pane == Pane::Swap && app.swap.history_open =>
+        {
+            if !app.swap.history.is_empty() {
+                app.swap.history_sel =
+                    (app.swap.history_sel + 1).min(app.swap.history.len().saturating_sub(1));
+            }
+            false
+        }
+        KeyCode::Enter if app.unlocked && app.pane == Pane::Swap && app.swap.history_open => {
+            if let Some(order) = app.swap.history.get(app.swap.history_sel).cloned() {
+                let trade = order.to_trade();
+                if let Ok(mut sh) = ctx.shared.lock() {
+                    sh.swap_trade = Some(trade);
+                    sh.swap_msg.clear();
+                }
+                app.swap.history_open = false;
+                app.focus = None;
+                swap_refresh(ctx);
+            }
+            false
+        }
+        KeyCode::Char('d') | KeyCode::Backspace
+            if app.unlocked && app.pane == Pane::Swap && app.swap.history_open =>
+        {
+            if let Some(order) = app.swap.history.get(app.swap.history_sel).cloned() {
+                let rail = order.rail;
+                let id = order.trade_id.clone();
+                swap::remove_saved_order_from(&mut app.swap.history, rail, &id);
+                app.swap.history_sel = app
+                    .swap
+                    .history_sel
+                    .min(app.swap.history.len().saturating_sub(1));
+                let wallet_arc = ctx
+                    .shared
+                    .lock()
+                    .ok()
+                    .and_then(|sh| sh.wallet.clone());
+                let shared = ctx.shared.clone();
+                let id_for_task = id.clone();
+                ctx.rt.spawn(async move {
+                    if let Some(w_arc) = wallet_arc {
+                        let mut w = w_arc.lock().await;
+                        if swap::remove_saved_order_from(&mut w.swap_history, rail, &id_for_task) {
+                            let updated = w.swap_history.clone();
+                            let _ = wallet::save(&w);
+                            if let Ok(mut s) = shared.lock() {
+                                s.swap_history = updated;
+                            }
+                        }
+                    }
+                });
+                toast(ctx, format!("removed swap {id} from history"));
+            }
             false
         }
         // One key each for the three things the shelf is for. The
@@ -3994,6 +4118,20 @@ fn apply_set(ctx: &Ctx, app: &mut App, key: &str, value: &str) {
             }
             "off" => {
                 swap::set_swap_save(false);
+                app.swap.history.clear();
+                let wallet_arc = ctx.shared.lock().ok().and_then(|mut sh| {
+                    sh.swap_history.clear();
+                    sh.wallet.clone()
+                });
+                ctx.rt.spawn(async move {
+                    if let Some(w_arc) = wallet_arc {
+                        let mut w = w_arc.lock().await;
+                        if !w.swap_history.is_empty() {
+                            w.swap_history.clear();
+                            let _ = wallet::save(&w);
+                        }
+                    }
+                });
                 toast(ctx, "swap order saving off — saved orders cleared");
             }
             _ => toast_err(ctx, "usage: /set swap-save on|off"),
@@ -4106,6 +4244,30 @@ fn toggle_swap_rail(ctx: &Ctx, app: &mut App) {
         swap::Rail::GhostSwap => swap::Rail::CypherGoat,
     };
     switch_rail(ctx, app, next);
+}
+
+/// `f` on the swap pane: toggle between Floating and Fixed rate.
+fn toggle_swap_rate_mode(ctx: &Ctx, app: &mut App) {
+    let next = app.swap.rate_mode.toggle();
+    if next.is_fixed() && app.swap.rail == swap::Rail::GhostSwap {
+        toast_err(
+            ctx,
+            "fixed rate is only available on CypherGoat — press g to switch rail",
+        );
+        return;
+    }
+    if let Ok(mut sh) = ctx.shared.lock() {
+        sh.swap_rate = None;
+        sh.swap_msg.clear();
+    }
+    app.swap.rate_mode = next;
+    app.swap.rate = None;
+    app.swap.message.clear();
+    app.quote_sel = 0;
+    toast(
+        ctx,
+        format!("swap rate: {} — enter to quote", next.label()),
+    );
 }
 
 /// `/set local [on|off]`: whether the local node is preferred at unlock.
@@ -5658,7 +5820,26 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
         tui::UnlockMode::Open => open_locked(&file, &pass, Some(network)),
     };
     match res {
-        Ok(w) => {
+        Ok(mut w) => {
+            // One-time migration of any legacy plaintext `~/.xmrtui/swaps`
+            // orders into the encrypted `.xmrw` wallet file, removing the
+            // plaintext file from disk.
+            let legacy = swap::take_legacy_plaintext_orders();
+            if !legacy.is_empty() && swap::swap_save_enabled() {
+                for order in legacy {
+                    swap::upsert_saved_order(&mut w.swap_history, order);
+                }
+                let _ = wallet::save(&w);
+            }
+            let swap_history = if swap::swap_save_enabled() {
+                w.swap_history.clone()
+            } else {
+                Vec::new()
+            };
+            let resumed_swap = swap_history
+                .iter()
+                .find(|o| !o.status.done())
+                .map(|o| o.to_trade());
             let addr = w.address();
             let opened = w.file.clone();
             let (daemon_url, daemon_net) = {
@@ -5669,11 +5850,18 @@ fn do_unlock(ctx: &Ctx, app: &mut App) {
                     keys: w.keys.clone(),
                     network: w.network,
                 });
+                sh.swap_history = swap_history.clone();
+                if sh.swap_trade.is_none() {
+                    sh.swap_trade = resumed_swap;
+                }
                 sh.wallet = Some(Arc::new(tokio::sync::Mutex::new(w)));
                 sh.pending_file = Some(opened);
                 sh.say(Severity::Ok, open_msg);
                 (sh.daemon_url.clone(), sh.daemon_net.clone())
             };
+            app.swap.history = swap_history;
+            app.swap.history_open = false;
+            app.swap.history_sel = 0;
             app.unlocked = true;
             app.last_input = Instant::now();
             app.view.address = addr;
@@ -5863,6 +6051,8 @@ fn release_wallet(ctx: &Ctx, forget_file: bool) -> Option<String> {
         sh.miner_phase.clear();
         let wallet = sh.wallet.take();
         sh.wallet_identity = None;
+        sh.swap_history.clear();
+        sh.swap_trade = None;
         let file = sh.pending_file.clone();
         if forget_file {
             sh.pending_file = None;
@@ -9128,11 +9318,7 @@ fn swap_quote_matches(app: &App) -> bool {
         app.view.xmr_price.as_ref(),
     )
     .unwrap_or(0.0);
-    let expected = if app.swap.from.eq_ignore_ascii_case("xmr") {
-        swap::net_swap_amount_xmr(amount)
-    } else {
-        amount
-    };
+    let expected = amount;
     if expected <= 0.0 || rate.amount_from <= 0.0 {
         return false;
     }
@@ -9228,6 +9414,7 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
         set_swap_msg(ctx, app, "pick two different tickers".to_string());
         return;
     }
+    let rate_mode = app.swap.rate_mode;
     let shared = ctx.shared.clone();
     {
         let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -9265,16 +9452,12 @@ fn swap_quote(ctx: &Ctx, app: &mut App) {
                 }
             },
         };
-        let quote_amount = if from == "xmr" {
-            swap::net_swap_amount_xmr(amount)
-        } else {
-            amount
-        };
+        let quote_amount = amount;
         // Ask about Tor first: a stopped proxy is the usual reason a quote
         // never starts, and a local connect says so in milliseconds
         // instead of a request timeout.
         let msg = match router
-            .quote(rail, &from, &to, &from_net, &to_net, quote_amount)
+            .quote(rail, &from, &to, &from_net, &to_net, quote_amount, rate_mode)
             .await
         {
             Ok(rate) => {
@@ -9373,6 +9556,7 @@ fn swap_create(ctx: &Ctx, app: &mut App) {
                 rate.amount_from,
                 &payout,
                 &provider,
+                rate.rate_mode,
             )
             .await
         {
@@ -9416,7 +9600,17 @@ fn swap_refresh(ctx: &Ctx) {
                 // The service has forgotten this order. Keeping the stub
                 // on screen and in the saved list would only bring the
                 // same error back at every launch, so drop both.
-                swap::remove_saved_order(rail, &id);
+                let wallet_arc = shared.lock().ok().and_then(|sh| sh.wallet.clone());
+                if let Some(w_arc) = wallet_arc {
+                    let mut w = w_arc.lock().await;
+                    if swap::remove_saved_order_from(&mut w.swap_history, rail, &id) {
+                        let updated = w.swap_history.clone();
+                        let _ = wallet::save(&w);
+                        if let Ok(mut s) = shared.lock() {
+                            s.swap_history = updated;
+                        }
+                    }
+                }
                 let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if sh
                     .swap_trade
@@ -10874,6 +11068,7 @@ mod service_key_tests {
             trade_id: "cg-123".to_string(),
             provider: "stealthex".to_string(),
             rail: swap::Rail::CypherGoat,
+            rate_mode: swap::RateMode::Floating,
             status: swap::TradeStatus::Waiting,
             ticker_from: "xmr".to_string(),
             ticker_to: "eth".to_string(),

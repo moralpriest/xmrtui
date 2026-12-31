@@ -1272,6 +1272,7 @@ fn a_trade() -> xmrtui_core::swap::Trade {
     xmrtui_core::swap::Trade {
         trade_id: "CG-ABC123".to_string(),
         rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
         status: xmrtui_core::swap::TradeStatus::Waiting,
         deposit_addr: "bc1qexampledepositaddress00000000000000".to_string(),
         deposit_memo: String::new(),
@@ -1347,6 +1348,7 @@ fn the_swap_prices_its_xmr_leg() {
     app.swap.amount = "0.5".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
         rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
         trade_id: "est".to_string(),
         min_from: 0.0,
         amount_from: 0.5,
@@ -1367,6 +1369,7 @@ fn the_swap_prices_its_xmr_leg() {
     app.swap.amount = "0.01".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
         rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
         trade_id: "est".to_string(),
         min_from: 0.0,
         amount_from: 0.01,
@@ -1504,6 +1507,7 @@ fn a_below_minimum_amount_names_the_minimum() {
     app.swap.amount = "0.01".to_string();
     app.swap.rate = Some(xmrtui_core::swap::Rate {
         rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
         trade_id: "est".to_string(),
         min_from: 0.01886,
         amount_from: 0.01,
@@ -1570,6 +1574,7 @@ fn a_trade_deposit_draws_a_chain_aware_qr() {
     // rows from the deposit card, and it must not bring the form back.
     app.swap.rate = Some(xmrtui_core::swap::Rate {
         rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
         trade_id: "est".to_string(),
         min_from: 0.0,
         amount_from: 0.01,
@@ -5000,6 +5005,7 @@ mod keys {
         app.swap.amount = "0.5".to_string();
         app.swap.rate = Some(xmrtui_core::swap::Rate {
             rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
             trade_id: "est".to_string(),
             min_from: 0.0,
             amount_from: 0.5,
@@ -5034,6 +5040,7 @@ mod keys {
         app.swap.trade = Some(trade);
         app.swap.rate = Some(xmrtui_core::swap::Rate {
             rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
             trade_id: "est".to_string(),
             min_from: 0.0,
             amount_from: 0.01,
@@ -5080,11 +5087,12 @@ mod keys {
         app.swap.to = "btc".to_string();
         app.swap.payout_addr = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT".to_string();
         app.swap.amount = "0.01".to_string();
-        // The typed amount is the total the user spends; the quote, its
-        // minimum, and `amount_from` are on the deposit, net of the 2% fee.
-        let deposit = xmrtui_core::swap::net_swap_amount_xmr(0.01);
+        // The typed amount is the deposit sent to the provider; the 2% dev
+        // fee is added on top rather than subtracted from the swap amount.
+        let deposit = 0.01;
         app.swap.rate = Some(xmrtui_core::swap::Rate {
             rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
             trade_id: "est".to_string(),
             min_from: 0.01886,
             amount_from: deposit,
@@ -5124,6 +5132,7 @@ mod keys {
         fn rate(id: &str, shows: &[&str]) -> xmrtui_core::swap::Rate {
             xmrtui_core::swap::Rate {
                 rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
                 trade_id: id.to_string(),
                 min_from: 0.0,
                 amount_from: 0.5,
@@ -6483,6 +6492,7 @@ fn every_pane_and_card_draws_at_every_size() {
     quotes.swap.amount = "0.5".to_string();
     quotes.swap.rate = Some(xmrtui_core::swap::Rate {
         rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
         trade_id: "est".to_string(),
         min_from: 0.0,
         amount_from: 0.5,
@@ -6880,6 +6890,7 @@ fn stealth_mode_masks_all_eight_audited_panes() {
     swap_app.swap.trade = Some(xmrtui_core::swap::Trade {
         trade_id: "tr-123".into(),
         rail: xmrtui_core::swap::Rail::CypherGoat,
+        rate_mode: xmrtui_core::swap::RateMode::Floating,
         provider: "exch".into(),
         ticker_from: "btc".into(),
         ticker_to: "xmr".into(),

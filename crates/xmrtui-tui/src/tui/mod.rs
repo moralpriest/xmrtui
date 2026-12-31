@@ -5544,9 +5544,9 @@ impl App {
                 // the amount field `r` re-quotes, because a digit-only
                 // field has no use for the letter.
                 if self.focus == Some(Focus::SwAmount) {
-                    return "tab field  enter quote/create  r re-quote  g rail  ·  ^n new address";
+                    return "tab field  enter quote/create  r re-quote  f rate  g rail  h history  ·  ^n new address";
                 }
-                return "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address";
+                return "tab field  enter pick/quote  ↑↓ chain  f rate  h history  ·  ^n new address";
             }
             if self.pane == Pane::Send && self.focus == Some(Focus::SFrom) {
                 return "↑↓ pick address  tab field  enter review  esc back";
@@ -5576,13 +5576,18 @@ impl App {
             }
             Pane::Send => "tab field  ^A batch  ^O contacts  enter review  esc back",
             Pane::Receive => "n new  r name  ^O contacts  ↑↓ switch  ·  c copy  ·  esc back",
+            Pane::Swap if self.swap.history_open => {
+                "↑↓ select  enter inspect/refresh  d delete  h/esc back"
+            }
             Pane::Swap if self.swap.trade.as_ref().is_some_and(|t| t.status.done()) => {
-                "c copy address  ·  enter re-quote  ·  tab edit  ·  esc back"
+                "c copy address  ·  enter re-quote  ·  h history  ·  tab edit  ·  esc back"
             }
             Pane::Swap if self.swap.trade.is_some() => {
-                "c copy address  ·  enter refresh status  ·  tab edit  ·  esc back"
+                "c copy address  ·  enter refresh status  ·  h history  ·  tab edit  ·  esc back"
             }
-            Pane::Swap => "tab field  enter pick/quote  ↑↓ chain  ·  ^n new address",
+            Pane::Swap => {
+                "tab field  enter pick/quote  f rate  h history  ↑↓ chain  ·  ^n new address"
+            }
             Pane::Node => "↑↓ pick  enter  a add  n net  r re-test  tab custom  esc back",
             Pane::Local if self.local_service_active => {
                 "enter connect  ·  s service  ·  b bootstrap  ·  o settings  ·  esc back"
@@ -8705,6 +8710,69 @@ impl App {
 
     fn draw_swap(&self, f: &mut Frame, area: Rect) -> Option<Position> {
         let s = &self.swap;
+        if s.history_open {
+            let inner = card(f, area, "Swap history (encrypted)");
+            if inner.height == 0 || inner.width == 0 {
+                return None;
+            }
+            if s.history.is_empty() {
+                let msg = if swap::swap_save_enabled() {
+                    "No swaps recorded for this wallet yet."
+                } else {
+                    "Swap history is off (/set swap-save on to enable)."
+                };
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(msg, theme::muted()))),
+                    inner,
+                );
+                return None;
+            }
+            let sel = s.history_sel.min(s.history.len().saturating_sub(1));
+            let visible = (inner.height as usize).saturating_sub(2).max(1);
+            let start = sel.saturating_sub(visible / 2);
+            let mut lines: Vec<Line> = Vec::with_capacity(visible + 2);
+            lines.push(Line::from(vec![
+                Span::styled("  PAIR", theme::muted()),
+                Span::styled("               AMOUNT", theme::muted()),
+                Span::styled("             RATE", theme::muted()),
+                Span::styled("     STATUS", theme::muted()),
+                Span::styled("             ID", theme::muted()),
+            ]));
+            for (idx, o) in s.history.iter().enumerate().skip(start).take(visible) {
+                let picked = idx == sel;
+                let prefix = if picked { "▸ " } else { "  " };
+                let pair = format!(
+                    "{}→{}",
+                    o.ticker_from.to_uppercase(),
+                    o.ticker_to.to_uppercase()
+                );
+                let amt = if self.stealth {
+                    HIDDEN.to_string()
+                } else {
+                    format!(
+                        "{} → {}",
+                        crate::trim_num(o.amount_from),
+                        crate::trim_num(o.amount_to)
+                    )
+                };
+                let rate = o.rate_mode.label();
+                let status = o.status.as_str();
+                let row = format!(
+                    "{prefix}{pair:<14} {amt:<22} {rate:<8} {status:<14} {}",
+                    o.trade_id
+                );
+                let style = if picked {
+                    theme::accent_bold()
+                } else if o.status.done() {
+                    theme::muted()
+                } else {
+                    theme::text()
+                };
+                lines.push(Line::from(Span::styled(row, style)));
+            }
+            f.render_widget(Paragraph::new(lines), inner);
+            return None;
+        }
         // A created swap makes the deposit card the subject: the form and
         // the quote table priced a trade that already exists, so the card
         // gets their rows instead. Tab brings the form back.
@@ -8827,6 +8895,13 @@ impl App {
                 format!("    via {}", s.rail.label()),
                 theme::muted(),
             ));
+            let rate_style = if s.rate_mode.is_fixed() {
+                theme::accent_bold()
+            } else {
+                theme::muted()
+            };
+            chain_row.push(Span::styled(" · ", theme::muted()));
+            chain_row.push(Span::styled(s.rate_mode.label(), rate_style));
             form.rows(chain_row);
             // An empty payout is the wallet's own address, so show which one
             // the swap will pay instead of an empty line that reads as "no
@@ -8881,13 +8956,9 @@ impl App {
             // service explains with an empty error object, so the field
             // says it before Enter is spent on one.
             let typed: f64 = parsed_swap.as_ref().copied().unwrap_or(0.0);
-            // The minimum is on the deposit, which for an XMR-funded swap is
-            // net of the 2% dev fee, not the total the user typed.
-            let deposit = if sell_is_xmr {
-                swap::net_swap_amount_xmr(typed)
-            } else {
-                typed
-            };
+            // The typed amount is the deposit sent to the provider; for
+            // XMR-funded swaps the 2% dev fee is added on top.
+            let deposit = typed;
             let under_min = s
                 .rate
                 .as_ref()
@@ -8958,7 +9029,7 @@ impl App {
                         }
                         if s.from.eq_ignore_ascii_case("xmr") && r.amount_from > 0.0 {
                             let fee = swap::dev_fee_xmr_str(r.amount_from);
-                            let _ = write!(text, "  (incl. 2% dev fee: {fee} XMR)");
+                            let _ = write!(text, "  (+ 2% dev fee: {fee} XMR)");
                         }
                     }
                     best.raw(&text, theme::ok().add_modifier(Modifier::BOLD));

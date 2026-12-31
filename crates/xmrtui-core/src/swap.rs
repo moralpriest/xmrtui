@@ -100,6 +100,60 @@ pub fn dev_fee_xmr_str(amount_from: f64) -> String {
     uri_amount(dev_fee_xmr(amount_from))
 }
 
+/// Floating (market) vs fixed (rate-locked) swap quote mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RateMode {
+    #[default]
+    Floating,
+    Fixed,
+}
+
+impl RateMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Floating => "floating",
+            Self::Fixed => "fixed",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Floating => "Floating",
+            Self::Fixed => "Fixed",
+        }
+    }
+
+    pub fn is_fixed(&self) -> bool {
+        matches!(self, Self::Fixed)
+    }
+
+    #[must_use]
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Floating => Self::Fixed,
+            Self::Fixed => Self::Floating,
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fixed" | "true" | "1" => Self::Fixed,
+            _ => Self::Floating,
+        }
+    }
+
+    pub fn parse_opt(s: Option<&str>) -> Result<Self, String> {
+        let v = s.unwrap_or("").trim().to_ascii_lowercase();
+        match v.as_str() {
+            "" | "floating" | "float" => Ok(Self::Floating),
+            "fixed" => Ok(Self::Fixed),
+            other => Err(format!(
+                "unknown rate mode {other:?} — use floating or fixed"
+            )),
+        }
+    }
+}
+
 /// Which service a quote or a trade belongs to. The tag travels with the
 /// [`Rate`]/[`Trade`] because a status refresh must ask the service that
 /// created the trade, never whichever rail is selected now.
@@ -584,6 +638,8 @@ pub struct Rate {
     /// Which rail produced this quote, so creating it goes back to the
     /// same service even if the selected rail has since changed.
     pub rail: Rail,
+    /// Whether this quote is floating (market) or fixed (rate-locked).
+    pub rate_mode: RateMode,
     /// The smallest order the pair accepts, from the quote. Creating
     /// below it is a guaranteed 400 whose body names no reason, so the
     /// client refuses first. Zero says the quote carried no minimum.
@@ -686,6 +742,8 @@ pub struct Trade {
     pub trade_id: String,
     /// Which rail created this trade; status refreshes go there.
     pub rail: Rail,
+    /// Whether this trade was created with a floating or fixed rate.
+    pub rate_mode: RateMode,
     pub status: TradeStatus,
     pub deposit_addr: String,
     pub deposit_memo: String,
@@ -710,6 +768,7 @@ pub const MAX_SAVED_ORDERS: usize = 20;
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedOrder {
     pub rail: Rail,
+    pub rate_mode: RateMode,
     pub trade_id: String,
     pub status: TradeStatus,
     pub ticker_from: String,
@@ -724,6 +783,7 @@ impl SavedOrder {
     pub fn from_trade(trade: &Trade, now: u64) -> Self {
         Self {
             rail: trade.rail,
+            rate_mode: trade.rate_mode,
             trade_id: trade.trade_id.clone(),
             status: trade.status.clone(),
             ticker_from: trade.ticker_from.clone(),
@@ -740,6 +800,7 @@ impl SavedOrder {
         Trade {
             trade_id: self.trade_id.clone(),
             rail: self.rail,
+            rate_mode: self.rate_mode,
             status: self.status.clone(),
             ticker_from: self.ticker_from.clone(),
             ticker_to: self.ticker_to.clone(),
@@ -841,6 +902,7 @@ fn parse_orders(text: &str) -> Vec<SavedOrder> {
         };
         orders.push(SavedOrder {
             rail,
+            rate_mode: RateMode::Floating,
             trade_id: f[3].to_string(),
             status: TradeStatus::parse(f[4]),
             ticker_from: f[5].to_string(),
@@ -857,7 +919,7 @@ fn parse_orders(text: &str) -> Vec<SavedOrder> {
 
 /// Add or update one order in the list: newest first, same order id
 /// replaces the old row and keeps its original creation time.
-fn upsert_order(orders: &mut Vec<SavedOrder>, mut order: SavedOrder) {
+pub fn upsert_saved_order(orders: &mut Vec<SavedOrder>, mut order: SavedOrder) {
     if let Some(old) = orders
         .iter_mut()
         .find(|o| o.rail == order.rail && o.trade_id == order.trade_id)
@@ -869,6 +931,32 @@ fn upsert_order(orders: &mut Vec<SavedOrder>, mut order: SavedOrder) {
     }
     orders.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     orders.truncate(MAX_SAVED_ORDERS);
+}
+
+/// Remove one order from an in-memory order list.
+pub fn remove_saved_order_from(orders: &mut Vec<SavedOrder>, rail: Rail, trade_id: &str) -> bool {
+    let before = orders.len();
+    orders.retain(|o| !(o.rail == rail && o.trade_id == trade_id));
+    orders.len() != before
+}
+
+/// One-time migration helper: reads any legacy plaintext `~/.xmrtui/swaps`
+/// file and removes it from disk so swap metadata is no longer stored in
+/// plaintext.
+pub fn take_legacy_plaintext_orders() -> Vec<SavedOrder> {
+    let path = swaps_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let _ = std::fs::remove_file(&path);
+    if !swap_save_enabled() {
+        return Vec::new();
+    }
+    parse_orders(&text)
+}
+
+fn upsert_order(orders: &mut Vec<SavedOrder>, order: SavedOrder) {
+    upsert_saved_order(orders, order);
 }
 
 fn write_orders(path: &Path, orders: &[SavedOrder]) -> std::io::Result<()> {
@@ -941,6 +1029,14 @@ fn parse_trade(v: &Value) -> Trade {
     if status == TradeStatus::Unknown && t.get("Done").and_then(Value::as_bool) == Some(true) {
         status = TradeStatus::Finished;
     }
+    let rate_mode = match t
+        .get("Fixed")
+        .or_else(|| t.get("fixed"))
+        .and_then(Value::as_bool)
+    {
+        Some(true) => RateMode::Fixed,
+        _ => RateMode::Floating,
+    };
     Trade {
         trade_id: id,
         status,
@@ -953,6 +1049,7 @@ fn parse_trade(v: &Value) -> Trade {
         ticker_from: str_field(t, "Coin1").to_lowercase(),
         ticker_to: str_field(t, "Coin2").to_lowercase(),
         rail: Rail::CypherGoat,
+        rate_mode,
     }
 }
 
@@ -1135,6 +1232,7 @@ impl CypherGoat {
         network_from: &str,
         network_to: &str,
         amount_from: f64,
+        rate_mode: RateMode,
     ) -> Result<Rate, String> {
         let params: Vec<(String, String)> = vec![
             ("coin1".into(), ticker_from.into()),
@@ -1143,6 +1241,10 @@ impl CypherGoat {
             ("network2".into(), network_to.into()),
             ("amount".into(), amount_from.to_string()),
             ("best".into(), "false".into()),
+            (
+                "fixed".into(),
+                if rate_mode.is_fixed() { "true" } else { "false" }.into(),
+            ),
         ];
         let v = match self.get("/estimate", params.clone()).await {
             Ok(v) => v,
@@ -1182,6 +1284,11 @@ impl CypherGoat {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let best = quotes.first().cloned().unwrap_or_default();
+        let actual_mode = match v.get("fixed").and_then(Value::as_bool) {
+            Some(true) => RateMode::Fixed,
+            Some(false) => RateMode::Floating,
+            None => rate_mode,
+        };
         Ok(Rate {
             trade_id: str_field(&v["rates"], "EstimateId"),
             amount_from,
@@ -1190,6 +1297,7 @@ impl CypherGoat {
             quotes,
             min_from: num(&v["min"]),
             rail: Rail::CypherGoat,
+            rate_mode: actual_mode,
         })
     }
 
@@ -1205,6 +1313,7 @@ impl CypherGoat {
         amount_from: f64,
         address: &str,
         provider: &str,
+        rate_mode: RateMode,
     ) -> Result<Trade, String> {
         let mut extra = vec![
             ("coin1".to_string(), ticker_from.to_string()),
@@ -1214,6 +1323,15 @@ impl CypherGoat {
             ("amount".to_string(), amount_from.to_string()),
             ("address".to_string(), address.to_string()),
             ("partner".to_string(), provider.to_string()),
+            (
+                "fixed".to_string(),
+                if rate_mode.is_fixed() {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+            ),
         ];
         // Who gets the commission, and which client sent the swap. Through a
         // relay these are the relay's to set, and it overwrites them anyway.
@@ -1241,9 +1359,12 @@ impl CypherGoat {
         if let Some(detail) = cyphergoat_body_error(&v) {
             return Err(format!("cyphergoat: {detail}"));
         }
-        let trade = parse_trade(&v);
+        let mut trade = parse_trade(&v);
         if trade.deposit_addr.is_empty() {
             return Err("cyphergoat: swap created without a deposit address".to_string());
+        }
+        if rate_mode.is_fixed() {
+            trade.rate_mode = RateMode::Fixed;
         }
         Ok(trade)
     }
@@ -1569,6 +1690,7 @@ impl SwapRouter {
     }
 
     /// Request a quote on `rail` (running Tor preflight first).
+    #[allow(clippy::too_many_arguments)]
     pub async fn quote(
         &self,
         rail: Rail,
@@ -1577,6 +1699,7 @@ impl SwapRouter {
         network_from: &str,
         network_to: &str,
         amount_from: f64,
+        rate_mode: RateMode,
     ) -> Result<Rate, String> {
         self.preflight(rail).await?;
         match rail {
@@ -1588,10 +1711,17 @@ impl SwapRouter {
                         network_from,
                         network_to,
                         amount_from,
+                        rate_mode,
                     )
                     .await
             }
             Rail::GhostSwap => {
+                if rate_mode.is_fixed() {
+                    return Err(
+                        "ghostswap: fixed rate is not yet supported — switch to Floating or CypherGoat"
+                            .to_string(),
+                    );
+                }
                 self.ghostswap
                     .quote(
                         ticker_from,
@@ -1618,6 +1748,7 @@ impl SwapRouter {
         amount_from: f64,
         address: &str,
         provider: &str,
+        rate_mode: RateMode,
     ) -> Result<Trade, String> {
         self.preflight(rail).await?;
         match rail {
@@ -1632,10 +1763,17 @@ impl SwapRouter {
                         amount_from,
                         address,
                         provider,
+                        rate_mode,
                     )
                     .await
             }
             Rail::GhostSwap => {
+                if rate_mode.is_fixed() {
+                    return Err(
+                        "ghostswap: fixed rate is not yet supported — switch to Floating or CypherGoat"
+                            .to_string(),
+                    );
+                }
                 self.ghostswap
                     .create(
                         ticker_from,
@@ -1754,6 +1892,7 @@ fn parse_ghost_quote(v: &Value, amount_from: f64) -> Result<Rate, String> {
         }],
         min_from: num(&q["min"]),
         rail: Rail::GhostSwap,
+        rate_mode: RateMode::Floating,
     })
 }
 
@@ -1777,6 +1916,7 @@ fn parse_ghost_trade(v: &Value) -> Trade {
             id
         },
         rail: Rail::GhostSwap,
+        rate_mode: RateMode::Floating,
         status: TradeStatus::parse(&str_field(s, "status").to_lowercase()),
         deposit_addr: str_field(s, "payinAddress"),
         deposit_memo: String::new(),
@@ -1825,6 +1965,14 @@ pub struct SwapState {
     /// The rail new quotes are asked of this session. In memory only:
     /// which counterparty someone traded with is not persisted.
     pub rail: Rail,
+    /// Whether new quotes request a floating (market) or fixed (locked) rate.
+    pub rate_mode: RateMode,
+    /// Encrypted swap history mirrored from the currently unlocked wallet.
+    pub history: Vec<SavedOrder>,
+    /// Whether the swap history view is currently open on the Swap pane.
+    pub history_open: bool,
+    /// Selected row index in the swap history view.
+    pub history_sel: usize,
     pub message: String,
 }
 
@@ -1872,6 +2020,7 @@ mod tests {
     fn sample_order(id: &str, created_at: u64) -> SavedOrder {
         SavedOrder {
             rail: Rail::CypherGoat,
+            rate_mode: RateMode::Floating,
             trade_id: id.to_string(),
             status: TradeStatus::Waiting,
             ticker_from: "btc".to_string(),
@@ -1880,6 +2029,19 @@ mod tests {
             amount_to: 1.5,
             created_at,
         }
+    }
+
+    #[test]
+    fn rate_mode_round_trip_and_toggle() {
+        assert_eq!(RateMode::default(), RateMode::Floating);
+        assert_eq!(RateMode::Floating.toggle(), RateMode::Fixed);
+        assert_eq!(RateMode::Fixed.toggle(), RateMode::Floating);
+        assert_eq!(RateMode::parse("fixed"), RateMode::Fixed);
+        assert_eq!(RateMode::parse("floating"), RateMode::Floating);
+        assert_eq!(RateMode::parse("unknown"), RateMode::Floating);
+        assert_eq!(RateMode::parse_opt(None).unwrap(), RateMode::Floating);
+        assert_eq!(RateMode::parse_opt(Some("fixed")).unwrap(), RateMode::Fixed);
+        assert!(RateMode::parse_opt(Some("bogus")).is_err());
     }
 
     #[test]
@@ -2064,7 +2226,17 @@ mod tests {
             api_key: Zeroizing::new("test".to_string()),
             relay: false,
         };
-        cg.create("", "xmr", "btc", "xmr", "btc", 1.0, "4addr", "fixedfloat")
+        cg.create(
+            "",
+            "xmr",
+            "btc",
+            "xmr",
+            "btc",
+            1.0,
+            "4addr",
+            "fixedfloat",
+            RateMode::Floating,
+        )
             .await
             .unwrap();
 
@@ -2112,7 +2284,17 @@ mod tests {
             relay: false,
         };
         let err = cg
-            .create("", "xmr", "btc", "xmr", "btc", 0.0001, "4addr", "Bitania")
+            .create(
+                "",
+                "xmr",
+                "btc",
+                "xmr",
+                "btc",
+                0.0001,
+                "4addr",
+                "Bitania",
+                RateMode::Floating,
+            )
             .await
             .unwrap_err();
         assert_eq!(err, "cyphergoat: HTTP 400 — xmr→btc 0.0001 via Bitania");
@@ -2140,7 +2322,10 @@ mod tests {
             api_key: Zeroizing::new("test".to_string()),
             relay: false,
         };
-        let err = match cg.quote("eth", "xmr", "eth", "xmr", 0.11).await {
+        let err = match cg
+            .quote("eth", "xmr", "eth", "xmr", 0.11, RateMode::Floating)
+            .await
+        {
             Ok(r) => panic!(
                 "nothing is listening, yet {} rates came back",
                 r.quotes.len()
@@ -2190,7 +2375,10 @@ mod tests {
             api_key: Zeroizing::new("test".to_string()),
             relay: false,
         };
-        let rate = match cg.quote("eth", "xmr", "eth", "xmr", 0.11).await {
+        let rate = match cg
+            .quote("eth", "xmr", "eth", "xmr", 0.11, RateMode::Floating)
+            .await
+        {
             Ok(r) => r,
             Err(e) => panic!("the retry did not happen: {e}"),
         };
@@ -2507,7 +2695,17 @@ mod tests {
             api_key: Zeroizing::new(String::new()),
             relay: true,
         };
-        cg.create("", "xmr", "btc", "xmr", "btc", 1.0, "4addr", "fixedfloat")
+        cg.create(
+            "",
+            "xmr",
+            "btc",
+            "xmr",
+            "btc",
+            1.0,
+            "4addr",
+            "fixedfloat",
+            RateMode::Floating,
+        )
             .await
             .unwrap();
 

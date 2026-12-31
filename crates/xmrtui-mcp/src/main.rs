@@ -1309,6 +1309,7 @@ impl XmrForAgents {
                 &swap::ticker_net(&from),
                 &swap::ticker_net(&to),
                 p.amount,
+                swap::RateMode::Floating,
             )
             .await
         {
@@ -1401,6 +1402,7 @@ impl XmrForAgents {
                 &swap::ticker_net(&from),
                 &swap::ticker_net(&to),
                 p.amount,
+                swap::RateMode::Floating,
             )
             .await
         {
@@ -1427,6 +1429,7 @@ impl XmrForAgents {
                 rate.amount_from,
                 &payout,
                 &provider,
+                rate.rate_mode,
             )
             .await
         {
@@ -1494,12 +1497,21 @@ impl XmrForAgents {
                     );
                 }
                 let enabled = swap::swap_save_enabled();
-                let orders: Vec<serde_json::Value> = swap::load_saved_orders()
+                let saved = self
+                    .state
+                    .lock()
+                    .await
+                    .session
+                    .as_ref()
+                    .map(|s| s.wallet.swap_history.clone())
+                    .unwrap_or_default();
+                let orders: Vec<serde_json::Value> = saved
                     .iter()
                     .map(|o| {
                         serde_json::json!({
                             "order_id": o.trade_id,
                             "rail": o.rail.name(),
+                            "rate_mode": o.rate_mode.as_str(),
                             "status": o.status.as_str(),
                             "status_label": o.status.label(),
                             "done": o.status.done(),

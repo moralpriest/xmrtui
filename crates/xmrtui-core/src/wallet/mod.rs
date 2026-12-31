@@ -769,6 +769,9 @@ pub struct OpenWallet {
     /// Account 0 (primary) is never deleted. Switching back to an account
     /// index un-deletes it.
     pub deleted_accounts: HashSet<u32>,
+    /// Recent swap orders for this wallet, encrypted at rest inside `.xmrw`.
+    /// Deliberately omits deposit and payout addresses.
+    pub swap_history: Vec<crate::swap::SavedOrder>,
     pub file: PathBuf,
     pub password: Zeroizing<String>,
     /// Exclusive lock on `<file>.lock`, held by [`open_locked`] for as
@@ -837,6 +840,7 @@ impl OpenWallet {
             output_labels: HashMap::new(),
             tx_keys: HashMap::new(),
             deleted_accounts: HashSet::new(),
+            swap_history: Vec::new(),
             file: PathBuf::new(),
             password: Zeroizing::new(String::new()),
             lock: None,
@@ -4284,6 +4288,32 @@ pub fn save(wallet: &OpenWallet) -> Result<(), String> {
     for acct in deleted_accounts {
         put_u64(&mut p, u64::from(acct));
     }
+    // Encrypted swap history, newest first, capped at MAX_SAVED_ORDERS.
+    // Older files end at deleted_accounts and open with an empty history.
+    let swap_count = wallet.swap_history.len().min(crate::swap::MAX_SAVED_ORDERS);
+    put_u64(&mut p, swap_count as u64);
+    for o in wallet.swap_history.iter().take(swap_count) {
+        put_u64(&mut p, o.created_at);
+        p.push(match o.rail {
+            crate::swap::Rail::CypherGoat => 0,
+            crate::swap::Rail::GhostSwap => 1,
+        });
+        p.push(match o.rate_mode {
+            crate::swap::RateMode::Floating => 0,
+            crate::swap::RateMode::Fixed => 1,
+        });
+        for field in [
+            o.trade_id.as_str(),
+            o.status.as_str(),
+            o.ticker_from.as_str(),
+            o.ticker_to.as_str(),
+        ] {
+            put_u64(&mut p, field.len() as u64);
+            p.extend_from_slice(field.as_bytes());
+        }
+        put_u64(&mut p, o.amount_from.to_bits());
+        put_u64(&mut p, o.amount_to.to_bits());
+    }
 
     let mut rng = OsRng;
     let mut nonce = [0u8; 12];
@@ -4816,7 +4846,73 @@ pub fn open(
         }
     }
 
-    if del_at < pt.len() {
+    let mut swap_history = Vec::new();
+    let mut swap_at = del_at;
+    if tail_ok && swap_at + 8 <= pt.len() {
+        let n = get_u64(&pt, &mut swap_at).unwrap_or(0) as usize;
+        let read_str = |at: &mut usize| -> Option<String> {
+            let len = get_u64(&pt, at).ok()? as usize;
+            let end = at.checked_add(len)?;
+            if end > pt.len() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&pt[*at..end]).into_owned();
+            *at = end;
+            Some(s)
+        };
+        for _ in 0..n {
+            let Ok(created_at) = get_u64(&pt, &mut swap_at) else {
+                break;
+            };
+            if swap_at + 2 > pt.len() {
+                break;
+            }
+            let rail = match pt[swap_at] {
+                1 => crate::swap::Rail::GhostSwap,
+                _ => crate::swap::Rail::CypherGoat,
+            };
+            let rate_mode = match pt[swap_at + 1] {
+                1 => crate::swap::RateMode::Fixed,
+                _ => crate::swap::RateMode::Floating,
+            };
+            swap_at += 2;
+            let Some(trade_id) = read_str(&mut swap_at) else {
+                break;
+            };
+            let Some(status_s) = read_str(&mut swap_at) else {
+                break;
+            };
+            let Some(ticker_from) = read_str(&mut swap_at) else {
+                break;
+            };
+            let Some(ticker_to) = read_str(&mut swap_at) else {
+                break;
+            };
+            let Ok(from_bits) = get_u64(&pt, &mut swap_at) else {
+                break;
+            };
+            let Ok(to_bits) = get_u64(&pt, &mut swap_at) else {
+                break;
+            };
+            if !trade_id.is_empty() {
+                swap_history.push(crate::swap::SavedOrder {
+                    rail,
+                    rate_mode,
+                    trade_id,
+                    status: crate::swap::TradeStatus::parse(&status_s),
+                    ticker_from,
+                    ticker_to,
+                    amount_from: f64::from_bits(from_bits),
+                    amount_to: f64::from_bits(to_bits),
+                    created_at,
+                });
+            }
+        }
+        swap_history.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        swap_history.truncate(crate::swap::MAX_SAVED_ORDERS);
+    }
+
+    if swap_at < pt.len() {
         return Err(
             "wallet file was written by a newer version of xmrtui; upgrade before opening"
                 .to_string(),
@@ -4838,6 +4934,7 @@ pub fn open(
     wallet.output_labels = output_labels;
     wallet.tx_keys = tx_keys;
     wallet.deleted_accounts = deleted_accounts;
+    wallet.swap_history = swap_history;
     wallet.start_hint = start_hint;
     wallet.start_at_tip = start_at_tip;
     wallet.fast = fast;
