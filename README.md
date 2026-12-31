@@ -316,7 +316,29 @@ A missing wallet is not fatal. The server still starts and every tool
 says why it cannot work, which an agent can read and act on — better
 than a server that dies during the handshake.
 
-Example client entry:
+### Quick setup
+
+1. **Build the server:**
+
+```bash
+cargo build --release -p xmrtui-mcp
+```
+
+2. **Store the wallet password in a `0600` file** (preferred over inline `XMRTUI_PASSWORD`):
+
+```bash
+printf '%s' 'your-wallet-password' > ~/.xmrtui/pass && chmod 600 ~/.xmrtui/pass
+```
+
+3. **Close `xmrtui` TUI on that wallet.** Wallet files hold an exclusive
+   lock — `xmrtui-mcp` refuses to open a wallet while the TUI (or another
+   `xmrtui-mcp` instance) has it open.
+
+4. **Add the server to your MCP client** (Claude Desktop, Cursor, OpenCode,
+   etc.) and restart the client. `XMRTUI_MCP_READS=1` is required for any
+   wallet read tool; `XMRTUI_DAEMON` always defaults to `http://127.0.0.1:18081`,
+   so set it explicitly for stagenet (`38081`), testnet (`28081`), or a remote
+   node:
 
 ```json
 {
@@ -324,15 +346,24 @@ Example client entry:
     "xmrtui": {
       "command": "/home/you/Projects/xmrtui/target/release/xmrtui-mcp",
       "env": {
+        "XMRTUI_MCP_READS": "1",
         "XMRTUI_WALLET": "main",
         "XMRTUI_PASSWORD_FILE": "/home/you/.xmrtui/pass",
         "XMRTUI_DAEMON": "http://node.sethforprivacy.com:18089",
+        "XMRTUI_MAX_SEND": "0.1",
+        "XMRTUI_DAILY_CAP": "0.5",
         "CYPHERGOAT_API_KEY": "…"
       }
     }
   }
 }
 ```
+
+5. **Verify it works:** call `get_address` from your client (or run
+   `npx @modelcontextprotocol/inspector /path/to/xmrtui-mcp` and set the
+   `XMRTUI_*` variables in the Inspector's Environment Variables panel).
+   Note that `send` stays disabled until `XMRTUI_MAX_SEND` / `XMRTUI_DAILY_CAP`
+   (or `XMRTUI_ALLOW_UNCAPPED_SEND=1`) is set.
 
 ### Tools
 
