@@ -4,6 +4,37 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0](https://github.com/moralpriest/xmrtui/compare/v0.6.1...v0.7.0) - 2027-01-01
+
+### Features
+- **swap**: Add floating/fixed rate mode, encrypted swap history, and additive dev fee ([84d9776](https://github.com/moralpriest/xmrtui/commit/84d9776645deb91f2a457bfcc12f306462d1473d))
+
+### Refactoring
+- **xmrtui-mcp**: Split MCP server responsibilities ([18cf58d](https://github.com/moralpriest/xmrtui/commit/18cf58ddbf6631d2259c75438385f0ba209b5b67))
+- **core**: Split large modules and add kernel boundary ([7352799](https://github.com/moralpriest/xmrtui/commit/735279942aa17f47c4dae630754c113972df1eac))
+- **tui**: Split oversized UI modules ([1ebcf1e](https://github.com/moralpriest/xmrtui/commit/1ebcf1e34fadb61a0740ee515f3d6fa7ad22fbfb))
+
+### Documentation
+- Add design spec for swap rate mode and encrypted swap history ([487b434](https://github.com/moralpriest/xmrtui/commit/487b434c831b9e982f491623c3a809a9a31e271f))
+- **mcp**: Add quick setup steps and fix example client config ([13a5732](https://github.com/moralpriest/xmrtui/commit/13a5732c67d2f9b393895d2656b98775a9c15ecf))
+
+### Build & CI
+- Bump docker/login-action from 3.7.0 to 4.8.0 (#33) ([5cd4f20](https://github.com/moralpriest/xmrtui/commit/5cd4f20b086afc2d546edd3371c850aa9ab24d66))
+- Bump taiki-e/install-action from 2.91.3 to 2.91.6 (#31) ([3118a07](https://github.com/moralpriest/xmrtui/commit/3118a0771b0725e1b05eb690d25277331edf4ae3))
+- Run self-hosted Renovate via GitHub Actions ([af89b06](https://github.com/moralpriest/xmrtui/commit/af89b065a1399b5f549e9c24cfcdbcc8a8419845))
+
+### Chores
+- **ci**: Remove dependabot config in favor of Renovate ([41b9367](https://github.com/moralpriest/xmrtui/commit/41b9367977102b56351265e7769f8f4fb42c7e0f))
+- **renovate**: Restrict automerge to non-major and security updates ([4c64ea8](https://github.com/moralpriest/xmrtui/commit/4c64ea8253be70a0e5d035093e8f2a863096e792))
+
+### Other Changes
+- Bump tokio from 1.54.2 to 1.55.0 ([1d97475](https://github.com/moralpriest/xmrtui/commit/1d9747534ca8cf6b02feb49e34c38b8b76367649))
+- **relay**: Bump rust from `e8e9a26` to `ee8a323` in /relay (#29) ([8be6455](https://github.com/moralpriest/xmrtui/commit/8be645599aaa5e52c10db9992e6a2bd74f783bc4))
+- **relay**: Bump tokio from 1.54.2 to 1.55.0 in /relay (#34) ([eacee69](https://github.com/moralpriest/xmrtui/commit/eacee690dc3fb54c034690646b04aa7215be0f2d))
+- **relay**: Bump debian from `e67eeea` to `8fc2319` in /relay (#30) ([1e779c5](https://github.com/moralpriest/xmrtui/commit/1e779c57d551bffc0429d7b740042739c06b01fc))
+- Bump sha2 from 0.10.9 to 0.11.3 (#32) ([614479c](https://github.com/moralpriest/xmrtui/commit/614479cf8e0d0be07311772e57354c25df978f25))
+- Bump libc from 0.2.191 to 0.2.192 (#36) ([a541000](https://github.com/moralpriest/xmrtui/commit/a5410006bbf1cbd91829ac012df5d49fdeb2e2ca))
+
 ## [0.6.1](https://github.com/moralpriest/xmrtui/compare/v0.6.0...v0.6.1) - 2026-12-30
 
 ### Performance
