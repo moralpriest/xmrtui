@@ -40,7 +40,7 @@ mnemonic seeds never leave your machine.
   creation route through the project's stateless, zero-log relay
   (`https://swap.cypher-punks.com`, also available over Tor) so released
   binaries do not embed API keys. Set `XMRTUI_RELAY=direct` with your own
-  `CYPHERGOAT_API_KEY` to bypass the relay, or use the GhostSwap rail directly.
+  `CYPHERGOAT_API_KEY` to bypass the relay.
   Affiliate referrals fund `xmrtui` development at no extra markup above the
   quoted rate. In addition, **XMR-funded swaps** (XMR → other assets) add a
   transparent **2% dev fee** on top of the swap deposit amount, sent as a

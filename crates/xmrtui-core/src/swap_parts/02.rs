@@ -20,7 +20,7 @@ impl SwapRouter {
     pub fn ready(&self, rail: Rail) -> bool {
         match rail {
             Rail::CypherGoat => self.cyphergoat.ready(),
-            Rail::GhostSwap => self.ghostswap.ready(),
+            Rail::GhostSwap => GHOSTSWAP_ENABLED && self.ghostswap.ready(),
         }
     }
 
@@ -44,6 +44,9 @@ impl SwapRouter {
 
     /// Fail fast with the rail's own missing-key message if `rail` is not ready.
     pub fn require_ready(&self, rail: Rail) -> Result<(), String> {
+        if rail == Rail::GhostSwap && !GHOSTSWAP_ENABLED {
+            return Err(GHOST_DISABLED.to_string());
+        }
         if self.ready(rail) {
             Ok(())
         } else {
@@ -53,6 +56,9 @@ impl SwapRouter {
 
     /// Fail before a swap request when Tor is the route and its SOCKS port is down.
     pub async fn preflight(&self, rail: Rail) -> Result<(), String> {
+        if rail == Rail::GhostSwap && !GHOSTSWAP_ENABLED {
+            return Err(GHOST_DISABLED.to_string());
+        }
         match rail {
             Rail::CypherGoat => self.cyphergoat.preflight().await,
             Rail::GhostSwap => self.ghostswap.preflight().await,

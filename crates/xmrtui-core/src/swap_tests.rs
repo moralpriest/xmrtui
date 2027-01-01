@@ -796,8 +796,12 @@ fn rail_names_parse_with_the_aggregator_as_default() {
     assert_eq!(parse_rail(None).unwrap(), Rail::CypherGoat);
     assert_eq!(parse_rail(Some("")).unwrap(), Rail::CypherGoat);
     assert_eq!(parse_rail(Some("cyphergoat")).unwrap(), Rail::CypherGoat);
-    assert_eq!(parse_rail(Some(" GhostSwap ")).unwrap(), Rail::GhostSwap);
-    assert_eq!(parse_rail(Some("ghost")).unwrap(), Rail::GhostSwap);
+    assert_eq!(
+        parse_rail(Some(" GhostSwap ")).unwrap_err(),
+        GHOST_DISABLED,
+        "the ghostswap rail is disabled"
+    );
+    assert_eq!(parse_rail(Some("ghost")).unwrap_err(), GHOST_DISABLED);
     let e = parse_rail(Some("bogus")).unwrap_err();
     assert!(e.contains("bogus"), "the bad value is named: {e}");
     assert_eq!(Rail::GhostSwap.name(), "ghostswap");

@@ -415,7 +415,7 @@ impl XmrForAgents {
     }
 
     #[tool(
-        description = "Quote a swap into or out of XMR. Default rail cyphergoat: a non-custodial aggregator — lists the providers behind the best rate with each one's identity-verification level, so the caller can weigh KYC risk before committing. Rail ghostswap: GhostSwap directly, a single counterparty that holds the deposit during the swap; its one quote is the answer and its level is 'may ask'. A level is a rating, not a promise. Read-only: creates nothing."
+        description = "Quote a swap into or out of XMR on the cyphergoat rail: a non-custodial aggregator — lists the providers behind the best rate with each one's identity-verification level, so the caller can weigh KYC risk before committing. A level is a rating, not a promise. Read-only: creates nothing."
     )]
     async fn quote_swap(
         &self,
@@ -463,7 +463,7 @@ impl XmrForAgents {
     }
 
     #[tool(
-        description = "Create a swap on the chosen rail (default cyphergoat) and return the deposit address and the exact amount to send. The swap only advances once funds are sent to that address, so the result is an instruction, not a completed trade. On the ghostswap rail, provider must be omitted: GhostSwap is the single counterparty, there is no provider to pin."
+        description = "Create a swap on the cyphergoat rail and return the deposit address and the exact amount to send. The swap only advances once funds are sent to that address, so the result is an instruction, not a completed trade."
     )]
     async fn create_swap(
         &self,
@@ -548,7 +548,7 @@ impl XmrForAgents {
     }
 
     #[tool(
-        description = "Read a swap's status. With order_id, ask the rail that made the order (cyphergoat default, or ghostswap) for its live status. Without order_id, list the recent orders saved by the TUI (newest first; metadata only — no addresses; empty when /set swap-save is off). Read-only: creates nothing and changes no saved order."
+        description = "Read a swap's status. With order_id, ask the rail that made the order (cyphergoat) for its live status. Without order_id, list the recent orders saved by the TUI (newest first; metadata only — no addresses; empty when /set swap-save is off). Read-only: creates nothing and changes no saved order."
     )]
     async fn swap_status(
         &self,
@@ -716,7 +716,7 @@ impl XmrForAgents {
 
 #[tool_handler(
     name = "xmrtui",
-    instructions = "A private Monero wallet and a non-custodial CypherGoat swap rail, plus a GhostSwap rail (rail: \"ghostswap\" on quote_swap/create_swap, needs GHOSTSWAP_PUBLIC_KEY and GHOSTSWAP_SECRET; GhostSwap is the counterparty and holds the deposit mid-swap, unlike CypherGoat which holds nothing). Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress, get_keys, get_tx_key, check_tx_key) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; get_keys exposes private keys and must only be called when the owner asked for a key export. quote_swap and swap_status are read-only and need no such opt-in. swap_status lists saved orders (metadata only, empty when /set swap-save is off) or checks one live by order_id. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
+    instructions = "A private Monero wallet and a non-custodial CypherGoat swap rail (GhostSwap is disabled). Wallet read tools (get_balance, get_address, list_addresses, list_transactions, new_subaddress, get_keys, get_tx_key, check_tx_key) are disabled unless the owner set XMRTUI_MCP_READS=1, and must not be called repeatedly to build a profile of the wallet; get_keys exposes private keys and must only be called when the owner asked for a key export. quote_swap and swap_status are read-only and need no such opt-in. swap_status lists saved orders (metadata only, empty when /set swap-save is off) or checks one live by order_id. create_swap creates an order that funds a deposit address; send moves real XMR and cannot be undone. send is bounded by owner-set caps (XMRTUI_MAX_SEND per send, XMRTUI_DAILY_CAP per rolling 24h, broadcast sends only) and REFUSES ALL sends when neither cap is set unless the owner set XMRTUI_ALLOW_UNCAPPED_SEND=1: get_balance reports them under caps, and a send over a cap (or with no caps) is refused with an error naming it — plan amounts around the caps rather than retrying larger sends."
 )]
 impl ServerHandler for XmrForAgents {}
 

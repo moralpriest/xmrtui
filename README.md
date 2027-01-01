@@ -112,7 +112,7 @@ interface speaks eight languages; `/lang` picks one and saves it to
 
 ```
 crates/xmrtui-core   keys, encrypted store, scanning, sends, daemon
-                     transport, curated nodes, CypherGoat/GhostSwap swaps, headless
+                     transport, curated nodes, CypherGoat swaps, headless
                      Session. No UI dependencies at all.
 crates/xmrtui-tui    bin xmrtui — ratatui chrome, panes, key routing
 crates/xmrtui-mcp    bin xmrtui-mcp — rmcp stdio server, thirteen tools
@@ -309,7 +309,6 @@ Wallets live in `~/.xmrtui/wallets/<name>.xmrw`; local node data in
 | `XMRTUI_AUDIT_LOG` | path to a JSONL file recording `send` calls (including refusals) |
 | `XMRTUI_MCP_READS` | `1` enables wallet read tools (`get_balance`, `get_address`, `list_addresses`, `list_transactions`, `new_subaddress`, `get_keys`, `get_tx_key`, `check_tx_key`); default off |
 | `CYPHERGOAT_API_KEY` | CypherGoat swap key (process environment; `.env` loading is disabled per ADR-0004) |
-| `GHOSTSWAP_PUBLIC_KEY` + `GHOSTSWAP_SECRET` | GhostSwap partner pair for the `ghostswap` rail (`/set swap ghostswap` or MCP `rail`); both required in process environment |
 | `XMRTUI_RELAY` | swap relay base URL instead of a key; `direct` turns one off |
 
 A missing wallet is not fatal. The server still starts and every tool

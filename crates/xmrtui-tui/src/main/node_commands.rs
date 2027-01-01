@@ -259,9 +259,15 @@ pub(super) fn switch_rail(ctx: &Ctx, app: &mut App, rail: swap::Rail) {
         toast(ctx, format!("swaps already via {}", rail.label()));
         return;
     }
-    if rail == swap::Rail::GhostSwap && !swap::GhostSwap::from_env().ready() {
-        toast_err(ctx, swap::NO_KEY_GHOST);
-        return;
+    if rail == swap::Rail::GhostSwap {
+        if !swap::GHOSTSWAP_ENABLED {
+            toast_err(ctx, swap::GHOST_DISABLED);
+            return;
+        }
+        if !swap::GhostSwap::from_env().ready() {
+            toast_err(ctx, swap::NO_KEY_GHOST);
+            return;
+        }
     }
     if let Ok(mut sh) = ctx.shared.lock() {
         sh.swap_rate = None;
@@ -276,6 +282,10 @@ pub(super) fn switch_rail(ctx: &Ctx, app: &mut App, rail: swap::Rail) {
 
 /// `g` on the swap pane: toggle between CypherGoat and GhostSwap.
 pub(super) fn toggle_swap_rail(ctx: &Ctx, app: &mut App) {
+    if !swap::GHOSTSWAP_ENABLED {
+        toast_err(ctx, swap::GHOST_DISABLED);
+        return;
+    }
     let next = match app.swap.rail {
         swap::Rail::CypherGoat => swap::Rail::GhostSwap,
         swap::Rail::GhostSwap => swap::Rail::CypherGoat,

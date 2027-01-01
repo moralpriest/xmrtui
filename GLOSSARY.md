@@ -41,7 +41,7 @@ Canonical domain vocabulary for `xmrtui` (see `AGENTS.md` and `docs/agents/domai
 
 ## Swaps and agent interface
 
-- **Swap rail:** Exchange backend selected for `/swap` or MCP swap tools: `cyphergoat` (default, routed via relay or direct API key) or `ghostswap` (partner keypair).
+- **Swap rail:** Exchange backend selected for `/swap` or MCP swap tools: `cyphergoat` (routed via relay or direct API key). The `ghostswap` rail is disabled.
 - **Swap relay (`xmrtui-relay`):** Stateless, zero-log HTTP proxy (`https://swap.cypher-punks.com`) that injects the CypherGoat API key and affiliate code server-side so client binaries ship with no embedded secrets.
 - **Spend caps (`SpendCaps`):** Owner-configured MCP send limits (`XMRTUI_MAX_SEND` per transaction and `XMRTUI_DAILY_CAP` rolling 24h fee-inclusive limit). With neither set, `xmrtui-mcp` refuses all sends unless `XMRTUI_ALLOW_UNCAPPED_SEND=1`.
 - **Headless session (`xmrtui_core::session::Session`):** Non-interactive wallet lifecycle (`open -> connect -> sync -> act`) shared by `xmrtui-mcp` and `xmrtui --watch-sync`.

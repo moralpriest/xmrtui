@@ -54,8 +54,7 @@ pub(crate) struct QuoteParams {
     /// Amount of `from` to sell.
     pub(crate) amount: f64,
     /// Swap rail: "cyphergoat" (default, a non-custodial aggregator
-    /// ranking partners) or "ghostswap" (the direct counterparty,
-    /// which holds the deposit during the swap). "ghost" also works.
+    /// ranking partners). Other rails are refused.
     #[serde(default)]
     pub(crate) rail: Option<String>,
 }
@@ -69,7 +68,7 @@ pub(crate) struct CreateSwapParams {
     pub(crate) to: Option<String>,
     /// Amount of `from` to sell.
     pub(crate) amount: f64,
-    /// Swap rail: "cyphergoat" (default) or "ghostswap".
+    /// Swap rail: "cyphergoat" (default). Other rails are refused.
     #[serde(default)]
     pub(crate) rail: Option<String>,
     /// Where the bought coin is paid out. Defaults to this wallet's
@@ -77,8 +76,7 @@ pub(crate) struct CreateSwapParams {
     #[serde(default)]
     pub(crate) payout_address: Option<String>,
     /// Pin a provider from `quote_swap`. CypherGoat rail only:
-    /// GhostSwap is a single counterparty, so there is no choice to
-    /// pin, and setting this on that rail is refused.
+    /// Only the cyphergoat rail uses this field.
     #[serde(default)]
     pub(crate) provider: Option<String>,
 }
@@ -89,8 +87,8 @@ pub(crate) struct SwapStatusParams {
     /// orders instead.
     #[serde(default)]
     pub(crate) order_id: Option<String>,
-    /// Rail of `order_id`: "cyphergoat" (default) or "ghostswap". Only
-    /// applies when `order_id` is set.
+    /// Rail of `order_id`: "cyphergoat" (default). Only applies when
+    /// `order_id` is set.
     #[serde(default)]
     pub(crate) rail: Option<String>,
 }

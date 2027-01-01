@@ -45,6 +45,13 @@ pub const NO_KEY: &str = "no swap access — set CYPHERGOAT_API_KEY, or XMRTUI_R
 /// What the caller is told about who takes a cut.
 pub const NOTE: &str = "Rates from CypherGoat, a non-custodial aggregator: it adds no fee of its own and holds no funds. The exchange named in the quote handles the swap. XMR-funded swaps add a transparent 2% xmrtui dev fee on top of the deposit amount.";
 
+/// Whether the GhostSwap rail is available. Disabled: GhostSwap does not
+/// answer support requests, so the rail is refused everywhere.
+pub const GHOSTSWAP_ENABLED: bool = false;
+
+/// What callers are told when they ask for the disabled GhostSwap rail.
+pub const GHOST_DISABLED: &str = "ghostswap rail is disabled";
+
 /// Where GhostSwap partner swaps are quoted and created.
 pub const GHOST_API_BASE: &str = "https://partners-api.ghostswap.io";
 
@@ -191,9 +198,10 @@ pub fn parse_rail(s: Option<&str>) -> Result<Rail, String> {
     let v = s.unwrap_or("").trim().to_ascii_lowercase();
     match v.as_str() {
         "" | "cyphergoat" => Ok(Rail::CypherGoat),
-        "ghostswap" | "ghost" => Ok(Rail::GhostSwap),
+        "ghostswap" | "ghost" if GHOSTSWAP_ENABLED => Ok(Rail::GhostSwap),
+        "ghostswap" | "ghost" => Err(GHOST_DISABLED.to_string()),
         other => Err(format!(
-            "unknown swap rail {other:?} — use cyphergoat or ghostswap"
+            "unknown swap rail {other:?} — use cyphergoat"
         )),
     }
 }

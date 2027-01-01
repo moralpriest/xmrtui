@@ -578,12 +578,11 @@ async fn the_daily_cap_counts_only_broadcast_sends() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The ghost rail refuses before any network work: an unknown rail
-/// names itself, a provider pin on the single-counterparty rail is
-/// refused, and a keyless client names the two environment
-/// variables — all as tool-level errors an agent can read.
+/// Bad rails refuse before any network work: an unknown rail names
+/// itself and the disabled ghostswap rail says it is disabled — all as
+/// tool-level errors an agent can read.
 #[tokio::test]
-async fn ghost_swap_refusals_happen_before_the_network() {
+async fn swap_rail_refusals_happen_before_the_network() {
     let (server, dir) = agent().await;
 
     let bad = server
@@ -598,7 +597,7 @@ async fn ghost_swap_refusals_happen_before_the_network() {
     assert!(bad.is_error.unwrap_or(false));
     assert!(text(&bad).contains("bogus"), "{}", text(&bad));
 
-    let no_key = server
+    let disabled = server
         .quote_swap(Parameters(QuoteParams {
             from: "xmr".to_string(),
             to: Some("btc".to_string()),
@@ -607,26 +606,26 @@ async fn ghost_swap_refusals_happen_before_the_network() {
         }))
         .await
         .unwrap();
-    assert!(no_key.is_error.unwrap_or(false));
+    assert!(disabled.is_error.unwrap_or(false));
     assert!(
-        text(&no_key).contains("GHOSTSWAP_PUBLIC_KEY"),
+        text(&disabled).contains("disabled"),
         "{}",
-        text(&no_key)
+        text(&disabled)
     );
 
-    let pinned = server
+    let create = server
         .create_swap(Parameters(CreateSwapParams {
             from: "xmr".to_string(),
             to: Some("btc".to_string()),
             amount: 0.1,
             rail: Some("ghost".to_string()),
             payout_address: None,
-            provider: Some("ChangeNow".to_string()),
+            provider: None,
         }))
         .await
         .unwrap();
-    assert!(pinned.is_error.unwrap_or(false));
-    assert!(text(&pinned).contains("provider"), "{}", text(&pinned));
+    assert!(create.is_error.unwrap_or(false));
+    assert!(text(&create).contains("disabled"), "{}", text(&create));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
