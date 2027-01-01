@@ -46,9 +46,19 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
           set -eu
-          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            diff_base="$BASE_SHA"
+            diff_head="$HEAD_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] \
+            && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            diff_base="$PUSH_BEFORE"
+            diff_head="$PUSH_AFTER"
+          else
             {
               echo "workspace=true"
               echo "relay=true"
@@ -57,7 +67,7 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          changed="$(git diff --name-only "$diff_base" "$diff_head")"
           echo "Changed files:"
           echo "$changed"
 
@@ -138,9 +148,11 @@ jobs:
           components: rustfmt
 
       - name: Check formatting (workspace)
+        if: needs.changes.outputs.workspace == 'true'
         run: cargo fmt --all -- --check
 
       - name: Check formatting (relay)
+        if: needs.changes.outputs.relay == 'true'
         run: cargo fmt --manifest-path relay/Cargo.toml -- --check
 
   clippy:

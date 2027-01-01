@@ -157,9 +157,14 @@ jobs:
       # build needs only a C compiler, but this keeps both paths working.
       - name: System dependencies (Linux)
         if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          if ! dpkg -s build-essential pkg-config libssl-dev >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev
+          if ! dpkg -s build-essential pkg-config libssl-dev lld >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev lld
+          fi
+          if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
           fi
 
       - name: Build
