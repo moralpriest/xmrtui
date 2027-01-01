@@ -49,7 +49,22 @@ tasks:
   test:
     desc: Run all workspace unit and render tests (offline)
     cmds:
-      - cargo test --workspace -- --skip live
+      - |
+        if command -v cargo-nextest >/dev/null 2>&1; then
+          cargo nextest run --workspace --locked -E 'not test(live)'
+        else
+          cargo test --workspace -- --skip live
+        fi
+
+  test-core:
+    desc: Run xmrtui-core tests only (fast iteration)
+    cmds:
+      - cargo test -p xmrtui-core -- --skip live
+
+  test-mcp:
+    desc: Run xmrtui-mcp tests only (fast iteration)
+    cmds:
+      - cargo test -p xmrtui-mcp -- --skip live
 
   lint:
     desc: Run clippy across the workspace
