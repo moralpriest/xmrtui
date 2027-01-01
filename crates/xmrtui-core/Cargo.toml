@@ -38,16 +38,16 @@ monero-simple-request-rpc = "0.1"
 curve25519-dalek = "4"
 # Local Cuprate node, run as a re-exec'd child process. AGPL-3.0 applies
 # to every build that ships this binary.
-cuprated = { git = "https://github.com/Cuprate/cuprate", tag = "cuprated-0.1.0-preview", package = "cuprated" }
+cuprated = { git = "https://github.com/Cuprate/cuprate", tag = "cuprated-0.1.0-preview", package = "cuprated", optional = true }
 # Pure-Rust QUIC P2P blob transfer for Node bootstrap (/bootstrap).
-iroh = "1.7"
-iroh-blobs = "0.105"
+iroh = { version = "1.7", optional = true }
+iroh-blobs = { version = "0.105", optional = true }
 # Seed-offset passphrases need CryptoNight v0, which is only available as
 # Monero's own C. Optional so the default build stays Rust-only.
 cryptonight-rs = { version = "0.2", optional = true }
 # RandomX for the solo miner. Already in the tree via cuprated (same
 # rev), so the C++ build is shared, not duplicated. BSD-3.
-randomx-rs = { git = "https://github.com/Cuprate/randomx-rs", rev = "76c2385" }
+randomx-rs = { git = "https://github.com/Cuprate/randomx-rs", rev = "76c2385", optional = true }
 
 # Android outside Termux has no `/etc/ssl/certs` for `openssl-probe` to
 # find, so HTTPS daemon RPCs fall back to the bundled Mozilla roots.
@@ -63,5 +63,8 @@ tar = { version = "0.4", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [features]
-default = []
+default = ["local-node", "miner", "bootstrap"]
+local-node = ["dep:cuprated"]
+miner = ["dep:randomx-rs"]
+bootstrap = ["local-node", "dep:iroh", "dep:iroh-blobs"]
 seed-passphrase = ["dep:cryptonight-rs"]

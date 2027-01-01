@@ -7,9 +7,11 @@
 //!
 //! Anything that needs a screen belongs in the other crate.
 
+#[cfg(feature = "bootstrap")]
 pub mod bootstrap;
 pub mod contacts;
 pub mod kernel;
+#[cfg(feature = "miner")]
 pub mod miner;
 pub mod node_auth;
 pub mod nodes;
@@ -24,6 +26,7 @@ pub mod update;
 pub mod wallet;
 pub mod watch;
 
+#[cfg(feature = "local-node")]
 pub mod local;
 
 /// Cap glibc's per-thread malloc arenas.
