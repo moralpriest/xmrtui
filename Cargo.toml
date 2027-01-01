@@ -46,6 +46,17 @@ cuprate-address-book = { path = "vendor/cuprate-address-book" }
 # The local Cuprate node is runtime opt-in, not a feature:
 #   cargo run -p xmrtui-tui -- --local-node
 
+[profile.dev]
+# Keep file:line backtraces for workspace crates without generating gigabytes
+# of full DWARF debug info on every dev/test build.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Third-party dependencies (cuprated, iroh, tokio, ratatui, etc.) don't need
+# debug symbols in dev/test builds; dropping them cuts compile CPU, linker RAM,
+# and target/ disk usage across CI and local worktrees.
+debug = false
+
 [profile.release]
 lto = "thin"
 # Parallel LLVM codegen across cores while thin LTO still optimizes across units.
