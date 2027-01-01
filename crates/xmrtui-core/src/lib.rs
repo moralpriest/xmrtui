@@ -9,6 +9,7 @@
 
 pub mod bootstrap;
 pub mod contacts;
+pub mod kernel;
 pub mod miner;
 pub mod node_auth;
 pub mod nodes;
