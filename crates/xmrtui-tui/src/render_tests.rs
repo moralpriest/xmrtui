@@ -5005,7 +5005,7 @@ mod keys {
         app.swap.amount = "0.5".to_string();
         app.swap.rate = Some(xmrtui_core::swap::Rate {
             rail: xmrtui_core::swap::Rail::CypherGoat,
-        rate_mode: xmrtui_core::swap::RateMode::Floating,
+            rate_mode: xmrtui_core::swap::RateMode::Floating,
             trade_id: "est".to_string(),
             min_from: 0.0,
             amount_from: 0.5,
@@ -5040,7 +5040,7 @@ mod keys {
         app.swap.trade = Some(trade);
         app.swap.rate = Some(xmrtui_core::swap::Rate {
             rail: xmrtui_core::swap::Rail::CypherGoat,
-        rate_mode: xmrtui_core::swap::RateMode::Floating,
+            rate_mode: xmrtui_core::swap::RateMode::Floating,
             trade_id: "est".to_string(),
             min_from: 0.0,
             amount_from: 0.01,
@@ -5092,7 +5092,7 @@ mod keys {
         let deposit = 0.01;
         app.swap.rate = Some(xmrtui_core::swap::Rate {
             rail: xmrtui_core::swap::Rail::CypherGoat,
-        rate_mode: xmrtui_core::swap::RateMode::Floating,
+            rate_mode: xmrtui_core::swap::RateMode::Floating,
             trade_id: "est".to_string(),
             min_from: 0.01886,
             amount_from: deposit,
@@ -5132,7 +5132,7 @@ mod keys {
         fn rate(id: &str, shows: &[&str]) -> xmrtui_core::swap::Rate {
             xmrtui_core::swap::Rate {
                 rail: xmrtui_core::swap::Rail::CypherGoat,
-        rate_mode: xmrtui_core::swap::RateMode::Floating,
+                rate_mode: xmrtui_core::swap::RateMode::Floating,
                 trade_id: id.to_string(),
                 min_from: 0.0,
                 amount_from: 0.5,
