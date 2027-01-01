@@ -4,6 +4,16 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.1](https://github.com/moralpriest/xmrtui/compare/v0.7.0...v0.7.1) - 2027-01-01
+
+### Performance
+- **build**: Trim dev/test DWARF debug info to cut CPU, RAM, and disk (#58) ([ed6be95](https://github.com/moralpriest/xmrtui/commit/ed6be95ef7d043f9d17ba946ef159d3661257b9a))
+- **ci**: Scope push change detection and use lld on Linux release builds (#59) ([d86e618](https://github.com/moralpriest/xmrtui/commit/d86e618087861b70ee47188ae602b00d6a0f5960))
+- **mcp**: Decouple xmrtui-mcp from cuprated, randomx-rs, and iroh (#60) ([7461b10](https://github.com/moralpriest/xmrtui/commit/7461b1033d46bac3da1f2a96c36fcbc987b62109))
+
+### Chores
+- **workflow**: Add agent build hygiene and scoped test tasks (#61) ([bad6dd6](https://github.com/moralpriest/xmrtui/commit/bad6dd6429b86cf8966a397bcd62ac81f093049a))
+
 ## [0.7.0](https://github.com/moralpriest/xmrtui/compare/v0.6.1...v0.7.0) - 2027-01-01
 
 ### Features
