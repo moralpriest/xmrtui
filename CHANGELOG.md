@@ -4,6 +4,14 @@ All notable changes to xmrtui are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.2](https://github.com/moralpriest/xmrtui/compare/v0.7.1...v0.7.2) - 2027-01-02
+
+### Bug Fixes
+- **swap**: Disable GhostSwap rail ([99ad597](https://github.com/moralpriest/xmrtui/commit/99ad5972b429cc33fa0872c43c387b7d08666653))
+
+### Documentation
+- Re-record demo.gif ([d90fcf3](https://github.com/moralpriest/xmrtui/commit/d90fcf321c882cecdfe1dadf34d9f5eec833e6b9))
+
 ## [0.7.1](https://github.com/moralpriest/xmrtui/compare/v0.7.0...v0.7.1) - 2027-01-01
 
 ### Performance
